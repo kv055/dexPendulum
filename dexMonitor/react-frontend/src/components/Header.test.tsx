@@ -46,10 +46,10 @@ describe('Header editions', () => {
     expect(screen.getByTitle('Log out (alice)')).toBeTruthy();
   });
 
-  it('shows only the dex Monitor and Statistics tabs in the public edition', () => {
+  it('shows only the dex Monitor, Statistics and Resources tabs in the public edition', () => {
     setPublicEditionMeta();
     renderHeader();
-    expect(tabLabels()).toEqual(['dex Monitor', 'Statistics']);
+    expect(tabLabels()).toEqual(['dex Monitor', 'Statistics', 'Resources']);
     expect(screen.queryByText('Metrics')).toBeNull();
     expect(screen.queryByTitle(/Log out/)).toBeNull();
     // The gear menu stays: it holds the viewer's own timezone and size preferences.
