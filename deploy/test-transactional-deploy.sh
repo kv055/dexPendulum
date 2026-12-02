@@ -10,6 +10,15 @@ fixture="$(mktemp -d)"
 cleanup() { rm -rf "$fixture"; }
 trap cleanup EXIT
 
+# The VPS fetches the parent commit only: a recursive fetch exits 1 once a
+# submodule was renamed and its pin moves (no .git/modules/<new name> there),
+# which aborted the 2026-12-02 release before activation.
+if unflagged="$(grep -nE '\bgit fetch\b' "$deployer" | grep -v -- '--no-recurse-submodules')"; then
+  echo "transactional-deploy.sh: every git fetch needs --no-recurse-submodules:" >&2
+  echo "$unflagged" >&2
+  exit 1
+fi
+
 fake_repo="$fixture/repo"
 fake_bin="$fixture/bin"
 mkdir -p "$fake_repo" "$fake_bin"
