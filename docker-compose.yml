@@ -986,6 +986,11 @@ services:
       # role is bootstrapped by unified-api when the password is set.
       - POSTGRES_DB=${POSTGRES_DB}
       - POSTGRES_GRAFANA_RO_PASSWORD=${POSTGRES_GRAFANA_RO_PASSWORD:-}
+      # Telegram contact point (provisioning/alerting/notifications.yml).
+      # Grafana rejects an empty token and then skips ALL alerting
+      # provisioning, so default to a placeholder that only fails delivery.
+      - GRAFANA_TELEGRAM_BOT_TOKEN=${GRAFANA_TELEGRAM_BOT_TOKEN:-unset}
+      - GRAFANA_TELEGRAM_CHAT_ID=${GRAFANA_TELEGRAM_CHAT_ID:-0}
     volumes:
       - grafana-data:/var/lib/grafana
       - ./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro

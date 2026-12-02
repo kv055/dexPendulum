@@ -102,8 +102,16 @@ CI) checks this against `main`, plus unique uids/titles, known datasource uids, 
 
 Provisioned in [grafana/provisioning/alerting/](grafana/provisioning/alerting/), folder
 *DEX Alerts*: bisq/bisq2 down, LND unsynced, snapshot stale, scrape target down, price
-feed stale, disk full forecast / disk low, and Grafana provisioning failing. No contact
-point is provisioned — they fire in the Grafana UI only.
+feed stale, disk full forecast / disk low, and Grafana provisioning failing.
+
+Every alert is sent to Telegram ([notifications.yml](grafana/provisioning/alerting/notifications.yml)):
+the `Telegram` contact point uses `GRAFANA_TELEGRAM_BOT_TOKEN` / `GRAFANA_TELEGRAM_CHAT_ID`
+from the root `.env`. Alerts are grouped per alert name, wait 30 s before the first message,
+repeat every 4 h while firing, and send a message when they resolve. Messages are plain text
+(summary and description annotations). Without the two variables, compose passes
+placeholders: the rules still load, but delivery fails, which shows up in
+*Alerting → Contact points*. To check delivery, open *Alerting → Contact points → Telegram*
+and click **Test**.
 
 ## Configuration Files
 

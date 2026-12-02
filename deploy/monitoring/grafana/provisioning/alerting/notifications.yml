@@ -1,0 +1,54 @@
+# Route every DEX alert to the operator's Telegram chat.
+#
+# GRAFANA_TELEGRAM_BOT_TOKEN / GRAFANA_TELEGRAM_CHAT_ID come from the root
+# .env bundle via docker-compose. They are separate from TELEGRAM_BOT_TOKEN,
+# which switches on the mm/fiat-controller bots (webhook registration,
+# commands); Grafana only needs to send.
+#
+# Grafana refuses a Telegram contact point with an empty token, and that
+# failure aborts ALL alerting provisioning (rules included). docker-compose
+# therefore defaults both values to a placeholder, so a stack without the
+# secret still loads its rules and only logs failed deliveries.
+#
+# Grafana expands $VARS in this file: keep templates free of `$` (use
+# .Labels.x, not $labels.x) or escape it as `$$`.
+apiVersion: 1
+
+templates:
+  - orgId: 1
+    name: dex-telegram
+    template: |
+      {{ define "dex.telegram.message" -}}
+      {{ if eq .Status "firing" }}🔥 FIRING{{ else }}✅ RESOLVED{{ end }}: {{ .CommonLabels.alertname }}
+      {{ range .Alerts }}
+      {{ if eq .Status "firing" }}🔴{{ else }}🟢{{ end }} [{{ .Labels.severity }}] {{ or .Annotations.summary .Labels.alertname }}
+      {{- with .Annotations.description }}
+      {{ . }}{{ end }}
+      {{ end -}}
+      {{- end }}
+
+contactPoints:
+  - orgId: 1
+    name: Telegram
+    receivers:
+      - uid: dex-telegram
+        type: telegram
+        settings:
+          bottoken: $GRAFANA_TELEGRAM_BOT_TOKEN
+          chatid: "$GRAFANA_TELEGRAM_CHAT_ID"
+          message: '{{ template "dex.telegram.message" . }}'
+          # Plain text: annotations contain `<`, `>` and backticks, which
+          # Telegram's default HTML parse mode rejects (the message is dropped).
+          parse_mode: None
+          disable_web_page_preview: true
+        disableResolveMessage: false
+
+# Replaces the default policy tree (which pointed at the unconfigured
+# grafana-default-email contact point).
+policies:
+  - orgId: 1
+    receiver: Telegram
+    group_by: ['grafana_folder', 'alertname']
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 4h
