@@ -188,8 +188,22 @@ fi
 # network reaches it, gated by BISQ_API_PASSWORD above.
 BISQ_API_HOST="${BISQ_API_HOST:-0.0.0.0}"
 
+# Java heap ceiling. Bisq 1.10.12 keeps ~2.1 GB of live data (trade
+# statistics, account-age witnesses, ~405k DAO blocks, offer book), so at
+# 2400m only ~200 MB was left for transient work and the daemon died with
+# "Java heap space" about every 2.5h (and sometimes during startup sync);
+# 2000m cannot finish starting at all. 3000m ran stably in a live test with
+# ~800 MB to spare. Keep the compose memory limit ~800 MB above this for
+# metaspace, code cache, direct buffers, GC bookkeeping and the Tor process.
+BISQ_HEAP_MAX="${BISQ_HEAP_MAX:-3000m}"
+case "$BISQ_HEAP_MAX" in
+  *[!0-9mMgG]* | "" | [mMgG]*)
+    echo "[startup] ERROR: BISQ_HEAP_MAX='$BISQ_HEAP_MAX' is not a JVM size like 3000m or 3g" >&2
+    exit 1 ;;
+esac
+
 su -s /bin/sh appuser -c "exec '$JAVA_BIN' \
-  -Xmx2400m \
+  -Xmx${BISQ_HEAP_MAX} \
   -XX:+ExitOnOutOfMemoryError \
   -XX:MaxMetaspaceSize=256m \
   -XX:ReservedCodeCacheSize=128m \
