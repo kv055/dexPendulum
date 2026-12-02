@@ -112,7 +112,9 @@ cd "$repo_dir"
 IMAGE_INPUTS_REPO="$repo_dir"
 if ! git cat-file -e "${new_sha}^{commit}" 2>/dev/null; then
   if "$fetch_origin"; then
-    git fetch --no-tags origin "$new_sha" || git fetch --no-tags origin main
+    # Parent commit only, never submodules (see sync_tree).
+    git fetch --no-tags --no-recurse-submodules origin "$new_sha" ||
+      git fetch --no-tags --no-recurse-submodules origin main
   fi
 fi
 prev_sha="$(cat .deployed_sha 2>/dev/null || true)"
@@ -453,7 +455,13 @@ sync_tree() {
   local sha="$1"
   if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
     if "$fetch_origin"; then
-      git fetch --no-tags origin "$sha" || git fetch --no-tags origin main
+      # Production runs pre-built images and deinits every submodule below,
+      # so it never needs submodule objects. A recursive (on-demand) fetch
+      # also fails outright once a submodule is renamed: the VPS has no
+      # .git/modules/<new name>, and git exits 1 with "Could not access
+      # submodule" whenever that submodule's pin moves.
+      git fetch --no-tags --no-recurse-submodules origin "$sha" ||
+        git fetch --no-tags --no-recurse-submodules origin main
     else
       echo "commit $sha is not present in the VPS repository" >&2
       return 1
