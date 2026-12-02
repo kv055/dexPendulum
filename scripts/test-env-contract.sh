@@ -70,6 +70,24 @@ after_hash="$(sha256sum "$GUARD_FIXTURE/.env.enc")"
   exit 1
 }
 
+# Enabling the public profile needs the role password and the tunnel token.
+sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=public/' "$FIXTURE/.env"
+"$VALIDATOR" values "$FIXTURE" >/dev/null
+for key in POSTGRES_MONITOR_PUBLIC_PASSWORD CLOUDFLARE_TUNNEL_TOKEN; do
+  sed -i "s/^${key}=.*/${key}=/" "$FIXTURE/.env"
+  if "$VALIDATOR" values "$FIXTURE" >/dev/null 2>&1; then
+    echo "expected the public profile without $key to fail validation" >&2
+    exit 1
+  fi
+  sed -i "s/^${key}=.*/${key}=test-value/" "$FIXTURE/.env"
+done
+sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/' "$FIXTURE/.env"
+sed -i 's/^CLOUDFLARE_TUNNEL_TOKEN=.*/CLOUDFLARE_TUNNEL_TOKEN=/' "$FIXTURE/.env"
+"$VALIDATOR" values "$FIXTURE" >/dev/null || {
+  echo "expected an empty tunnel token to pass with the public profile off" >&2
+  exit 1
+}
+
 sed -i '/^POSTGRES_MONITOR_PASSWORD=/d' "$FIXTURE/.env"
 if "$VALIDATOR" values "$FIXTURE" >/dev/null 2>&1; then
   echo "expected a missing root key to fail validation" >&2

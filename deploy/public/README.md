@@ -9,10 +9,10 @@ role, that the trading stack already writes.
 
 Nothing is duplicated: the public instance shares Postgres, Tor (fee fetches
 through `tor:9050`), the unified-api container (which gains a second
-read-only listener), and — once a public domain exists — the same nginx edge
-container. Bisq containers are not needed at all: the public instance never
-talks to Bisq; offers arrive via the database the existing snapshot worker
-already feeds.
+read-only listener), and the same nginx edge container (a second, internal
+vhost); public traffic arrives through a Cloudflare Tunnel. Bisq containers
+are not needed at all: the public instance never talks to Bisq; offers arrive
+via the database the existing snapshot worker already feeds.
 
 | Piece | File |
 |---|---|
@@ -20,7 +20,8 @@ already feeds.
 | unified-api read-only listener | `dexUnifiedApi/cmd/server/public_listener.go` (`PUBLIC_LISTEN_ADDR`) |
 | Restricted DB role `dex_monitor_public` | `dexUnifiedApi/db/bootstrap.go` (`POSTGRES_MONITOR_PUBLIC_PASSWORD`) |
 | PUBLIC_EDITION app switch | `dexMonitor/cmd/server/public_edition.go` |
-| Edge (security boundary, future domain) | `nginx/public.conf` (template) |
+| Edge (security boundary) | `nginx/public.conf` (internal `:8080` vhost) |
+| Cloudflare Tunnel connector | `docker-compose.yml`, service `cloudflared` (`CLOUDFLARE_TUNNEL_TOKEN`) |
 | Outside check | `scripts/public-edge-check.sh`, workflow `public-monitor-check.yml` |
 
 ## What PUBLIC_EDITION=true does
@@ -52,33 +53,64 @@ the operator default (30m).
 
 ## Activation (what is committed)
 
-The stack default is **off**: `dexmonitor-public` sits behind compose profile
-`public` and the unified-api listener behind `PUBLIC_LISTEN_ADDR`, both
-inert until the env bundle sets:
+The stack default is **off**: `dexmonitor-public` and `cloudflared` sit behind
+compose profile `public` and the unified-api listener behind
+`PUBLIC_LISTEN_ADDR`, all inert until the env bundle sets:
 
 ```dotenv
 POSTGRES_MONITOR_PUBLIC_PASSWORD=<openssl rand -hex 24>
 PUBLIC_LISTEN_ADDR=:5011
 COMPOSE_PROFILES=public
+CLOUDFLARE_TUNNEL_TOKEN=<token of the dexmonitor-public tunnel>
 ```
 
 With these set (they are, in the current bundle):
 
 1. `docker compose up -d --wait` — on the VPS this happens through the
    normal transactional deploy — recreates unified-api, whose startup
-   reconciles `dex_monitor_public`, and starts `dexmonitor-public`.
+   reconciles `dex_monitor_public`, starts `dexmonitor-public`, and starts
+   `cloudflared`, whose healthcheck (`cloudflared tunnel ready`) passes only
+   once the tunnel is connected to Cloudflare.
 2. The deploy digest tooling pins `dexmonitor-public` to whatever
    `dexmonitor` resolved to (same image reference = alias), so it always
    moves with the operator image instead of freezing at its first pull.
-3. `scripts/compose-validate.sh` asserts the public service's restricted
-   shape (restricted role URL, no secrets, loopback-only publish), and
+3. `scripts/compose-validate.sh` asserts the public services' restricted
+   shape (restricted role URL, no secrets, loopback-only publish, a pinned
+   read-only `cloudflared` without ports, nginx `:8080` unpublished), and
    `scripts/validate-env-contract.sh` refuses a bundle that enables the
-   profile without the role password.
+   profile without the role password or the tunnel token.
 
-The instance stays **unpublished**: it publishes only on loopback
-(`127.0.0.1:5003` on the VPS) for operator preview (SSH tunnel or a
-`tailscale serve`/port-forward target). No public URL serves it until a
-domain exists.
+`docker-compose.override.yml` keeps `cloudflared` off on developer stacks
+(`profiles: !override`): the env bundle is shared with production, and a
+second connector on the same tunnel would receive a share of the public
+traffic.
+
+## Public edge: Cloudflare Tunnel
+
+`dexmonitor.live` is a Cloudflare zone (Free plan; the domain stays
+registered at GoDaddy with Cloudflare's nameservers). Its `@` and `www`
+records are proxied CNAMEs to `<tunnel-id>.cfargotunnel.com`, so no DNS record
+points at the server and nothing new listens on the internet:
+
+```
+browser --TLS--> Cloudflare edge --tunnel--> cloudflared --http--> nginx:8080 --> dexmonitor-public:5000
+                                                                              \-> unified-api:5011
+```
+
+- The tunnel `dexmonitor-public` is managed remotely (Zero Trust → Networks →
+  Tunnels). Its ingress maps `dexmonitor.live` and `www.dexmonitor.live` to
+  `http://nginx:8080` and everything else to 404.
+- Cloudflare terminates TLS, so the server holds no certificate for this
+  domain and there is nothing to renew.
+- `nginx/public.conf` takes the visitor address from `CF-Connecting-IP`
+  (trusted only from private ranges, i.e. from inside the compose network),
+  so its per-IP rate limits apply per visitor. `www` redirects to the apex.
+- The operator vhost (`nginx/nginx.conf`, `:80`/`:443`, `server_name _`) is
+  untouched and never sees tunnel traffic.
+
+To rotate the token: refresh it on the tunnel in the Cloudflare dashboard,
+put the new value in `.env` and commit (the post-commit hook re-encrypts the
+bundle); the next deploy restarts `cloudflared` with it.
 
 ## Previewing on the VPS
 
@@ -89,24 +121,15 @@ ssh -L 5003:127.0.0.1:5003 prod
 
 Live offers (`/api/live_offers`, `/ws/live_offers`) come from unified-api's
 public listener, which only the nginx vhost proxies; the loopback preview
-therefore shows everything except the live-offers section until the edge
-exists. Statistics, past offers and analytics work fully.
+therefore shows everything except the live-offers section. Statistics, past
+offers and analytics work fully.
 
-## Going public (when a domain exists)
-
-The edge is ready as a template — see the activation steps at the top of
-[`nginx/public.conf`](../../nginx/public.conf): point the domain's DNS at
-the server, put TLS material in `deploy/nginx/certs/public/`, mount the
-template plus `PUBLIC_MONITOR_HOSTNAME` into the `nginx` service, and
-recreate just nginx. The operator vhost (`nginx/nginx.conf`, `server_name _`)
-is untouched.
-
-Then check from outside:
+## Checking from outside
 
 ```bash
-scripts/public-edge-check.sh https://<host>          # boundary
-CHECK_ROUTES=1 scripts/public-edge-check.sh https://<host>   # routes priced
+scripts/public-edge-check.sh https://dexmonitor.live                 # boundary
+CHECK_ROUTES=1 scripts/public-edge-check.sh https://dexmonitor.live  # routes priced
 ```
 
-`public-monitor-check.yml` repeats that check hourly once
+`public-monitor-check.yml` repeats that check hourly once the
 `PUBLIC_DEPLOY_ENABLED`/`PUBLIC_HOSTNAME` repository variables are set.

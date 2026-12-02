@@ -493,8 +493,8 @@ services:
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - DEPLOY_ENV=${DEPLOY_ENV:-production}
     ports:
-      # Loopback preview for the operator (SSH tunnel / tailscale serve);
-      # nothing forwards to it publicly until a domain exists.
+      # Loopback preview for the operator (SSH tunnel). The public reaches it
+      # only through cloudflared -> nginx:8080 (nginx/public.conf).
       - "127.0.0.1:5003:5000"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
@@ -520,6 +520,9 @@ services:
     # cookie, validated by dexMonitor and unified-api). Stock entrypoint runs nginx.
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      # Public monitor vhost: an unpublished :8080 listener that only the
+      # cloudflared tunnel (profile "public") reaches. Inert without it.
+      - ./nginx/public.conf:/etc/nginx/conf.d/public.conf:ro
       # TLS material (gitignored, never committed). Provisioning installs a
       # Let's Encrypt certificate; CI keeps a self-signed recovery guard.
       - ./deploy/nginx/certs:/etc/nginx/certs:ro
@@ -537,8 +540,41 @@ services:
     deploy:
       resources:
         limits:
-          memory: 32M
-          cpus: '0.1'
+          # Headroom for the public vhost's response cache and buffered
+          # analytics request bodies on top of the operator edge.
+          memory: 64M
+          cpus: '0.25'
+    restart: unless-stopped
+
+  # Cloudflare Tunnel for the public monitor (dexmonitor.live). It dials out
+  # to Cloudflare, so no DNS record points at this server and no port is
+  # opened; Cloudflare terminates TLS and forwards dexmonitor.live to
+  # nginx:8080 (ingress is managed remotely on the tunnel). Disabled in
+  # docker-compose.override.yml so a developer stack never joins the
+  # production tunnel with the shared env bundle's token.
+  cloudflared:
+    <<: *hardened
+    logging: *default-logging
+    profiles: ["public"]
+    image: cloudflare/cloudflared:2026.11.1
+    command: ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:20241", "run"]
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    read_only: true
+    depends_on:
+      nginx:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.25'
     restart: unless-stopped
 
   # Run on demand for certificate issuance and from the host renewal timer.
