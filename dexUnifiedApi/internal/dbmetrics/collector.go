@@ -16,6 +16,7 @@ package dbmetrics
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -58,7 +59,16 @@ type Collector struct {
 	accountAge     *prometheus.Desc
 	fetchDuration  *prometheus.Desc
 	fetchFailures  *prometheus.Desc
+	fetchStatus    *prometheus.Desc
 	cycleDuration  *prometheus.Desc
+
+	// Venue daemon's own network report (exchanges.<venue>.network).
+	p2pPeers          *prometheus.Desc
+	p2pBootstrapped   *prometheus.Desc
+	p2pLastMessageAge *prometheus.Desc
+	btcPeers          *prometheus.Desc
+	btcChainSynced    *prometheus.Desc
+	daoInSync         *prometheus.Desc
 }
 
 // NewCollector builds a collector over db. Register it on the service registry.
@@ -97,6 +107,22 @@ func NewCollector(db *dbutil.DB) *Collector {
 			"Wall time the latest snapshot run spent fetching each exchange (both directions).", []string{"exchange"}, nil),
 		fetchFailures: prometheus.NewDesc("dex_exchange_fetch_failures",
 			"Failed direction-fetches per exchange in the latest snapshot run.", []string{"exchange"}, nil),
+		fetchStatus: prometheus.NewDesc("dex_exchange_fetch_status",
+			"Outcome of the latest snapshot run's fetch per exchange as a state set: 1 for the recorded status "+
+				"(complete, incomplete or failed), 0 for the others.", []string{"exchange", "status"}, nil),
+		p2pPeers: prometheus.NewDesc("dex_exchange_p2p_peers",
+			"Open P2P network connections the venue daemon reported in the latest snapshot run.", []string{"exchange"}, nil),
+		p2pBootstrapped: prometheus.NewDesc("dex_exchange_p2p_bootstrapped",
+			"1 once the venue daemon finished its initial data exchange with a seed node, else 0.", []string{"exchange"}, nil),
+		p2pLastMessageAge: prometheus.NewDesc("dex_exchange_p2p_last_message_age_seconds",
+			"Seconds since a connected peer last sent the venue daemon data other than a keep-alive, "+
+				"as of the latest snapshot run. Absent when no connected peer has sent any.", []string{"exchange"}, nil),
+		btcPeers: prometheus.NewDesc("dex_exchange_btc_peers",
+			"Bitcoin nodes the venue daemon's wallet was connected to in the latest snapshot run.", []string{"exchange"}, nil),
+		btcChainSynced: prometheus.NewDesc("dex_exchange_btc_chain_synced",
+			"1 if the venue daemon's Bitcoin chain height was within tolerance of its peers, else 0.", []string{"exchange"}, nil),
+		daoInSync: prometheus.NewDesc("dex_exchange_dao_in_sync",
+			"1 if the venue daemon's DAO state was built and agreed with the network, else 0.", []string{"exchange"}, nil),
 		cycleDuration: prometheus.NewDesc("dex_snapshot_cycle_duration_seconds",
 			"Total wall time of the latest snapshot worker run.", nil, nil),
 	}
@@ -120,6 +146,13 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.accountAge
 	ch <- c.fetchDuration
 	ch <- c.fetchFailures
+	ch <- c.fetchStatus
+	ch <- c.p2pPeers
+	ch <- c.p2pBootstrapped
+	ch <- c.p2pLastMessageAge
+	ch <- c.btcPeers
+	ch <- c.btcChainSynced
+	ch <- c.daoInSync
 	ch <- c.cycleDuration
 }
 
@@ -178,6 +211,19 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	for _, v := range data.fetchFailures {
 		ch <- prometheus.MustNewConstMetric(c.fetchFailures, prometheus.GaugeValue, v.value, v.l1)
 	}
+	for _, v := range data.fetchStatuses {
+		ch <- prometheus.MustNewConstMetric(c.fetchStatus, prometheus.GaugeValue, v.value, v.l1, v.l2)
+	}
+	for _, n := range data.networks {
+		ch <- prometheus.MustNewConstMetric(c.p2pPeers, prometheus.GaugeValue, float64(n.P2PPeers), n.exchange)
+		ch <- prometheus.MustNewConstMetric(c.p2pBootstrapped, prometheus.GaugeValue, boolGauge(n.P2PBootstrapped), n.exchange)
+		if n.P2PLastMessageAgeMS >= 0 {
+			ch <- prometheus.MustNewConstMetric(c.p2pLastMessageAge, prometheus.GaugeValue, float64(n.P2PLastMessageAgeMS)/1000.0, n.exchange)
+		}
+		ch <- prometheus.MustNewConstMetric(c.btcPeers, prometheus.GaugeValue, float64(n.BTCPeers), n.exchange)
+		ch <- prometheus.MustNewConstMetric(c.btcChainSynced, prometheus.GaugeValue, boolGauge(n.BTCChainSynced), n.exchange)
+		ch <- prometheus.MustNewConstMetric(c.daoInSync, prometheus.GaugeValue, boolGauge(n.DAOInSync), n.exchange)
+	}
 	if data.cycleDuration.valid {
 		ch <- prometheus.MustNewConstMetric(c.cycleDuration, prometheus.GaugeValue, data.cycleDuration.value)
 	}
@@ -232,7 +278,44 @@ type snapshot struct {
 	accounts       []accountStat
 	fetchDurations []labeledVal
 	fetchFailures  []labeledVal
+	fetchStatuses  []labeledVal // l1 exchange, l2 status
+	networks       []venueNetwork
 	cycleDuration  nullFloat
+}
+
+// venueNetwork mirrors the exchanges.<venue>.network object the snapshot
+// worker writes (cmd/snapshot venueNetworkStatus).
+type venueNetwork struct {
+	exchange            string
+	P2PPeers            int32 `json:"p2p_peers"`
+	P2PBootstrapped     bool  `json:"p2p_bootstrapped"`
+	P2PLastMessageAgeMS int64 `json:"p2p_last_message_age_ms"`
+	BTCPeers            int32 `json:"btc_peers"`
+	BTCChainSynced      bool  `json:"btc_chain_synced"`
+	DAOInSync           bool  `json:"dao_state_ready_and_in_sync"`
+}
+
+func boolGauge(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// parseVenueNetwork decodes one exchanges.<venue>.network object. A missing
+// object (venue without a report, or daemon unreachable that run) yields
+// ok=false, so its gauges are absent rather than a misleading 0 peers.
+func parseVenueNetwork(exchange string, raw []byte) (venueNetwork, bool) {
+	if len(raw) == 0 {
+		return venueNetwork{}, false
+	}
+	n := venueNetwork{P2PLastMessageAgeMS: -1}
+	if err := json.Unmarshal(raw, &n); err != nil {
+		logErr("snapshot_log network "+exchange, err)
+		return venueNetwork{}, false
+	}
+	n.exchange = exchange
+	return n, true
 }
 
 // query runs every aggregate. A failing section logs and is left empty so one
@@ -345,7 +428,9 @@ func (c *Collector) scanSnapshotLog(ctx context.Context, s *snapshot) {
 	rows, err := c.db.QueryContext(ctx, `
 		SELECT key, (value->>'count')::float8,
 		       COALESCE((value->>'duration_ms')::float8, -1),
-		       COALESCE((value->>'failed_fetches')::float8, -1)
+		       COALESCE((value->>'failed_fetches')::float8, -1),
+		       COALESCE(value->>'status', ''),
+		       (value->'network')::text
 		FROM snapshot_log, jsonb_each(exchanges)
 		WHERE id = (SELECT id FROM snapshot_log ORDER BY timestamp DESC LIMIT 1)
 		  AND (value->>'count') IS NOT NULL`)
@@ -355,9 +440,10 @@ func (c *Collector) scanSnapshotLog(ctx context.Context, s *snapshot) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var exchange string
+		var exchange, status string
 		var count, durationMS, failures float64
-		if err := rows.Scan(&exchange, &count, &durationMS, &failures); err != nil {
+		var network []byte
+		if err := rows.Scan(&exchange, &count, &durationMS, &failures, &status, &network); err != nil {
 			logErr("snapshot_log scan", err)
 			return
 		}
@@ -368,7 +454,46 @@ func (c *Collector) scanSnapshotLog(ctx context.Context, s *snapshot) {
 		if failures >= 0 {
 			s.fetchFailures = append(s.fetchFailures, labeledVal{l1: exchange, value: failures})
 		}
+		s.fetchStatuses = append(s.fetchStatuses, fetchStatusStates(exchange, status)...)
+		if n, ok := parseVenueNetwork(exchange, network); ok {
+			s.networks = append(s.networks, n)
+		}
 	}
+}
+
+// fetchStatuses are the per-exchange outcomes the snapshot worker records in
+// snapshot_log (see fetchStatus in cmd/snapshot). "incomplete" means the
+// venue answered but at least one market or source failed, e.g. one RoboSats
+// coordinator out of five. dex_exchange_up cannot show that: it only asks
+// whether any offer came back.
+var fetchStatuses = []string{"complete", "incomplete", "failed"}
+
+// fetchStatusStates expands one exchange's recorded status into a Prometheus
+// state set (1 for the recorded status, 0 for the others), so
+// avg_over_time(dex_exchange_fetch_status{status="complete"}[24h]) is the
+// share of time the venue was fully fetched. Rows written before the worker
+// recorded a status, or with a status this collector does not know, emit
+// nothing rather than a misleading all-zero set.
+func fetchStatusStates(exchange, status string) []labeledVal {
+	known := false
+	for _, st := range fetchStatuses {
+		if st == status {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return nil
+	}
+	out := make([]labeledVal, 0, len(fetchStatuses))
+	for _, st := range fetchStatuses {
+		v := 0.0
+		if st == status {
+			v = 1
+		}
+		out = append(out, labeledVal{l1: exchange, l2: st, value: v})
+	}
+	return out
 }
 
 func (c *Collector) scanOHLC(ctx context.Context, s *snapshot) {

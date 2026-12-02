@@ -79,6 +79,15 @@ RUN git apply --3way /tmp/payment-accounts-sepa-delete.patch
 COPY bisq-patches/quote-guarded-take.patch /tmp/quote-guarded-take.patch
 RUN git apply --3way /tmp/quote-guarded-take.patch
 
+# Add Wallets.GetNetworkStatus: P2P peer count, bootstrap state, age of the
+# last non-keep-alive message from a peer, Bitcoin peer count, chain sync and
+# DAO sync. The stock API cannot tell "the daemon answers" apart from "the
+# daemon is connected to the Bisq network"; the snapshot worker records this
+# per run for the Venue connectivity dashboard. Keep this patch last: CI applies
+# bisq-patches/*.patch in name order, so its name must sort after the others.
+COPY bisq-patches/wallets-network-status.patch /tmp/wallets-network-status.patch
+RUN git apply --3way /tmp/wallets-network-status.patch
+
 # Cache mount keeps gradle's dependency + wrapper caches across builds; without
 # it every patch/version change re-downloads all deps and compiles cold (the
 # dominant cost since the switch to building the daemon from source).
@@ -166,8 +175,12 @@ RUN useradd -m -s /bin/sh appuser && \
 
 EXPOSE 9998 9999
 
+# Probe the API on the container's own network address, not loopback: clients
+# connect from other containers, so a loopback-only bind must turn this red.
+# Docker maps the container hostname to its bridge IP in /etc/hosts, and bash
+# sets $HOSTNAME itself.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --retries=3 \
-    CMD /usr/bin/timeout 3s /bin/bash -lc '</dev/tcp/127.0.0.1/9998'
+    CMD /usr/bin/timeout 3s /bin/bash -c '</dev/tcp/$HOSTNAME/9998'
 
 WORKDIR /opt/bisq/bisq-daemon
 ENTRYPOINT ["/usr/local/bin/bisq-startup.sh"]

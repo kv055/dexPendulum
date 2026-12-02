@@ -42,6 +42,14 @@ complete, incomplete, or failed. Only complete results are candidates for
 authoritative reconciliation. HTTP and gRPC requests derive from the scheduler
 context while retaining their existing source-specific timeout behavior.
 
+RoboSats polls every federated coordinator per market and logs each request
+as one structured `robosats coordinator poll` event (`coordinator` alias,
+`outcome`, `ok`, `http_status`, `offer_count`, `duration_ms`, `error`). A
+served book, including an HTTP 404 `not_found` empty book, is `answered` at
+INFO; every other outcome is logged at WARN and makes the market incomplete.
+The Venue connectivity dashboard splits RoboSats reliability per coordinator
+from these events.
+
 ### `saveSnapshotPersisted`
 
 Signature:
@@ -88,8 +96,17 @@ attempted `exchange/fiat/direction` job to its persisted offer count, final
 census status, and fetch duration (a `count: 0` entry with status `complete`
 proves the book was fetched and empty; a missing entry was never attempted),
 and `skipped_currencies` lists fiats dropped for lack of a reference price.
+`bisq` additionally carries `network`: the daemon's own connectivity report
+from `Wallets.GetNetworkStatus` (P2P peers, bootstrap state, age of the last
+non-keep-alive message from a peer, Bitcoin peers, chain and DAO sync), asked
+once per run after the offer fetch. The RPC exists only on our patched daemon
+(`bisq-patches/wallets-network-status.patch`); when the daemon is unreachable
+or unpatched the key is omitted rather than written as zero peers.
 Per-exchange entries keep their exact shape because `dbmetrics` derives
-`dex_exchange_up` from them via `jsonb_each`.
+`dex_exchange_up`, the `dex_exchange_fetch_status` state set (the entry's
+`status`) and the `dex_exchange_p2p_*` / `dex_exchange_btc_*` /
+`dex_exchange_dao_in_sync` gauges (the entry's `network`) from them via
+`jsonb_each`.
 
 ## Failure Behavior
 

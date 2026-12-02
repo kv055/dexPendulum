@@ -260,6 +260,9 @@ func marketOutcomeKey(m liveMarket) string {
 type snapshotLogDetail struct {
 	Markets           map[liveMarket]marketOutcome
 	SkippedCurrencies []string
+	// Network holds each venue daemon's own connectivity report, keyed by
+	// exchange; written as exchanges.<venue>.network. Only Bisq v1 reports one.
+	Network map[string]*venueNetworkStatus
 }
 
 type livePayload struct {
@@ -1338,17 +1341,18 @@ func fetchRobosatsCurrencyWithMemo(ctx context.Context, direction, currency stri
 			skipped = append(skipped, coordinatorID)
 			continue
 		}
+		poll := robosatsPoll{coordinator: coordinatorID, onion: onion, currency: currency, direction: direction, started: time.Now()}
 		reqURL := fmt.Sprintf("%s/api/book/?currency=%d&type=%d", onion, currencyID, offerType)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
-			fmt.Printf("[Robosats] coordinator=%s request build failed: %v, trying next...\n", onion, err)
+			poll.failed(ctx, robosatsPollBuildError, 0, "", err)
 			memo.forget(bookKey)
 			failCount++
 			continue
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			fmt.Printf("[Robosats] coordinator=%s request failed: %v, trying next...\n", onion, err)
+			poll.failed(ctx, robosatsPollRequestError, 0, "", err)
 			memo.forget(bookKey)
 			failCount++
 			continue
@@ -1356,7 +1360,7 @@ func fetchRobosatsCurrencyWithMemo(ctx context.Context, direction, currency stri
 		body, readErr := readAllLimited(resp.Body)
 		resp.Body.Close()
 		if readErr != nil {
-			fmt.Printf("[Robosats] coordinator=%s status=%d response_type=read_error: %v, trying next...\n", onion, resp.StatusCode, readErr)
+			poll.failed(ctx, robosatsPollReadError, resp.StatusCode, "read_error", readErr)
 			memo.forget(bookKey)
 			failCount++
 			continue
@@ -1369,10 +1373,10 @@ func fetchRobosatsCurrencyWithMemo(ctx context.Context, direction, currency stri
 			if _, responseType, err := decodeRobosatsBook(body); err == nil && responseType == "not_found" {
 				okCount++
 				memo.recordEmpty(bookKey, time.Now())
-				fmt.Printf("[Robosats] Found 0 %s %s offers (coordinator=%s status=%d response_type=%s)\n", currency, direction, onion, resp.StatusCode, responseType)
+				poll.answered(ctx, resp.StatusCode, responseType, 0)
 				continue
 			}
-			fmt.Printf("[Robosats] coordinator=%s status=%d response_type=http_error, trying next...\n", onion, resp.StatusCode)
+			poll.failed(ctx, robosatsPollHTTPError, resp.StatusCode, "http_error", nil)
 			memo.forget(bookKey)
 			failCount++
 			continue
@@ -1380,7 +1384,7 @@ func fetchRobosatsCurrencyWithMemo(ctx context.Context, direction, currency stri
 
 		rawOffers, responseType, err := decodeRobosatsBook(body)
 		if err != nil {
-			fmt.Printf("[Robosats] coordinator=%s status=%d response_type=%s: %v, trying next...\n", onion, resp.StatusCode, responseType, err)
+			poll.failed(ctx, robosatsPollDecodeError, resp.StatusCode, responseType, err)
 			memo.forget(bookKey)
 			failCount++
 			continue
@@ -1399,7 +1403,7 @@ func fetchRobosatsCurrencyWithMemo(ctx context.Context, direction, currency stri
 			byKey[coordinatorID+"\x00"+o.OfferID] = o
 		}
 		okCount++
-		fmt.Printf("[Robosats] Found %d %s %s offers (coordinator=%s status=%d response_type=%s)\n", len(offers), currency, direction, onion, resp.StatusCode, responseType)
+		poll.answered(ctx, resp.StatusCode, responseType, len(offers))
 	}
 
 	if len(skipped) > 0 {
@@ -1419,6 +1423,57 @@ func fetchRobosatsCurrencyWithMemo(ctx context.Context, direction, currency stri
 		return incompleteFetch(float64(btcPrice), offers)
 	}
 	return completeFetch(float64(btcPrice), offers)
+}
+
+// Failure outcomes of one RoboSats coordinator book request. Each one makes
+// the market's fetch "incomplete" (or "failed" when no coordinator answered).
+const (
+	robosatsPollBuildError   = "request_build_error"
+	robosatsPollRequestError = "request_error" // Tor circuit, timeout, refused
+	robosatsPollReadError    = "read_error"
+	robosatsPollHTTPError    = "http_error" // non-2xx that is not a not_found book
+	robosatsPollDecodeError  = "decode_error"
+)
+
+// robosatsPoll logs the outcome of one coordinator book request as a
+// structured "robosats coordinator poll" event, keyed by the coordinator alias
+// rather than its onion, so Loki can split RoboSats reliability per
+// coordinator (Venue connectivity dashboard). Books skipped by the empty-book
+// memo are not polled and are not logged here.
+type robosatsPoll struct {
+	coordinator, onion, currency, direction string
+	started                                 time.Time
+}
+
+// answered logs a book the coordinator served, including an empty one
+// (HTTP 404 not_found counts as an answered, empty book).
+func (p robosatsPoll) answered(ctx context.Context, httpStatus int, responseType string, offers int) {
+	slog.InfoContext(ctx, "robosats coordinator poll", p.attrs("answered", true, httpStatus, responseType, offers, nil)...)
+}
+
+// failed logs a request that produced no usable book.
+func (p robosatsPoll) failed(ctx context.Context, outcome string, httpStatus int, responseType string, err error) {
+	slog.WarnContext(ctx, "robosats coordinator poll", p.attrs(outcome, false, httpStatus, responseType, 0, err)...)
+}
+
+func (p robosatsPoll) attrs(outcome string, ok bool, httpStatus int, responseType string, offers int, err error) []any {
+	attrs := []any{
+		"exchange", "robosats",
+		"coordinator", p.coordinator,
+		"onion", p.onion,
+		"fiat", p.currency,
+		"direction", p.direction,
+		"outcome", outcome,
+		"ok", ok,
+		"http_status", httpStatus,
+		"response_type", responseType,
+		"offer_count", offers,
+		"duration_ms", time.Since(p.started).Milliseconds(),
+	}
+	if err != nil {
+		attrs = append(attrs, "error", err.Error())
+	}
+	return attrs
 }
 
 // parseRobosatsOffers maps one coordinator's book lines into offers.
@@ -2158,6 +2213,11 @@ func buildSnapshotLogPayload(exchangeData exchangeSnapshotData, offline []string
 			entry["failed_fetches"] = fails
 		}
 	}
+	for ex, ns := range detail.Network {
+		if entry, ok := exchanges[ex].(map[string]any); ok && ns != nil {
+			entry["network"] = ns
+		}
+	}
 	// Per-market census outcomes. A "count": 0 entry with status "complete"
 	// proves the book was fetched and empty; a market with no entry at all
 	// was never attempted (unsupported combo or skipped currency — see
@@ -2375,6 +2435,11 @@ func main() {
 		}
 	})
 
+	// One connectivity probe per run, after the offer fetch so it never delays
+	// it. Bounded by bisqNetworkStatusTimeout; nil when the daemon is down.
+	networkStatus := map[string]*venueNetworkStatus{}
+	stage(ctx, "snapshot.bisq_network_status", func() { networkStatus["bisq"] = fetchBisqNetworkStatus(ctx) })
+
 	stage(ctx, "snapshot.register_unknown_payment_methods", func() { flushUnknownPaymentMethods(ctx, sdb) })
 	stage(ctx, "snapshot.update_payment_method_popularity", func() { flushPaymentMethodTouches(ctx, sdb) })
 
@@ -2411,6 +2476,7 @@ func main() {
 	writeSnapshotLog(sdb, exchangeData, offline, timings, snapshotLogDetail{
 		Markets:           marketOutcomes,
 		SkippedCurrencies: skippedCurrencies,
+		Network:           networkStatus,
 	}, time.Since(cycleStart))
 	total := 0
 	names := make([]string, 0, len(exchangeData))

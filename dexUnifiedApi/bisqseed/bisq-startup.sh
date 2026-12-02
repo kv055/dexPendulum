@@ -180,6 +180,14 @@ if [ -z "${BISQ_API_PASSWORD:-}" ]; then
   echo "[startup] WARNING: BISQ_API_PASSWORD is empty — the gRPC API on :9998 accepts unauthenticated calls" >&2
 fi
 
+# Bind the gRPC API to every interface. Bisq 1.10.12 added --apiHost with a
+# 127.0.0.1 default, which left the API reachable only from inside this
+# container: the TCP healthcheck stayed green while every client container got
+# "connection refused" (bisq offers were missing from 2026-11-22 until this
+# flag). The port is not published on the host; only the compose bridge
+# network reaches it, gated by BISQ_API_PASSWORD above.
+BISQ_API_HOST="${BISQ_API_HOST:-0.0.0.0}"
+
 su -s /bin/sh appuser -c "exec '$JAVA_BIN' \
   -Xmx2400m \
   -XX:+ExitOnOutOfMemoryError \
@@ -189,6 +197,7 @@ su -s /bin/sh appuser -c "exec '$JAVA_BIN' \
   -XX:+UseG1GC \
   -cp '/opt/bisq/bisq-daemon/daemon.jar:/opt/bisq/bisq-daemon/lib/*:/usr/share/java/javafx-base.jar:/usr/share/java/javafx-graphics.jar' \
   bisq.daemon.app.BisqDaemonMain \
+  --apiHost='${BISQ_API_HOST}' \
   --apiPort=9998 \
   --apiPassword='${BISQ_API_PASSWORD:-}' \
   --appDataDir=/home/appuser/.local/share/Bisq \

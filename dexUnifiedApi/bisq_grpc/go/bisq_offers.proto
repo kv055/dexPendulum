@@ -1,5 +1,7 @@
-// Minimal Bisq gRPC definitions — only Offers.GetOffers and its types.
-// Extracted from the full grpc.proto to avoid pulling in 3000+ lines of unused defs.
+// Minimal Bisq gRPC definitions — only Offers.GetOffers, Wallets.GetNetworkStatus
+// and their types. Extracted from the full grpc.proto to avoid pulling in 3000+
+// lines of unused defs. GetNetworkStatus exists only on our patched daemon
+// (bisq-patches/wallets-network-status.patch); a stock daemon answers UNIMPLEMENTED.
 
 syntax = "proto3";
 package io.bisq.protobuffer;
@@ -7,6 +9,23 @@ option go_package = "dexunifiedapi/bisq_grpc/go;bisqgrpc";
 
 service Offers {
     rpc GetOffers (GetOffersRequest) returns (GetOffersReply) {}
+}
+
+service Wallets {
+    rpc GetNetworkStatus (GetNetworkStatusRequest) returns (GetNetworkStatusReply) {}
+}
+
+message GetNetworkStatusRequest {
+}
+
+message GetNetworkStatusReply {
+    int32 p2p_peers = 1;                    // Open Bisq P2P connections ("Bisq network peers" in the desktop app).
+    bool p2p_bootstrapped = 2;              // Whether the initial data exchange with a seed node completed after startup.
+    int64 p2p_last_message_age_ms = 3;      // Milliseconds since a connected peer last sent a non-keep-alive message; -1 if none has.
+    int32 btc_peers = 4;                    // Bitcoin nodes in the bitcoinj peer group ("Bitcoin network peers").
+    int32 btc_chain_height = 5;             // bitcoinj's best-chain height (0 while the wallet is not ready).
+    bool btc_chain_synced = 6;              // Whether btc_chain_height is within tolerance of the height the peers report.
+    bool dao_state_ready_and_in_sync = 7;   // Whether the DAO state is built and its hashes agree with the network's.
 }
 
 message GetOffersRequest {
