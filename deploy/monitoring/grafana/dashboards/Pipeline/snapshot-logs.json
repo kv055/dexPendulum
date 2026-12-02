@@ -975,7 +975,7 @@
   {
    "type": "timeseries",
    "title": "RoboSats coordinator responses",
-   "description": "Each coordinator book (currency x side) is polled over Tor. 404 = empty book. Books that answered not_found twice in a row are skipped with a growing back-off (ROBOSATS_EMPTY_BOOK_MAX_SKIP, default 30m), so most empty-book round-trips turn into 'skipped'.",
+   "description": "Each coordinator book (currency x side) is polled over Tor and logged as one 'robosats coordinator poll' event. 'answered' = the coordinator served the book (HTTP 404 not_found is an answered, empty book); anything else is a failed poll that makes the run incomplete. Books that answered not_found twice in a row are skipped with a growing back-off (ROBOSATS_EMPTY_BOOK_MAX_SKIP, default 30m), so most empty-book round-trips turn into 'skipped'. Per-coordinator reliability is on the Venue connectivity dashboard.",
    "datasource": {
     "type": "loki",
     "uid": "loki"
@@ -986,10 +986,10 @@
       "type": "loki",
       "uid": "loki"
      },
-     "expr": "sum by (status) (count_over_time({service=\"unified-snapshot\"} |= \"[Robosats] Found\" | regexp `status=(?P<status>\\d+)` [$__interval]))",
+     "expr": "sum by (outcome) (count_over_time({service=\"unified-snapshot\"} |= \"robosats coordinator poll\" | json [$__interval]))",
      "refId": "A",
      "queryType": "range",
-     "legendFormat": "HTTP {{status}}"
+     "legendFormat": "{{outcome}}"
     },
     {
      "datasource": {
