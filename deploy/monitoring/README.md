@@ -102,7 +102,9 @@ CI) checks this against `main`, plus unique uids/titles, known datasource uids, 
 
 Provisioned in [grafana/provisioning/alerting/](grafana/provisioning/alerting/), folder
 *DEX Alerts*: bisq/bisq2 down, LND unsynced, snapshot stale, scrape target down, price
-feed stale, disk full forecast / disk low, and Grafana provisioning failing.
+feed stale, disk full forecast / disk low, host memory below 5% available, and Grafana
+provisioning failing. The memory rule exists because bisq's Java heap was raised to 3000m
+(`BISQ_HEAP_MAX`, ~3.3 GB container usage), leaving the 7.75 GB host with roughly 1 GB spare.
 
 Every alert is sent to Telegram ([notifications.yml](grafana/provisioning/alerting/notifications.yml)):
 the `Telegram` contact point uses `GRAFANA_TELEGRAM_BOT_TOKEN` / `GRAFANA_TELEGRAM_CHAT_ID`
