@@ -42,6 +42,15 @@ complete, incomplete, or failed. Only complete results are candidates for
 authoritative reconciliation. HTTP and gRPC requests derive from the scheduler
 context while retaining their existing source-specific timeout behavior.
 
+The Bisq v1 daemon allows one `GetOffers` call per second across all clients
+and rejects any call inside that window with `PERMISSION_DENIED`. The two
+scheduler workers would otherwise reach it within the same second, so
+`fetchBisqCurrency` sends its calls through `bisqOffersPacer`
+(`bisq_offers_pacer.go`). The pacer runs them one at a time and starts each
+call at least 1.1 s after the previous one returned. If the daemon still reports
+the limit, e.g. because another client called in between, the call is retried
+once after the same spacing and logged as `bisq getoffers rate-limited, retrying`.
+
 RoboSats polls every federated coordinator per market and logs each request
 as one structured `robosats coordinator poll` event (`coordinator` alias,
 `outcome`, `ok`, `http_status`, `offer_count`, `duration_ms`, `error`). A

@@ -56,4 +56,8 @@ or shared aggregation side effects.
 - Per-exchange duration in `snapshot_log` is summed fetch effort. The independent
   `cycle_ms` field remains total wall-clock duration.
 - Completion order never controls persistence or offer closure.
+- Bisq v1 calls are additionally serialised and spaced inside the adapter
+  (`bisqOffersPacer`, see [`main.md`](main.md)), because the daemon allows one
+  `GetOffers` call per second. Both workers may still pick up bisq markets;
+  the second one simply waits its turn.
 

@@ -172,7 +172,7 @@ func (s *fakeOffersServer) GetOffers(_ context.Context, req *bisqgrpc.GetOffersR
 
 // startFakeBisqDaemon serves the Offers service on a random localhost port and
 // points the package-level bisqGRPCHost at it for the duration of the test.
-func startFakeBisqDaemon(t *testing.T, impl *fakeOffersServer) {
+func startFakeBisqDaemon(t *testing.T, impl bisqgrpc.OffersServer) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -186,6 +186,12 @@ func startFakeBisqDaemon(t *testing.T, impl *fakeOffersServer) {
 	oldHost := bisqGRPCHost
 	bisqGRPCHost = lis.Addr().String()
 	t.Cleanup(func() { bisqGRPCHost = oldHost })
+
+	// A fresh pacer per fake daemon: its first call runs at once, so tests do
+	// not wait out the spacing left behind by the previous test.
+	oldPacer := bisqOffersPacer
+	bisqOffersPacer = newCallPacer(bisqGetOffersSpacing)
+	t.Cleanup(func() { bisqOffersPacer = oldPacer })
 }
 
 func TestFetchBisqMapsOffersFromWire(t *testing.T) {

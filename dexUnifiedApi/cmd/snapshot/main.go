@@ -373,10 +373,24 @@ func fetchBisqCurrency(ctx context.Context, direction, currency string, btcPrice
 	defer conn.Close()
 
 	stub := bisqgrpc.NewOffersClient(conn)
-	reply, err := stub.GetOffers(ctx, &bisqgrpc.GetOffersRequest{
+	req := &bisqgrpc.GetOffersRequest{
 		Direction:    strings.ToUpper(externalOfferDirection(direction)),
 		CurrencyCode: currency,
-	})
+	}
+	// The daemon allows one GetOffers call per second; see bisqOffersPacer.
+	var reply *bisqgrpc.GetOffersReply
+	for attempt := 1; ; attempt++ {
+		err = bisqOffersPacer.do(ctx, func() error {
+			var callErr error
+			reply, callErr = stub.GetOffers(ctx, req)
+			return callErr
+		})
+		if err == nil || attempt == bisqGetOffersAttempts || !isBisqRateLimited(err) {
+			break
+		}
+		slog.WarnContext(ctx, "bisq getoffers rate-limited, retrying",
+			"exchange", "bisq", "fiat", currency, "direction", direction, "attempt", attempt, "error", err)
+	}
 	if err != nil {
 		fmt.Printf("[Bisq] Error getting %s offers: %v\n", direction, err)
 		return nil
