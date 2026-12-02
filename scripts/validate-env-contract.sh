@@ -38,12 +38,14 @@ ROOT_PRESENT=(
   # as a local-development fallback, but allow it to be empty.
   DEXMM_TELEGRAM_WEBHOOK_URL
   # Co-hosted public monitor (profile "public", see deploy/public/README.md).
-  # All three stay empty when the public monitor is off; enabling it means
-  # COMPOSE_PROFILES=public, PUBLIC_LISTEN_ADDR=:5011 on unified-api, and a
-  # generated role password for dex_monitor_public.
+  # All four stay empty when the public monitor is off; enabling it means
+  # COMPOSE_PROFILES=public, PUBLIC_LISTEN_ADDR=:5011 on unified-api, a
+  # generated role password for dex_monitor_public, and the Cloudflare Tunnel
+  # token the cloudflared connector runs with.
   POSTGRES_MONITOR_PUBLIC_PASSWORD
   PUBLIC_LISTEN_ADDR
   COMPOSE_PROFILES
+  CLOUDFLARE_TUNNEL_TOKEN
 )
 
 UNIFIED_API_REQUIRED=(
@@ -199,16 +201,23 @@ validate_tree() {
 
   # The co-hosted public monitor must not be enabled half-way: with its
   # profile active but no role password, the container would come up unable
-  # to authenticate and fail the deploy at the healthcheck — catch it in the
-  # bundle instead, before anything restarts.
+  # to authenticate, and without a tunnel token cloudflared would crash-loop;
+  # either fails the deploy at the healthcheck — catch it in the bundle
+  # instead, before anything restarts.
   if [[ "$mode" == values ]]; then
-    local profiles public_password
+    local profiles public_password tunnel_token
     profiles="$(value_for "$root/$suffix" COMPOSE_PROFILES)"
     public_password="$(value_for "$root/$suffix" POSTGRES_MONITOR_PUBLIC_PASSWORD)"
+    tunnel_token="$(value_for "$root/$suffix" CLOUDFLARE_TUNNEL_TOKEN)"
     profiles="${profiles%%$'\r'}"
     public_password="${public_password%%$'\r'}"
+    tunnel_token="${tunnel_token%%$'\r'}"
     if [[ ",$profiles," == *",public,"* && -z "$public_password" ]]; then
       echo "ERROR: $root/$suffix enables the public profile without POSTGRES_MONITOR_PUBLIC_PASSWORD" >&2
+      return 1
+    fi
+    if [[ ",$profiles," == *",public,"* && -z "$tunnel_token" ]]; then
+      echo "ERROR: $root/$suffix enables the public profile without CLOUDFLARE_TUNNEL_TOKEN" >&2
       return 1
     fi
   fi

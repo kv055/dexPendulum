@@ -62,6 +62,13 @@ services:
       context: .
       dockerfile: dexTakerController/Dockerfile
 
+  # The env bundle is shared with production, including the Cloudflare Tunnel
+  # token. A second connector on the same tunnel would receive a share of the
+  # public dexmonitor.live traffic, so a developer stack never starts it, even
+  # with COMPOSE_PROFILES=public.
+  cloudflared:
+    profiles: !override ["never-on-dev"]
+
   fiat-controller:
     build:
       context: .

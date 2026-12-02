@@ -272,6 +272,46 @@ fi
 assert_in_service "unified-api PUBLIC_LISTEN_ADDR wired (empty default)"      "unified-api" 'PUBLIC_LISTEN_ADDR: ""'
 assert_in_service "unified-api POSTGRES_MONITOR_PUBLIC_PASSWORD wired"        "unified-api" 'POSTGRES_MONITOR_PUBLIC_PASSWORD: ""'
 
+# Cloudflare Tunnel: the only way public traffic reaches nginx/public.conf.
+if grep -qE '^  cloudflared:$' <<<"$CONFIG"; then
+	echo "✖ cloudflared renders without the public profile" >&2
+	fail=1
+else
+	echo "✓ cloudflared is off without the public profile"
+fi
+if grep -qE '^  cloudflared:$' <<<"$PUBLIC_CONFIG"; then
+	echo "✓ cloudflared renders with the public profile"
+else
+	echo "✖ cloudflared is missing from the public profile render" >&2
+	fail=1
+fi
+CLOUDFLARED_BLOCK="$(awk '/^  cloudflared:$/{f=1; print; next} f&&/^  [A-Za-z][A-Za-z0-9_-]*:$/{exit} f' <<<"$PUBLIC_CONFIG")"
+if grep -qE '^    image: cloudflare/cloudflared:[0-9]{4}\.[0-9]+\.[0-9]+$' <<<"$CLOUDFLARED_BLOCK"; then
+	echo "✓ cloudflared image is pinned to a release"
+else
+	echo "✖ cloudflared image must be pinned to a cloudflare/cloudflared:YYYY.M.P release" >&2
+	fail=1
+fi
+assert_in_public_service "cloudflared takes its token from the env bundle"     "cloudflared" "TUNNEL_TOKEN:"
+assert_in_public_service "cloudflared runs read-only"                         "cloudflared" "read_only: true"
+assert_in_public_service "cloudflared drops all capabilities"                 "cloudflared" "- ALL"
+assert_in_public_service "cloudflared has a tunnel readiness healthcheck"     "cloudflared" "- ready"
+if grep -qE '^    ports:' <<<"$CLOUDFLARED_BLOCK"; then
+	echo "✖ cloudflared must not publish ports (it dials out)" >&2
+	fail=1
+else
+	echo "✓ cloudflared publishes no ports"
+fi
+# nginx carries the public vhost, but its :8080 listener stays internal.
+assert_in_service "nginx mounts the public monitor vhost"                     "nginx" "target: /etc/nginx/conf.d/public.conf"
+NGINX_BLOCK="$(awk '/^  nginx:$/{f=1; print; next} f&&/^  [A-Za-z][A-Za-z0-9_-]*:$/{exit} f' <<<"$PUBLIC_CONFIG")"
+if grep -qE 'target: 8080$' <<<"$NGINX_BLOCK"; then
+	echo "✖ nginx must not publish the public vhost port 8080" >&2
+	fail=1
+else
+	echo "✓ nginx keeps the public vhost port 8080 internal"
+fi
+
 
 if [ "$fail" -ne 0 ]; then
 	echo >&2
