@@ -331,3 +331,59 @@ groups:
                     type: last
                     params: []
               refId: C
+      # The host runs at ~1.0-1.7 GB available after bisq's heap was raised to
+      # 3000m (BISQ_HEAP_MAX). Below 5% (~390 MB) for 10m the kernel is close to
+      # swapping heavily or OOM-killing an arbitrary process (possibly Postgres).
+      - uid: dexarb-host-memory-low
+        title: Host memory below 5% available
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host memory below 5% available"
+          description: "MemAvailable has been under 5% of RAM for 10m. bisq alone takes ~3.3 GB; check the Containers dashboard for which service grew before the kernel starts swapping or OOM-kills a process."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: 'node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              conditions:
+                - type: query
+                  evaluator:
+                    type: lt
+                    params: [0.05]
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                    params: []
+              refId: C
