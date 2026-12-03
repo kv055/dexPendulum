@@ -54,7 +54,8 @@ when a panel elsewhere says *No data*, check **Observability health** first.
 | **Trading/** `accounts-and-ws.json` | Trading-account health + live-feed WebSocket clients/broadcasts |
 | **Pipeline/** `snapshot-logs.json` | *Snapshot pipeline*: cycle time vs. schedule, per-venue fetch cost and failures, recent `snapshot_log` runs (offers per venue, **Postgres**), RoboSats coordinator responses, Mostro relay yield, rejected source records, closed-offer analysis, top worker errors, Tempo runs |
 | **Pipeline/** `data-freshness.json` | Snapshot/OHLC age, exchange up/down, price-feed staleness & reconnects |
-| **Pipeline/** `exchange-health.json` | Exchange up/down with the bisq/bisq2 alert state |
+| **Pipeline/** `venue-connectivity.json` | **Start here for "can we reach the venues?"** Per venue, the latest run's fetch outcome (complete / incomplete / failed from `dex_exchange_fetch_status`), complete and reachable share over the range, outcome timeline, the Bisq daemon's own network view (P2P peers, seconds since a peer last sent data, bootstrap, Bitcoin peers, chain and DAO sync from the patched `GetNetworkStatus` RPC), exact per-run history from `snapshot_log` (**Postgres**, keep the range ≤ 7d), and what sits behind incomplete runs: RoboSats per coordinator, Mostro per relay, markets that did not fetch completely (**Loki**) |
+| **Pipeline/** `exchange-health.json` | Exchange up/down with the bisq/bisq2 alert state. `dex_exchange_up` only means "returned at least one offer", so a venue whose runs are mostly incomplete still shows up; use *Venue connectivity* for reliability |
 | **Platform/** `observability-health.json` | Can we trust the dashboards? Scrape health and duration, Grafana provisioning errors, cAdvisor discovery failures, log volume per service and unstructured share, Loki/Tempo/Alloy ingest and drops, disk/DB growth runway |
 | **Platform/** `containers.json` | cAdvisor per compose service: restarts, OOM kills, Docker health, CPU throttling and memory vs. compose limits, PSI pressure, network |
 | **Platform/** `docker-health.json` | Liveness proxies from `up` / `process_start_time_seconds` (predates working cAdvisor; superseded by `containers.json`) |
@@ -101,8 +102,18 @@ CI) checks this against `main`, plus unique uids/titles, known datasource uids, 
 
 Provisioned in [grafana/provisioning/alerting/](grafana/provisioning/alerting/), folder
 *DEX Alerts*: bisq/bisq2 down, LND unsynced, snapshot stale, scrape target down, price
-feed stale, disk full forecast / disk low, and Grafana provisioning failing. No contact
-point is provisioned — they fire in the Grafana UI only.
+feed stale, disk full forecast / disk low, host memory below 5% available, and Grafana
+provisioning failing. The memory rule exists because bisq's Java heap was raised to 3000m
+(`BISQ_HEAP_MAX`, ~3.3 GB container usage), leaving the 7.75 GB host with roughly 1 GB spare.
+
+Every alert is sent to Telegram ([notifications.yml](grafana/provisioning/alerting/notifications.yml)):
+the `Telegram` contact point uses `GRAFANA_TELEGRAM_BOT_TOKEN` / `GRAFANA_TELEGRAM_CHAT_ID`
+from the root `.env`. Alerts are grouped per alert name, wait 30 s before the first message,
+repeat every 4 h while firing, and send a message when they resolve. Messages are plain text
+(summary and description annotations). Without the two variables, compose passes
+placeholders: the rules still load, but delivery fails, which shows up in
+*Alerting → Contact points*. To check delivery, open *Alerting → Contact points → Telegram*
+and click **Test**.
 
 ## Configuration Files
 

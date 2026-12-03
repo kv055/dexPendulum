@@ -26,7 +26,7 @@ groups:
           severity: critical
         annotations:
           summary: "Exchange {{ $labels.exchange }} is DOWN (dex_exchange_up = 0)"
-          description: "The {{ $labels.exchange }} daemon has been unreachable for 3m. Check the container (Docker services health dashboard) and bisq logs."
+          description: "The {{ $labels.exchange }} daemon has been unreachable for 3m. Check the Venue connectivity dashboard and the snapshot worker's bisq errors: a healthy container does not mean its API is reachable from other containers."
         data:
           - refId: A
             relativeTimeRange:

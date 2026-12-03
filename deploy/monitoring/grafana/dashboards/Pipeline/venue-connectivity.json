@@ -1,0 +1,1785 @@
+{
+ "annotations": {
+  "list": []
+ },
+ "editable": true,
+ "graphTooltip": 1,
+ "schemaVersion": 39,
+ "uid": "dexarb-venue-connectivity",
+ "title": "Venue connectivity",
+ "description": "How reliably the deployment reaches each DEX venue: per-run fetch outcome (complete / incomplete / failed), history, and the coordinators, relays and markets behind incomplete runs.",
+ "tags": [
+  "dexarbtrading",
+  "exchanges",
+  "snapshot"
+ ],
+ "timezone": "",
+ "time": {
+  "from": "now-24h",
+  "to": "now"
+ },
+ "refresh": "1m",
+ "templating": {
+  "list": []
+ },
+ "links": [
+  {
+   "title": "Dashboards",
+   "type": "dashboards",
+   "tags": [
+    "dexarbtrading"
+   ],
+   "asDropdown": true,
+   "includeVars": false,
+   "keepTime": true,
+   "icon": "external link",
+   "targetBlank": false
+  }
+ ],
+ "panels": [
+  {
+   "type": "text",
+   "title": "",
+   "gridPos": {
+    "h": 7,
+    "w": 24,
+    "x": 0,
+    "y": 0
+   },
+   "options": {
+    "mode": "markdown",
+    "content": "**Can the deployment reach each venue, and how reliably?** Every snapshot run (about every 5 min) fetches each venue and records one outcome per venue:\n\n- **complete**: every market and every source answered.\n- **incomplete**: the venue answered, but at least one market or source failed, e.g. one of five RoboSats coordinators, or a Peach market timing out over Tor.\n- **failed**: nothing usable came back (daemon unreachable, every coordinator down).\n\nContainer health is deliberately not used here. From 2026-11-22 the bisq container stayed *healthy* while its API refused every connection from the snapshot worker. `dex_exchange_up` (Exchange health board) only asks whether any offer came back, so it calls a venue up even when most of its runs are incomplete.\n\nFor Bisq, *complete* only means the local daemon answered from its offer book. The **Bisq network** row shows whether that daemon is actually connected: P2P peers, how recently a peer sent data, and its Bitcoin and DAO sync. **Not measured yet:** Bisq 2 peer connectivity (its API has no network status)."
+   },
+   "id": 1
+  },
+  {
+   "type": "row",
+   "title": "Right now",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 7
+   },
+   "id": 2
+  },
+  {
+   "type": "stat",
+   "title": "Latest fetch outcome",
+   "description": "Outcome of each venue in the most recent snapshot run (dex_exchange_fetch_status).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "2 * max by (exchange) (dex_exchange_fetch_status{status=\"complete\"}) + max by (exchange) (dex_exchange_fetch_status{status=\"incomplete\"})",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "failed",
+         "color": "red",
+         "index": 0
+        },
+        "1": {
+         "text": "incomplete",
+         "color": "orange",
+         "index": 1
+        },
+        "2": {
+         "text": "complete",
+         "color": "green",
+         "index": 2
+        }
+       }
+      }
+     ],
+     "noValue": "No data: needs a unified-api build that exports dex_exchange_fetch_status",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "green",
+        "value": 2
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value_and_name",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "showPercentChange": false,
+    "wideLayout": true
+   },
+   "gridPos": {
+    "h": 5,
+    "w": 12,
+    "x": 0,
+    "y": 8
+   },
+   "id": 3
+  },
+  {
+   "type": "stat",
+   "title": "Complete fetches (range)",
+   "description": "Share of the selected range in which the venue's latest run was complete. Sampled per scrape, so it is time-weighted rather than an exact per-run count; the Postgres table below has exact per-run numbers.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "avg_over_time(dex_exchange_fetch_status{status=\"complete\"}[$__range])",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "decimals": 1,
+     "min": 0,
+     "max": 1,
+     "noValue": "No data: needs a unified-api build that exports dex_exchange_fetch_status",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0.5
+       },
+       {
+        "color": "green",
+        "value": 0.95
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value_and_name",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "showPercentChange": false,
+    "wideLayout": true
+   },
+   "gridPos": {
+    "h": 5,
+    "w": 6,
+    "x": 12,
+    "y": 8
+   },
+   "id": 4
+  },
+  {
+   "type": "stat",
+   "title": "Reachable (range)",
+   "description": "Share of the selected range in which the venue answered at all (complete or incomplete). Below 100 % means runs where nothing usable came back.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "1 - avg_over_time(dex_exchange_fetch_status{status=\"failed\"}[$__range])",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "decimals": 1,
+     "min": 0,
+     "max": 1,
+     "noValue": "No data: needs a unified-api build that exports dex_exchange_fetch_status",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0.9
+       },
+       {
+        "color": "green",
+        "value": 0.99
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value_and_name",
+    "colorMode": "value",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "showPercentChange": false,
+    "wideLayout": true
+   },
+   "gridPos": {
+    "h": 5,
+    "w": 6,
+    "x": 18,
+    "y": 8
+   },
+   "id": 5
+  },
+  {
+   "type": "row",
+   "title": "Over time",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 13
+   },
+   "id": 6
+  },
+  {
+   "type": "state-timeline",
+   "title": "Fetch outcome per venue",
+   "description": "Green complete, orange incomplete, red failed. A gap means unified-api was not scraped.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "2 * max by (exchange) (dex_exchange_fetch_status{status=\"complete\"}) + max by (exchange) (dex_exchange_fetch_status{status=\"incomplete\"})",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": false,
+     "range": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "failed",
+         "color": "red",
+         "index": 0
+        },
+        "1": {
+         "text": "incomplete",
+         "color": "orange",
+         "index": 1
+        },
+        "2": {
+         "text": "complete",
+         "color": "green",
+         "index": 2
+        }
+       }
+      }
+     ],
+     "noValue": "No data: needs a unified-api build that exports dex_exchange_fetch_status",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "green",
+        "value": 2
+       }
+      ]
+     },
+     "custom": {
+      "fillOpacity": 80,
+      "lineWidth": 0
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "mergeValues": true,
+    "showValue": "never",
+    "alignValue": "left",
+    "rowHeight": 0.85,
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": false
+    },
+    "tooltip": {
+     "mode": "single",
+     "sort": "none"
+    }
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 24,
+    "x": 0,
+    "y": 14
+   },
+   "id": 7
+  },
+  {
+   "type": "timeseries",
+   "title": "Complete fetches, rolling 6h",
+   "description": "Share of the previous 6 hours in which each venue's latest run was complete. A slow slide usually means one source (coordinator, relay, market) is dying.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "avg_over_time(dex_exchange_fetch_status{status=\"complete\"}[6h])",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": false,
+     "range": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "min": 0,
+     "max": 1,
+     "decimals": 0,
+     "noValue": "No data: needs a unified-api build that exports dex_exchange_fetch_status",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true,
+     "calcs": []
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 0,
+    "y": 22
+   },
+   "id": 8
+  },
+  {
+   "type": "timeseries",
+   "title": "Fetch wall time per venue",
+   "description": "Time the latest run spent fetching each venue (both directions). Tor-routed venues (RoboSats, Peach) are slow; a climbing line usually comes before incomplete runs (timeouts).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "dex_exchange_fetch_duration_seconds",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": false,
+     "range": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "min": 0,
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 1,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true,
+     "calcs": []
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 12,
+    "x": 12,
+    "y": 22
+   },
+   "id": 9
+  },
+  {
+   "type": "row",
+   "title": "Bisq network (the daemon's own view)",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 30
+   },
+   "id": 10
+  },
+  {
+   "type": "stat",
+   "title": "P2P peers",
+   "description": "Open connections to the Bisq P2P network (the desktop app's 'Bisq network peers'). The daemon keeps roughly a dozen; at 0 its offer book stops updating.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "dex_exchange_p2p_peers{exchange=\"bisq\"}",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "No data: needs the patched bisq daemon (wallets-network-status.patch) and a matching snapshot worker",
+     "decimals": 0,
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "green",
+        "value": 4
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "showPercentChange": false,
+    "wideLayout": true
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 0,
+    "y": 31
+   },
+   "id": 11
+  },
+  {
+   "type": "stat",
+   "title": "Last P2P data",
+   "description": "Seconds since any connected peer sent data other than a keep-alive ping, as of the latest run. Offers are refreshed constantly, so this is normally seconds; minutes means peers are connected but silent.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "dex_exchange_p2p_last_message_age_seconds{exchange=\"bisq\"}",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "No data: needs the patched bisq daemon (wallets-network-status.patch) and a matching snapshot worker",
+     "decimals": 0,
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 60
+       },
+       {
+        "color": "red",
+        "value": 300
+       }
+      ]
+     },
+     "unit": "s"
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "showPercentChange": false,
+    "wideLayout": true
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 4,
+    "y": 31
+   },
+   "id": 12
+  },
+  {
+   "type": "stat",
+   "title": "Bootstrapped",
+   "description": "Whether the daemon finished its initial data exchange with a seed node after starting. Stays 'no' for a few minutes after every restart.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "dex_exchange_p2p_bootstrapped{exchange=\"bisq\"}",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "No data: needs the patched bisq daemon (wallets-network-status.patch) and a matching snapshot worker",
+     "decimals": 0,
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "no",
+         "color": "red",
+         "index": 0
+        },
+        "1": {
+         "text": "yes",
+         "color": "green",
+         "index": 1
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "showPercentChange": false,
+    "wideLayout": true
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 8,
+    "y": 31
+   },
+   "id": 13
+  },
+  {
+   "type": "stat",
+   "title": "Bitcoin peers",
+   "description": "Bitcoin nodes the daemon's wallet is connected to (over Tor). Needed to see and broadcast trade transactions.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "dex_exchange_btc_peers{exchange=\"bisq\"}",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "No data: needs the patched bisq daemon (wallets-network-status.patch) and a matching snapshot worker",
+     "decimals": 0,
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 1
+       },
+       {
+        "color": "green",
+        "value": 4
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "showPercentChange": false,
+    "wideLayout": true
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 12,
+    "y": 31
+   },
+   "id": 14
+  },
+  {
+   "type": "stat",
+   "title": "Bitcoin chain synced",
+   "description": "Whether the wallet's chain height is within 3 blocks of what its peers report.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "dex_exchange_btc_chain_synced{exchange=\"bisq\"}",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "No data: needs the patched bisq daemon (wallets-network-status.patch) and a matching snapshot worker",
+     "decimals": 0,
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "no",
+         "color": "red",
+         "index": 0
+        },
+        "1": {
+         "text": "yes",
+         "color": "green",
+         "index": 1
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "showPercentChange": false,
+    "wideLayout": true
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 16,
+    "y": 31
+   },
+   "id": 15
+  },
+  {
+   "type": "stat",
+   "title": "DAO in sync",
+   "description": "Whether the DAO state is built and agrees with the network. Bisq refuses trades while it is not.",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "dex_exchange_dao_in_sync{exchange=\"bisq\"}",
+     "legendFormat": "{{exchange}}",
+     "refId": "A",
+     "instant": true,
+     "range": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "No data: needs the patched bisq daemon (wallets-network-status.patch) and a matching snapshot worker",
+     "decimals": 0,
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "green",
+        "value": 1
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "no",
+         "color": "red",
+         "index": 0
+        },
+        "1": {
+         "text": "yes",
+         "color": "green",
+         "index": 1
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value",
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "center",
+    "showPercentChange": false,
+    "wideLayout": true
+   },
+   "gridPos": {
+    "h": 4,
+    "w": 4,
+    "x": 20,
+    "y": 31
+   },
+   "id": 16
+  },
+  {
+   "type": "timeseries",
+   "title": "Bisq peers over time",
+   "description": "P2P and Bitcoin peers as reported by the daemon each run. Gaps are runs in which the daemon was unreachable (see its fetch outcome above).",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "dex_exchange_p2p_peers{exchange=\"bisq\"}",
+     "legendFormat": "P2P peers",
+     "refId": "A",
+     "instant": false,
+     "range": true
+    },
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "dex_exchange_btc_peers{exchange=\"bisq\"}",
+     "legendFormat": "Bitcoin peers",
+     "refId": "B",
+     "instant": false,
+     "range": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "decimals": 0,
+     "min": 0,
+     "noValue": "No data: needs the patched bisq daemon (wallets-network-status.patch) and a matching snapshot worker",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true,
+     "calcs": []
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 0,
+    "y": 35
+   },
+   "id": 17
+  },
+  {
+   "type": "timeseries",
+   "title": "Seconds since a Bisq peer last sent data",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "prometheus",
+      "uid": "prometheus"
+     },
+     "editorMode": "code",
+     "expr": "dex_exchange_p2p_last_message_age_seconds{exchange=\"bisq\"}",
+     "legendFormat": "last P2P data",
+     "refId": "A",
+     "instant": false,
+     "range": true
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "min": 0,
+     "noValue": "No data: needs the patched bisq daemon (wallets-network-status.patch) and a matching snapshot worker",
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "line",
+      "lineWidth": 2,
+      "fillOpacity": 10,
+      "showPoints": "never",
+      "spanNulls": false,
+      "thresholdsStyle": {
+       "mode": "line"
+      }
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "green",
+        "value": null
+       },
+       {
+        "color": "red",
+        "value": 300
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true,
+     "calcs": []
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "gridPos": {
+    "h": 7,
+    "w": 12,
+    "x": 12,
+    "y": 35
+   },
+   "id": 18
+  },
+  {
+   "type": "row",
+   "title": "Exact per-run history (Postgres)",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 42
+   },
+   "id": 19
+  },
+  {
+   "type": "table",
+   "title": "Outcomes per venue in range (snapshot_log)",
+   "description": "Exact per-run shares read straight from snapshot_log, so this also covers runs from before dex_exchange_fetch_status existed. Each row carries ~26 KB of offer ids, so this costs about 1.5 s per day of range: keep the range at 7 days or less.",
+   "datasource": {
+    "type": "postgres",
+    "uid": "postgres-dexarb"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "postgres",
+      "uid": "postgres-dexarb"
+     },
+     "rawQuery": true,
+     "editorMode": "code",
+     "format": "table",
+     "rawSql": "SELECT\n  e.key AS \"venue\",\n  count(*) AS \"runs\",\n  avg(((e.value->>'status') = 'complete')::int) AS \"complete\",\n  avg(((e.value->>'status') = 'incomplete')::int) AS \"incomplete\",\n  avg(((e.value->>'status') = 'failed')::int) AS \"failed\",\n  max(s.timestamp) FILTER (WHERE e.value->>'status' = 'complete') AS \"last complete\",\n  max(s.timestamp) FILTER (WHERE e.value->>'status' <> 'complete') AS \"last problem\",\n  round(avg((e.value->>'count')::numeric)) AS \"avg offers\",\n  round((percentile_cont(0.95) WITHIN GROUP (ORDER BY (e.value->>'duration_ms')::float8) / 1000.0)::numeric, 1) AS \"p95 fetch s\"\nFROM snapshot_log s, jsonb_each(s.exchanges) e\nWHERE $__timeFilter(s.timestamp)\n  AND jsonb_typeof(e.value) = 'object'\n  AND e.value ? 'count'\nGROUP BY 1\nORDER BY 1",
+     "refId": "A"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "custom": {
+      "align": "auto",
+      "cellOptions": {
+       "type": "auto"
+      }
+     },
+     "noValue": "–"
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "complete"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "percentunit"
+       },
+       {
+        "id": "decimals",
+        "value": 1
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "red",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 0.5
+          },
+          {
+           "color": "green",
+           "value": 0.95
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "incomplete"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "percentunit"
+       },
+       {
+        "id": "decimals",
+        "value": 1
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "green",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 0.05
+          },
+          {
+           "color": "red",
+           "value": 0.5
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "failed"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "percentunit"
+       },
+       {
+        "id": "decimals",
+        "value": 1
+       },
+       {
+        "id": "custom.cellOptions",
+        "value": {
+         "type": "color-background",
+         "mode": "basic"
+        }
+       },
+       {
+        "id": "thresholds",
+        "value": {
+         "mode": "absolute",
+         "steps": [
+          {
+           "color": "green",
+           "value": null
+          },
+          {
+           "color": "orange",
+           "value": 0.01
+          },
+          {
+           "color": "red",
+           "value": 0.1
+          }
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byRegexp",
+       "options": "last (complete|problem)"
+      },
+      "properties": [
+       {
+        "id": "unit",
+        "value": "dateTimeFromNow"
+       },
+       {
+        "id": "noValue",
+        "value": "none in range"
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "showHeader": true,
+    "cellHeight": "sm",
+    "footer": {
+     "show": false,
+     "reducer": [
+      "sum"
+     ],
+     "fields": ""
+    }
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 24,
+    "x": 0,
+    "y": 43
+   },
+   "id": 20
+  },
+  {
+   "type": "row",
+   "title": "Inside each venue (Loki)",
+   "collapsed": false,
+   "panels": [],
+   "gridPos": {
+    "h": 1,
+    "w": 24,
+    "x": 0,
+    "y": 51
+   },
+   "id": 21
+  },
+  {
+   "type": "bargauge",
+   "title": "RoboSats: answered share per coordinator",
+   "description": "Share of book requests each coordinator answered in the range (an empty book counts as answered). Every failed request makes that run incomplete. Books skipped by the empty-book back-off are not requested and not counted.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "(sum by (coordinator) (count_over_time({service=\"unified-snapshot\"} |= \"robosats coordinator poll\" | json | ok=\"true\" [$__range])) or 0 * sum by (coordinator) (count_over_time({service=\"unified-snapshot\"} |= \"robosats coordinator poll\" | json [$__range]))) / sum by (coordinator) (count_over_time({service=\"unified-snapshot\"} |= \"robosats coordinator poll\" | json [$__range]))",
+     "refId": "A",
+     "legendFormat": "{{coordinator}}",
+     "queryType": "instant"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "decimals": 1,
+     "min": 0,
+     "max": 1,
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0.8
+       },
+       {
+        "color": "green",
+        "value": 0.98
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "orientation": "horizontal",
+    "displayMode": "basic",
+    "showUnfilled": true,
+    "valueMode": "color",
+    "namePlacement": "left",
+    "sizing": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 52
+   },
+   "id": 22
+  },
+  {
+   "type": "timeseries",
+   "title": "RoboSats: failed requests per coordinator",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (coordinator) (count_over_time({service=\"unified-snapshot\"} |= \"robosats coordinator poll\" | json | ok=\"false\" [$__interval]))",
+     "refId": "A",
+     "legendFormat": "{{coordinator}}",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "decimals": 0,
+     "min": 0,
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "bars",
+      "lineWidth": 1,
+      "fillOpacity": 70,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true,
+     "calcs": []
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "interval": "15m",
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 52
+   },
+   "id": 23
+  },
+  {
+   "type": "bargauge",
+   "title": "RoboSats: why requests failed",
+   "description": "request_error = Tor circuit, timeout or refused connection; http_error = non-2xx that is not an empty book; read_error / decode_error = a broken or unexpected response body.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (coordinator, outcome) (count_over_time({service=\"unified-snapshot\"} |= \"robosats coordinator poll\" | json | ok=\"false\" [$__range]))",
+     "refId": "A",
+     "legendFormat": "{{coordinator}} · {{outcome}}",
+     "queryType": "instant"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "decimals": 0,
+     "min": 0,
+     "noValue": "No failed requests in range",
+     "color": {
+      "mode": "fixed",
+      "fixedColor": "orange"
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "orientation": "horizontal",
+    "displayMode": "basic",
+    "showUnfilled": true,
+    "valueMode": "color",
+    "namePlacement": "left",
+    "sizing": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 52
+   },
+   "id": 24
+  },
+  {
+   "type": "bargauge",
+   "title": "Mostro: relays answering in full",
+   "description": "Share of census queries in which the relay delivered all stored events (EOSE) without an error. A relay at 0 % adds nothing to the census.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "(sum by (relay) (count_over_time({service=\"unified-snapshot\"} |= \"[Mostro] relay=\" |= \"eose=true\" != \"err=\" | regexp `relay=(?P<relay>\\S+) ` [$__range])) or 0 * sum by (relay) (count_over_time({service=\"unified-snapshot\"} |= \"[Mostro] relay=\" | regexp `relay=(?P<relay>\\S+) ` [$__range]))) / sum by (relay) (count_over_time({service=\"unified-snapshot\"} |= \"[Mostro] relay=\" | regexp `relay=(?P<relay>\\S+) ` [$__range]))",
+     "refId": "A",
+     "legendFormat": "{{relay}}",
+     "queryType": "instant"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "decimals": 1,
+     "min": 0,
+     "max": 1,
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "red",
+        "value": null
+       },
+       {
+        "color": "orange",
+        "value": 0.8
+       },
+       {
+        "color": "green",
+        "value": 0.98
+       }
+      ]
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "orientation": "horizontal",
+    "displayMode": "basic",
+    "showUnfilled": true,
+    "valueMode": "color",
+    "namePlacement": "left",
+    "sizing": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 0,
+    "y": 60
+   },
+   "id": 25
+  },
+  {
+   "type": "timeseries",
+   "title": "Mostro: relay problems over time",
+   "description": "Census queries per relay that ended without EOSE or with an error (e.g. websocket: bad handshake).",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "sum by (relay) (count_over_time({service=\"unified-snapshot\"} |= \"[Mostro] relay=\" |~ `eose=false|err=` | regexp `relay=(?P<relay>\\S+) ` [$__interval]))",
+     "refId": "A",
+     "legendFormat": "{{relay}}",
+     "queryType": "range"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "decimals": 0,
+     "min": 0,
+     "color": {
+      "mode": "palette-classic"
+     },
+     "custom": {
+      "drawStyle": "bars",
+      "lineWidth": 1,
+      "fillOpacity": 70,
+      "showPoints": "never",
+      "spanNulls": false,
+      "stacking": {
+       "mode": "normal",
+       "group": "A"
+      }
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true,
+     "calcs": []
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "interval": "15m",
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 8,
+    "y": 60
+   },
+   "id": 26
+  },
+  {
+   "type": "bargauge",
+   "title": "Markets that did not fetch completely",
+   "description": "Per venue, fiat and outcome: market fetches in the range that were incomplete or failed. Points at the exact market behind a venue's incomplete runs.",
+   "datasource": {
+    "type": "loki",
+    "uid": "loki"
+   },
+   "targets": [
+    {
+     "datasource": {
+      "type": "loki",
+      "uid": "loki"
+     },
+     "expr": "topk(15, sum by (exchange, fiat, status) (count_over_time({service=\"unified-snapshot\"} |= \"market offer fetch complete\" | json | status!=\"complete\" [$__range])))",
+     "refId": "A",
+     "legendFormat": "{{exchange}} {{fiat}} · {{status}}",
+     "queryType": "instant"
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "decimals": 0,
+     "min": 0,
+     "noValue": "Every market fetched completely",
+     "color": {
+      "mode": "fixed",
+      "fixedColor": "orange"
+     }
+    },
+    "overrides": []
+   },
+   "options": {
+    "orientation": "horizontal",
+    "displayMode": "basic",
+    "showUnfilled": true,
+    "valueMode": "color",
+    "namePlacement": "left",
+    "sizing": "auto",
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    }
+   },
+   "gridPos": {
+    "h": 8,
+    "w": 8,
+    "x": 16,
+    "y": 60
+   },
+   "id": 27
+  }
+ ]
+}

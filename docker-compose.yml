@@ -137,6 +137,10 @@ services:
       # gRPC --apiPassword for :9998; must match the BISQ_API_PASSWORD the
       # client services (unified-api, snapshot, dexmonitor, mm-controller) send.
       - BISQ_API_PASSWORD=${BISQ_API_PASSWORD:-}
+      # Java heap ceiling (bisq-startup.sh). Bisq 1.10.12 holds ~2.1 GB of live
+      # data; at 2400m it ran out of heap about every 2.5h. Raise the memory
+      # limit below together with this value.
+      - BISQ_HEAP_MAX=3000m
     volumes:
       - bisq-data:/home/appuser/.local/share/Bisq
       # Optional bring-your-own Bisq account file:
@@ -145,7 +149,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 3072M
+          # BISQ_HEAP_MAX (3000m) + ~0.3 GB JVM non-heap + ~70 MB Tor, with
+          # headroom: a live test at 3000m peaked at 3.24 GiB. Hitting this
+          # limit SIGKILLs the JVM, so keep it well above the heap.
+          memory: 3840M
           cpus: '1.5'
     restart: unless-stopped
 
@@ -986,6 +993,11 @@ services:
       # role is bootstrapped by unified-api when the password is set.
       - POSTGRES_DB=${POSTGRES_DB}
       - POSTGRES_GRAFANA_RO_PASSWORD=${POSTGRES_GRAFANA_RO_PASSWORD:-}
+      # Telegram contact point (provisioning/alerting/notifications.yml).
+      # Grafana rejects an empty token and then skips ALL alerting
+      # provisioning, so default to a placeholder that only fails delivery.
+      - GRAFANA_TELEGRAM_BOT_TOKEN=${GRAFANA_TELEGRAM_BOT_TOKEN:-unset}
+      - GRAFANA_TELEGRAM_CHAT_ID=${GRAFANA_TELEGRAM_CHAT_ID:-0}
     volumes:
       - grafana-data:/var/lib/grafana
       - ./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
