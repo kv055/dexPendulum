@@ -563,7 +563,7 @@ services:
     <<: *hardened
     logging: *default-logging
     profiles: ["public"]
-    image: cloudflare/cloudflared:2026.11.1
+    image: cloudflare/cloudflared:2026.11.2
     command: ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:20241", "run"]
     environment:
       - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
@@ -1078,7 +1078,7 @@ services:
 
   loki:
     logging: *default-logging
-    image: grafana/loki:3.7.10
+    image: grafana/loki:3.7.11
     command:
       - -config.file=/etc/loki/config.yml
     volumes:
