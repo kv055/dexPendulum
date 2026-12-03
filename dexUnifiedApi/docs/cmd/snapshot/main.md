@@ -53,11 +53,27 @@ once after the same spacing and logged as `bisq getoffers rate-limited, retrying
 
 RoboSats polls every federated coordinator per market and logs each request
 as one structured `robosats coordinator poll` event (`coordinator` alias,
-`outcome`, `ok`, `http_status`, `offer_count`, `duration_ms`, `error`). A
-served book, including an HTTP 404 `not_found` empty book, is `answered` at
-INFO; every other outcome is logged at WARN and makes the market incomplete.
-The Venue connectivity dashboard splits RoboSats reliability per coordinator
-from these events.
+`attempt`, `outcome`, `ok`, `http_status`, `offer_count`, `duration_ms`,
+`error`). A served book, including an HTTP 404 `not_found` empty book, is
+`answered` at INFO; every other outcome is logged at WARN. A request that
+fails before or while its response arrives (`request_error`, `read_error`:
+Tor circuit failures, timeouts, dropped connections) is retried once, after
+the market's other coordinators and at least `robosatsRetryDelay` (10 s)
+after the failure, as `attempt` 2. On prod most such failures cleared within
+seconds. An HTTP error or an undecodable body is not retried. A coordinator
+whose last attempt failed makes the market incomplete. The Venue connectivity
+dashboard splits RoboSats reliability per coordinator from these events.
+
+Peach's search endpoint has no currency filter, so every Peach market needs
+the whole buy or sell book. `peachBookCache` (`peach_books.go`) downloads
+each direction's book once per run and serves every currency from it; markets
+that need the same book while it downloads wait for it. Only a complete book
+is shared: after an incomplete download the next market of that direction
+downloads again. Each page that fails with a transport error, a failed body
+read or an HTTP 5xx is retried once after `peachRetryDelay` (3 s), logged as
+`peach page retry`; Cloudflare's 503/521 answers on prod lasted about a
+second. Each download logs one `peach book download` event (`direction`,
+`pages`, `offers`, `complete`, `duration_ms`).
 
 ### `saveSnapshotPersisted`
 

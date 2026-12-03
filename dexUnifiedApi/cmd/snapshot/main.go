@@ -966,71 +966,31 @@ const (
 	peachSearchMaxPages = 50
 )
 
+// peachAPIBaseURL is Peach's public API; tests pass their own base URL.
+const peachAPIBaseURL = "https://api.peachbitcoin.com"
+
+// fetchPeachBitcoinCurrency serves one Peach market from this run's shared
+// download of the direction's book (see peachBookCache).
 func fetchPeachBitcoinCurrency(ctx context.Context, direction, currency string, btcPrice int) *fetchResult {
-	return fetchPeachBitcoinCurrencyFrom(ctx, clearnetClient(), "https://api.peachbitcoin.com", direction, currency, btcPrice)
+	return fetchPeachBitcoinCurrencyWithBooks(ctx, peachBooks, clearnetClient(), peachAPIBaseURL, direction, currency, btcPrice)
 }
 
+// fetchPeachBitcoinCurrencyFrom downloads the direction's book for this
+// market alone, without the run's shared cache.
 func fetchPeachBitcoinCurrencyFrom(ctx context.Context, client *http.Client, baseURL, direction, currency string, btcPrice int) *fetchResult {
+	return fetchPeachBitcoinCurrencyWithBooks(ctx, nil, client, baseURL, direction, currency, btcPrice)
+}
+
+// fetchPeachBitcoinCurrencyWithBooks keeps the offers of one currency from the
+// direction's whole book: Peach's search endpoint has no currency filter. A
+// nil cache downloads the book for this call alone.
+func fetchPeachBitcoinCurrencyWithBooks(ctx context.Context, books *peachBookCache, client *http.Client, baseURL, direction, currency string, btcPrice int) *fetchResult {
 	if btcPrice == 0 {
 		fmt.Println("[PeachBitcoin] Could not get reference price")
 		return nil
 	}
-
-	type peachResponse struct {
-		Offers    []peachOffer `json:"offers"`
-		Total     int          `json:"total"`
-		Remaining int          `json:"remaining"`
-	}
-
-	var allOffers []peachOffer
-	complete := false
-	for page := 0; page < peachSearchMaxPages; page++ {
-		reqURL := fmt.Sprintf("%s/v1/offer/search?page=%d&size=%d&sortBy=lowestPremium",
-			strings.TrimRight(baseURL, "/"), page, peachSearchPageSize)
-		body, err := json.Marshal(map[string]any{"type": direction})
-		if err != nil {
-			fmt.Printf("[PeachBitcoin] marshal error: %v\n", err)
-			return peachResult(allOffers, direction, currency, btcPrice, false)
-		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, strings.NewReader(string(body)))
-		if err != nil {
-			fmt.Printf("[PeachBitcoin] Request error: %v\n", err)
-			return peachResult(allOffers, direction, currency, btcPrice, false)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			fmt.Printf("[PeachBitcoin] Error: %v\n", err)
-			return peachResult(allOffers, direction, currency, btcPrice, false)
-		}
-		respBody, readErr := readAllLimited(resp.Body)
-		resp.Body.Close()
-		if readErr != nil {
-			fmt.Printf("[PeachBitcoin] Response read error: %v\n", readErr)
-			return peachResult(allOffers, direction, currency, btcPrice, false)
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			fmt.Printf("[PeachBitcoin] HTTP %d: %s\n", resp.StatusCode, string(respBody))
-			return peachResult(allOffers, direction, currency, btcPrice, false)
-		}
-
-		var pr peachResponse
-		if err := json.Unmarshal(respBody, &pr); err != nil {
-			fmt.Printf("[PeachBitcoin] Parse error: %v — body: %s\n", err, string(respBody))
-			return peachResult(allOffers, direction, currency, btcPrice, false)
-		}
-		allOffers = append(allOffers, pr.Offers...)
-		if pr.Remaining <= 0 {
-			complete = true
-			break
-		}
-	}
-	if !complete {
-		fmt.Printf("[PeachBitcoin] pagination incomplete after %d pages\n", peachSearchMaxPages)
-	}
-	return peachResult(allOffers, direction, currency, btcPrice, complete)
+	all, complete := books.get(ctx, client, baseURL, direction)
+	return peachResult(all, direction, currency, btcPrice, complete)
 }
 
 func peachResult(all []peachOffer, direction, currency string, btcPrice int, complete bool) *fetchResult {
@@ -1338,7 +1298,27 @@ func fetchRobosatsCurrencyWithMemo(ctx context.Context, direction, currency stri
 	okCount := 0
 	failCount := 0
 	var skipped []string
+	var retries []robosatsRetry
 	defer memo.save()
+	apply := func(book robosatsBookKey, res robosatsBookResult) {
+		if !res.ok {
+			memo.forget(book.memoKey)
+			failCount++
+			return
+		}
+		if res.empty {
+			memo.recordEmpty(book.memoKey, time.Now())
+		} else {
+			memo.forget(book.memoKey)
+		}
+		for _, o := range res.offers {
+			if o.OfferID == "" {
+				continue
+			}
+			byKey[book.coordinatorID+"\x00"+o.OfferID] = o
+		}
+		okCount++
+	}
 	for _, coordinator := range coordinators {
 		onion := coordinator.Onion
 		// Alias scopes the offer id; alias-less fallback endpoints fall back
@@ -1347,77 +1327,35 @@ func fetchRobosatsCurrencyWithMemo(ctx context.Context, direction, currency stri
 		if coordinatorID == "" {
 			coordinatorID = robosatsCoordinatorID(onion)
 		}
-		bookKey := robosatsEmptyBookKey(onion, currencyID, offerType)
-		if memo.shouldSkip(bookKey, time.Now()) {
+		book := robosatsBookKey{
+			coordinator:   coordinator,
+			coordinatorID: coordinatorID,
+			memoKey:       robosatsEmptyBookKey(onion, currencyID, offerType),
+		}
+		if memo.shouldSkip(book.memoKey, time.Now()) {
 			// Census-safe: the book answered not_found on its last probes, so
 			// it holds no offer this run could close. Count it as empty.
 			okCount++
 			skipped = append(skipped, coordinatorID)
 			continue
 		}
-		poll := robosatsPoll{coordinator: coordinatorID, onion: onion, currency: currency, direction: direction, started: time.Now()}
-		reqURL := fmt.Sprintf("%s/api/book/?currency=%d&type=%d", onion, currencyID, offerType)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-		if err != nil {
-			poll.failed(ctx, robosatsPollBuildError, 0, "", err)
-			memo.forget(bookKey)
-			failCount++
+		res := pollRobosatsBook(ctx, client, book, currency, currencyID, direction, offerType, btcPrice, 1)
+		if !res.ok && res.retryable {
+			retries = append(retries, robosatsRetry{book: book, failedAt: time.Now()})
 			continue
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			poll.failed(ctx, robosatsPollRequestError, 0, "", err)
-			memo.forget(bookKey)
-			failCount++
+		apply(book, res)
+	}
+	// Tor failures are usually brief: on prod the same coordinator answered
+	// its next request a few seconds later in most cases. Retry each one once,
+	// after the other coordinators, and no sooner than robosatsRetryDelay
+	// after it failed.
+	for _, r := range retries {
+		if err := sleepContext(ctx, robosatsRetryDelay-time.Since(r.failedAt)); err != nil {
+			apply(r.book, robosatsBookResult{})
 			continue
 		}
-		body, readErr := readAllLimited(resp.Body)
-		resp.Body.Close()
-		if readErr != nil {
-			poll.failed(ctx, robosatsPollReadError, resp.StatusCode, "read_error", readErr)
-			memo.forget(bookKey)
-			failCount++
-			continue
-		}
-		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-			// Coordinators answer HTTP 404 with a not_found JSON body when
-			// they hold no orders for the market. That is a complete empty
-			// book, not a failed fetch: only bodies that do not decode as
-			// not_found count against the census.
-			if _, responseType, err := decodeRobosatsBook(body); err == nil && responseType == "not_found" {
-				okCount++
-				memo.recordEmpty(bookKey, time.Now())
-				poll.answered(ctx, resp.StatusCode, responseType, 0)
-				continue
-			}
-			poll.failed(ctx, robosatsPollHTTPError, resp.StatusCode, "http_error", nil)
-			memo.forget(bookKey)
-			failCount++
-			continue
-		}
-
-		rawOffers, responseType, err := decodeRobosatsBook(body)
-		if err != nil {
-			poll.failed(ctx, robosatsPollDecodeError, resp.StatusCode, responseType, err)
-			memo.forget(bookKey)
-			failCount++
-			continue
-		}
-		if len(rawOffers) == 0 {
-			memo.recordEmpty(bookKey, time.Now())
-		} else {
-			memo.forget(bookKey)
-		}
-
-		offers := parseRobosatsOffers(rawOffers, currency, btcPrice, coordinator.Alias)
-		for _, o := range offers {
-			if o.OfferID == "" {
-				continue
-			}
-			byKey[coordinatorID+"\x00"+o.OfferID] = o
-		}
-		okCount++
-		poll.answered(ctx, resp.StatusCode, responseType, len(offers))
+		apply(r.book, pollRobosatsBook(ctx, client, r.book, currency, currencyID, direction, offerType, btcPrice, 2))
 	}
 
 	if len(skipped) > 0 {
@@ -1439,6 +1377,94 @@ func fetchRobosatsCurrencyWithMemo(ctx context.Context, direction, currency stri
 	return completeFetch(float64(btcPrice), offers)
 }
 
+// robosatsRetryDelay is the minimum time between a coordinator request that
+// failed at the transport level and its single retry.
+var robosatsRetryDelay = 10 * time.Second
+
+// robosatsBookKey identifies one coordinator's book for a market.
+type robosatsBookKey struct {
+	coordinator   robosatsCoordinator
+	coordinatorID string
+	memoKey       string // empty-book memo key
+}
+
+// robosatsRetry is a coordinator book whose first request failed at the
+// transport level.
+type robosatsRetry struct {
+	book     robosatsBookKey
+	failedAt time.Time
+}
+
+// robosatsBookResult is the outcome of one coordinator book request. A zero
+// value is a failure that is not retried.
+type robosatsBookResult struct {
+	ok        bool
+	empty     bool // answered without offers (including HTTP 404 not_found)
+	offers    []offer
+	retryable bool // failed before a response arrived or while reading it
+}
+
+// pollRobosatsBook requests one coordinator's book and logs the attempt as a
+// "robosats coordinator poll" event.
+func pollRobosatsBook(ctx context.Context, client *http.Client, book robosatsBookKey, currency string, currencyID int, direction string, offerType, btcPrice, attempt int) robosatsBookResult {
+	onion := book.coordinator.Onion
+	poll := robosatsPoll{coordinator: book.coordinatorID, onion: onion, currency: currency, direction: direction, attempt: attempt, started: time.Now()}
+	reqURL := fmt.Sprintf("%s/api/book/?currency=%d&type=%d", onion, currencyID, offerType)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		poll.failed(ctx, robosatsPollBuildError, 0, "", err)
+		return robosatsBookResult{}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		poll.failed(ctx, robosatsPollRequestError, 0, "", err)
+		return robosatsBookResult{retryable: ctx.Err() == nil}
+	}
+	body, readErr := readAllLimited(resp.Body)
+	resp.Body.Close()
+	if readErr != nil {
+		poll.failed(ctx, robosatsPollReadError, resp.StatusCode, "read_error", readErr)
+		return robosatsBookResult{retryable: ctx.Err() == nil}
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		// Coordinators answer HTTP 404 with a not_found JSON body when
+		// they hold no orders for the market. That is a complete empty
+		// book, not a failed fetch: only bodies that do not decode as
+		// not_found count against the census.
+		if _, responseType, err := decodeRobosatsBook(body); err == nil && responseType == "not_found" {
+			poll.answered(ctx, resp.StatusCode, responseType, 0)
+			return robosatsBookResult{ok: true, empty: true}
+		}
+		poll.failed(ctx, robosatsPollHTTPError, resp.StatusCode, "http_error", nil)
+		return robosatsBookResult{}
+	}
+
+	rawOffers, responseType, err := decodeRobosatsBook(body)
+	if err != nil {
+		poll.failed(ctx, robosatsPollDecodeError, resp.StatusCode, responseType, err)
+		return robosatsBookResult{}
+	}
+	offers := parseRobosatsOffers(rawOffers, currency, btcPrice, book.coordinator.Alias)
+	poll.answered(ctx, resp.StatusCode, responseType, len(offers))
+	return robosatsBookResult{ok: true, empty: len(rawOffers) == 0, offers: offers}
+}
+
+// sleepContext waits for d, or returns ctx.Err() if ctx ends first. A
+// non-positive d returns at once.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Failure outcomes of one RoboSats coordinator book request. Each one makes
 // the market's fetch "incomplete" (or "failed" when no coordinator answered).
 const (
@@ -1456,6 +1482,7 @@ const (
 // memo are not polled and are not logged here.
 type robosatsPoll struct {
 	coordinator, onion, currency, direction string
+	attempt                                 int // 1, or 2 for the retry of a transport failure
 	started                                 time.Time
 }
 
@@ -1477,6 +1504,7 @@ func (p robosatsPoll) attrs(outcome string, ok bool, httpStatus int, responseTyp
 		"onion", p.onion,
 		"fiat", p.currency,
 		"direction", p.direction,
+		"attempt", p.attempt,
 		"outcome", outcome,
 		"ok", ok,
 		"http_status", httpStatus,
