@@ -28,8 +28,8 @@ require (
 	github.com/andybalholm/brotli v1.2.7 // indirect
 	github.com/apapsch/go-jsonmerge/v2 v2.0.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
-	github.com/binance/binance-connector-go/clients/derivativestradingusdsfutures v1.24.1 // indirect
-	github.com/binance/binance-connector-go/clients/spot v1.20.0 // indirect
+	github.com/binance/binance-connector-go/clients/derivativestradingusdsfutures v1.24.2 // indirect
+	github.com/binance/binance-connector-go/clients/spot v1.21.0 // indirect
 	github.com/binance/binance-connector-go/clients/wallet v1.19.0 // indirect
 	github.com/binance/binance-connector-go/common/v2 v2.11.0 // indirect
 	github.com/btcsuite/btcd/btcec/v2 v2.3.4 // indirect
