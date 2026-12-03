@@ -1,6 +1,5 @@
-# Grafana-managed platform alert rules (provisioned). In-Grafana only, like the
-# exchange/LND rules: no contact point is configured, so these show in the
-# Alerting UI and alert-list panels but nothing is pushed externally.
+# Grafana-managed platform alert rules (provisioned). Firing alerts are routed
+# to Telegram via the contact point in notifications.yml.
 #
 # Each rule targets a failure mode that once left dashboards silently wrong:
 # stale snapshots, dropped scrapes, stale reference prices, disk exhaustion,
@@ -301,7 +300,12 @@ groups:
                 type: loki
                 uid: loki
               editorMode: code
-              expr: 'sum(count_over_time({service="grafana"} |= "failed to save dashboard" [10m]))'
+              # NOTE: Grafana logs every Loki query's full text at info level via
+              # logger=plugin.loki into this same {service="grafana"} stream.
+              # Do NOT reduce this to a positive-only match: the alert would
+              # match its own evaluations and fire forever. Only a negative
+              # filter breaks that loop.
+              expr: 'sum(count_over_time({service="grafana"} |= "failed to save dashboard" != "plugin.loki" [10m]))'
               instant: true
               queryType: instant
               intervalMs: 1000
