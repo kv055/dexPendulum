@@ -48,7 +48,7 @@
    },
    "options": {
     "mode": "markdown",
-    "content": "**Can the deployment reach each venue, and how reliably?** Every snapshot run (about every 5 min) fetches each venue and records one outcome per venue:\n\n- **complete**: every market and every source answered.\n- **incomplete**: the venue answered, but at least one market or source failed, e.g. one of five RoboSats coordinators, or a Peach market timing out over Tor.\n- **failed**: nothing usable came back (daemon unreachable, every coordinator down).\n\nContainer health is deliberately not used here. From 2026-11-22 the bisq container stayed *healthy* while its API refused every connection from the snapshot worker. `dex_exchange_up` (Exchange health board) only asks whether any offer came back, so it calls a venue up even when most of its runs are incomplete.\n\nFor Bisq, *complete* only means the local daemon answered from its offer book. The **Bisq network** row shows whether that daemon is actually connected: P2P peers, how recently a peer sent data, and its Bitcoin and DAO sync. **Not measured yet:** Bisq 2 peer connectivity (its API has no network status)."
+    "content": "**Can the deployment reach each venue, and how reliably?** Every snapshot run (about every 5 min) fetches each venue and records one outcome per venue:\n\n- **complete**: every market and every source answered.\n- **incomplete**: the venue answered, but at least one market or source failed, e.g. one of five RoboSats coordinators still unreachable after its retry, or a Peach page still failing after its retry.\n- **failed**: nothing usable came back (daemon unreachable, every coordinator down).\n\nContainer health is deliberately not used here. From 2026-11-22 the bisq container stayed *healthy* while its API refused every connection from the snapshot worker. `dex_exchange_up` (Exchange health board) only asks whether any offer came back, so it calls a venue up even when most of its runs are incomplete.\n\nFor Bisq, *complete* only means the local daemon answered from its offer book. The **Bisq network** row shows whether that daemon is actually connected: P2P peers, how recently a peer sent data, and its Bitcoin and DAO sync. **Not measured yet:** Bisq 2 peer connectivity (its API has no network status)."
    },
    "id": 1
   },
@@ -486,7 +486,7 @@
   {
    "type": "timeseries",
    "title": "Fetch wall time per venue",
-   "description": "Time the latest run spent fetching each venue (both directions). Tor-routed venues (RoboSats, Peach) are slow; a climbing line usually comes before incomplete runs (timeouts).",
+   "description": "Time the latest run spent fetching each venue (both directions). RoboSats is slow because it goes over Tor; Peach downloads its whole book page by page (once per direction per run). A climbing line usually comes before incomplete runs (timeouts).",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1407,7 +1407,7 @@
   {
    "type": "bargauge",
    "title": "RoboSats: answered share per coordinator",
-   "description": "Share of book requests each coordinator answered in the range (an empty book counts as answered). Every failed request makes that run incomplete. Books skipped by the empty-book back-off are not requested and not counted.",
+   "description": "Share of book requests each coordinator answered in the range (an empty book counts as answered). A request that fails at the Tor level is retried once, about 10 s later, and both attempts count here; the run is only incomplete when the retry fails too. Books skipped by the empty-book back-off are not requested and not counted.",
    "datasource": {
     "type": "loki",
     "uid": "loki"
