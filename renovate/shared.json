@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Dependency policy for every repo of the family (root + the four service repos), applied by the self-hosted bot as the defaults for each repo (scripts/renovate-run.sh merges it into the global config). One run = one PR per repo: every update, majors and security fixes included, lands in a single 'all dependencies' PR that each run refreshes. The CI job's 24h last-checked stamp is the only throttle; there is no Renovate schedule. Repo renovate.json files only add repo-specific rules.",
+  "description": "Dependency policy for every repo of the family (root + the four service repos), applied by the self-hosted bot as the defaults for each repo (scripts/renovate-run.sh merges it into the global config). One run = one PR per repo: every update, majors and security fixes included, lands in a single 'all dependencies' PR that each run refreshes (exceptions: oapi-codegen and the approval-gated stateful services get their own PR). The CI job's 24h last-checked stamp is the only throttle; there is no Renovate schedule. Repo renovate.json files only add repo-specific rules.",
   "extends": [
     "config:recommended",
     ":semanticCommits",
@@ -52,6 +52,37 @@
       ],
       "groupName": "all dependencies",
       "groupSlug": "all"
+    },
+    {
+      "description": "Go: also update // indirect requires (Renovate skips them by default). A service lists every commons dependency it does not import itself as // indirect (e.g. binance-connector-go in dexUnifiedApi and dexMonitor), and pulls commons in via replace commons => ../commons. When the root PR bumps such a package in commons/go.mod, the service's go.mod must list at least that version or its go test stops with 'updates to go.mod needed'. With this rule each service's own all-dependencies PR carries the same bump; once those are merged, the root PR's submodule pointer update (root renovate.json) makes it pass.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDepTypes": [
+        "indirect"
+      ],
+      "enabled": true
+    },
+    {
+      "description": "...but only minor/patch/digest for them. A Go major is a different module path (/vN): for an // indirect require nobody imports, go mod tidy just drops the new path and keeps the old one, and v2+ tags without a /v2 path (e.g. modernc.org/libc v2.x) make go get fail. Indirect versions follow whatever the direct dependencies need.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDepTypes": [
+        "indirect"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "oapi-codegen writes its version into every committed *.gen.go file (8 in commons, 8 in the service submodules), so after a bump make api-check fails until make api-generate is run and the services are committed and re-pinned by hand. Keep it in its own PR so it cannot hold the all-dependencies PR red.",
+      "matchPackageNames": [
+        "github.com/oapi-codegen/oapi-codegen/v2"
+      ],
+      "groupName": "oapi-codegen (regenerate API code)",
+      "groupSlug": "oapi-codegen"
     },
     {
       "description": "npm: Renovate bumps each package independently and never checks peer ranges, so the all-dependencies PR can be uninstallable (ERESOLVE). Whenever the branch carries an npm update, scripts/renovate/npm-peer-sync.sh replaces Renovate's npm edits with the newest peer-compatible set (npm-check-updates --peer) and regenerates the lock file. Renovate's own npm lock step cannot be skipped inside a mixed group, so the top-level npmrc (legacy-peer-deps, allow-remote for tarball-URL deps such as Tailwind's wasm package) keeps that superseded step from failing; the task itself resolves peers strictly.",
