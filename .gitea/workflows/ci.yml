@@ -392,9 +392,21 @@ jobs:
           node-version: 26
           # ~/.npm is a persistent runner volume (see setup-go note in test-go).
 
+      # make api-contract-test runs go test inside every service, and setup-go
+      # sets GOTOOLCHAIN=local, so the installed Go must satisfy the highest
+      # go directive of all those modules, not just tools/openapi's. go mod
+      # tidy raises a service's directive whenever a dependency needs a newer
+      # Go, and that alone would fail this job.
+      - name: Pick the newest Go any contract module requires
+        id: go-version
+        run: |
+          v=$(grep -h '^go ' tools/openapi/go.mod commons/go.mod dexUnifiedApi/go.mod dexTakerController/go.mod dexMonitor/go.mod dexFiatController/go.mod | awk '{print $2}' | sort -V | tail -n1)
+          echo "Go $v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-go@v7
         with:
-          go-version-file: tools/openapi/go.mod
+          go-version: ${{ steps.go-version.outputs.version }}
           # Go/npm caches are persistent volumes the runner mounts into every job
           # (deploy/provision/gitea/runner-config.yaml), so the tarball cache is off:
           # packing/unpacking ~250 MB per job costs more than it saves on this host.
