@@ -92,10 +92,13 @@ export function useStatistics() {
 
     const promise = (async () => {
       try {
+        // The public edge caps concurrent analytics/statistics requests
+        // globally, so a busy moment 429s: back off and retry before failing.
         const { data, headers } = await apiPostWithHeaders<StatisticsResponse>(
           '/api/statistics',
           buildStatisticsBody(params, filters),
           { signal },
+          { retries: 3 },
         );
         if (signal.aborted) return;
         const rawCacheState = headers.get('X-Stats-Cache');

@@ -80,3 +80,57 @@ describe('API errors', () => {
     expect(apiErrorFromBody(409, '{"detail":"only detail"}').message).toBe('only detail');
   });
 });
+
+describe('429 retry', () => {
+  const json = (body: unknown, status: number) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+  it('retries a 429 and resolves when a slot frees up', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response('', { status: 429 }))
+      .mockResolvedValueOnce(json({ ok: true }, 200));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(fetchResponse('/api/dashboard/analytics', undefined, { retries: 2, retryBaseDelayMs: 1 }))
+      .resolves.toBeInstanceOf(Response);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('surfaces the 429 once retries run out', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('', { status: 429 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const error = await fetchResponse('/api/dashboard/analytics', undefined, { retries: 2, retryBaseDelayMs: 1 })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 429 });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not retry without an explicit policy or on other statuses', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('', { status: 429 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchResponse('/api/x')).rejects.toMatchObject({ status: 429 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValue(new Response('', { status: 503 }));
+    await expect(fetchResponse('/api/x', undefined, { retries: 3, retryBaseDelayMs: 1 }))
+      .rejects.toMatchObject({ status: 503 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops retrying when aborted during backoff', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('', { status: 429 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const controller = new AbortController();
+
+    const pending = fetchResponse('/api/x', { signal: controller.signal }, { retries: 3, retryBaseDelayMs: 60_000 });
+    const assertion = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    // Let the first attempt settle, then abort mid-backoff: no second fetch.
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    controller.abort();
+    await assertion;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

@@ -224,70 +224,58 @@ export function useDashboard() {
 
     const promise = (async () => {
       try {
-        // Fire the fast/full requests together. Both stay on persisted offer-row
-        // fields so the insights view can paint before capped calculations finish.
-        let cappedArrived = false;
-        const statsFull = apiPost<AnalyticsOverviewResponse>(
+        // Sequential, never parallel: the public edge caps concurrent analytics
+        // requests globally across all visitors, so a parallel fan-out 429s
+        // under any overlap — a second visitor or a second tab. The two phases
+        // hold one slot at a time and each still paints on arrival; a failed
+        // fast phase skips the capped phase instead of spending another slot.
+        const fast = await apiPost<AnalyticsOverviewResponse & AnalyticsOrdersResponse>(
           '/api/dashboard/analytics',
-          buildAnalyticsBody(params, ['taker_stats_full'], pastRange),
+          buildAnalyticsBody(params, ['taker_stats_full', 'taker_orders_full'], pastRange),
           { signal },
-        ).then((res) => {
-          if (signal.aborted) return;
-          console.debug('[analytics] fast stats arrived', { key, at: new Date().toISOString() });
+          { retries: 3 },
+        );
+        if (signal.aborted) return;
+        console.debug('[analytics] fast analytics arrived', { key, at: new Date().toISOString() });
+        dispatch({
+          type: 'ANALYTICS_OVERVIEW_SUCCESS',
+          payload: {
+            pastOrderStatsAll: fast.past_order_stats_all ?? null,
+            pastOrderStats: fast.past_order_stats_all ?? null,
+            pastOrderStatsAllNetCapped: null,
+            pastOrderStatsNetCapped: null,
+            pastOrderStatsAllNetMin: null,
+            pastOrderStatsNetMin: null,
+          },
+        });
+        startTransition(() => {
           dispatch({
-            type: 'ANALYTICS_OVERVIEW_SUCCESS',
-            payload: {
-              pastOrderStatsAll: res.past_order_stats_all ?? null,
-              pastOrderStats: res.past_order_stats_all ?? null,
-              pastOrderStatsAllNetCapped: null,
-              pastOrderStatsNetCapped: null,
-              pastOrderStatsAllNetMin: null,
-              pastOrderStatsNetMin: null,
-            },
+            type: 'ANALYTICS_ORDERS_SUCCESS',
+            fastPastProfitableOrders: fast.past_profitable_orders_compact ?? [],
           });
         });
 
-        const fastOrders = apiPost<AnalyticsOrdersResponse>(
-          '/api/dashboard/analytics',
-          buildAnalyticsBody(params, ['taker_orders_full'], pastRange),
-          { signal },
-        ).then((res) => {
-          if (signal.aborted || cappedArrived) return;
-          console.debug('[analytics] fast orders arrived', { key, at: new Date().toISOString() });
-          startTransition(() => {
-            dispatch({
-              type: 'ANALYTICS_ORDERS_SUCCESS',
-              fastPastProfitableOrders: res.past_profitable_orders_compact ?? [],
-            });
-          });
-        });
-
-        const cappedAnalytics = apiPost<AnalyticsOverviewResponse & AnalyticsOrdersResponse>(
+        const capped = await apiPost<AnalyticsOverviewResponse & AnalyticsOrdersResponse>(
           '/api/dashboard/analytics',
           buildAnalyticsBody(params, ['taker_stats', 'taker_orders'], pastRange),
           { signal },
-        ).then((res) => {
-          if (signal.aborted) return;
-          cappedArrived = true;
-          console.debug('[analytics] capped analytics arrived', { key, at: new Date().toISOString() });
-          startTransition(() => {
-            dispatch({
-              type: 'ANALYTICS_CAPPED_SUCCESS',
-              payload: {
-                pastOrderStatsAllNetCapped: res.past_order_stats_all_net_capped ?? null,
-                pastOrderStatsNetCapped: res.past_order_stats_all_net_capped ?? null,
-                pastOrderStatsAllNetMin: res.past_order_stats_all_net_min ?? null,
-                pastOrderStatsNetMin: res.past_order_stats_all_net_min ?? null,
-                detailedPastProfitableOrders: res.past_profitable_orders ?? [],
-              },
-            });
+          { retries: 3 },
+        );
+        if (signal.aborted) return;
+        console.debug('[analytics] capped analytics arrived', { key, at: new Date().toISOString() });
+        startTransition(() => {
+          dispatch({
+            type: 'ANALYTICS_CAPPED_SUCCESS',
+            payload: {
+              pastOrderStatsAllNetCapped: capped.past_order_stats_all_net_capped ?? null,
+              pastOrderStatsNetCapped: capped.past_order_stats_all_net_capped ?? null,
+              pastOrderStatsAllNetMin: capped.past_order_stats_all_net_min ?? null,
+              pastOrderStatsNetMin: capped.past_order_stats_all_net_min ?? null,
+              detailedPastProfitableOrders: capped.past_profitable_orders ?? [],
+            },
           });
         });
-
-        await Promise.all([statsFull, fastOrders, cappedAnalytics]);
-        if (!signal.aborted) {
-          console.debug('[analytics] completed', { key, at: new Date().toISOString() });
-        }
+        console.debug('[analytics] completed', { key, at: new Date().toISOString() });
       } catch (e: unknown) {
         if (signal.aborted) return;
         controller.abort();

@@ -124,7 +124,58 @@ export function apiErrorFromBody(status: number, raw: string, contentType = ''):
   return new ApiError(text, { status });
 }
 
-export async function fetchResponse(path: string, init?: RequestInit): Promise<Response> {
+/**
+ * Opt-in retry for endpoints behind a shared concurrency cap: the public
+ * edge answers 429 while every analytics slot is busy, so a short backoff
+ * usually lands on a free slot. Only 429 is retried — other statuses, aborts
+ * and network failures throw immediately.
+ */
+export interface RetryPolicy {
+  /** How many extra attempts follow a 429 before it surfaces. Default 0. */
+  retries?: number;
+  /** First backoff delay; doubled per attempt, plus up to 250ms jitter. Default 600. */
+  retryBaseDelayMs?: number;
+}
+
+const DEFAULT_RETRY_BASE_DELAY_MS = 600;
+const RETRY_JITTER_MS = 250;
+
+function abortedError(): DOMException {
+  return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+/** setTimeout that rejects with an AbortError when the signal aborts first. */
+function sleepWithAbort(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortedError());
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortedError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function fetchResponse(path: string, init?: RequestInit, retry?: RetryPolicy): Promise<Response> {
+  const maxRetries = Math.max(0, Math.floor(retry?.retries ?? 0));
+  const baseDelayMs = retry?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fetchOnce(path, init);
+    } catch (error) {
+      const rateLimited = isApiError(error) && error.status === 429;
+      if (!rateLimited || attempt >= maxRetries) throw error;
+      if (init?.signal?.aborted) throw abortedError();
+      await sleepWithAbort(baseDelayMs * 2 ** attempt + Math.random() * RETRY_JITTER_MS, init?.signal);
+    }
+  }
+}
+
+async function fetchOnce(path: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
 
@@ -149,24 +200,25 @@ export async function fetchResponse(path: string, init?: RequestInit): Promise<R
   throw apiErrorFromBody(response.status, raw, response.headers.get('Content-Type') ?? '');
 }
 
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetchResponse(path, init);
+export async function request<T>(path: string, init?: RequestInit, retry?: RetryPolicy): Promise<T> {
+  const response = await fetchResponse(path, init, retry);
   return response.json() as Promise<T>;
 }
 
-export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  return request<T>(path, init);
+export async function apiFetch<T>(path: string, init?: RequestInit, retry?: RetryPolicy): Promise<T> {
+  return request<T>(path, init, retry);
 }
 
-export async function apiPost<T>(path: string, body: unknown, init?: Omit<RequestInit, 'method' | 'body'>): Promise<T> {
-  return request<T>(path, { ...init, method: 'POST', body: JSON.stringify(body) });
+export async function apiPost<T>(path: string, body: unknown, init?: Omit<RequestInit, 'method' | 'body'>, retry?: RetryPolicy): Promise<T> {
+  return request<T>(path, { ...init, method: 'POST', body: JSON.stringify(body) }, retry);
 }
 
 export async function apiPostWithHeaders<T>(
   path: string,
   body: unknown,
   init?: Omit<RequestInit, 'method' | 'body'>,
+  retry?: RetryPolicy,
 ): Promise<ApiResponseWithHeaders<T>> {
-  const response = await fetchResponse(path, { ...init, method: 'POST', body: JSON.stringify(body) });
+  const response = await fetchResponse(path, { ...init, method: 'POST', body: JSON.stringify(body) }, retry);
   return { data: await response.json() as T, headers: response.headers };
 }
