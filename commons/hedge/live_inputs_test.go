@@ -16,6 +16,56 @@ import (
 )
 
 func TestFetchKrakenPerpInputs(t *testing.T) {
+	credentials := stubKrakenFutures(t, map[string]any{
+		"result":               "success",
+		"volumesByFeeSchedule": map[string]any{"sched-1": 100000.0},
+	})
+
+	got, err := FetchKrakenPerpInputs("PI_XBTUSD", credentials)
+	if err != nil {
+		t.Fatalf("FetchKrakenPerpInputs returned error: %v", err)
+	}
+
+	assertFloatClose(t, got.OpenFeeRate, 0.0004)
+	assertFloatClose(t, got.CloseFeeRate, 0.0004)
+	assertFloatClose(t, got.FundingRate, 0.0005)
+	if got.FundingInterval != 4*time.Hour {
+		t.Fatalf("funding interval = %s, want 4h", got.FundingInterval)
+	}
+}
+
+// Kraken answers success with no volume entries once the account has no
+// futures volume in its 30-day window; that prices at the base tier.
+func TestFetchKrakenPerpInputsWithoutTradingVolumeUsesBaseTier(t *testing.T) {
+	credentials := stubKrakenFutures(t, map[string]any{
+		"result":               "success",
+		"volumesByFeeSchedule": map[string]any{},
+	})
+
+	got, err := FetchKrakenPerpInputs("PI_XBTUSD", credentials)
+	if err != nil {
+		t.Fatalf("FetchKrakenPerpInputs returned error: %v", err)
+	}
+
+	assertFloatClose(t, got.OpenFeeRate, 0.0005)
+	assertFloatClose(t, got.CloseFeeRate, 0.0005)
+}
+
+func TestFetchKrakenPerpInputsRejectsVolumeError(t *testing.T) {
+	credentials := stubKrakenFutures(t, map[string]any{
+		"result": "error",
+		"error":  "authenticationError",
+	})
+
+	if _, err := FetchKrakenPerpInputs("PI_XBTUSD", credentials); err == nil {
+		t.Fatal("expected an error for a failed fee schedule volume lookup")
+	}
+}
+
+// stubKrakenFutures serves Kraken Futures fee schedules, the signed
+// fee-schedule volume lookup (answered with volumes) and funding rates.
+func stubKrakenFutures(t *testing.T, volumes map[string]any) exchangecredentials.Credentials {
+	t.Helper()
 	secret := base64.StdEncoding.EncodeToString([]byte("supersecret"))
 	credentials := exchangecredentials.Credentials{APIKey: "kraken-key", APISecret: secret}
 
@@ -48,12 +98,7 @@ func TestFetchKrakenPerpInputs(t *testing.T) {
 			if got, want := req.Header.Get("Authent"), base64.StdEncoding.EncodeToString(mac.Sum(nil)); got != want {
 				t.Fatalf("Authent = %q, want signature for /api/v3/feeschedules/volumes", got)
 			}
-			return jsonResponse(t, http.StatusOK, map[string]any{
-				"result": "success",
-				"volumesByFeeSchedule": map[string]any{
-					"sched-1": 100000.0,
-				},
-			}), nil
+			return jsonResponse(t, http.StatusOK, volumes), nil
 		case "/derivatives/api/v3/historical-funding-rates":
 			return jsonResponse(t, http.StatusOK, map[string]any{
 				"rates": []any{
@@ -70,18 +115,7 @@ func TestFetchKrakenPerpInputs(t *testing.T) {
 		krakenFuturesAPIBase = prevBase
 		hedgeHTTPClient = prevClient
 	})
-
-	got, err := FetchKrakenPerpInputs("PI_XBTUSD", credentials)
-	if err != nil {
-		t.Fatalf("FetchKrakenPerpInputs returned error: %v", err)
-	}
-
-	assertFloatClose(t, got.OpenFeeRate, 0.0004)
-	assertFloatClose(t, got.CloseFeeRate, 0.0004)
-	assertFloatClose(t, got.FundingRate, 0.0005)
-	if got.FundingInterval != 4*time.Hour {
-		t.Fatalf("funding interval = %s, want 4h", got.FundingInterval)
-	}
+	return credentials
 }
 
 func TestFetchCoinbaseFuturesInputs(t *testing.T) {

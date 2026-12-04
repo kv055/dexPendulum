@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"commons/exchangecredentials"
+	"commons/mmcapabilities"
 	"commons/tradecost/cextrading"
 )
 
@@ -111,7 +112,13 @@ func refreshProviderFees(ctx context.Context, database *sql.DB, credentials *exc
 	}(), withdrawalSource, withdrawalMetricErr)
 
 	if provider != "bitstamp" {
-		hedgeSnapshot, hedgeErr := fetchFirstHedgeCredential(credentialSets, provider)
+		// Try keys verified for hedging first: Kraken keeps a separate
+		// futures-only key, and its spot key cannot sign futures requests.
+		hedgeCredentialSets, hedgeCredentialErr := credentials.ResolveAllPreferring(provider, mmcapabilities.PermHedgePositions)
+		if hedgeCredentialErr != nil {
+			hedgeCredentialSets = nil
+		}
+		hedgeSnapshot, hedgeErr := fetchFirstHedgeCredential(hedgeCredentialSets, provider)
 		if hedgeErr == nil {
 			_, hedgeErr = database.ExecContext(ctx, `UPDATE mm_cex_provider_policies SET
 				futures_open_taker_fee_percent=$2, futures_close_taker_fee_percent=$3,

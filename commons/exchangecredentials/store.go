@@ -55,6 +55,15 @@ func (s *Store) Resolve(exchange string) (Credentials, error) {
 // ResolveAll returns all active credential sets, newest first. Exchanges may
 // use distinct keys for spot and derivatives permissions.
 func (s *Store) ResolveAll(exchange string) ([]Credentials, error) {
+	return s.ResolveAllPreferring(exchange, "")
+}
+
+// ResolveAllPreferring returns all active credential sets, listing keys whose
+// last permission check granted `permission` first (then newest first). Use it
+// when only some of an exchange's keys can serve a call, e.g. Kraken's
+// futures-only key for derivatives endpoints, so callers that stop at the
+// first working key do not try a key that cannot sign the request.
+func (s *Store) ResolveAllPreferring(exchange, permission string) ([]Credentials, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("exchange credential database is not configured")
 	}
@@ -74,8 +83,9 @@ func (s *Store) ResolveAll(exchange string) ([]Credentials, error) {
 		JOIN accounts ON accounts.id = api_keys.account_id
 		WHERE LOWER(TRIM(accounts.provider::text)) = LOWER(TRIM($1))
 		  AND api_keys.is_active = TRUE
-		ORDER BY api_keys.updated_at DESC, api_keys.id DESC
-	`, provider)
+		ORDER BY COALESCE(api_keys.permissions ->> $2, '') = 'granted' DESC,
+		         api_keys.updated_at DESC, api_keys.id DESC
+	`, provider, strings.TrimSpace(permission))
 	if err != nil {
 		return nil, fmt.Errorf("load active API keys for %s: %w", provider, err)
 	}
