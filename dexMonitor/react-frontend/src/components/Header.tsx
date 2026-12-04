@@ -3,7 +3,7 @@ import { usePreferences } from '../hooks/usePreferences';
 import { useAuth } from '../hooks/useAuth';
 import { isPublicEdition } from '../edition';
 
-export type Tab = 'insights' | 'mmcontroller' | 'trading' | 'statistics' | 'settings';
+export type Tab = 'insights' | 'mmcontroller' | 'trading' | 'statistics' | 'resources' | 'settings';
 
 interface Props {
   activeTab: Tab;
@@ -32,22 +32,23 @@ function LiveStatusBadge({ wssConnected, pollError }: { wssConnected: boolean; p
   );
 }
 
-const tabs: { id: Tab; label: string; color: string; disabled: boolean }[] = [
+const tabs: { id: Tab; label: string; color: string; disabled: boolean; publicOnly?: boolean }[] = [
   { id: 'insights', label: 'dex Monitor', color: 'text-blue', disabled: false },
   { id: 'statistics', label: 'Statistics', color: 'text-peach', disabled: false },
+  { id: 'resources', label: 'Resources', color: 'text-green', disabled: false, publicOnly: true },
   { id: 'trading', label: 'Trading Accounts', color: 'text-purple', disabled: false },
   { id: 'mmcontroller', label: 'dex Taker Controller', color: 'text-green', disabled: false },
   { id: 'settings', label: 'Settings', color: 'text-muted', disabled: false },
 ];
 
 /** The only tabs the public monitor deployment shows. */
-const PUBLIC_TABS: ReadonlySet<Tab> = new Set<Tab>(['insights', 'statistics']);
+const PUBLIC_TABS: ReadonlySet<Tab> = new Set<Tab>(['insights', 'statistics', 'resources']);
 
 export function Header({ activeTab, onTabChange, onOpenSettings, wssConnected, pollError }: Props) {
   const { theme, toggleTheme } = usePreferences();
   const { username, logout } = useAuth();
   const publicEdition = isPublicEdition();
-  const visibleTabs = publicEdition ? tabs.filter(tab => PUBLIC_TABS.has(tab.id)) : tabs;
+  const visibleTabs = publicEdition ? tabs.filter(tab => PUBLIC_TABS.has(tab.id)) : tabs.filter(tab => !tab.publicOnly);
 
   return (
     <header className="bg-surface border border-border rounded-lg px-2 py-1.5 sm:px-3 sm:py-1 flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-1.5 shrink-0 min-w-0">

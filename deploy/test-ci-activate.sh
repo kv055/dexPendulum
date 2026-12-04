@@ -100,6 +100,18 @@ set -euo pipefail
 fake_root="${TEST_FAKE_ROOT:?}"
 real_repo="${TEST_REAL_REPO:?}"
 
+# Connection-drop injection: count every call in TEST_SSH_CALLS_FILE and fail
+# the ones listed in TEST_SSH_FAIL_CALLS (comma-separated call numbers, or
+# "all") the way ssh does, with exit 255 before any remote work.
+if [[ -n "${TEST_SSH_CALLS_FILE:-}" ]]; then
+  call=$(( $(cat "$TEST_SSH_CALLS_FILE" 2>/dev/null || echo 0) + 1 ))
+  echo "$call" >"$TEST_SSH_CALLS_FILE"
+  if [[ "${TEST_SSH_FAIL_CALLS:-}" == all || ",${TEST_SSH_FAIL_CALLS:-}," == *",$call,"* ]]; then
+    echo "kex_exchange_identification: read: Connection reset by peer" >&2
+    exit 255
+  fi
+fi
+
 args=("$@")
 remote_cmd=""
 i=0
@@ -192,6 +204,62 @@ bash "$repo_root/deploy/ci-activate.sh"
 [[ "$(tr -d '[:space:]' <"$run_dir/result")" == "0" ]]
 grep -q "fake deploy done" "$run_dir/deploy.log"
 
+export CI_SSH_RETRY_DELAY_SEC=0
+calls="$fixture/ssh-calls"
+export TEST_SSH_CALLS_FILE="$calls"
+fresh_run() {
+  rm -f "$run_dir/result" "$run_dir/pid" "$run_dir/deploy.log" "$run_dir/wrapper.sh" "$calls"
+}
+
+echo "== dropped dispatch and poll connections are retried =="
+fresh_run
+# Calls 1-2: dispatch dropped twice; 3: dispatch; 4: first poll dropped.
+export TEST_SSH_FAIL_CALLS=1,2,4
+bash "$repo_root/deploy/ci-activate.sh" 2>"$fixture/retry.err"
+[[ "$(tr -d '[:space:]' <"$run_dir/result")" == "0" ]]
+[[ "$(grep -c 'retrying' "$fixture/retry.err")" -eq 3 ]]
+[[ "$(cat "$calls")" -ge 5 ]]
+
+echo "== a dispatch repeated after a drop finds the running deploy =="
+# The remote half already ran (pid alive), then the client lost the session.
+fresh_run
+sleep 60 &
+live_pid=$!
+echo "$live_pid" >"$run_dir/pid"
+: >"$run_dir/deploy.log"
+(sleep 2; echo 0 >"$run_dir/result") &
+export TEST_SSH_FAIL_CALLS=1
+bash "$repo_root/deploy/ci-activate.sh" >"$fixture/resume.out" 2>/dev/null
+grep -q 'remote deploy already running' "$fixture/resume.out"
+[[ ! -f "$run_dir/wrapper.sh" ]]
+kill "$live_pid" 2>/dev/null || true
+wait "$live_pid" 2>/dev/null || true
+live_pid=""
+
+echo "== persistent ssh failure gives up after CI_SSH_ATTEMPTS =="
+fresh_run
+export TEST_SSH_FAIL_CALLS=all
+set +e
+CI_SSH_ATTEMPTS=3 bash "$repo_root/deploy/ci-activate.sh" 2>/dev/null
+ec=$?
+set -e
+[[ "$ec" -eq 255 ]]
+[[ "$(cat "$calls")" -eq 3 ]]
+
+echo "== remote script failures are not retried =="
+fresh_run
+export TEST_SSH_FAIL_CALLS=
+mv "$stage_dir/transactional-deploy.sh" "$fixture/deployer.saved"
+set +e
+bash "$repo_root/deploy/ci-activate.sh" 2>/dev/null
+ec=$?
+set -e
+mv "$fixture/deployer.saved" "$stage_dir/transactional-deploy.sh"
+[[ "$ec" -eq 1 ]]
+[[ "$(cat "$calls")" -eq 1 ]]
+echo 0 >"$run_dir/result"
+unset TEST_SSH_CALLS_FILE TEST_SSH_FAIL_CALLS
+
 echo "== cleanup skips in-flight deploy =="
 rm -f "$run_dir/result"
 sleep 60 &
@@ -204,9 +272,11 @@ kill "$live_pid" 2>/dev/null || true
 wait "$live_pid" 2>/dev/null || true
 live_pid=""
 
-echo "== cleanup removes after result =="
+echo "== cleanup removes after result, retrying a dropped connection =="
 echo 0 >"$run_dir/result"
-bash "$repo_root/deploy/ci-cleanup-staging.sh"
+rm -f "$calls"
+TEST_SSH_CALLS_FILE="$calls" TEST_SSH_FAIL_CALLS=1 bash "$repo_root/deploy/ci-cleanup-staging.sh" 2>/dev/null
 [[ ! -e "$stage_dir" ]]
+[[ "$(cat "$calls")" -eq 2 ]]
 
 echo "ok deploy/ci-activate protocol"
