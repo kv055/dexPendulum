@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Trial-run bootstrap for a self-hosted Gitea instance (reached over Tailscale).
-# Idempotent: connects to Gitea, ensures the manifest repos exist (creates + pushes if
-# missing), runs the secrets transfer, enables Actions per repo, and prepares a
-# runner registration token. Does NOT touch origin / .gitmodules / GitHub.
+# Idempotent: connects to Gitea, ensures the manifest repo exists (creates + pushes if
+# missing), runs the secrets transfer, enables Actions, and prepares a runner
+# registration token. Does NOT touch origin / GitHub.
 #
 #   1. cp deploy/provision/gitea/.env.gitea.example deploy/provision/gitea/.env.gitea
 #   2. fill it in, then: bash deploy/provision/gitea/setup-gitea.sh
@@ -138,31 +138,28 @@ push_repo() {
   fi
   git -C "$dir" push --quiet --no-verify "$turl" --tags || true
   if [[ "$pushed" -eq 0 ]]; then
-    # detached HEAD with no local branch (typical for submodules): seed 'main'
+    # detached HEAD with no local branch: seed 'main'
     git -C "$dir" push --quiet --no-verify "$turl" "HEAD:refs/heads/main" && pushed=1 || true
   fi
   [[ "$pushed" -eq 1 ]] && echo "  pushed: $name" || echo "  WARN: nothing pushed for $name"
 }
 
-log "Ensuring repos exist on Gitea"
-for entry in "${REPOS[@]}"; do ensure_repo "$(repo_name "$entry")"; done
+log "Ensuring the repo exists on Gitea"
+ensure_repo "$ROOT_REPO"
 
-log "Pushing local clones (additive 'gitea' remote; origin untouched)"
-for entry in "${REPOS[@]}"; do push_repo "$(repo_name "$entry")" "$(repo_dir "$entry")"; done
+log "Pushing the local clone (additive 'gitea' remote; origin untouched)"
+push_repo "$ROOT_REPO" .
 
 # Point the root repo's default branch at 'develop' (the trial branch) so the Gitea
 # UI and workflow_dispatch target it. No-op if develop wasn't pushed.
 api_code PATCH "/repos/$GITEA_OWNER/$ROOT_REPO" '{"default_branch":"develop"}' >/dev/null || true
 
 # ---------------------------------------------------------------------------
-# 4. Enable Actions per repo
+# 4. Enable Actions
 # ---------------------------------------------------------------------------
-log "Enabling Actions on each repo"
-for entry in "${REPOS[@]}"; do
-  r="$(repo_name "$entry")"
-  rc="$(api_code PATCH "/repos/$GITEA_OWNER/$r" '{"has_actions": true}')"
-  [[ "$rc" == "200" ]] && echo "  actions on: $r" || echo "  WARN: could not enable actions on $r (HTTP $rc)"
-done
+log "Enabling Actions"
+rc="$(api_code PATCH "/repos/$GITEA_OWNER/$ROOT_REPO" '{"has_actions": true}')"
+[[ "$rc" == "200" ]] && echo "  actions on: $ROOT_REPO" || echo "  WARN: could not enable actions on $ROOT_REPO (HTTP $rc)"
 
 # ---------------------------------------------------------------------------
 # 5. Secrets transfer (existing script, now env-driven)
@@ -189,8 +186,8 @@ echo "  wrote $SCRIPT_DIR/daemon.json (insecure-registries: $REGISTRY_HOST, mtu:
 # 6. Runner registration token + act-runner.env
 # ---------------------------------------------------------------------------
 log "Fetching runner registration token"
-# Owner-scoped (org or user), not repo-scoped: the runner must also serve the
-# service repos' own CI (.gitea/workflows/ci.yml in each submodule repo).
+# Owner-scoped (org or user), not repo-scoped, so an existing runner keeps
+# serving the owner's repos.
 reg_path="/user/actions/runners/registration-token"
 [[ "$OWNER_TYPE" == "org" ]] && reg_path="/orgs/$GITEA_OWNER/actions/runners/registration-token"
 runner_base="${reg_path%/registration-token}"

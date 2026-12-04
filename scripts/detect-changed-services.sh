@@ -10,7 +10,6 @@ set -Eeuo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=image-service-inputs.sh
 source "$repo_root/scripts/image-service-inputs.sh"
-IMAGE_INPUTS_REPO="$repo_root"
 cd "$repo_root"
 
 ALL_SERVICES="$(image_input_services | paste -sd, -)"
@@ -138,10 +137,6 @@ test_modules_for_services() {
   printf '%s\n' "$modules"
 }
 
-ensure_submodule_objects() {
-  git submodule update --init --recursive >/dev/null 2>&1 || true
-}
-
 if [ "$EVENT" = "workflow_dispatch" ]; then
   emit_all "manual trigger -> build all"
   exit 0
@@ -177,13 +172,6 @@ if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
   emit_all "baseline source unavailable -> build and test all"
   exit 0
 fi
-
-if git diff --name-only "$BASE" "$HEAD" | grep -qE '^\.gitmodules$'; then
-  emit_all "gitmodules change -> build all"
-  exit 0
-fi
-
-ensure_submodule_objects
 
 changed_services=()
 if is_main_push; then

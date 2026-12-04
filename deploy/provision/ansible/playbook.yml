@@ -169,7 +169,7 @@
         group: "{{ deploy_user }}"
         mode: "0750"
 
-    - name: Clone thin production repo
+    - name: Clone production repo
       ansible.builtin.git:
         repo: https://github.com/kv055/dexPendulum.git
         dest: "{{ app_dir }}"

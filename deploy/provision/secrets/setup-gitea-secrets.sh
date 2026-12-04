@@ -12,7 +12,7 @@ set -Eeuo pipefail
 #   GITEA_TOKEN  *Gitea* PAT with write access to the repo's secrets
 #
 # The GH_PAT secret value still comes from the root .env (it is the GitHub PAT the
-# runner uses to fetch submodules from github.com); GH_PAT is NOT the Gitea token.
+# runner uses for GHCR and github.com lookups); GH_PAT is NOT the Gitea token.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR/../../.."   # repo root
@@ -93,11 +93,11 @@ JSON
 
 count=0
 
-# Per-repo dotenv private keys, from each repo's <dir>/.env.keys (manifest REPOS).
-for entry in "${REPOS[@]}"; do
-  secret="$(repo_dotenv_secret "$entry")"
+# Dotenv private keys, from each bundle's <dir>/.env.keys (manifest ENV_BUNDLES).
+for entry in "${ENV_BUNDLES[@]}"; do
+  secret="$(bundle_secret "$entry")"
   [[ -n "$secret" ]] || continue
-  set_secret "$secret" "$(extract_key "$(keys_file_for_dir "$(repo_dir "$entry")")")"
+  set_secret "$secret" "$(extract_key "$(keys_file_for_dir "$(bundle_dir "$entry")")")"
   count=$((count + 1))
 done
 
@@ -128,17 +128,6 @@ set_secret REGISTRY_URL                       "${GITEA_REGISTRY_URL_VALUE:-$GITE
 set_secret REGISTRY_USER                      "${GITEA_REGISTRY_USER:-$GITEA_OWNER}"
 set_secret REGISTRY_TOKEN                     "$GITEA_TOKEN"
 count=$((count + 3))
-
-# The service repos' own CI (.gitea/workflows/ci.yml in each submodule repo)
-# clones the private root repo and its submodules, so REGISTRY_URL/TOKEN are
-# also written as owner-level secrets, visible to every repo of the owner.
-SECRET_API_BASE="/user/actions/secrets"
-if curl -fsS -o /dev/null -H "Authorization: Bearer $GITEA_TOKEN" "$GITEA_URL/api/v1/orgs/$GITEA_OWNER" 2>/dev/null; then
-  SECRET_API_BASE="/orgs/$GITEA_OWNER/actions/secrets"
-fi
-set_secret REGISTRY_URL   "${GITEA_REGISTRY_URL_VALUE:-$GITEA_URL}" "$SECRET_API_BASE"
-set_secret REGISTRY_TOKEN "$GITEA_TOKEN"                            "$SECRET_API_BASE"
-count=$((count + 2))
 
 echo ""
 echo "Done — $count secrets written to gitea:$REPO"

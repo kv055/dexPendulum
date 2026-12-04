@@ -109,7 +109,6 @@ cleanup() {
 trap cleanup EXIT
 
 cd "$repo_dir"
-IMAGE_INPUTS_REPO="$repo_dir"
 if ! git cat-file -e "${new_sha}^{commit}" 2>/dev/null; then
   if "$fetch_origin"; then
     # Parent commit only, never submodules (see sync_tree).
@@ -448,18 +447,17 @@ build_candidate_image_manifest() {
 
 # CI compares each service's image source against the candidate using the
 # production baseline. The VPS checks that baseline has not changed and that
-# build receipts match the requested services; it does not repeat source diffs
-# that depend on submodule objects unavailable on the deployment host.
+# build receipts match the requested services; it does not repeat CI's source
+# diffs.
 
 sync_tree() {
   local sha="$1"
   if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
     if "$fetch_origin"; then
-      # Production runs pre-built images and deinits every submodule below,
-      # so it never needs submodule objects. A recursive (on-demand) fetch
-      # also fails outright once a submodule is renamed: the VPS has no
-      # .git/modules/<new name>, and git exits 1 with "Could not access
-      # submodule" whenever that submodule's pin moves.
+      # Production runs pre-built images, so it never needs submodule
+      # objects. Releases from before the monorepo merge (2026-12) still
+      # record the services as submodules, and a recursive (on-demand) fetch
+      # of such a commit can exit 1 with "Could not access submodule".
       git fetch --no-tags --no-recurse-submodules origin "$sha" ||
         git fetch --no-tags --no-recurse-submodules origin main
     else
@@ -468,11 +466,14 @@ sync_tree() {
     fi
   fi
   git checkout --force --detach "$sha"
-  # Production runs pre-built images. Keeping initialized submodule worktrees
-  # here only leaves stale source behind and makes the parent checkout appear
-  # dirty. Environment activation immediately recreates the gitignored service
-  # directories required by Compose.
-  git submodule deinit --force --all
+  # A rollback to a release from before the monorepo merge (2026-12) records
+  # the services as submodules. Keep them uninitialized: production runs
+  # pre-built images, and initialized submodule worktrees only leave stale
+  # source behind and make the checkout appear dirty. Environment activation
+  # immediately recreates the gitignored .env files Compose requires.
+  if [[ -f .gitmodules ]]; then
+    git submodule deinit --force --all
+  fi
 }
 
 compose_preflight() {
@@ -642,7 +643,7 @@ run_candidate_migration() {
   label="$(docker image inspect \
     --format '{{index .Config.Labels "dexarbtrading.unified-api.migrate"}}' "$image")" || return 1
   if [[ "$label" != 1 ]]; then
-    echo "unified-api image $image does not provide the migrate command; check the dexUnifiedApi submodule pointer" >&2
+    echo "unified-api image $image does not provide the migrate command; check which dexUnifiedApi source the release built" >&2
     return 1
   fi
 

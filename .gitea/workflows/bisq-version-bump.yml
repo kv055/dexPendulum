@@ -33,16 +33,6 @@ jobs:
         with:
           ref: develop
 
-      - name: Fetch submodules from the Gitea mirror
-        run: |
-          host="${REGISTRY_URL#*://}"; scheme="${REGISTRY_URL%%://*}"
-          git config --global url."${scheme}://x-access-token:${REG_TOKEN}@${host}/${OWNER}/".insteadOf "https://github.com/kv055/"
-          git submodule update --init --recursive dexUnifiedApi
-        env:
-          REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
-          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
-
       - name: Check upstream version and patch compatibility
         id: check
         # No GITHUB_TOKEN here: it belongs to this Gitea instance and must not

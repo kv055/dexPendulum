@@ -37,15 +37,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Fetch submodules from the Gitea mirror
-        run: |
-          host="${REGISTRY_URL#*://}"; scheme="${REGISTRY_URL%%://*}"
-          git config --global url."${scheme}://x-access-token:${REG_TOKEN}@${host}/${OWNER}/".insteadOf "https://github.com/kv055/"
-          git submodule update --init --recursive
-        env:
-          REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
-          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
 
       - name: Validate encrypted environment contract
         run: bash scripts/validate-env-contract.sh keys
@@ -85,7 +76,7 @@ jobs:
             exit 1
           fi
 
-      - name: Scan root and submodule snapshot
+      - name: Scan the repository snapshot
         run: gitleaks dir . --config .gitleaks.toml --redact --no-banner
 
   database-sql-integrity:
@@ -96,15 +87,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Fetch submodules from the Gitea mirror
-        run: |
-          host="${REGISTRY_URL#*://}"; scheme="${REGISTRY_URL%%://*}"
-          git config --global url."${scheme}://x-access-token:${REG_TOKEN}@${host}/${OWNER}/".insteadOf "https://github.com/kv055/"
-          git submodule update --init --recursive
-        env:
-          REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
-          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
 
       - name: Reject changed database SQL history
         env:
@@ -123,54 +105,7 @@ jobs:
             base=$(git rev-parse "${head}^" 2>/dev/null || true)
           fi
           [ -n "$base" ] || { echo "No usable base commit; refusing to skip database SQL immutability check." >&2; exit 1; }
-          old=$(git ls-tree "$base" dexUnifiedApi | awk '{print $3}')
-          new=$(git ls-tree "$head" dexUnifiedApi | awk '{print $3}')
-          [ -n "$old" ] && [ -n "$new" ] || { echo "Unable to resolve dexUnifiedApi submodule revisions." >&2; exit 1; }
-          [ "$old" != "$new" ] || { echo "dexUnifiedApi submodule is unchanged."; exit 0; }
-          # SQL immutability was introduced with this dexUnifiedApi revision.
-          # Older target branches may include the pre-policy schema squash in
-          # their diff, so begin enforcement at the known-good boundary.
-          sql_history_baseline=12fbf354ed04922471acafd6af1f017a7402c611
-          git -C dexUnifiedApi fetch --no-tags origin "$old" "$new" "$sql_history_baseline"
-          git -C dexUnifiedApi fetch --no-tags origin main || true
-          if git -C dexUnifiedApi merge-base --is-ancestor "$old" "$sql_history_baseline" \
-            && git -C dexUnifiedApi merge-base --is-ancestor "$sql_history_baseline" "$new"; then
-            echo "Using SQL immutability baseline $sql_history_baseline (target revision $old predates enforcement)."
-            old="$sql_history_baseline"
-          fi
-
-          violations=()
-          while IFS=$'\t' read -r status first second; do
-            [ -n "$status" ] || continue
-            if [ "${status:0:1}" = A ] && [[ "$first" == db/migrations/*.sql ]] \
-              && [[ "${first##*/}" =~ ^[0-9]{14}_[a-z0-9_]+\.sql$ ]]; then
-              echo "allowed new migration: $first"
-              continue
-            fi
-            if [ "$status" = M ] && [[ "$first" == db/schema/* ]]; then
-              new_blob=$(git -C dexUnifiedApi rev-parse "$new:$first")
-              restored=0
-              while IFS= read -r c; do
-                [ -n "$c" ] || continue
-                git -C dexUnifiedApi cat-file -e "$c:$first" 2>/dev/null || continue
-                if [ "$(git -C dexUnifiedApi rev-parse "$c:$first")" = "$new_blob" ]; then
-                  restored=1
-                  break
-                fi
-              done < <(git -C dexUnifiedApi log --pretty=%H "$old" -- "$first")
-              if [ "$restored" = 1 ]; then
-                echo "allowed historical restore: $first"
-                continue
-              fi
-            fi
-            violations+=("$status $first${second:+ -> $second}")
-          done < <(git -C dexUnifiedApi diff --name-status --find-renames "$old" "$new" -- db/schema db/migrations)
-
-          if ((${#violations[@]})); then
-            printf 'ERROR: existing database SQL is immutable. Add only new timestamped migrations under db/migrations/.\n' >&2
-            printf '  %s\n' "${violations[@]}" >&2
-            exit 1
-          fi
+          bash scripts/check-sql-immutability.sh "$base" "$head"
 
   detect-changes:
     # Diff the push range and decide which tests and image builds run.
@@ -190,15 +125,6 @@ jobs:
           # Need the push's "before" commit available locally to diff the full
           # pushed range (a push can carry several commits / a merge).
           fetch-depth: 0
-      - name: Fetch detection submodules from the Gitea mirror
-        env:
-          REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
-          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
-        run: |
-          host="${REGISTRY_URL#*://}"; scheme="${REGISTRY_URL%%://*}"
-          git config --global url."${scheme}://x-access-token:${REG_TOKEN}@${host}/${OWNER}/".insteadOf "https://github.com/kv055/"
-          git submodule update --init --recursive
       - name: Read production image baseline
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_name == 'main' || github.event.ref == 'refs/heads/main')
         env:
@@ -299,16 +225,6 @@ jobs:
 
       - uses: actions/checkout@v7
         if: steps.check.outputs.run == 'true'
-      - name: Fetch submodules from the Gitea mirror
-        if: steps.check.outputs.run == 'true'
-        run: |
-          host="${REGISTRY_URL#*://}"; scheme="${REGISTRY_URL%%://*}"
-          git config --global url."${scheme}://x-access-token:${REG_TOKEN}@${host}/${OWNER}/".insteadOf "https://github.com/kv055/"
-          git submodule update --init --recursive
-        env:
-          REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
-          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
 
       - uses: actions/setup-go@v7
         if: steps.check.outputs.run == 'true'
@@ -337,15 +253,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Fetch submodules from the Gitea mirror
-        run: |
-          host="${REGISTRY_URL#*://}"; scheme="${REGISTRY_URL%%://*}"
-          git config --global url."${scheme}://x-access-token:${REG_TOKEN}@${host}/${OWNER}/".insteadOf "https://github.com/kv055/"
-          git submodule update --init --recursive dexUnifiedApi
-        env:
-          REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
-          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
 
       - name: Clone pinned bisq and apply patches
         run: |
@@ -355,8 +262,7 @@ jobs:
           eval "$(bash "$GITHUB_WORKSPACE/scripts/bisq-pin-args.sh" \
             "$GITHUB_WORKSPACE/dexUnifiedApi/Dockerfile.bisq")"
           echo "Checking patches against bisq v${BISQ_VERSION} @ ${BISQ_COMMIT}"
-          # bisq-network is NOT rewritten by the mirror insteadOf (kv055 only),
-          # so this fetch goes to real github.com. Fetch the pinned commit —
+          # This fetch goes to github.com. Fetch the pinned commit —
           # never the floating tag — so the check verifies exactly what the
           # image builds (a tag re-cut must not slip past this job).
           git init -q /tmp/bisq
@@ -377,15 +283,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Fetch submodules from the Gitea mirror
-        run: |
-          host="${REGISTRY_URL#*://}"; scheme="${REGISTRY_URL%%://*}"
-          git config --global url."${scheme}://x-access-token:${REG_TOKEN}@${host}/${OWNER}/".insteadOf "https://github.com/kv055/"
-          git submodule update --init --recursive
-        env:
-          REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
-          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
 
       - uses: actions/setup-node@v7
         with:
@@ -437,16 +334,6 @@ jobs:
         working-directory: dexMonitor/react-frontend
     steps:
       - uses: actions/checkout@v7
-      - name: Fetch submodules from the Gitea mirror
-        working-directory: ${{ github.workspace }}
-        run: |
-          host="${REGISTRY_URL#*://}"; scheme="${REGISTRY_URL%%://*}"
-          git config --global url."${scheme}://x-access-token:${REG_TOKEN}@${host}/${OWNER}/".insteadOf "https://github.com/kv055/"
-          git submodule update --init --recursive
-        env:
-          REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
-          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
 
       - uses: actions/setup-node@v7
         with:
@@ -480,8 +367,8 @@ jobs:
       - run: bash deploy/test-letsencrypt.sh
 
   renovate:
-    # Self-hosted Renovate for the Gitea root repo and the four service repos
-    # (opens PRs on Gitea; the GitHub pipeline's renovate job covers GitHub).
+    # Self-hosted Renovate for this repo on Gitea (opens PRs on Gitea; the
+    # GitHub pipeline's renovate job covers GitHub).
     # A side branch of the pipeline: nothing needs it and it needs nothing, so
     # it never delays or gates tests, builds or deploys.
     #
@@ -491,9 +378,9 @@ jobs:
     # scope; Renovate runs on the first develop push/dispatch after the window.
     #
     # Shared logic: scripts/renovate-due.sh (throttle) and
-    # scripts/renovate-run.sh (config merge, commons staging, docker run).
-    # Repo names come from deploy/provision/manifest.sh, which is what
-    # setup-gitea.sh created on this instance.
+    # scripts/renovate-run.sh (config merge, docker run). The repo name comes
+    # from deploy/provision/manifest.sh, which is what setup-gitea.sh created
+    # on this instance.
     #
     # actions/cache stays on v4 here: it is built on @actions/cache 4.x, the
     # same cache client setup-go@v6 already uses against act_runner's cache.
@@ -530,7 +417,7 @@ jobs:
           key: renovate-cache-${{ github.run_id }}
           restore-keys: renovate-cache-
 
-      - name: Run Renovate (Gitea repos)
+      - name: Run Renovate (Gitea)
         if: steps.due.outputs.due == 'true'
         env:
           REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
@@ -546,13 +433,12 @@ jobs:
           set -Eeuo pipefail
           # shellcheck source=/dev/null
           . deploy/provision/manifest.sh
-          RENOVATE_REPOSITORIES=$(for entry in "${REPOS[@]}"; do printf '%s/%s\n' "$OWNER" "${entry%%|*}"; done | jq -R . | jq -sc .)
+          RENOVATE_REPOSITORIES=$(jq -nc --arg repo "$OWNER/$ROOT_REPO" '[$repo]')
           echo "Repositories: $RENOVATE_REPOSITORIES"
           RENOVATE_TOKEN="${RENOVATE_BOT_TOKEN:-$REGISTRY_TOKEN}"
           export RENOVATE_REPOSITORIES RENOVATE_TOKEN
           export RENOVATE_PLATFORM=gitea
           export RENOVATE_ENDPOINT="${REGISTRY_URL%/}/api/v1/"
-          export RENOVATE_OWNER="$OWNER"
           export RENOVATE_CACHE_DIR="$PWD/.renovate-cache"
           bash scripts/renovate-run.sh
 
@@ -664,16 +550,6 @@ jobs:
 
       - uses: actions/checkout@v7
         if: steps.check.outputs.build == 'true'
-      - name: Fetch submodules from the Gitea mirror
-        if: steps.check.outputs.build == 'true'
-        run: |
-          host="${REGISTRY_URL#*://}"; scheme="${REGISTRY_URL%%://*}"
-          git config --global url."${scheme}://x-access-token:${REG_TOKEN}@${host}/${OWNER}/".insteadOf "https://github.com/kv055/"
-          git submodule update --init --recursive
-        env:
-          REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
-          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
 
       - name: Resolve registry + build metadata
         if: steps.check.outputs.build == 'true'
@@ -924,15 +800,6 @@ jobs:
           # Full history so the commit pushed to the VPS repo carries every object the
           # VPS lacks (git's receive-pack connectivity check needs the ancestry).
           fetch-depth: 0
-      - name: Fetch submodules from the Gitea mirror
-        run: |
-          host="${REGISTRY_URL#*://}"; scheme="${REGISTRY_URL%%://*}"
-          git config --global url."${scheme}://x-access-token:${REG_TOKEN}@${host}/${OWNER}/".insteadOf "https://github.com/kv055/"
-          git submodule update --init --recursive
-        env:
-          REGISTRY_URL: ${{ secrets.REGISTRY_URL }}
-          REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
 
       - name: Install SSH key & known_hosts
         env:

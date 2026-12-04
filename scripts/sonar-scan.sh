@@ -34,10 +34,6 @@ until curl -sf "${SONAR_HOST_URL}/api/system/status" | grep -q '"status":"UP"'; 
 done
 echo "✓ SonarQube is UP"
 
-if git submodule status --recursive 2>/dev/null | grep -q '^-'; then
-  echo "⚠ Some submodules are not initialized. Run: git submodule update --init --recursive"
-fi
-
 echo "Running sonar-scanner ..."
 docker run --rm \
   --network host \
