@@ -6,12 +6,6 @@
   "ignorePaths": [
     "**/node_modules/**"
   ],
-  "git-submodules": {
-    "enabled": true
-  },
-  "prBodyNotes": [
-    "Go tests failing with `go: updates to go.mod needed`? A commons/go.mod bump here must also land in the services' go.mod. Merge the service repos' own Renovate PRs first; the next Renovate run moves the submodule pointers in this PR to them."
-  ],
   "customManagers": [
     {
       "customType": "regex",
@@ -28,13 +22,6 @@
     }
   ],
   "packageRules": [
-    {
-      "description": "Submodule pointers follow each service repo's main. They are our own commits, and git refs carry no release timestamps, so the shared 3-day minimumReleaseAge would hold them back forever.",
-      "matchManagers": [
-        "git-submodules"
-      ],
-      "minimumReleaseAge": null
-    },
     {
       "description": "Gitea's act_runner speaks the v3 artifact protocol and the cache API used by @actions/cache 4.x; never move these past their current majors in .gitea/.",
       "matchFileNames": [

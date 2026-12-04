@@ -5,7 +5,7 @@
 
 `dexPendulum` is a Docker Compose workspace for monitoring Bitcoin DEX/CEX spreads and coordinating the supporting services for arbitrage experiments.
 
-The repository is organized as a parent deployment repo with several component repositories mounted as submodules:
+The repository is a monorepo: the deployment setup at the root, one folder per service, and the shared `commons` module. (Until December 2026 the services were separate repositories mounted as submodules; their histories were merged into these folders, and the old repositories are archived.)
 
 - `dexUnifiedApi` owns the shared Postgres schema, live offer ingestion API, Bisq snapshot worker, payment notification receiver, and database backup sidecar.
 - `dexMonitor` serves the React dashboard plus monitor-facing REST and WebSocket APIs.
@@ -45,12 +45,6 @@ External dependencies include Tor, Bisq, LND, optional OpenClaw services, CEX AP
 ```
 
 ## Quick Start
-
-Initialize submodules if this is a fresh checkout:
-
-```bash
-git submodule update --init --recursive
-```
 
 Create local env files from the examples:
 

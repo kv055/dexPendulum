@@ -65,11 +65,11 @@ set_secret() {
 
 count=0
 
-# Per-repo dotenv private keys, from each repo's <dir>/.env.keys (manifest REPOS).
-for entry in "${REPOS[@]}"; do
-  secret="$(repo_dotenv_secret "$entry")"
+# Dotenv private keys, from each bundle's <dir>/.env.keys (manifest ENV_BUNDLES).
+for entry in "${ENV_BUNDLES[@]}"; do
+  secret="$(bundle_secret "$entry")"
   [[ -n "$secret" ]] || continue
-  set_secret "$secret" "$(extract_key "$(keys_file_for_dir "$(repo_dir "$entry")")")"
+  set_secret "$secret" "$(extract_key "$(keys_file_for_dir "$(bundle_dir "$entry")")")"
   count=$((count + 1))
 done
 

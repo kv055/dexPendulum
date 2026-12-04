@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Dependency policy for every repo of the family (root + the four service repos), applied by the self-hosted bot as the defaults for each repo (scripts/renovate-run.sh merges it into the global config). One run = one PR per repo: every update, majors and security fixes included, lands in a single 'all dependencies' PR that each run refreshes (exceptions: oapi-codegen and the approval-gated stateful services get their own PR). The CI job's 24h last-checked stamp is the only throttle; there is no Renovate schedule. Repo renovate.json files only add repo-specific rules.",
+  "description": "Dependency policy for the dexPendulum monorepo, applied by the self-hosted bot as the repo's defaults (scripts/renovate-run.sh merges it into the global config). One run = one PR per ecosystem, each refreshed every run: 'Go modules' (every go.mod: commons and the services together), 'npm' (every package.json), and 'all dependencies' for the rest (Docker, Actions, pinned tools) plus security fixes. Exceptions: oapi-codegen and the approval-gated stateful services get their own PR. The CI job's 24h last-checked stamp is the only throttle; there is no Renovate schedule. The root renovate.json only adds repo-specific rules.",
   "extends": [
     "config:recommended",
     ":semanticCommits",
@@ -46,7 +46,7 @@
       "minimumReleaseAgeBehaviour": "timestamp-optional"
     },
     {
-      "description": "One PR per repo per run: every update joins the 'all dependencies' group (renovate/all branch).",
+      "description": "Catch-all: every update not claimed by a later group joins the 'all dependencies' PR (renovate/all branch).",
       "matchPackageNames": [
         "*"
       ],
@@ -54,7 +54,23 @@
       "groupSlug": "all"
     },
     {
-      "description": "Go: also update // indirect requires (Renovate skips them by default). A service lists every commons dependency it does not import itself as // indirect (e.g. binance-connector-go in dexUnifiedApi and dexMonitor), and pulls commons in via replace commons => ../commons. When the root PR bumps such a package in commons/go.mod, the service's go.mod must list at least that version or its go test stops with 'updates to go.mod needed'. With this rule each service's own all-dependencies PR carries the same bump; once those are merged, the root PR's submodule pointer update (root renovate.json) makes it pass.",
+      "description": "Every go.mod in one PR (renovate/go branch). The services pull commons in via replace commons => ../commons, so a commons bump and the services' matching bumps must land together; split per folder, the service PRs would fail with 'updates to go.mod needed' until the commons PR merged.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "groupName": "Go modules",
+      "groupSlug": "go"
+    },
+    {
+      "description": "Every package.json in one PR (renovate/npm branch): the dexMonitor frontend and tools/openapi.",
+      "matchManagers": [
+        "npm"
+      ],
+      "groupName": "npm",
+      "groupSlug": "npm"
+    },
+    {
+      "description": "Go: also update // indirect requires (Renovate skips them by default). A service lists every commons dependency it does not import itself as // indirect (e.g. binance-connector-go in dexUnifiedApi and dexMonitor), and pulls commons in via replace commons => ../commons. When commons/go.mod bumps such a package, the service's go.mod must list at least that version or its go test stops with 'updates to go.mod needed'. With this rule the Go modules PR bumps it in every go.mod at once.",
       "matchManagers": [
         "gomod"
       ],
@@ -77,7 +93,7 @@
       "enabled": false
     },
     {
-      "description": "oapi-codegen writes its version into every committed *.gen.go file (8 in commons, 8 in the service submodules), so after a bump make api-check fails until make api-generate is run and the services are committed and re-pinned by hand. Keep it in its own PR so it cannot hold the all-dependencies PR red.",
+      "description": "oapi-codegen writes its version into every committed *.gen.go file (8 in commons, 8 in the service folders), so after a bump make api-check fails until make api-generate is run and the result committed. Keep it in its own PR so it cannot hold the Go modules PR red.",
       "matchPackageNames": [
         "github.com/oapi-codegen/oapi-codegen/v2"
       ],
@@ -85,7 +101,7 @@
       "groupSlug": "oapi-codegen"
     },
     {
-      "description": "npm: Renovate bumps each package independently and never checks peer ranges, so the all-dependencies PR can be uninstallable (ERESOLVE). Whenever the branch carries an npm update, scripts/renovate/npm-peer-sync.sh replaces Renovate's npm edits with the newest peer-compatible set (npm-check-updates --peer) and regenerates the lock file. Renovate's own npm lock step cannot be skipped inside a mixed group, so the top-level npmrc (legacy-peer-deps, allow-remote for tarball-URL deps such as Tailwind's wasm package) keeps that superseded step from failing; the task itself resolves peers strictly.",
+      "description": "npm: Renovate bumps each package independently and never checks peer ranges, so the npm PR can be uninstallable (ERESOLVE). Whenever the branch carries an npm update, scripts/renovate/npm-peer-sync.sh replaces Renovate's npm edits with the newest peer-compatible set (npm-check-updates --peer) and regenerates the lock file. Renovate's own npm lock step still runs first, so the top-level npmrc (legacy-peer-deps, allow-remote for tarball-URL deps such as Tailwind's wasm package) keeps that superseded step from failing; the task itself resolves peers strictly.",
       "matchManagers": [
         "npm"
       ],
@@ -166,7 +182,7 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "LND version (image tag v<version>) in compose files and .env.example of any repo.",
+      "description": "LND version (image tag v<version>) in compose files and any .env.example.",
       "managerFilePatterns": [
         "/(^|/)docker-compose\\.ya?ml$/",
         "/(^|/)\\.env\\.example$/"

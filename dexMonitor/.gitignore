@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+.venv/
+
+# Database
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+
+# Node
+node_modules/
+npm-debug.log*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Go
+/server
+/snapshot
+/cmd/server/server
+/cmd/snapshot/snapshot
+/vendor/
+*.exe
+
+# Environment
+.env
+.env.keys
+.env.hash
+.env.local
+
+# Codex
+.codex
+.codex/
+# Claude Code
+.claude/

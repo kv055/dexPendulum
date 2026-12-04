@@ -8,8 +8,7 @@ name: Bisq version bump
 # with the Gitea check workflow. Renovate does not handle these pins: version
 # and pinned commit live in dexUnifiedApi/Dockerfile.<flavor> while
 # docker-compose.override.yml passes the version as a build arg (and
-# docker-compose.yml mirrors it as runtime env), so both repos must
-# move together.
+# docker-compose.yml mirrors it as runtime env), so one PR moves them together.
 
 on:
   schedule:
@@ -31,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      # One at a time: both flavors push to dexUnifiedApi main.
+      # One at a time: both flavors edit the same compose files.
       max-parallel: 1
       matrix:
         include:
@@ -52,7 +51,6 @@ jobs:
           # bumps flow develop -> main through staging like every other change.
           ref: develop
           token: ${{ secrets.GH_PAT }}
-          submodules: recursive
 
       - name: Configure git identity
         run: |
@@ -106,19 +104,19 @@ jobs:
             gh issue create --title "$title" --body "$body"
           fi
 
-      - name: Bump submodule (dexUnifiedApi) and push
+      - name: Open auto-merge PR for the bump (Dockerfile pin + compose files)
         if: steps.check.outputs.bump == 'true' && steps.check.outputs.patches_ok == 'true' && steps.dedupe.outputs.exists == 'false'
         env:
           NEW: ${{ steps.check.outputs.latest }}
           NEW_COMMIT: ${{ steps.check.outputs.latest_commit }}
+          REPIN: ${{ steps.check.outputs.repin }}
+          # A real PAT (not the default GITHUB_TOKEN) is required so the branch push and PR
+          # actually trigger CI — GITHUB_TOKEN-created PRs do not start workflow runs.
+          GH_TOKEN: ${{ secrets.GH_PAT }}
         run: |
           set -Eeuo pipefail
-          cd dexUnifiedApi
-          # submodule is checked out as detached HEAD; move to main so we can push
-          git fetch origin main
-          git checkout main
-          git pull --ff-only origin main
-          DF="Dockerfile.${BISQ_FLAVOR}"
+          BRANCH="${BISQ_FLAVOR}-bump/${NEW}"
+          DF="dexUnifiedApi/Dockerfile.${BISQ_FLAVOR}"
           # Rewrite every ARG line to $NEW (multi-stage Dockerfile declares it
           # several times) and verify — never trust a silent no-op sed again.
           sed -i "s/^ARG ${VAR}_VERSION=.*/ARG ${VAR}_VERSION=${NEW}/" "$DF"
@@ -138,28 +136,6 @@ jobs:
             echo "ERROR: $DF still contains a non-${NEW_COMMIT} ${VAR}_COMMIT after sed" >&2
             exit 1
           fi
-          git add "$DF"
-          if git diff --cached --quiet; then
-            echo "ERROR: expected $DF to change but nothing is staged (already at ${NEW}?)" >&2
-            exit 1
-          fi
-          git commit -m "chore(${BISQ_FLAVOR}): bump ${VAR}_VERSION to ${NEW}"
-          # The other flavor may have pushed in an earlier matrix leg.
-          git pull --rebase origin main
-          git push origin main
-
-      - name: Open auto-merge PR for outer repo bump (submodule pointer + compose files)
-        if: steps.check.outputs.bump == 'true' && steps.check.outputs.patches_ok == 'true' && steps.dedupe.outputs.exists == 'false'
-        env:
-          NEW: ${{ steps.check.outputs.latest }}
-          NEW_COMMIT: ${{ steps.check.outputs.latest_commit }}
-          REPIN: ${{ steps.check.outputs.repin }}
-          # A real PAT (not the default GITHUB_TOKEN) is required so the branch push and PR
-          # actually trigger CI — GITHUB_TOKEN-created PRs do not start workflow runs.
-          GH_TOKEN: ${{ secrets.GH_PAT }}
-        run: |
-          set -Eeuo pipefail
-          BRANCH="${BISQ_FLAVOR}-bump/${NEW}"
           # All compose occurrences share this pattern: runtime env lives in
           # docker-compose.yml, the image build arg in docker-compose.override.yml.
           # The leading boundary keeps BISQ_ from also matching BISQ2_.
@@ -170,9 +146,9 @@ jobs:
             exit 1
           fi
           git checkout -b "$BRANCH"
-          git add dexUnifiedApi "${COMPOSE_FILES[@]}"
+          git add "$DF" "${COMPOSE_FILES[@]}"
           if git diff --cached --quiet; then
-            echo "ERROR: expected compose/submodule changes but nothing is staged" >&2
+            echo "ERROR: expected Dockerfile/compose changes but nothing is staged" >&2
             exit 1
           fi
           if [ "$BISQ_FLAVOR" = bisq ]; then

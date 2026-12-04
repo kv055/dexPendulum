@@ -1,12 +1,11 @@
 ---
 name: session-commit
 description: >-
-  Commit this session's changes across submodules and the parent repo, push to
-  develop, and monitor CI. Accepts destination github (default) or gitea. Use
-  when asked for a session commit, to commit and push develop, to ship session
-  work to GitHub or Gitea, or to commit submodule pointers and parent changes
-  then watch the pipeline. Prefer this over the simple commit skill when
-  submodules, develop push, or CI monitoring are in scope.
+  Commit this session's changes, push to develop, and monitor CI. Accepts
+  destination github (default) or gitea. Use when asked for a session commit,
+  to commit and push develop, to ship session work to GitHub or Gitea, or to
+  commit changes then watch the pipeline. Prefer this over the simple commit
+  skill when a develop push or CI monitoring is in scope.
 ---
 
 # Session Commit
@@ -27,8 +26,8 @@ Anything else (or no destination) → GitHub.
 
 ## Goals
 
-- Commit **this session's** dirty work in each touched submodule on `main`.
-- Commit parent changes and updated submodule pointers on `develop`.
+- Commit **this session's** dirty work on `develop` (services are plain folders
+  in this monorepo; there are no submodules or pointer bumps).
 - Push to the chosen remote, then monitor that host's Actions until done.
 - On pipeline failure: diagnose, then **ask before fixing**.
 
@@ -42,14 +41,11 @@ Anything else (or no destination) → GitHub.
 
 | Item | GitHub (`origin`) | Gitea (`gitea`) |
 |------|-------------------|-----------------|
-| Parent branch | `develop` | `develop` |
-| Submodule branch | `main` (all four) | `main` (all four) |
-| Submodules | `dexFiatController`, `dexTakerController`, `dexMonitor`, `dexUnifiedApi` | same |
+| Branch | `develop` | `develop` |
+| Service folders | `dexFiatController`, `dexTakerController`, `dexMonitor`, `dexUnifiedApi` | same |
 | CI workflow | `.github/workflows/ci-cd.yml` | `.gitea/workflows/ci.yml` |
 | CI monitor | `gh` CLI — [references/github-ci.md](references/github-ci.md) | Gitea API — [references/gitea-ci.md](references/gitea-ci.md) |
 | Creds / auth | `gh` (logged-in GitHub account) | `deploy/provision/gitea/.env.gitea` (`GITEA_URL`, `GITEA_OWNER`, `GITEA_TOKEN`) |
-
-Order matters: **push submodule commits to the destination remote before** the parent pin bump, so CI can fetch those SHAs.
 
 ## Workflow checklist
 
@@ -57,44 +53,32 @@ Order matters: **push submodule commits to the destination remote before** the p
 Session commit (destination = github|gitea):
 - [ ] 0. Resolve destination (default github)
 - [ ] 1. Inventory + classify (session vs other) — hard stop if other
-- [ ] 2. Commit each in-scope submodule on main
-- [ ] 3. Push each submodule to <remote> main
-- [ ] 4. Parent on develop: pins + parent files → commit
-- [ ] 5. Push <remote> develop
-- [ ] 6. Monitor that host's Actions for the pushed SHA
-- [ ] 7. On failure: diagnose, ask permission to fix
+- [ ] 2. Commit on develop
+- [ ] 3. Push <remote> develop
+- [ ] 4. Monitor that host's Actions for the pushed SHA
+- [ ] 5. On failure: diagnose, ask permission to fix
 ```
 
 ## 1. Scope classification (hard stop)
 
 Before staging anything:
 
-1. Inventory dirty paths in the parent and each submodule (`git status`, `git diff`).
-2. Using **this session's history**, mark each path as session-owned or unrelated (pre-existing dirty work, other features, leftover pin bumps).
+1. Inventory dirty paths (`git status`, `git diff`).
+2. Using **this session's history**, mark each path as session-owned or unrelated (pre-existing dirty work, other features).
 3. If any **non-session** changes exist: list them clearly and **ask** whether to include them. Do not proceed until the user answers.
 4. Only stage paths the user confirmed (session-only, or session + explicitly included).
 
-## 2. Submodule commits + push
+## 2. Commit + push on `develop`
 
-For each submodule with included changes:
-
-1. Ensure a branch checkout on **`main`** (not detached HEAD). Create/switch as needed.
+1. Check out `develop` (track `<remote>/develop` if needed).
 2. Stage with `git add <specific-paths>`. Avoid `git add -A` unless the whole dirty tree is in scope.
-3. Commit with a conventional message (see Message template). Match the message to the staged diff.
-4. Push: `git push <remote> HEAD:main` where `<remote>` is `origin` or `gitea`.
-5. Do not push parent `main`/`master`. Do not push the non-selected remote.
+3. Commit with a conventional message (see Message template). Match the message to the staged diff; one commit may span `commons` and several service folders.
+4. Push: `git push <remote> develop` where `<remote>` is `origin` or `gitea` (lefthook blocks only `main`/`master`).
+5. Do not push `main`/`master`. Do not push the non-selected remote.
 
-## 3. Parent repo on `develop`
+## 3. Monitor pipeline
 
-1. Check out parent `develop` (track `<remote>/develop` if needed).
-2. Update submodule gitlinks to the commits just pushed.
-3. Stage included parent files + updated submodule pointers.
-4. Commit on `develop` (message covers parent changes and pin bumps).
-5. Push: `git push <remote> develop` (lefthook blocks only `main`/`master`).
-
-## 4. Monitor pipeline
-
-After the parent push, monitor **only** the destination host:
+After the push, monitor **only** the destination host:
 
 - **github** → [references/github-ci.md](references/github-ci.md) (`gh run list` / `gh run watch`).
 - **gitea** → [references/gitea-ci.md](references/gitea-ci.md) (API + `.env.gitea`). Never print `GITEA_TOKEN`.
@@ -103,7 +87,7 @@ Find the run for branch `develop` and the pushed `head_sha`. Poll until complete
 
 **paths-ignore:** Both workflows ignore `.agents/**` (and other listed paths). If the push only touches ignored paths, there may be **no new run** — report that explicitly and treat as success (do not poll forever).
 
-## 5. On failure: diagnose, then ask
+## 4. On failure: diagnose, then ask
 
 1. Fetch failed job logs (destination reference).
 2. Summarize the root cause for the user.
@@ -151,7 +135,6 @@ Use the identity that matches the harness running this skill, unless the user sp
 When finished, report:
 
 - Destination used (`github` / `gitea`) and remote (`origin` / `gitea`)
-- Submodule commits + SHAs pushed to `<remote>/main`
-- Parent commit SHA on `develop` and push result
+- Commit SHA(s) on `develop` and push result
 - Pipeline: run URL, conclusion (or “no run — paths-ignore”)
 - If failed: diagnosis + explicit ask for permission to fix

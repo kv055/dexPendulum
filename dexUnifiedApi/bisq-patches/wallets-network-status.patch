@@ -1,0 +1,294 @@
+diff --git a/core/src/main/java/bisq/core/api/CoreApi.java b/core/src/main/java/bisq/core/api/CoreApi.java
+index c4d286e..f4e0b84 100644
+--- a/core/src/main/java/bisq/core/api/CoreApi.java
++++ b/core/src/main/java/bisq/core/api/CoreApi.java
+@@ -20,6 +20,7 @@ package bisq.core.api;
+ import bisq.core.api.model.AddressBalanceInfo;
+ import bisq.core.api.model.TakeOfferQuote;
+ import bisq.core.api.model.BalancesInfo;
++import bisq.core.api.model.NetworkStatus;
+ import bisq.core.api.model.TxFeeRateInfo;
+ import bisq.core.dao.governance.bond.role.BondedRole;
+ import bisq.core.dao.governance.myvote.MyVote;
+@@ -81,6 +82,7 @@ public class CoreApi {
+     private final CoreDaoService coreDaoService;
+     private final CoreDisputeAgentsService coreDisputeAgentsService;
+     private final CoreHelpService coreHelpService;
++    private final CoreNetworkStatusService coreNetworkStatusService;
+     private final CoreOffersService coreOffersService;
+     private final CorePaymentAccountsService paymentAccountsService;
+     private final CorePriceService corePriceService;
+@@ -93,6 +95,7 @@ public class CoreApi {
+                    CoreDaoService coreDaoService,
+                    CoreDisputeAgentsService coreDisputeAgentsService,
+                    CoreHelpService coreHelpService,
++                   CoreNetworkStatusService coreNetworkStatusService,
+                    CoreOffersService coreOffersService,
+                    CorePaymentAccountsService paymentAccountsService,
+                    CorePriceService corePriceService,
+@@ -103,6 +106,7 @@ public class CoreApi {
+         this.coreDaoService = coreDaoService;
+         this.coreDisputeAgentsService = coreDisputeAgentsService;
+         this.coreHelpService = coreHelpService;
++        this.coreNetworkStatusService = coreNetworkStatusService;
+         this.coreOffersService = coreOffersService;
+         this.paymentAccountsService = paymentAccountsService;
+         this.coreTradesService = coreTradesService;
+@@ -454,6 +458,11 @@ public class CoreApi {
+         return walletsService.getBestChainHeight();
+     }
+ 
++    // dexArbTrading: live P2P + Bitcoin network connectivity for monitoring.
++    public NetworkStatus getNetworkStatus() {
++        return coreNetworkStatusService.getNetworkStatus();
++    }
++
+     public BalancesInfo getBalances(String currencyCode) {
+         return walletsService.getBalances(currencyCode);
+     }
+diff --git a/core/src/main/java/bisq/core/api/CoreNetworkStatusService.java b/core/src/main/java/bisq/core/api/CoreNetworkStatusService.java
+new file mode 100644
+index 0000000..7b12fc6
+--- /dev/null
++++ b/core/src/main/java/bisq/core/api/CoreNetworkStatusService.java
+@@ -0,0 +1,81 @@
++/*
++ * This file is part of Bisq.
++ *
++ * Bisq is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU Affero General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or (at
++ * your option) any later version.
++ *
++ * Bisq is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
++ * License for more details.
++ *
++ * You should have received a copy of the GNU Affero General Public License
++ * along with Bisq. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package bisq.core.api;
++
++import bisq.core.api.model.NetworkStatus;
++import bisq.core.btc.setup.WalletsSetup;
++
++import bisq.network.p2p.P2PService;
++import bisq.network.p2p.network.Connection;
++
++import javax.inject.Inject;
++import javax.inject.Singleton;
++
++/**
++ * dexArbTrading: reports the daemon's network connectivity. A daemon whose API
++ * answers can still be cut off from the Bisq P2P network (no peers, or peers
++ * that stopped relaying data) and then serves an offer book that silently goes
++ * stale; these numbers make that visible to monitoring.
++ *
++ * The gRPC server runs its calls on the UserThread executor, the same thread
++ * that mutates the P2P and bitcoinj state read here, so the reads are consistent.
++ */
++@Singleton
++class CoreNetworkStatusService {
++
++    private final P2PService p2PService;
++    private final WalletsSetup walletsSetup;
++    private final CoreWalletsService walletsService;
++
++    @Inject
++    public CoreNetworkStatusService(P2PService p2PService,
++                                    WalletsSetup walletsSetup,
++                                    CoreWalletsService walletsService) {
++        this.p2PService = p2PService;
++        this.walletsSetup = walletsSetup;
++        this.walletsService = walletsService;
++    }
++
++    NetworkStatus getNetworkStatus() {
++        // Connection statistics refresh their activity timestamp on every
++        // inbound message except keep-alive ping/pong, so the newest one is the
++        // last time the network actually sent this node data.
++        long lastActivity = p2PService.getNetworkNode().getAllConnections().stream()
++                .map(Connection::getStatistic)
++                .mapToLong(statistic -> statistic.getLastActivityTimestamp())
++                .max()
++                .orElse(-1);
++        long lastMessageAgeMs = lastActivity < 0 ? -1 : Math.max(0, System.currentTimeMillis() - lastActivity);
++
++        // getBestChainHeight is 0 until the wallet is ready, while
++        // isChainHeightSyncedWithinTolerance dereferences the wallet config
++        // unguarded. Only ask once there is a chain, so the call keeps working
++        // (and keeps reporting P2P state) while the wallet is still starting.
++        int btcChainHeight = walletsService.getBestChainHeight();
++        boolean btcChainSynced = btcChainHeight > 0 && walletsService.isChainHeightSyncedWithinTolerance();
++
++        return new NetworkStatus(
++                p2PService.getNumConnectedPeers().get(),
++                p2PService.isBootstrapped(),
++                lastMessageAgeMs,
++                walletsSetup.numPeersProperty().get(),
++                btcChainHeight,
++                btcChainSynced,
++                walletsService.isDaoStateReadyAndInSync());
++    }
++}
+diff --git a/core/src/main/java/bisq/core/api/model/NetworkStatus.java b/core/src/main/java/bisq/core/api/model/NetworkStatus.java
+new file mode 100644
+index 0000000..af4664a
+--- /dev/null
++++ b/core/src/main/java/bisq/core/api/model/NetworkStatus.java
+@@ -0,0 +1,56 @@
++/*
++ * dexArbTrading: snapshot of the daemon's live P2P and Bitcoin network
++ * connectivity, so operators can tell "the API answers" apart from "the node
++ * is connected to the Bisq network". Read-only; built by CoreNetworkStatusService.
++ */
++package bisq.core.api.model;
++
++import lombok.Getter;
++
++@Getter
++public final class NetworkStatus {
++    // Open P2P connections, the count the desktop app shows as "Bisq network peers".
++    private final int p2pPeers;
++    // True once the initial data exchange with a seed node completed after startup.
++    private final boolean p2pBootstrapped;
++    // Milliseconds since any connected peer last sent a message other than a
++    // keep-alive ping/pong; -1 when no connected peer has sent one.
++    private final long p2pLastMessageAgeMs;
++    // Bitcoin nodes in the bitcoinj peer group ("Bitcoin network peers").
++    private final int btcPeers;
++    // bitcoinj's best-chain height (0 while the wallet is not ready).
++    private final int btcChainHeight;
++    // Whether that height is within tolerance of the height the peers report.
++    private final boolean btcChainSynced;
++    // Whether the DAO state is built and its hashes agree with the network's.
++    private final boolean daoStateReadyAndInSync;
++
++    public NetworkStatus(int p2pPeers,
++                         boolean p2pBootstrapped,
++                         long p2pLastMessageAgeMs,
++                         int btcPeers,
++                         int btcChainHeight,
++                         boolean btcChainSynced,
++                         boolean daoStateReadyAndInSync) {
++        this.p2pPeers = p2pPeers;
++        this.p2pBootstrapped = p2pBootstrapped;
++        this.p2pLastMessageAgeMs = p2pLastMessageAgeMs;
++        this.btcPeers = btcPeers;
++        this.btcChainHeight = btcChainHeight;
++        this.btcChainSynced = btcChainSynced;
++        this.daoStateReadyAndInSync = daoStateReadyAndInSync;
++    }
++
++    @Override
++    public String toString() {
++        return "NetworkStatus{" +
++                "p2pPeers=" + p2pPeers +
++                ", p2pBootstrapped=" + p2pBootstrapped +
++                ", p2pLastMessageAgeMs=" + p2pLastMessageAgeMs +
++                ", btcPeers=" + btcPeers +
++                ", btcChainHeight=" + btcChainHeight +
++                ", btcChainSynced=" + btcChainSynced +
++                ", daoStateReadyAndInSync=" + daoStateReadyAndInSync +
++                '}';
++    }
++}
+diff --git a/daemon/src/main/java/bisq/daemon/grpc/GrpcWalletsService.java b/daemon/src/main/java/bisq/daemon/grpc/GrpcWalletsService.java
+index 64a163f..a7c0fa4 100644
+--- a/daemon/src/main/java/bisq/daemon/grpc/GrpcWalletsService.java
++++ b/daemon/src/main/java/bisq/daemon/grpc/GrpcWalletsService.java
+@@ -19,6 +19,7 @@ package bisq.daemon.grpc;
+ 
+ import bisq.core.api.CoreApi;
+ import bisq.core.api.model.AddressBalanceInfo;
++import bisq.core.api.model.NetworkStatus;
+ import bisq.core.api.model.TxFeeRateInfo;
+ import bisq.core.btc.exceptions.TxBroadcastException;
+ import bisq.core.btc.wallet.TxBroadcaster;
+@@ -31,6 +32,8 @@ import bisq.proto.grpc.GetFundingAddressesReply;
+ import bisq.proto.grpc.GetFundingAddressesRequest;
+ import bisq.proto.grpc.GetNetworkReply;
+ import bisq.proto.grpc.GetNetworkRequest;
++import bisq.proto.grpc.GetNetworkStatusReply;
++import bisq.proto.grpc.GetNetworkStatusRequest;
+ import bisq.proto.grpc.GetDaoStatusReply;
+ import bisq.proto.grpc.GetDaoStatusRequest;
+ import bisq.proto.grpc.GetTransactionReply;
+@@ -146,6 +149,28 @@ class GrpcWalletsService extends WalletsImplBase {
+         }
+     }
+ 
++    // dexArbTrading: live P2P + Bitcoin network connectivity for monitoring.
++    @Override
++    public void getNetworkStatus(GetNetworkStatusRequest req,
++                                 StreamObserver<GetNetworkStatusReply> responseObserver) {
++        try {
++            NetworkStatus status = coreApi.getNetworkStatus();
++            var reply = GetNetworkStatusReply.newBuilder()
++                    .setP2PPeers(status.getP2pPeers())
++                    .setP2PBootstrapped(status.isP2pBootstrapped())
++                    .setP2PLastMessageAgeMs(status.getP2pLastMessageAgeMs())
++                    .setBtcPeers(status.getBtcPeers())
++                    .setBtcChainHeight(status.getBtcChainHeight())
++                    .setBtcChainSynced(status.isBtcChainSynced())
++                    .setDaoStateReadyAndInSync(status.isDaoStateReadyAndInSync())
++                    .build();
++            responseObserver.onNext(reply);
++            responseObserver.onCompleted();
++        } catch (Throwable cause) {
++            exceptionHandler.handleException(log, cause, responseObserver);
++        }
++    }
++
+     @Override
+     public void getBalances(GetBalancesRequest req, StreamObserver<GetBalancesReply> responseObserver) {
+         try {
+@@ -445,6 +470,7 @@ class GrpcWalletsService extends WalletsImplBase {
+                             put(getGetNetworkMethod().getFullMethodName(), new GrpcCallRateMeter(1, SECONDS));
+                             put(getGetDaoStatusMethod().getFullMethodName(), new GrpcCallRateMeter(1, SECONDS));
+                             put(getGetWalletSyncStatusMethod().getFullMethodName(), new GrpcCallRateMeter(1, SECONDS));
++                            put(getGetNetworkStatusMethod().getFullMethodName(), new GrpcCallRateMeter(1, SECONDS));
+                             put(getGetBalancesMethod().getFullMethodName(), new GrpcCallRateMeter(1, SECONDS));
+                             put(getGetAddressBalanceMethod().getFullMethodName(), new GrpcCallRateMeter(1, SECONDS));
+                             put(getGetFundingAddressesMethod().getFullMethodName(), new GrpcCallRateMeter(1, SECONDS));
+diff --git a/proto-grpc/src/main/proto/grpc_services.proto b/proto-grpc/src/main/proto/grpc_services.proto
+index 7a2fbce..0c04fca 100644
+--- a/proto-grpc/src/main/proto/grpc_services.proto
++++ b/proto-grpc/src/main/proto/grpc_services.proto
+@@ -193,6 +193,9 @@ service Wallets {
+     // Get the bitcoinj wallet's chain-sync status (height + within-tolerance flag).
+     rpc GetWalletSyncStatus (GetWalletSyncStatusRequest) returns (GetWalletSyncStatusReply) {
+     }
++    // dexArbTrading: Get the daemon's live P2P and Bitcoin network connectivity.
++    rpc GetNetworkStatus (GetNetworkStatusRequest) returns (GetNetworkStatusReply) {
++    }
+     // Get the Bisq wallet's current BSQ and BTC balances.
+     rpc GetBalances (GetBalancesRequest) returns (GetBalancesReply) {
+     }
+diff --git a/proto/src/main/proto/grpc.proto b/proto/src/main/proto/grpc.proto
+index 432b1a4..e3daf81 100644
+--- a/proto/src/main/proto/grpc.proto
++++ b/proto/src/main/proto/grpc.proto
+@@ -670,6 +670,20 @@ message GetWalletSyncStatusReply {
+     int32 best_chain_height = 2;                        // The bitcoinj wallet's best-chain height (0 if the wallet is not ready).
+ }
+ 
++// dexArbTrading: live network connectivity of the daemon (see rpc GetNetworkStatus).
++message GetNetworkStatusRequest {
++}
++
++message GetNetworkStatusReply {
++    int32 p2p_peers = 1;                    // Open Bisq P2P connections ("Bisq network peers" in the desktop app).
++    bool p2p_bootstrapped = 2;              // Whether the initial data exchange with a seed node completed after startup.
++    int64 p2p_last_message_age_ms = 3;      // Milliseconds since a connected peer last sent a non-keep-alive message; -1 if none has.
++    int32 btc_peers = 4;                    // Bitcoin nodes in the bitcoinj peer group ("Bitcoin network peers").
++    int32 btc_chain_height = 5;             // bitcoinj's best-chain height (0 while the wallet is not ready).
++    bool btc_chain_synced = 6;              // Whether btc_chain_height is within tolerance of the height the peers report.
++    bool dao_state_ready_and_in_sync = 7;   // Whether the DAO state is built and its hashes agree with the network's.
++}
++
+ message GetBalancesRequest {
+     string currency_code = 1;   // The Bisq wallet currency (BSQ or BTC) for the balances request.
+ }

@@ -13,7 +13,7 @@ A single script runs all three steps (Terraform, Ansible, GitHub secrets) inside
 - Docker
 - A Hetzner Cloud API token (read/write) from [console.hetzner.cloud](https://console.hetzner.cloud)
 - An SSH keypair for the deploy user
-- `GH_PAT` set in the root `.env` file (used by Ansible to clone private submodules and by the secrets upload step)
+- `GH_PAT` set in the root `.env` file (used by the secrets upload step)
 
 ```bash
 # Fill in your Hetzner token and SSH public key
@@ -142,7 +142,7 @@ ansible-playbook -i inventory.ini playbook.yml \
   --private-key ~/.ssh/your_key
 ```
 
-Ansible installs Docker CE, adds the `deploy` user to the `docker` group, configures log rotation, and clones only the parent production repo to `/opt/dexArbTrading`. Service source remains in CI; the VPS pulls pre-built images and keeps submodule worktrees deinitialized.
+Ansible installs Docker CE, adds the `deploy` user to the `docker` group, configures log rotation, and clones the production repo to `/opt/dexArbTrading`. The VPS never builds: it pulls pre-built images. (A rollback to a release from before the December 2026 monorepo merge keeps that release's service submodules deinitialized.)
 
 ### 3 — Wire up CI/CD
 
@@ -199,7 +199,7 @@ The migrate step is bounded while the previous release keeps serving:
 
 - It runs only on images labelled `dexarbtrading.unified-api.migrate=1`. An
   older binary would ignore the argument and start a second API server, so an
-  unlabelled image (usually a stale `dexUnifiedApi` submodule pointer) fails
+  unlabelled image (usually one built from stale `dexUnifiedApi` source) fails
   activation immediately.
 - The one-off `dexarb-migrate-<sha>` container is stopped and removed after
   `DEPLOY_MIGRATION_TIMEOUT_SEC` (default 900).
@@ -222,7 +222,7 @@ adjust the enclosing CI limits too.
 
 CI computes image changes against each service's source in the production
 baseline. The VPS verifies that baseline is still current and checks build
-receipts and digests; it does not recompute source diffs from submodule objects.
+receipts and digests; it does not recompute CI's source diffs.
 Failed activation logs include Docker healthcheck timestamps, exit codes and
 output, OOM/exit state, restart counts, and recent application logs for unhealthy,
 starting, or stopped containers.
@@ -247,7 +247,7 @@ Plaintext `.env` files are gitignored everywhere. Instead, each repo carries an 
 
 ### Local setup — Lefthook, dotenvx, and Gitleaks
 
-Every developer machine that commits to this monorepo (or any submodule) needs
+Every developer machine that commits to this monorepo needs
 three CLI tools installed and the Git hooks wired up. Gitleaks is pinned to
 `8.30.1`, matching CI.
 
@@ -273,19 +273,13 @@ tar -xzf /tmp/gitleaks_8.30.1_linux_x64.tar.gz -C "$HOME/.local/bin" gitleaks
 chmod +x "$HOME/.local/bin/gitleaks"
 ```
 
-**Install hooks** — run once in each repo after cloning:
+**Install hooks** — run once after cloning (the hooks cover every service folder):
 
 ```bash
-# Parent repo
 lefthook install
-
-# Each submodule
-for repo in dexFiatController dexTakerController dexMonitor dexUnifiedApi; do
-  (cd "$repo" && lefthook install)
-done
 ```
 
-The parent repository also installs a `post-checkout` hook. When the local dev
+The repository also installs a `post-checkout` hook. When the local dev
 stack is already running, checking out another branch compares the old and new
 commits and rebuilds only the affected dev services. It does nothing when the
 dev stack is stopped. Re-run `lefthook install` after pulling this hook change.
@@ -327,8 +321,7 @@ The same [`lefthook.yml`](../lefthook.yml) wires two guards that keep production
 - `pre-merge-commit` → `.lefthook/pre-merge-commit/protect-main.sh` rejects a local merge made while on `main`.
 
 Local hooks can be bypassed with `--no-verify`. Both GitHub and Gitea CI
-therefore run an early security job over the checked-out root and recursive
-submodules: the job repeats the strict dotenv filename check and scans the
+therefore run an early security job over the checked-out repository: the job repeats the strict dotenv filename check and scans the
 complete current snapshot with Gitleaks in redacted directory mode. Downstream
 CI jobs wait for this backstop to pass.
 
@@ -412,15 +405,13 @@ To inspect the current keypair for a file without rotating it:
 dotenvx keypair -f .env.enc
 ```
 
-### GitHub Actions submodule access
+### GitHub Actions PAT
 
-The CI checkout steps that clone submodules require a GitHub Personal Access Token (classic with `repo` scope, or a fine-grained token with `Contents: read` for each submodule repo). Add it as a repository secret:
+Some jobs act as a user rather than with the workflow's `GITHUB_TOKEN`: the self-hosted Renovate run, the develop → main promotion PR, the Bisq version-bump PRs (pushes and PRs made with `GITHUB_TOKEN` do not start CI), the VPS's GHCR image pulls, and GHCR cleanup. Add a GitHub Personal Access Token as a repository secret:
 
 | Secret name | Value |
 |---|---|
-| `GH_PAT` | PAT with read access to all submodule repositories |
-
-The token is passed to `actions/checkout` via `token: ${{ secrets.GH_PAT }}` in the `test-go`, `test-frontend`, and `build-and-push` jobs.
+| `GH_PAT` | PAT that can push branches (including workflow files), open PRs, and read and delete GHCR packages (classic scopes: `repo`, `workflow`, `read:packages`, `delete:packages`) |
 
 ### CI/CD decryption flow
 

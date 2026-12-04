@@ -1,0 +1,2 @@
+-- The active Postgres schema is split into table-local files in db/schema/.
+-- Keep this file as a compatibility pointer for readers and older tooling.

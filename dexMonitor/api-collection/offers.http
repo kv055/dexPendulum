@@ -1,0 +1,42 @@
+# dexMonitor — Offers Endpoints
+
+### Live Offers (REST)
+# Returns array of currently live offers with cost breakdown
+# Fields: id, exchange, direction, price, price_diff_percent, ref_price,
+#         trade_cost_percent, net_premium_percent, cost_breakdown{...},
+#         btc_min, btc_max, fiat_min, fiat_max, payment_method,
+#         offer_id, first_seen, last_seen, is_live, price_type
+GET {{baseUrl}}/api/live_offers
+
+###
+
+### Past Offers — last 24h, up to 1000
+# Default: limit=1000, hours=24
+# Returns the averaged past-offer schema:
+#   status
+#   pricing.avg_offer_price / avg_ref_price / avg_premium_percent
+#   volume_limits
+#   btc_network_fee
+#   analysis.full_volume
+#   analysis.capped_volume (when max_fiat_limit reduces trade size)
+# Lifecycle is now served separately per offer:
+#   GET /api/past_offers/{id}/lifecycle
+GET {{baseUrl}}/api/past_offers
+
+###
+
+### Past Offers — custom window
+# Adjust limit and hours as needed
+GET {{baseUrl}}/api/past_offers?limit=100&hours=48
+
+###
+
+### Past Offers — capped analysis
+# Recomputes capped averages on every request using max_fiat_limit
+GET {{baseUrl}}/api/past_offers?limit=100&hours=48&max_fiat_limit=500
+
+###
+
+### Past Offer Lifecycle
+# Returns lifecycle[{time, price, net_premium_pct}] for one past offer
+GET {{baseUrl}}/api/past_offers/1/lifecycle

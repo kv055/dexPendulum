@@ -44,5 +44,4 @@ make api-check
 `api-check` bundles and lints every contract, checks generated versus raw route
 ownership, regenerates Go and TypeScript artifacts (including response-validator
 tests), and fails if committed outputs are stale. CI runs the same check for
-every parent-repository change so a submodule pointer update cannot bypass
-contract verification.
+every change, so a service change cannot bypass contract verification.
