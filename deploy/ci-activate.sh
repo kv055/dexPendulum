@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Start transactional-deploy detached on the VPS and poll a result file over
 # short SSH sessions. Avoids false CI failures when a long-lived SSH pipe hangs
-# after (or during) a successful remote deploy.
+# after (or during) a successful remote deploy. Every session goes through
+# ci_ssh (ci-ssh.sh), which retries dropped connections; both remote scripts
+# below are safe to repeat.
 set -euo pipefail
 
 : "${SSH_HOST:?SSH_HOST is required}"
@@ -18,7 +20,6 @@ POLL_INTERVAL_SEC="${POLL_INTERVAL_SEC:-15}"
 # smoke probes and transfer overhead. Both CI activation steps allow 130m and
 # their deploy jobs allow 140m; test-ci-activate.sh checks these budgets agree.
 POLL_TIMEOUT_SEC="${POLL_TIMEOUT_SEC:-7200}"
-SSH_IDENTITY="${SSH_IDENTITY:-$HOME/.ssh/id_ed25519}"
 
 [[ "$REPO_DIR" == /* && "$REPO_DIR" != "/" ]] || {
   echo "REPO_DIR must be a specific absolute path" >&2
@@ -44,19 +45,8 @@ esac
   exit 2
 }
 
-SSH_OPTS=(
-  -i "$SSH_IDENTITY"
-  -o BatchMode=yes
-  -o StrictHostKeyChecking=yes
-  -o ServerAliveInterval=15
-  -o ServerAliveCountMax=4
-  -o ConnectTimeout=10
-)
-
-remote_ssh() {
-  # shellcheck disable=SC2029
-  ssh "${SSH_OPTS[@]}" "$SSH_USER@$SSH_HOST" "$@"
-}
+# shellcheck source=ci-ssh.sh
+source "$(dirname "${BASH_SOURCE[0]}")/ci-ssh.sh"
 
 run_dir="$REPO_DIR/.deploy/runs/$NEW_SHA"
 log_offset=0
@@ -71,8 +61,9 @@ q_user="$(printf '%q' "$GHCR_USER")"
 echo "ensuring detached deploy for $NEW_SHA on $SSH_USER@$SSH_HOST"
 
 # Start (or resume) the remote deploy. GHCR login happens in this short SSH
-# session so the long-running deploy uses docker's credential store.
-remote_ssh \
+# session so the long-running deploy uses docker's credential store. A repeat
+# after a dropped connection finds the pid or result file and exits 0.
+ci_ssh \
   "REPO_DIR=$q_repo NEW_SHA=$q_sha CHANGED_SERVICES=$q_changed FETCH_ORIGIN=$q_fetch GHCR_TOKEN=$q_token GHCR_USER=$q_user bash -s" <<'REMOTE'
 set -euo pipefail
 
@@ -164,7 +155,7 @@ echo "polling $run_dir (timeout ${POLL_TIMEOUT_SEC}s, interval ${POLL_INTERVAL_S
 while true; do
   q_offset="$(printf '%q' "$log_offset")"
   poll="$(
-    remote_ssh \
+    ci_ssh \
       "RUN_DIR=$(printf '%q' "$run_dir") LOG_OFFSET=$q_offset bash -s" <<'POLL'
 set -euo pipefail
 run_dir="$RUN_DIR"

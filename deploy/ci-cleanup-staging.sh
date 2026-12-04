@@ -8,7 +8,6 @@ set -euo pipefail
 : "${REPO_DIR:?REPO_DIR is required}"
 : "${NEW_SHA:?NEW_SHA is required}"
 
-SSH_IDENTITY="${SSH_IDENTITY:-$HOME/.ssh/id_ed25519}"
 
 [[ "$REPO_DIR" == /* && "$REPO_DIR" != "/" ]] || {
   echo "REPO_DIR must be a specific absolute path" >&2
@@ -19,17 +18,11 @@ SSH_IDENTITY="${SSH_IDENTITY:-$HOME/.ssh/id_ed25519}"
   exit 2
 }
 
-SSH_OPTS=(
-  -i "$SSH_IDENTITY"
-  -o BatchMode=yes
-  -o StrictHostKeyChecking=yes
-  -o ServerAliveInterval=15
-  -o ServerAliveCountMax=4
-  -o ConnectTimeout=10
-)
+# shellcheck source=ci-ssh.sh
+source "$(dirname "${BASH_SOURCE[0]}")/ci-ssh.sh"
 
-# shellcheck disable=SC2029
-ssh "${SSH_OPTS[@]}" "$SSH_USER@$SSH_HOST" \
+# Dropped connections are retried (ci_ssh); removing the stage twice is fine.
+ci_ssh \
   "REPO_DIR=$(printf '%q' "$REPO_DIR") NEW_SHA=$(printf '%q' "$NEW_SHA") bash -s" <<'REMOTE'
 set -euo pipefail
 
