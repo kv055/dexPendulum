@@ -1,6 +1,3 @@
-[submodule "dexTakerController"]
-	path = dexTakerController
-	url = https://github.com/kv055/dexTakerController.git
 [submodule "dexMonitor"]
 	path = dexMonitor
 	url = https://github.com/kv055/dexMonitor.git
