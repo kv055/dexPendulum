@@ -27,6 +27,7 @@ const LiquidityWorkspace = lazy(() => import('./components/LiquidityWorkspace').
 const TradingAccountsPanel = lazy(() => import('./components/TradingAccountsPanel').then(module => ({ default: module.TradingAccountsPanel })));
 const PaymentMethodsPanel = lazy(() => import('./components/PaymentMethodsPanel').then(module => ({ default: module.PaymentMethodsPanel })));
 const StatisticsView = lazy(() => import('./components/StatisticsView').then(module => ({ default: module.StatisticsView })));
+const ResourcesView = lazy(() => import('./features/resources/ResourcesView').then(module => ({ default: module.ResourcesView })));
 const AppSettingsPage = lazy(() => import('./components/AppSettingsPage').then(module => ({ default: module.AppSettingsPage })));
 
 function MmControllerView() {
@@ -261,6 +262,10 @@ function AppShell() {
 
         {activeTab === 'statistics' && (
           <LazyView view="statistics" label="Loading statistics"><StatisticsView lastUpdatedAt={lastUpdatedAt} /></LazyView>
+        )}
+
+        {activeTab === 'resources' && (
+          <LazyView view="resources" label="Loading resources"><ResourcesView /></LazyView>
         )}
 
         {activeTab === 'settings' && (
