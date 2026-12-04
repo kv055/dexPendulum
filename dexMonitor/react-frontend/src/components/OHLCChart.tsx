@@ -116,7 +116,7 @@ function OHLCChartInner({ data, loadedHours, onNeedMoreData, allowExtend = true,
   // library, so the first real candle batch must re-apply it.
   const hadCandlesRef = useRef(false);
 
-  const { filteredOffers, filters: { hours, premiumMode }, selectedOfferKey, setSelectedOfferKey, setHoveredOhlcTime, loading, isChartOfferVisible } = useFilters();
+  const { filteredOffers, filters: { hours, premiumMode }, selectedOfferKey, setSelectedOfferKey, setHoveredOhlcTime, loading, isChartOfferVisible, tradeMode } = useFilters();
   const { theme } = usePreferences();
 
   // Chart guard: only offers with a positive premium are plotted, and only
@@ -125,12 +125,12 @@ function OHLCChartInner({ data, loadedHours, onNeedMoreData, allowExtend = true,
   // table, but they must never reach the overlay.
   const premiumOffers = useMemo(() => {
     const isPlottable = (o: Offer) =>
-      (getPremiumMetricValue(o, premiumMode) ?? 0) > 0 && isChartOfferVisible(chartScope, buildStableOfferKey(o));
+      (getPremiumMetricValue(o, premiumMode, tradeMode) ?? 0) > 0 && isChartOfferVisible(chartScope, buildStableOfferKey(o));
     const base = includeContextOffers ? filteredOffers.filter(isPlottable) : [];
     if (!extraOffers || extraOffers.length === 0) return base;
     const seenIds = new Set(base.map((o) => o.id));
     return [...base, ...extraOffers.filter((o) => !seenIds.has(o.id) && isPlottable(o))];
-  }, [includeContextOffers, filteredOffers, premiumMode, isChartOfferVisible, chartScope, extraOffers]);
+  }, [includeContextOffers, filteredOffers, premiumMode, tradeMode, isChartOfferVisible, chartScope, extraOffers]);
   const { timezone } = useTimezone();
   const [lifecycleCache, setLifecycleCache] = useState<Record<number, LifecycleCacheEntry>>({});
   const lifecycleLoadingRef = useRef<Set<number>>(new Set());
