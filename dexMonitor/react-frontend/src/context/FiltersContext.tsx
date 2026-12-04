@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer, useState, useMemo, type ReactNode } from 'react';
-import type { Filters, Offer, PaymentMethodGroup } from '../types';
+import type { Filters, Offer, PaymentMethodGroup, TradeMode } from '../types';
 import { FiltersContext, type ChartScope, type LinkedPaymentMethodOption } from '../hooks/useFilters';
 
 interface ChartScopeVisibility {
@@ -10,6 +10,8 @@ import { INITIAL_FILTERS, filtersReducer } from './filtersState';
 import { getRefPrice, hasZeroTrustScore, isOfferLive } from '../utils/offerAccess';
 import { applyOfferFilters, countOffersByPaymentMethod } from '../features/insights/filterOffers';
 import { fetchPaymentMethods } from '../utils/api';
+import { useOptionalCEXPermissions } from '../hooks/useCEXPermissions';
+import { hasEffectiveHedgeVenue } from '../utils/routeAvailability';
 import type { PriceLevel } from '../utils/priceLevels';
 
 // ── Provider ───────────────────────────────────────────────────────────────
@@ -29,6 +31,13 @@ export function FiltersProvider({ offers, loading, groups, hideZeroTrustScore, c
   const [selectedPriceLevel, setSelectedPriceLevel] = useState<PriceLevel | null>(null);
   const [linkedPaymentMethods, setLinkedPaymentMethods] = useState<Set<string> | null>(null);
   const [linkedPaymentMethodOptions, setLinkedPaymentMethodOptions] = useState<LinkedPaymentMethodOption[] | null>(null);
+  const [tradeModeChoice, setTradeMode] = useState<TradeMode | null>(null);
+  const hedgeVenueAvailable = hasEffectiveHedgeVenue(useOptionalCEXPermissions()?.exchanges ?? []);
+  // Without a hedge venue there is no hedgefull route (its net premium is 0),
+  // so the list and every net filter price offers hedgeless.
+  const tradeMode: TradeMode = hedgeVenueAvailable
+    ? tradeModeChoice ?? 'hedgefull_single_collateral'
+    : 'hedgeless_double_collateral';
 
   useEffect(() => {
     let cancelled = false;
@@ -129,15 +138,15 @@ export function FiltersProvider({ offers, loading, groups, hideZeroTrustScore, c
 
   // Confirmed-bad (score-0 feedback / banned) offers in the current monitor view.
   const zeroTrustHiddenCount = useMemo(() => {
-    const monitorFiltered = applyOfferFilters(baseOffers, filters, paymentFilterFn);
+    const monitorFiltered = applyOfferFilters(baseOffers, filters, paymentFilterFn, { tradeMode });
     return monitorFiltered.filter(hasZeroTrustScore).length;
-  }, [baseOffers, filters, paymentFilterFn]);
+  }, [baseOffers, filters, paymentFilterFn, tradeMode]);
 
   // Per-method offer counts for the current monitor view (excludes payment filter so all methods stay visible).
   const paymentMethodCounts = useMemo(() => {
-    const forCounting = applyOfferFilters(baseOffers, filters, paymentFilterFn, { skipPayment: true });
+    const forCounting = applyOfferFilters(baseOffers, filters, paymentFilterFn, { skipPayment: true, tradeMode });
     return countOffersByPaymentMethod(forCounting);
-  }, [baseOffers, filters, paymentFilterFn]);
+  }, [baseOffers, filters, paymentFilterFn, tradeMode]);
 
   const activeOffers = useMemo(() => {
     if (!hideZeroTrustScore) return baseOffers;
@@ -145,19 +154,19 @@ export function FiltersProvider({ offers, loading, groups, hideZeroTrustScore, c
   }, [baseOffers, hideZeroTrustScore]);
 
   const filteredOffers = useMemo(
-    () => applyOfferFilters(activeOffers, filters, paymentFilterFn),
-    [activeOffers, filters, paymentFilterFn],
+    () => applyOfferFilters(activeOffers, filters, paymentFilterFn, { tradeMode }),
+    [activeOffers, filters, paymentFilterFn, tradeMode],
   );
 
   // Universe for range sliders: same category/view filters as the table, but
   // without the range being edited (so bounds can expand to the full category).
   const offersForProfitRange = useMemo(
-    () => applyOfferFilters(activeOffers, filters, paymentFilterFn, { skipProfitRange: true }),
-    [activeOffers, filters, paymentFilterFn],
+    () => applyOfferFilters(activeOffers, filters, paymentFilterFn, { skipProfitRange: true, tradeMode }),
+    [activeOffers, filters, paymentFilterFn, tradeMode],
   );
   const offersForPremiumRange = useMemo(
-    () => applyOfferFilters(activeOffers, filters, paymentFilterFn, { skipPremiumRange: true }),
-    [activeOffers, filters, paymentFilterFn],
+    () => applyOfferFilters(activeOffers, filters, paymentFilterFn, { skipPremiumRange: true, tradeMode }),
+    [activeOffers, filters, paymentFilterFn, tradeMode],
   );
 
   // The depth chart represents the market book, so only market-selection
@@ -198,6 +207,8 @@ export function FiltersProvider({ offers, loading, groups, hideZeroTrustScore, c
     loading,
     refPrice,
     zeroTrustHiddenCount,
+    tradeMode,
+    setTradeMode,
     isChartOfferVisible,
     toggleChartOfferKey,
     setChartOfferKeysVisible,
@@ -222,6 +233,7 @@ export function FiltersProvider({ offers, loading, groups, hideZeroTrustScore, c
     loading,
     refPrice,
     zeroTrustHiddenCount,
+    tradeMode,
     isChartOfferVisible,
     toggleChartOfferKey,
     setChartOfferKeysVisible,

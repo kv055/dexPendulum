@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { Filters, Offer, PaymentMethodGroup } from '../types';
+import type { Filters, Offer, PaymentMethodGroup, TradeMode } from '../types';
 import type { PriceLevel } from '../utils/priceLevels';
 
 /**
@@ -48,6 +48,13 @@ export interface FiltersContextValue {
   refPrice: number | null;
   /** Score-0 offers in the current monitor filter view (premium, direction, etc.). */
   zeroTrustHiddenCount: number;
+  /**
+   * Trade mode the Live list prices offers with. Net premium/profit filters,
+   * range bounds and sorting follow it. Always hedgeless while no hedge venue
+   * is enabled, since hedgefull has no route then.
+   */
+  tradeMode: TradeMode;
+  setTradeMode: (mode: TradeMode) => void;
   /** Whether the offer (by stable key, see buildStableOfferKey) is drawn on the scope's OHLC chart. */
   isChartOfferVisible: (scope: ChartScope, key: string) => boolean;
   toggleChartOfferKey: (scope: ChartScope, key: string) => void;

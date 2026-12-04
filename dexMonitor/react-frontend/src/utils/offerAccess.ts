@@ -1,4 +1,4 @@
-import type { AbortCostBreakdown, CostBreakdown, Offer, PastProfitableOrder, PremiumFilterMode, SellerRatingConfidence } from '../types';
+import type { AbortCostBreakdown, CostBreakdown, Offer, PastProfitableOrder, PremiumFilterMode, SellerRatingConfidence, TradeMode } from '../types';
 
 const SELLER_RATING_CONFIDENCES: readonly SellerRatingConfidence[] = [
   'feedback_verified',
@@ -39,12 +39,17 @@ export function getRawPremiumPercent(offer: Offer): number | null {
   return offer.pricing?.raw_premium_percent ?? offer.pricing?.avg_premium_percent ?? offer.raw_premium_percent ?? offer.price_diff_percent ?? null;
 }
 
-export function getPremiumMetricValue(offer: Offer, mode: PremiumFilterMode): number | null {
+/**
+ * The premium the Live filters rank and filter by. Net modes follow the trade
+ * mode the offers list prices with, so a filter never hides a row the list
+ * shows as profitable.
+ */
+export function getPremiumMetricValue(offer: Offer, mode: PremiumFilterMode, tradeMode?: TradeMode): number | null {
   switch (mode) {
     case 'net_full':
-      return getNetPremiumPercent(offer, false);
+      return getNetPremiumPercent(offer, false, tradeMode);
     case 'net_capped':
-      return getNetPremiumPercent(offer, true);
+      return getNetPremiumPercent(offer, true, tradeMode);
     case 'raw':
     default:
       return getRawPremiumPercent(offer);
@@ -163,28 +168,42 @@ function pickScenario(offer: Offer, sel: ScenarioSelector) {
   }
 }
 
-export function getNetPremiumPercent(offer: Offer, sel: ScenarioSelector = false): number | null {
+/**
+ * The scenario's premium and profit as `tradeMode` prices them. The top-level
+ * figures are hedgefull; with no hedge venue enabled they are 0 (no route) and
+ * only the hedgeless_double_collateral variant carries the spot-only economics.
+ * Offers without a hedgeless variant (ask side) keep the hedgefull figures.
+ */
+function pickPricing(offer: Offer, sel: ScenarioSelector, tradeMode?: TradeMode) {
+  const scenario = pickScenario(offer, sel);
+  if (tradeMode === 'hedgeless_double_collateral' && scenario?.hedgeless_double_collateral) {
+    return scenario.hedgeless_double_collateral;
+  }
+  return scenario;
+}
+
+export function getNetPremiumPercent(offer: Offer, sel: ScenarioSelector = false, tradeMode?: TradeMode): number | null {
   if (offer.analysis) {
-    const scenario = pickScenario(offer, sel);
-    return scenario?.premium.net_percent ?? scenario?.premium.avg_net_percent ?? null;
+    const pricing = pickPricing(offer, sel, tradeMode);
+    return pricing?.premium.net_percent ?? pricing?.premium.avg_net_percent ?? null;
   }
   if (scenarioKind(sel) === 'min') return null;
   return scenarioKind(sel) === 'capped' ? offer.net_premium_percent_capped ?? null : offer.net_premium_percent ?? null;
 }
 
-export function getEstimatedProfitBtc(offer: Offer, sel: ScenarioSelector = false): number | null {
+export function getEstimatedProfitBtc(offer: Offer, sel: ScenarioSelector = false, tradeMode?: TradeMode): number | null {
   if (offer.analysis) {
-    const scenario = pickScenario(offer, sel);
-    return scenario?.profit.btc ?? scenario?.profit.avg_btc ?? null;
+    const pricing = pickPricing(offer, sel, tradeMode);
+    return pricing?.profit.btc ?? pricing?.profit.avg_btc ?? null;
   }
   if (scenarioKind(sel) === 'min') return null;
   return scenarioKind(sel) === 'capped' ? offer.estimated_profit_btc_capped ?? null : offer.estimated_profit_btc ?? null;
 }
 
-export function getEstimatedProfitFiat(offer: Offer, sel: ScenarioSelector = false): number | null {
+export function getEstimatedProfitFiat(offer: Offer, sel: ScenarioSelector = false, tradeMode?: TradeMode): number | null {
   if (offer.analysis) {
-    const scenario = pickScenario(offer, sel);
-    return scenario?.profit.fiat ?? scenario?.profit.avg_fiat ?? null;
+    const pricing = pickPricing(offer, sel, tradeMode);
+    return pricing?.profit.fiat ?? pricing?.profit.avg_fiat ?? null;
   }
   if (scenarioKind(sel) === 'min') return null;
   return scenarioKind(sel) === 'capped' ? offer.estimated_profit_fiat_capped ?? null : offer.estimated_profit_fiat ?? null;

@@ -1412,6 +1412,8 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
     linkedPaymentMethodOptions,
     selectedPriceLevel,
     setSelectedPriceLevel,
+    tradeMode: liveTradeMode,
+    setTradeMode: setLiveTradeMode,
   } = useFilters();
   // All chart-visibility interactions here belong to the Insights scope,
   // where offers are hidden by default and render only when ticked.
@@ -1447,10 +1449,6 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
   const [expandedScenarioMode, setExpandedScenarioMode] = useState<SizeMode>('full');
   const { exchanges: cexExchanges } = useCEXPermissions();
   const hedgeVenueAvailable = hasEffectiveHedgeVenue(cexExchanges);
-  const defaultLiveTradeMode: TradeMode = hedgeVenueAvailable
-    ? 'hedgefull_single_collateral'
-    : 'hedgeless_double_collateral';
-  const [liveTradeMode, setLiveTradeMode] = useState<TradeMode>(defaultLiveTradeMode);
   const [liveScenarioMode, setLiveScenarioMode] = useState<SizeMode>('full');
   const [manualRouteSelection, setManualRouteSelection] = useState<ManualRouteSelection>(DEFAULT_MANUAL_ROUTE_SELECTION);
   const [chartCollapsed, setChartCollapsed] = useState(false);
@@ -1549,16 +1547,10 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
   }, [selectedOfferKey, filteredOffers, viewMode]);
 
   useEffect(() => {
-    if (!hedgeVenueAvailable && liveTradeMode !== 'hedgeless_double_collateral') {
-      setLiveTradeMode('hedgeless_double_collateral');
-    }
-  }, [hedgeVenueAvailable, liveTradeMode]);
-
-  useEffect(() => {
     setLiveTradeMode(hedgeVenueAvailable ? 'hedgefull_single_collateral' : 'hedgeless_double_collateral');
     setLiveScenarioMode('full');
     setManualRouteSelection(DEFAULT_MANUAL_ROUTE_SELECTION);
-  }, [selectedOfferKey, hedgeVenueAvailable]);
+  }, [selectedOfferKey, hedgeVenueAvailable, setLiveTradeMode]);
 
   // Direction/Exchanges live in FiltersContext so Stats and Insights share them.
   // Hydrate context from this page's persisted sidebar once, but do not clobber

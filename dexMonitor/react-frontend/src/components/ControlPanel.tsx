@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useMemo, type ReactNode, type RefObject } from 'react';
 import { useFilters } from '../hooks/useFilters';
 import { useLiveFiatRawPremiumCounts } from '../hooks/useLiveOffers';
-import type { Offer, PremiumFilterMode } from '../types';
+import type { Offer, PremiumFilterMode, TradeMode } from '../types';
 import { formatFiat } from '../utils/currency';
 import { premiumModeLabel } from '../utils/premiumModes';
 import {
@@ -385,26 +385,26 @@ function baseOffersForPremiumCategory(offers: Offer[], filters: {
 }
 
 /** True when the premium category would show at least one offer. */
-function premiumCategoryAvailable(offers: Offer[], mode: PremiumFilterMode, premiumOnly: boolean): boolean {
+function premiumCategoryAvailable(offers: Offer[], mode: PremiumFilterMode, premiumOnly: boolean, tradeMode: TradeMode): boolean {
   if (offers.length === 0) return false;
   if (!premiumOnly) return true;
   if (mode === 'net_capped') {
     // Capped mode only applies when at least one offer exceeds the fiat cap.
-    return offers.some(o => hasCappedScenario(o) && (getPremiumMetricValue(o, 'net_capped') ?? 0) > 0);
+    return offers.some(o => hasCappedScenario(o) && (getPremiumMetricValue(o, 'net_capped', tradeMode) ?? 0) > 0);
   }
-  return offers.some(o => (getPremiumMetricValue(o, mode) ?? 0) > 0);
+  return offers.some(o => (getPremiumMetricValue(o, mode, tradeMode) ?? 0) > 0);
 }
 
 const LIVE_PREMIUM_MODES: PremiumFilterMode[] = ['raw', 'net_full', 'net_capped'];
 
 /** Live premium selector, bound to the shared FiltersContext. */
 export function LivePremiumSelect({ maxFiatLimit }: { maxFiatLimit?: number | null }) {
-  const { offers, filters, setFilters } = useFilters();
+  const { offers, filters, setFilters, tradeMode } = useFilters();
   const categoryOffers = useMemo(() => baseOffersForPremiumCategory(offers, filters), [offers, filters]);
 
   const options: FilterSelectOption[] = [
     ...LIVE_PREMIUM_MODES.map(mode => {
-      const enabled = premiumCategoryAvailable(categoryOffers, mode, true);
+      const enabled = premiumCategoryAvailable(categoryOffers, mode, true, tradeMode);
       return {
         value: mode,
         label: premiumModeLabel(mode, filters.fiat, maxFiatLimit),
@@ -420,7 +420,7 @@ export function LivePremiumSelect({ maxFiatLimit }: { maxFiatLimit?: number | nu
       value: INCL_NON_PREMIUM,
       label: 'Incl. non premium offers',
       separated: true,
-      disabled: !premiumCategoryAvailable(categoryOffers, filters.premiumMode, false),
+      disabled: !premiumCategoryAvailable(categoryOffers, filters.premiumMode, false, tradeMode),
       title: categoryOffers.length === 0 ? 'No offers in the current list' : 'Also show offers without a positive premium',
     },
   ];
@@ -438,7 +438,7 @@ export function LivePremiumSelect({ maxFiatLimit }: { maxFiatLimit?: number | nu
 
 /** Live range slider, bound to the shared FiltersContext. */
 export function LiveProfitRange() {
-  const { filters, setFilters, offersForProfitRange, offersForPremiumRange } = useFilters();
+  const { filters, setFilters, offersForProfitRange, offersForPremiumRange, tradeMode } = useFilters();
   const metric = filters.rangeMetric;
   const profitScenario = profitScenarioForPremiumMode(filters.premiumMode);
   const categoryKey = `${filters.premiumMode}:${filters.premiumOnly ? 'only' : 'all'}`;
@@ -451,15 +451,15 @@ export function LiveProfitRange() {
     const values = boundOffers
       .filter(isOfferLive)
       .map(offer => metric === 'profit'
-        ? getEstimatedProfitFiat(offer, profitScenario)
-        : getPremiumMetricValue(offer, filters.premiumMode))
+        ? getEstimatedProfitFiat(offer, profitScenario, tradeMode)
+        : getPremiumMetricValue(offer, filters.premiumMode, tradeMode))
       .filter((value): value is number => value != null && Number.isFinite(value));
     if (values.length === 0) return null;
     return {
       min: Math.floor(Math.min(...values) * 100),
       max: Math.ceil(Math.max(...values) * 100),
     };
-  }, [boundOffers, metric, filters.premiumMode, profitScenario]);
+  }, [boundOffers, metric, filters.premiumMode, profitScenario, tradeMode]);
 
   // Same tracking rules as the Past range: reset on a premium category (or
   // metric) change, follow the bounds while the slider spans the full range,

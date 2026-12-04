@@ -1,4 +1,4 @@
-import type { Filters, Offer } from '../../types';
+import type { Filters, Offer, TradeMode } from '../../types';
 import {
   getEstimatedProfitFiat,
   getPremiumMetricValue,
@@ -10,6 +10,8 @@ export interface OfferFilterOptions {
   skipPayment?: boolean;
   skipProfitRange?: boolean;
   skipPremiumRange?: boolean;
+  /** Trade mode the offers list prices with; net premium and profit follow it. */
+  tradeMode?: TradeMode;
 }
 
 export function countOffersByPaymentMethod(offers: Offer[]): Record<string, number> {
@@ -28,6 +30,8 @@ export function applyOfferFilters(
   paymentFilter: ((offer: Offer) => boolean) | null,
   options?: OfferFilterOptions,
 ): Offer[] {
+  const tradeMode = options?.tradeMode;
+  const premiumOf = (offer: Offer) => getPremiumMetricValue(offer, filters.premiumMode, tradeMode);
   let filtered = offers;
   if (filters.direction) filtered = filtered.filter(offer => offer.direction === filters.direction);
   if (filters.exchange) filtered = filtered.filter(offer => offer.exchange === filters.exchange);
@@ -42,10 +46,10 @@ export function applyOfferFilters(
     const minimum = Number.parseFloat(filters.premiumMin);
     const maximum = Number.parseFloat(filters.premiumMax);
     if (!Number.isNaN(minimum)) {
-      filtered = filtered.filter(offer => (getPremiumMetricValue(offer, filters.premiumMode) ?? 0) >= minimum);
+      filtered = filtered.filter(offer => (premiumOf(offer) ?? 0) >= minimum);
     }
     if (!Number.isNaN(maximum)) {
-      filtered = filtered.filter(offer => (getPremiumMetricValue(offer, filters.premiumMode) ?? 0) <= maximum);
+      filtered = filtered.filter(offer => (premiumOf(offer) ?? 0) <= maximum);
     }
   }
   if (!options?.skipProfitRange && filters.rangeMetric === 'profit') {
@@ -53,16 +57,16 @@ export function applyOfferFilters(
     const maximum = Number.parseFloat(filters.profitMax);
     const scenario = profitScenarioForPremiumMode(filters.premiumMode);
     if (!Number.isNaN(minimum)) {
-      filtered = filtered.filter(offer => (getEstimatedProfitFiat(offer, scenario) ?? 0) >= minimum);
+      filtered = filtered.filter(offer => (getEstimatedProfitFiat(offer, scenario, tradeMode) ?? 0) >= minimum);
     }
     if (!Number.isNaN(maximum)) {
-      filtered = filtered.filter(offer => (getEstimatedProfitFiat(offer, scenario) ?? 0) <= maximum);
+      filtered = filtered.filter(offer => (getEstimatedProfitFiat(offer, scenario, tradeMode) ?? 0) <= maximum);
     }
   }
   if (filters.premiumOnly) {
-    filtered = filtered.filter(offer => (getPremiumMetricValue(offer, filters.premiumMode) ?? 0) > 0);
+    filtered = filtered.filter(offer => (premiumOf(offer) ?? 0) > 0);
   }
   return filtered.toSorted(
-    (a, b) => (getPremiumMetricValue(a, filters.premiumMode) ?? 0) - (getPremiumMetricValue(b, filters.premiumMode) ?? 0),
+    (a, b) => (premiumOf(a) ?? 0) - (premiumOf(b) ?? 0),
   );
 }
