@@ -10,9 +10,10 @@ fixture="$(mktemp -d)"
 cleanup() { rm -rf "$fixture"; }
 trap cleanup EXIT
 
-# The VPS fetches the parent commit only: a recursive fetch exits 1 once a
-# submodule was renamed and its pin moves (no .git/modules/<new name> there),
-# which aborted the 2026-12-02 release before activation.
+# The VPS fetches the commit only: releases from before the monorepo merge
+# (2026-12) record the services as submodules, and a recursive fetch exits 1
+# when a submodule pin cannot be resolved there, which aborted the 2026-12-02
+# release before activation.
 if unflagged="$(grep -nE '\bgit fetch\b' "$deployer" | grep -v -- '--no-recurse-submodules')"; then
   echo "transactional-deploy.sh: every git fetch needs --no-recurse-submodules:" >&2
   echo "$unflagged" >&2
@@ -262,7 +263,7 @@ grep -q "^UNIFIED_SNAPSHOT_IMAGE_TAG=$previous_sha$" \
   "$fake_repo/.deploy/releases/$previous_sha/images.env"
 
 # Source detection belongs to CI. The VPS trusts its changed list and receipts
-# without requiring submodule objects to repeat the diff.
+# without repeating the diff.
 printf 'omitted-monitor\n' >"$fake_repo/release-marker"
 printf 'stale monitor image\n' >"$fake_repo/dexMonitor/internal/build-input"
 git -C "$fake_repo" add release-marker dexMonitor/internal/build-input

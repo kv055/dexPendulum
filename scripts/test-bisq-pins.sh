@@ -10,7 +10,7 @@
 # Covered:
 #   1. scripts/bisq-pin-args.sh accepts pinned Dockerfiles and rejects
 #      floating-tag clones and missing/malformed pins (plus the real
-#      Dockerfiles, when submodules are checked out).
+#      Dockerfiles).
 #   2. scripts/bisq-bump-check.sh end to end via its *_OVERRIDE hooks:
 #      version bump, up-to-date, re-cut tag re-pin, lightweight-tag fallback,
 #      incompatible patch, and the patch-less bisq2 flavor.
@@ -169,16 +169,12 @@ if bash "$pin_args" "$fixture/docker/Dockerfile.nocommit" "$fixture/docker/Docke
   fail "commit-less Dockerfile was accepted"
 fi
 
-# --- real Dockerfiles (present only when submodules are checked out) ---
-if [ -f "$repo_root/dexUnifiedApi/Dockerfile.bisq" ]; then
-  echo "== pin-args accepts real Dockerfiles"
-  out="$(bash "$pin_args" \
-    "$repo_root/dexUnifiedApi/Dockerfile.bisq" \
-    "$repo_root/dexUnifiedApi/Dockerfile.bisq2")"
-  [ -n "$(printf '%s\n' "$out" | grep -m1 '^BISQ_COMMIT=')" ] \
-    || fail "real Dockerfiles produced no BISQ_COMMIT"
-else
-  echo "== real Dockerfiles absent (no submodules); skipped"
-fi
+# --- real Dockerfiles ---
+echo "== pin-args accepts real Dockerfiles"
+out="$(bash "$pin_args" \
+  "$repo_root/dexUnifiedApi/Dockerfile.bisq" \
+  "$repo_root/dexUnifiedApi/Dockerfile.bisq2")"
+[ -n "$(printf '%s\n' "$out" | grep -m1 '^BISQ_COMMIT=')" ] \
+  || fail "real Dockerfiles produced no BISQ_COMMIT"
 
 echo "ALL BISQ PIN TESTS PASSED"

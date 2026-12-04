@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Count git-tracked text lines in the parent repository and its submodules.
-# Each repo prints a total, then how much of that total is written by us vs
+# Count git-tracked text lines in the repository: the root (commons, deploy,
+# tooling) and each service folder.
+# Each part prints a total, then how much of that total is written by us vs
 # external (vendored/lockfile dependencies and generated artifacts such as
 # OpenAPI clients/servers, protobuf stubs, and bundled specs).
 
@@ -77,18 +78,17 @@ print_counts() {
   printf "      %-36s %6d\n" "external" "$external"
 }
 
+SERVICES=(dexUnifiedApi dexTakerController dexMonitor dexFiatController)
+
+# count_loc <dir> <label> [pathspec...]
 count_loc() {
   local dir="$1"
   local label="$2"
+  shift 2
   local total=0
   local ours=0
   local external=0
   local file path count
-
-  if [ ! -d "$dir/.git" ] && [ ! -f "$dir/.git" ]; then
-    echo "  $label: (not initialized)"
-    return
-  fi
 
   while IFS= read -r file; do
     path="$dir/$file"
@@ -104,7 +104,7 @@ count_loc() {
     else
       ours=$((ours + count))
     fi
-  done < <(git -C "$dir" ls-files 2>/dev/null)
+  done < <(git -C "$dir" ls-files -- "$@" 2>/dev/null)
 
   print_counts "$label" "$total" "$ours" "$external"
   echo ""
@@ -113,20 +113,21 @@ count_loc() {
   grand_external=$((grand_external + external))
 }
 
-SUBMODULE_PATHS=$(git -C "$ROOT" submodule--helper list 2>/dev/null | awk '{print $4}' || git -C "$ROOT" config --file .gitmodules --get-regexp path | awk '{print $2}')
-
 echo ""
-echo "Lines of code per repo"
+echo "Lines of code per part"
 echo "External = dependencies (vendor, node_modules, lockfiles) and generated"
 echo "code (OpenAPI, protobuf, bundled specs, and other codegen output)."
 echo "────────────────────────────────────────────────────"
 
-count_loc "$ROOT" "dexPendulum (root)"
+exclude_services=()
+for service in "${SERVICES[@]}"; do
+  exclude_services+=(":!:$service")
+done
+count_loc "$ROOT" "dexPendulum (root)" . "${exclude_services[@]}"
 
-while IFS= read -r sm_path; do
-  [ -n "$sm_path" ] || continue
-  count_loc "$ROOT/$sm_path" "$sm_path"
-done <<< "$SUBMODULE_PATHS"
+for service in "${SERVICES[@]}"; do
+  count_loc "$ROOT/$service" "$service"
+done
 
 echo "────────────────────────────────────────────────────"
 print_counts "TOTAL" "$grand_total" "$grand_ours" "$grand_external"

@@ -11,9 +11,8 @@ unchanged; you can switch back at any time.
   reads `.gitea/`; Gitea, once a `.gitea/workflows/` file exists, uses it and ignores
   `.github/workflows/` ([gitea#31456](https://github.com/go-gitea/gitea/issues/31456)).
   So GitHub runs its full pipeline, Gitea runs only the trial.
-- **`origin` / `.gitmodules` / `docker-compose.yml` untouched.** The push to Gitea uses
-  an additive remote named `gitea`. Submodules still resolve from github.com (the runner
-  fetches them using the `GH_PAT` secret).
+- **`origin` / `docker-compose.yml` untouched.** The push to Gitea uses an additive
+  remote named `gitea`.
 - **Images go to the Gitea registry, not GHCR.** `ci.yml` runs `test-go` + `test-frontend`
   then builds all 10 service images and pushes them to the **Gitea container registry**
   (`<gitea-host>/<owner>/dexarbtrading-*`). It never logs in to or pushes to GHCR. The
@@ -63,7 +62,7 @@ cp deploy/provision/gitea/.env.gitea.example deploy/provision/gitea/.env.gitea
 | `HOMESERVER_RUNNER_DIR` | Directory on the homeserver where runner files are placed (default `~/gitea-runner`, i.e. `/home/umbrel/gitea-runner`). |
 
 Also reused: `GH_PAT` in the repo-root `.env` (the GitHub PAT) — written as a Gitea
-secret so the runner can fetch submodules from github.com.
+secret for GHCR logins and github.com lookups.
 
 ## Bootstrap the runner owner
 
@@ -107,37 +106,28 @@ Calls `GET /api/v1/user` to confirm the token works and to get the authenticated
 Then checks whether `GITEA_OWNER` is an **org** or a **personal user** (the repo-creation
 API endpoint differs between the two).
 
-### Step 2 — ensure the repos exist
+### Step 2 — ensure the repo exists
 
-Checks `GET /repos/{owner}/{name}` for each repo. If a repo does not exist yet (HTTP 404)
-it creates it as **private + empty** (`auto_init: false`). The repo list is **not hardcoded
-here** — it comes from the shared manifest
-[`deploy/provision/manifest.sh`](../manifest.sh) (`REPOS` array + `ROOT_REPO`), which is the
-single source of truth shared with the secrets scripts. By default:
+Checks `GET /repos/{owner}/{name}` for the repo. If it does not exist yet (HTTP 404) it
+creates it as **private + empty** (`auto_init: false`). The name is **not hardcoded here** —
+it comes from `ROOT_REPO` in the shared manifest
+[`deploy/provision/manifest.sh`](../manifest.sh) (`dexPendulum`, the repo you're running this
+from). The services are folders in it since the December 2026 monorepo merge; Gitea repos
+for them left over from earlier trial runs can be archived or deleted.
 
-| Repo | What it is |
-|---|---|
-| `dexPendulum` | Root repo (the one you're running this from) |
-| `dexUnifiedApi` | Submodule |
-| `dexTakerController` | Submodule |
-| `dexMonitor` | Submodule |
-| `dexFiatController` | Submodule |
+### Step 3 — push the local clone
 
-To add or remove a repo, edit the `REPOS` array in the manifest — nothing else needs to change.
-
-### Step 3 — push local clones
-
-For each repo it adds (or updates) an additive `gitea` remote — **`origin` (GitHub) is never
-touched**. Then pushes all branches + tags. For submodules that are in detached HEAD state
-(normal for git submodules) it seeds a `main` branch. The Gitea PAT is injected into the
-push URL in memory only and is never written to `.git/config`.
+It adds (or updates) an additive `gitea` remote — **`origin` (GitHub) is never touched**.
+Then pushes all branches + tags; a checkout in detached HEAD state with no local branch
+gets a `main` branch seeded. The Gitea PAT is injected into the push URL in memory only and
+is never written to `.git/config`.
 
 After the push it sets the root repo's default branch to `develop` so that the Gitea UI and
 `workflow_dispatch` target the trial branch.
 
-### Step 4 — enable Actions on each repo
+### Step 4 — enable Actions
 
-Sends `PATCH /repos/{owner}/{name}` with `{"has_actions": true}` for every manifest repo. Without
+Sends `PATCH /repos/{owner}/{name}` with `{"has_actions": true}` for the repo. Without
 this, the Gitea Actions tab does not appear and workflows do not run.
 
 ### Step 5 — transfer secrets + write daemon.json
@@ -150,8 +140,8 @@ connection. These mirror the secrets the CI workflow needs:
 
 | Secret | Source |
 |---|---|
-| `DOTENV_PRIVATE_KEY_*` (one per repo) | Each repo's `<dir>/.env.keys` — from the manifest `REPOS` entries |
-| `GH_PAT` | Root `.env` — GitHub PAT so the runner can fetch submodules from github.com (manifest `ENV_SECRETS`) |
+| `DOTENV_PRIVATE_KEY_*` (one per env bundle) | Each bundle's `<dir>/.env.keys` — from the manifest `ENV_BUNDLES` entries |
+| `GH_PAT` | Root `.env` — GitHub PAT for GHCR logins and github.com lookups (manifest `ENV_SECRETS`) |
 | `VPS_*` | `deploy/provision/.env.vps` (manifest `VPS_SECRETS`) |
 | `REGISTRY_URL` | `.env.gitea` `GITEA_URL` (or `GITEA_INTERNAL_URL`) — computed, not in the manifest |
 | `REGISTRY_USER` | Detected from the authenticated Gitea login |

@@ -3,18 +3,11 @@
 #
 # A service is rebuilt only when files that are COPYed into its image, or that
 # pin the upstream version the Dockerfile clones, change. Daemon images
-# (tor/bisq/bisq2) are independent of Go changes in the same submodule.
+# (tor/bisq/bisq2) are independent of Go changes in the same service folder.
 #
-# If a submodule pin moved but the old/new objects cannot be inspected, the
-# helper reports "changed" so a missed rebuild cannot be inherited silently.
-
-image_inputs_repo() {
-  if [[ -n "${IMAGE_INPUTS_REPO:-}" ]]; then
-    printf '%s\n' "$IMAGE_INPUTS_REPO"
-    return
-  fi
-  git rev-parse --show-toplevel 2>/dev/null || pwd
-}
+# The service folders were git submodules until the monorepo merge (2026-12).
+# A range with a submodule pointer on either side reports "changed", so a
+# baseline from before the merge rebuilds instead of trusting an old image.
 
 image_input_services() {
   printf '%s\n' \
@@ -49,43 +42,14 @@ ls_tree_sha() {
   awk '{print $1, $2, $3}' <<<"$entry"
 }
 
-# git_dir for a submodule even after `git submodule deinit`.
-submodule_git_dir() {
-  local name="$1" repo root
-  repo="$(image_inputs_repo)"
-  if [[ -d "$repo/$name/.git" ]]; then
-    git -C "$repo/$name" rev-parse --absolute-git-dir
-    return
-  fi
-  if [[ -f "$repo/$name/.git" ]]; then
-    git -C "$repo/$name" rev-parse --absolute-git-dir
-    return
-  fi
-  root="$(git -C "$repo" rev-parse --absolute-git-dir)"
-  if [[ -d "$root/modules/$name" ]]; then
-    printf '%s\n' "$root/modules/$name"
-    return
-  fi
-  return 1
-}
-
-ensure_git_objects() {
-  local git_dir="$1" sha="$2"
-  git --git-dir="$git_dir" cat-file -e "${sha}^{commit}" 2>/dev/null && return 0
-  git --git-dir="$git_dir" fetch --no-tags origin "$sha" 2>/dev/null ||
-    git --git-dir="$git_dir" fetch --no-tags origin 2>/dev/null ||
-    true
-  git --git-dir="$git_dir" cat-file -e "${sha}^{commit}" 2>/dev/null
-}
-
-# Return 0 if any of the given paths changed between two commits in a
-# submodule or ordinary directory recorded at $name.
-# With no paths, every file counts. Git pathspec exclusions are supported.
+# Return 0 if any of the given paths changed between two commits in the
+# service folder $name. With no paths, every file counts. Git pathspec
+# exclusions are supported.
 repo_tree_paths_changed() {
   local name="$1" from="$2" to="$3"
   shift 3
-  local -a paths=("$@")
-  local meta_from meta_to mode kind sha_from sha_to git_dir file
+  local -a paths=("$@") prefixed=()
+  local meta_from meta_to path
 
   meta_from="$(ls_tree_sha "$from" "$name" || true)"
   meta_to="$(ls_tree_sha "$to" "$name" || true)"
@@ -95,38 +59,23 @@ repo_tree_paths_changed() {
   if [[ -z "$meta_from" || -z "$meta_to" ]]; then
     return 0
   fi
-  mode="${meta_from%% *}"
-  sha_from="$(awk '{print $3}' <<<"$meta_from")"
-  sha_to="$(awk '{print $3}' <<<"$meta_to")"
-  [[ "$sha_from" == "$sha_to" ]] && return 1
+  [[ "$(awk '{print $3}' <<<"$meta_from")" == "$(awk '{print $3}' <<<"$meta_to")" ]] && return 1
+  # Submodule pointer on either side: the range crosses the monorepo merge.
+  if [[ "${meta_from%% *}" == 160000 || "${meta_to%% *}" == 160000 ]]; then
+    return 0
+  fi
 
-  kind="$(awk '{print $2}' <<<"$meta_to")"
-  if [[ "$mode" != "160000" && "$kind" != "commit" ]]; then
-    if ((${#paths[@]})); then
-      local prefixed=() path
-      for path in "${paths[@]}"; do
-        if [[ "$path" == ':!:'* ]]; then
-          prefixed+=(":!:$name/${path#:!:}")
-        else
-          prefixed+=("$name/$path")
-        fi
-      done
-      ! git diff --quiet "$from" "$to" -- "${prefixed[@]}"
+  if ((${#paths[@]} == 0)); then
+    return 0
+  fi
+  for path in "${paths[@]}"; do
+    if [[ "$path" == ':!:'* ]]; then
+      prefixed+=(":!:$name/${path#:!:}")
     else
-      ! git diff --quiet "$from" "$to" -- "$name"
+      prefixed+=("$name/$path")
     fi
-    return
-  fi
-
-  git_dir="$(submodule_git_dir "$name")" || return 0
-  ensure_git_objects "$git_dir" "$sha_from" || return 0
-  ensure_git_objects "$git_dir" "$sha_to" || return 0
-
-  if ((${#paths[@]})); then
-    ! git --git-dir="$git_dir" diff --quiet "$sha_from" "$sha_to" -- "${paths[@]}"
-  else
-    ! git --git-dir="$git_dir" diff --quiet "$sha_from" "$sha_to"
-  fi
+  done
+  ! git diff --quiet "$from" "$to" -- "${prefixed[@]}"
 }
 
 parent_paths_changed() {
@@ -144,7 +93,7 @@ image_service_inputs_changed() {
   git cat-file -e "${from_sha}^{commit}" 2>/dev/null || return 0
   git cat-file -e "${to_sha}^{commit}" 2>/dev/null || return 0
 
-  parent_paths_changed "$from_sha" "$to_sha" .gitmodules \
+  parent_paths_changed "$from_sha" "$to_sha" \
     scripts/image-service-inputs.sh scripts/detect-changed-services.sh \
     .github/workflows/ci-cd.yml .gitea/workflows/ci.yml && return 0
   local context dockerfile

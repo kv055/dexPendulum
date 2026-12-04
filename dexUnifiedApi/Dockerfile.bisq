@@ -1,0 +1,194 @@
+# syntax=docker/dockerfile:1
+
+FROM eclipse-temurin:21-jdk-jammy AS bisq-builder
+
+ARG BISQ_VERSION=1.10.12
+# Pinned source commit for v${BISQ_VERSION} (peeled from the upstream tag).
+# The tag is mutable upstream: cloning the floating tag reuses a stale cached
+# layer while patches move on, so the build must fetch this exact commit
+# (changing it also busts the clone layer cache). Bump BISQ_VERSION and
+# BISQ_COMMIT together via the Bisq version bump workflow; the
+# bisq-patches-apply job verifies patches against this same commit.
+ARG BISQ_COMMIT=11813dd3f95cc122c2cbf0061b301abda1fa6075
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Upstream v1.10.12 pins the Gradle Java toolchain to vendor AMAZON
+# (build-logic/commons/.../bisq.java-conventions.gradle: JvmVendorSpec.AMAZON)
+# and configures no toolchain download repositories, so the Temurin JDK baked
+# into the base image no longer satisfies toolchain resolution ("Cannot find a
+# Java installation ... matching vendor=Amazon Corretto"). Install the pinned
+# Corretto 21 build — the one upstream's gradle.properties declares as the
+# release minimum (releaseBuild.javaVersion=21.0.13.1) — and make it
+# JAVA_HOME, so Gradle both runs on it and resolves it as the build toolchain.
+# The checksum is pinned because corretto.aws serves an HTML fallback page
+# with HTTP 200 for unknown paths, which would otherwise fail the build late.
+# Re-pin alongside BISQ_COMMIT on the next bump.
+ARG CORRETTO_VERSION=21.0.13.1.2
+ARG CORRETTO_SHA256=2aaa2a9a43143b20ff0b28c8d0da27407b97dc40b160d9a2f60a26965815e948
+RUN for attempt in 1 2 3 4 5; do \
+      curl -fsSL --retry 5 -o /tmp/corretto.tar.gz \
+        "https://corretto.aws/downloads/resources/${CORRETTO_VERSION}/amazon-corretto-${CORRETTO_VERSION}-linux-x64.tar.gz" && break; \
+      [ "$attempt" = 5 ] && exit 1; \
+      echo "corretto download failed (attempt $attempt), retrying" >&2; sleep 15; \
+    done && \
+    echo "${CORRETTO_SHA256}  /tmp/corretto.tar.gz" | sha256sum -c - && \
+    mkdir -p /opt/corretto && \
+    tar -xzf /tmp/corretto.tar.gz -C /opt/corretto --strip-components=1 && \
+    rm /tmp/corretto.tar.gz && \
+    /opt/corretto/bin/java -version
+ENV JAVA_HOME=/opt/corretto
+ENV PATH="${JAVA_HOME}/bin:${PATH}"
+
+RUN git init -q /src/bisq && \
+    git -C /src/bisq remote add origin https://github.com/bisq-network/bisq.git && \
+    for attempt in 1 2 3 4 5; do \
+      git -C /src/bisq fetch --depth 1 origin "${BISQ_COMMIT}" && break; \
+      [ "$attempt" = 5 ] && exit 1; sleep 15; \
+    done && \
+    git -C /src/bisq checkout -q --detach FETCH_HEAD && \
+    git -C /src/bisq submodule update --init --recursive --depth 1
+
+WORKDIR /src/bisq
+
+# Every patch step below runs `git update-index -q --refresh` first. `git apply
+# --3way` implies --index and refuses files whose stat data (ctime, inode)
+# differs from the index, without comparing content. When CI restores the
+# earlier patch steps from the build cache, their files are unpacked with new
+# stat data, so the first uncached patch step failed with "does not match
+# index" on every file an earlier patch touched. Refreshing only re-reads stat
+# data; a file whose content really differs still fails the apply.
+
+# Surface each maker's account-signing sign-state + account-age-witness date on
+# the gRPC getOffers response (stock OfferInfo strips it), for seller-rating
+# ingestion. If a future BISQ_COMMIT refactors the touched files, this apply
+# fails and the build stops here — rebase bisq-patches/offerinfo-witness.patch.
+COPY bisq-patches/offerinfo-witness.patch /tmp/offerinfo-witness.patch
+RUN git update-index -q --refresh && git apply --3way /tmp/offerinfo-witness.patch
+
+# Add two PaymentAccounts gRPC methods the stock daemon lacks: CreateSepaPaymentAccount
+# (builds a SEPA account server-side from discrete fields — the generic CreatePaymentAccount
+# json path cannot round-trip SEPA on this build) and DeletePaymentAccount (surfaces the
+# existing core User.removePaymentAccount). If a future BISQ_COMMIT refactors the touched
+# files, this apply fails and the build stops here — rebase
+# bisq-patches/payment-accounts-sepa-delete.patch.
+COPY bisq-patches/payment-accounts-sepa-delete.patch /tmp/payment-accounts-sepa-delete.patch
+RUN git update-index -q --refresh && git apply --3way /tmp/payment-accounts-sepa-delete.patch
+
+# QuoteTakeOffer and version-2 GuardedTakeOffer use a single price/funding
+# snapshot and enforce the deadline after the asynchronous availability check.
+# Automated execution requires the versioned GetTakeCapabilities RPC;
+# an older daemon must fail preflight rather than fall back to unrestricted take.
+COPY bisq-patches/quote-guarded-take.patch /tmp/quote-guarded-take.patch
+RUN git update-index -q --refresh && git apply --3way /tmp/quote-guarded-take.patch
+
+# Add Wallets.GetNetworkStatus: P2P peer count, bootstrap state, age of the
+# last non-keep-alive message from a peer, Bitcoin peer count, chain sync and
+# DAO sync. The stock API cannot tell "the daemon answers" apart from "the
+# daemon is connected to the Bisq network"; the snapshot worker records this
+# per run for the Venue connectivity dashboard. Keep this patch last: CI applies
+# bisq-patches/*.patch in name order, so its name must sort after the others.
+COPY bisq-patches/wallets-network-status.patch /tmp/wallets-network-status.patch
+RUN git update-index -q --refresh && git apply --3way /tmp/wallets-network-status.patch
+
+# Cache mount keeps gradle's dependency + wrapper caches across builds; without
+# it every patch/version change re-downloads all deps and compiles cold (the
+# dominant cost since the switch to building the daemon from source).
+# Network hardening. Upstream's wrapper gives up on the distribution download
+# after 10s without data (networkTimeout=10000): on the CI runner's link that
+# killed both bisq builds on 2026-10-18 ("gradle-*-bin.zip failed: timeout").
+# Raise that limit, fetch the distribution in its own retried step (cheap, and
+# a retry never re-runs a compile), and give dependency downloads longer
+# timeouts plus more of Gradle's built-in retries.
+RUN --mount=type=cache,target=/root/.gradle \
+    sed -i '/^networkTimeout=/d' gradle/wrapper/gradle-wrapper.properties && \
+    echo 'networkTimeout=120000' >> gradle/wrapper/gradle-wrapper.properties && \
+    for attempt in 1 2 3 4 5; do \
+      ./gradlew --no-daemon --version >/dev/null && break; \
+      [ "$attempt" = 5 ] && exit 1; \
+      echo "gradle distribution download failed (attempt $attempt), retrying" >&2; sleep 20; \
+    done && \
+    ./gradlew --no-daemon \
+      -Dorg.gradle.internal.http.connectionTimeout=120000 \
+      -Dorg.gradle.internal.http.socketTimeout=120000 \
+      -Dorg.gradle.internal.repository.max.retries=6 \
+      -Dorg.gradle.internal.repository.initial.backoff=2000 \
+      :daemon:installDist -x test
+
+RUN if [ -d daemon/build/install/daemon/lib ]; then \
+      src=daemon/build/install/daemon/lib; \
+    elif [ -d daemon/build/app/lib ]; then \
+      src=daemon/build/app/lib; \
+    else \
+      echo "ERROR: no daemon lib directory found"; exit 1; \
+    fi && \
+    mkdir -p "/opt/bisq/bisq-daemon/lib" && \
+    cp "$src/daemon.jar" "/opt/bisq/bisq-daemon/daemon.jar" && \
+    find "$src" -maxdepth 1 -name '*.jar' ! -name 'daemon.jar' \
+       -exec cp {} "/opt/bisq/bisq-daemon/lib/" \; && \
+    chmod -R o+rX /opt/bisq/
+
+FROM eclipse-temurin:21-jre-jammy AS java-runtime
+
+FROM eclipse-temurin:21-jdk-jammy AS bisq-seed-helper-build
+
+ARG BISQ_VERSION=1.10.12
+
+COPY bisqseed/ExtractBisqSeed.java /src/ExtractBisqSeed.java
+COPY --from=bisq-builder /opt/bisq /opt/bisq
+
+RUN mkdir -p /build && \
+    javac \
+      -cp "/opt/bisq/bisq-daemon/daemon.jar:/opt/bisq/bisq-daemon/lib/*" \
+      -d /build \
+      /src/ExtractBisqSeed.java
+
+FROM debian:bookworm-slim
+
+ARG BISQ_VERSION=1.10.12
+ENV DEBIAN_FRONTEND=noninteractive
+ENV BISQ_VERSION=${BISQ_VERSION}
+ENV MALLOC_ARENA_MAX=4
+ENV JAVA_HOME=/opt/java/openjdk
+ENV PATH="${JAVA_HOME}/bin:${PATH}"
+
+RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+    ca-certificates \
+    libcups2 \
+    libfontconfig1 \
+    libfreetype6 \
+    libgcc-s1 \
+    libopenjfx-java \
+    libopenjfx-jni \
+    postgresql-client \
+    procps \
+    libstdc++6 \
+    zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=java-runtime /opt/java/openjdk /opt/java/openjdk
+COPY --from=bisq-builder /opt/bisq /opt/bisq
+COPY --from=bisq-seed-helper-build /build /opt/bisq/bisq-seed-helper
+COPY bisqseed/bisq-startup.sh /usr/local/bin/bisq-startup.sh
+
+RUN useradd -m -s /bin/sh appuser && \
+    mkdir -p /home/appuser/.local/share/Bisq && \
+    chown -R appuser:appuser /home/appuser/.local && \
+    chmod 0755 /usr/local/bin/bisq-startup.sh
+
+EXPOSE 9998 9999
+
+# Probe the API on the container's own network address, not loopback: clients
+# connect from other containers, so a loopback-only bind must turn this red.
+# Docker maps the container hostname to its bridge IP in /etc/hosts, and bash
+# sets $HOSTNAME itself.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --retries=3 \
+    CMD /usr/bin/timeout 3s /bin/bash -c '</dev/tcp/$HOSTNAME/9998'
+
+WORKDIR /opt/bisq/bisq-daemon
+ENTRYPOINT ["/usr/local/bin/bisq-startup.sh"]
