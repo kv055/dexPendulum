@@ -191,8 +191,11 @@ func fetchKrakenFeeScheduleVolumes(apiKey, apiSecret string) (map[string]float64
 	if out.Result != "" && !strings.EqualFold(out.Result, "success") {
 		return nil, fmt.Errorf("kraken futures fee schedule volumes result=%q error=%q", out.Result, out.Error)
 	}
-	if len(out.VolumesByFeeSchedule) == 0 {
-		return nil, fmt.Errorf("kraken futures fee schedule volumes: empty response")
+	// A successful call with no entries means the account has no futures
+	// volume in Kraken's 30-day window. That is the base fee tier, not a
+	// failure: resolveKrakenCurrentTakerRate falls back to it.
+	if out.VolumesByFeeSchedule == nil {
+		return map[string]float64{}, nil
 	}
 	return out.VolumesByFeeSchedule, nil
 }
