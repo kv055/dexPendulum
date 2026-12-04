@@ -1,0 +1,37 @@
+# Stage 1: Build Go binary
+FROM golang:1.27-alpine AS builder
+ARG GOPROXY=https://proxy.golang.org|https://goproxy.io|direct
+ENV GOPROXY=${GOPROXY}
+RUN apk add --no-cache git
+
+WORKDIR /build/dexUnifiedApi
+COPY commons/ ../commons/
+COPY dexUnifiedApi/go.mod dexUnifiedApi/go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    sh -ec 'for attempt in 1 2 3 4 5; do go mod download && exit 0; echo "go mod download attempt $attempt failed, retrying..."; sleep $((attempt * 10)); done; exit 1'
+COPY dexUnifiedApi/bisq_grpc/go/ ./bisq_grpc/go/
+COPY dexUnifiedApi/cmd/snapshot/ ./cmd/snapshot/
+COPY dexUnifiedApi/internal/ ./internal/
+COPY dexUnifiedApi/db/ ./db/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 go build -ldflags="-s -w" -o snapshot ./cmd/snapshot
+
+# Stage 2: Minimal runtime
+FROM alpine:3.24
+
+RUN apk add --no-cache curl
+
+WORKDIR /app
+
+COPY --from=builder /build/dexUnifiedApi/snapshot ./
+
+RUN adduser -D appuser && chown -R appuser:appuser /app
+
+USER appuser
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25m --retries=3 \
+    CMD sh -ec 'test -f /tmp/unified-snapshot-last-success && last_success="$(cat /tmp/unified-snapshot-last-success)" && now="$(date +%s)" && max_age="${SNAPSHOT_HEALTH_MAX_AGE_SEC:-180}" && [ $((now - last_success)) -le "$max_age" ]'
+
+CMD ["sh", "-ec", "interval_minutes=\"${SNAPSHOT_INTERVAL_MIN:-1}\"; while true; do if /app/snapshot; then date +%s >/tmp/unified-snapshot-last-success; fi; sleep $((interval_minutes * 60)); done"]
