@@ -35,7 +35,7 @@ gh run view "$RUN_ID" --json status,conclusion,jobs,url \
 
 ```bash
 gh run view "$RUN_ID" --log-failed \
-  | grep -E 'Failure|fatal|error:|❌|not our ref|Submodule|exitcode' \
+  | grep -E 'Failure|fatal|error:|❌|exitcode' \
   | tail -80
 ```
 
@@ -45,17 +45,6 @@ Prefer grepping for high-signal lines first; fetch a larger tail only if the cau
 # full failed logs if needed
 gh run view "$RUN_ID" --log-failed | tail -200
 ```
-
-## Common failure: missing submodule SHA on GitHub
-
-Symptom in checkout:
-
-```text
-fatal: remote error: upload-pack: not our ref <sha>
-fatal: Fetched in submodule path '...', but it did not contain <sha>
-```
-
-Fix pattern (after user approval): push the missing submodule commit to `origin` `main`, then re-run or re-push parent.
 
 ## Re-run a failed workflow
 

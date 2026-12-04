@@ -13,7 +13,7 @@ REPO="${GITEA_OWNER}/dexPendulum"
 AUTH=(-H "Authorization: Bearer ${GITEA_TOKEN}")
 ```
 
-Repo name is `dexPendulum` for the parent. Submodule mirrors use the same owner and their directory names.
+Repo name is `dexPendulum`.
 
 ## Find the run for a pushed SHA
 
@@ -57,23 +57,12 @@ for JID in $FAILED; do
   echo "==== job $JID ===="
   curl -sS "${AUTH[@]}" \
     "${GITEA_URL}/api/v1/repos/${REPO}/actions/jobs/${JID}/logs" \
-    | grep -E 'Failure|fatal|error:|❌|not our ref|Submodule|exitcode' \
+    | grep -E 'Failure|fatal|error:|❌|exitcode' \
     | tail -80
 done
 ```
 
 Prefer grepping for high-signal lines first; fetch a larger tail only if the cause is unclear.
-
-## Common failure: missing submodule SHA on Gitea
-
-Symptom in Secret protection / checkout:
-
-```text
-fatal: remote error: upload-pack: not our ref <sha>
-fatal: Fetched in submodule path '...', but it did not contain <sha>
-```
-
-Fix pattern (after user approval): push the missing submodule commit to `gitea` `main`, then re-run or re-push parent.
 
 ## Re-run a failed workflow
 
