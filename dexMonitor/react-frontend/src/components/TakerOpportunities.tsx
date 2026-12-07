@@ -1939,6 +1939,8 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
     () => sortProfitableOrders(filteredOrders, sort, mode, netProfitUnit, sizeUnit),
     [filteredOrders, sort, mode, netProfitUnit, sizeUnit],
   );
+  // Offers currently shown in the list below the header.
+  const shownOffersCount = viewMode === 'live' ? listedLiveOffers.length : sortedOrders.length;
   const expandedOrder = expandedId == null
     ? null
     : sortedOrders.find(order => order.id === expandedId) ?? null;
@@ -2174,6 +2176,13 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
           <h3 className="text-[0.65rem] uppercase tracking-widest font-semibold text-muted">
             {viewMode === 'live' ? 'Live Offers' : 'Past Offers'}
           </h3>
+          <span
+            data-testid="offers-count"
+            title="Offers currently shown in the list"
+            className="inline-flex items-center gap-1 rounded-md border border-accent/60 bg-accent/10 px-1.5 py-0.5 text-[0.65rem] tabular-nums text-text"
+          >
+            {shownOffersCount} {shownOffersCount === 1 ? 'offer' : 'offers'}
+          </span>
           {selectedPriceLevel != null && (
             <span
               data-testid="price-level-filter"
