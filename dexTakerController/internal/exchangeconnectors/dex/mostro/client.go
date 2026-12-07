@@ -13,10 +13,11 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/btcutil/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip44"
 	"github.com/nbd-wtf/go-nostr/nip59"
-	"github.com/tyler-smith/go-bip32"
 	"github.com/tyler-smith/go-bip39"
 )
 
@@ -53,21 +54,27 @@ func DeriveKey(mnemonic string, index uint32) (string, error) {
 	if !bip39.IsMnemonicValid(strings.TrimSpace(mnemonic)) {
 		return "", fmt.Errorf("mostro: invalid BIP-39 mnemonic")
 	}
-	key, err := bip32.NewMasterKey(bip39.NewSeed(strings.TrimSpace(mnemonic), ""))
+	// The network params only affect extended-key serialization, never the
+	// derived private key bytes.
+	key, err := hdkeychain.NewMaster(bip39.NewSeed(strings.TrimSpace(mnemonic), ""), &chaincfg.MainNetParams)
 	if err != nil {
 		return "", err
 	}
-	if index >= bip32.FirstHardenedChild {
+	if index >= hdkeychain.HardenedKeyStart {
 		return "", fmt.Errorf("mostro: trade index exhausted")
 	}
-	path := []uint32{bip32.FirstHardenedChild + 44, bip32.FirstHardenedChild + 1237, bip32.FirstHardenedChild + 38383, 0, index}
+	path := []uint32{hdkeychain.HardenedKeyStart + 44, hdkeychain.HardenedKeyStart + 1237, hdkeychain.HardenedKeyStart + 38383, 0, index}
 	for _, child := range path {
-		key, err = key.NewChildKey(child)
+		key, err = key.Derive(child)
 		if err != nil {
 			return "", fmt.Errorf("mostro: derive key %d: %w", index, err)
 		}
 	}
-	return hex.EncodeToString(key.Key), nil
+	priv, err := key.ECPrivKey()
+	if err != nil {
+		return "", fmt.Errorf("mostro: derive key %d: %w", index, err)
+	}
+	return hex.EncodeToString(priv.Serialize()), nil
 }
 
 func signedEnvelope(msg OrderMessage, identitySK, tradeSK string, privacy bool) (Envelope, []byte, error) {
