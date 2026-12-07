@@ -192,6 +192,7 @@ jobs:
           bash scripts/test-image-service-inputs.sh
           bash scripts/test-bisq-pins.sh
           python3 scripts/test-release-images.py
+          python3 scripts/test-promote-pr-body.py
           bash deploy/test-transactional-deploy.sh
           DEPLOY_TEST_DIGEST=1 bash deploy/test-transactional-deploy.sh
           bash deploy/test-ci-activate.sh
@@ -654,7 +655,12 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - name: Create or reuse promote PR
+      - uses: actions/checkout@v7
+        with:
+          # Full history: the description is built from every commit in main..develop.
+          fetch-depth: 0
+
+      - name: Create or update promote PR
         env:
           # GITHUB_TOKEN cannot create PRs unless the repo setting
           # "Allow GitHub Actions to create and approve pull requests" is on;
@@ -665,19 +671,36 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -Eeuo pipefail
-          existing=$(gh pr list --repo "$REPO" --base main --head develop --state open --json url --jq '.[0].url // empty')
+          # Plain-language description assembled from the commit messages
+          # (no LLM here; the coding agent writes them via session-commit).
+          # Rebuilt on every green run so it always covers all of main..develop.
+          # A broken summary must never block promotion: fall back to the old one-liner.
+          body_file="$RUNNER_TEMP/promote-pr-body.md"
+          if ! python3 scripts/promote-pr-body.py \
+              --base origin/main --head "$SHA" \
+              --repo "$REPO" --run-url "$RUN_URL" --pr-details \
+              --output "$body_file"; then
+            echo "::warning::promote-pr-body.py failed; using the minimal description."
+            # shellcheck disable=SC2016 # literal backticks are Markdown
+            printf 'Develop CI is green for `%s`. Merge this PR into `main` to promote.\n\nActions run: %s\n' "$SHA" "$RUN_URL" > "$body_file"
+          fi
+
+          existing=$(gh pr list --repo "$REPO" --base main --head develop --state open --json number,url --jq '.[0] // empty | "\(.number) \(.url)"')
           if [ -n "$existing" ]; then
-            echo "Open promote PR already exists: ${existing}"
+            read -r number url <<<"$existing"
+            # REST instead of `gh pr edit`, which can trip over the
+            # Projects (classic) GraphQL deprecation depending on token scopes.
+            gh api -X PATCH "repos/${REPO}/pulls/${number}" -F "body=@${body_file}" --silent
+            echo "Updated promote PR description: ${url}"
             exit 0
           fi
 
-          body=$(printf 'Develop CI is green for `%s`. Merge this PR into `main` to promote.\n\nActions run: %s' "$SHA" "$RUN_URL")
           url=$(gh pr create \
             --repo "$REPO" \
             --base main \
             --head develop \
             --title "Promote develop → main" \
-            --body "$body")
+            --body-file "$body_file")
           echo "Opened promote PR: ${url}"
 
   pre-deploy:

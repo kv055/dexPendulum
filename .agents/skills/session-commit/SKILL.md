@@ -106,14 +106,34 @@ Find the run for branch `develop` and the pushed `head_sha`. Poll until complete
 
 Adapt `Co-authored-by` to the **current agent** (examples below). Subject: imperative, ≤72 chars, no trailing period. Wrap body at 72 chars. Prefer `git commit -F` / HEREDOC so newlines are literal.
 
+The body is not just for `git log`: CI builds the **develop → main promote PR
+description** from it (`scripts/promote-pr-body.py`). Summary and Rationale
+become the PR's "What changed", `Review notes:` goes to a "Worth a closer
+look" list at the top, and Tests is folded away. Write for the reviewer
+deciding whether to ship to prod:
+
+- **Summary**: plain, everyday language about what is different for the
+  system or its users ("the offers list now shows how many offers match"),
+  not a file list or function names. 1–4 bullets.
+- **Rationale**: why it was needed: the problem, incident or goal.
+- **Review notes** (optional, omit when nothing applies): what deserves a
+  human look before prod: DB migrations, config/env or secret changes,
+  deploy/CI behaviour, prod data effects, risky edge cases, follow-ups left
+  open. One short bullet each.
+- Keep the section headers exactly `Summary:`, `Rationale:`,
+  `Review notes:`, `Tests:` (the parser keys on them), bullets as `- `.
+
 ```
 <type>(<scope>): <short summary>
 
 Summary:
-- <what changed>
+- <what changed, in plain language>
 
 Rationale:
 - <why>
+
+Review notes:
+- <what a reviewer should look at before prod; omit section if none>
 
 Tests:
 - <command or "not run (reason)">

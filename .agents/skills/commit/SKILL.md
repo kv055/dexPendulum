@@ -60,16 +60,26 @@ description:
 
 Type and scope are examples only; adjust to fit the repo and changes.
 
+CI turns these sections into the develop → main promote PR description
+(`scripts/promote-pr-body.py`), so write Summary in plain language about what
+is different for the system or its users, not file names. Add `Review notes:`
+only when something needs a human look before prod (migrations, config or
+secrets, deploy behaviour, prod data effects). Keep the section headers
+exactly as shown.
+
 ```
 <type>(<scope>): <short summary>
 
 Summary:
-- <what changed>
+- <what changed, in plain language>
 - <what changed>
 
 Rationale:
 - <why>
 - <why>
+
+Review notes:
+- <what to check before prod; omit the section if nothing>
 
 Tests:
 - <command or "not run (reason)">
