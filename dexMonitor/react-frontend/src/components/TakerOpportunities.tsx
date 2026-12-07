@@ -1195,7 +1195,7 @@ function LiveOfferBreakdown({ offer, fiat, scenarioMode, onScenarioModeChange, t
   );
 }
 
-function LiveOffersList({ offers, observedLiveCount, fiat, timezone, loading, chartEnabled, isChartOfferVisible, toggleChartOfferKey, setChartOfferKeysVisible, onSelectOffer, onCloseOffer, tradeMode, onTradeModeChange, scenarioMode, onScenarioModeChange, manualSelection, onManualSelectionChange }: {
+function LiveOffersList({ offers, observedLiveCount, fiat, timezone, loading, chartEnabled, isChartOfferVisible, toggleChartOfferKey, setChartOfferKeysVisible, onSelectOffer, onCloseOffer, tradeMode, onTradeModeChange, scenarioMode, defaultScenarioMode, onScenarioModeChange, manualSelection, onManualSelectionChange }: {
   offers: Offer[];
   observedLiveCount: number;
   fiat: string;
@@ -1210,6 +1210,8 @@ function LiveOffersList({ offers, observedLiveCount, fiat, timezone, loading, ch
   tradeMode: TradeMode;
   onTradeModeChange: (mode: TradeMode) => void;
   scenarioMode: SizeMode;
+  /** Size the rail's premium mode prices rows at; a newly opened row starts here. */
+  defaultScenarioMode: SizeMode;
   onScenarioModeChange: (mode: SizeMode) => void;
   manualSelection: ManualRouteSelection;
   onManualSelectionChange: (selection: ManualRouteSelection) => void;
@@ -1355,11 +1357,11 @@ function LiveOffersList({ offers, observedLiveCount, fiat, timezone, loading, ch
               role="button"
               tabIndex={0}
               data-testid="live-offers-row"
-              onClick={() => { onScenarioModeChange('full'); setExpandedKey(stableKey); onSelectOffer(offer); }}
+              onClick={() => { onScenarioModeChange(defaultScenarioMode); setExpandedKey(stableKey); onSelectOffer(offer); }}
               onKeyDown={event => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault();
-                  onScenarioModeChange('full');
+                  onScenarioModeChange(defaultScenarioMode);
                   setExpandedKey(stableKey);
                   onSelectOffer(offer);
                 }
@@ -1449,7 +1451,13 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
   const [expandedScenarioMode, setExpandedScenarioMode] = useState<SizeMode>('full');
   const { exchanges: cexExchanges } = useCEXPermissions();
   const hedgeVenueAvailable = hasEffectiveHedgeVenue(cexExchanges);
-  const [liveScenarioMode, setLiveScenarioMode] = useState<SizeMode>('full');
+  // The live list prices every row at the trade size the rail's premium mode
+  // names, so Net Capped shows (and filters on) the capped volume and profit.
+  const livePremiumScenario: SizeMode = liveFilters.premiumMode === 'net_capped' ? 'capped' : 'full';
+  const [liveScenarioMode, setLiveScenarioMode] = useState<SizeMode>(livePremiumScenario);
+  useEffect(() => {
+    setLiveScenarioMode(livePremiumScenario);
+  }, [livePremiumScenario]);
   const [manualRouteSelection, setManualRouteSelection] = useState<ManualRouteSelection>(DEFAULT_MANUAL_ROUTE_SELECTION);
   const [chartCollapsed, setChartCollapsed] = useState(false);
   const [depthCollapsed, setDepthCollapsed] = useState(false);
@@ -2487,6 +2495,7 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
               tradeMode={liveTradeMode}
               onTradeModeChange={setLiveTradeMode}
               scenarioMode={liveScenarioMode}
+              defaultScenarioMode={livePremiumScenario}
               onScenarioModeChange={setLiveScenarioMode}
               manualSelection={manualRouteSelection}
               onManualSelectionChange={setManualRouteSelection}

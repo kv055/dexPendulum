@@ -140,3 +140,29 @@ func TestResolvedHedgefullSwapRouteDerivesRequiredBTCLiquidity(t *testing.T) {
 		t.Fatalf("required BTC liquidity = %.8f, want 0.01150000", route.RequiredBTCLiquidity)
 	}
 }
+
+func TestCappedTradeIsExecutableComparesTheFixedSide(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	i64 := func(v int64) *int64 { return &v }
+	const capFiat = 800.0
+	btcCap := capFiat / 50000 // 0.016 BTC
+	cases := []struct {
+		name  string
+		offer LiveOffer
+		want  bool
+	}{
+		{"fiat range reaching the cap", LiveOffer{VolumeDenomination: "EUR", FiatMin: i64(200), FiatMax: i64(1746)}, true},
+		{"fixed fiat amount above the cap", LiveOffer{VolumeDenomination: "EUR", FiatMin: i64(1746), FiatMax: i64(1746)}, false},
+		{"fiat minimum above the cap", LiveOffer{VolumeDenomination: "EUR", FiatMin: i64(1000), FiatMax: i64(3000)}, false},
+		// A BTC-fixed offer's fiat side is only a price conversion; compare BTC.
+		{"btc minimum within the cap, stale fiat above", LiveOffer{VolumeDenomination: "BTC", BTCMin: f64(0.015), FiatMin: i64(900)}, true},
+		{"btc minimum above the cap", LiveOffer{VolumeDenomination: "BTC", BTCMin: f64(0.02)}, false},
+		{"legacy row checks both sides", LiveOffer{BTCMin: f64(0.01), FiatMin: i64(900)}, false},
+		{"no minimum", LiveOffer{VolumeDenomination: "EUR"}, true},
+	}
+	for _, tc := range cases {
+		if got := cappedTradeIsExecutable(tc.offer, btcCap, capFiat); got != tc.want {
+			t.Errorf("%s: executable = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

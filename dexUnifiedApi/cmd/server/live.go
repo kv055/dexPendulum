@@ -290,7 +290,11 @@ type liveOfferScenario struct {
 type liveOfferAnalysis struct {
 	FullVolume   liveOfferScenario  `json:"full_volume"`
 	CappedVolume *liveOfferScenario `json:"capped_volume,omitempty"`
-	MinVolume    *liveOfferScenario `json:"min_volume,omitempty"`
+	// CappedVolumeExecutable is false when the offer's minimum amount is above
+	// the max fiat limit, so no trade within the cap exists. Omitted when no
+	// limit is configured.
+	CappedVolumeExecutable *bool              `json:"capped_volume_executable,omitempty"`
+	MinVolume              *liveOfferScenario `json:"min_volume,omitempty"`
 }
 
 type liveOfferAPI struct {
@@ -337,12 +341,13 @@ type liveOutOffer struct {
 	RawPremiumPct             float64                       `json:"raw_premium_percent"` // explicit alias for PriceDiffPct
 	PriceDiffPct              float64                       `json:"price_diff_percent"`
 	RefPrice                  float64                       `json:"ref_price"`
-	TradeCostPct              float64                       `json:"trade_cost_percent"`              // estimated CEX→DEX arbitrage cost as % of trade value
-	NetPremiumPct             float64                       `json:"net_premium_percent"`             // PriceDiffPct minus TradeCostPct
-	EstimatedProfitBTC        float64                       `json:"estimated_profit_btc"`            // estimated BTC profit for the offer's full trade size
-	EstimatedProfitFiat       float64                       `json:"estimated_profit_fiat"`           // estimated fiat profit for the offer's full trade size
-	CostBreakdown             tradecost.CostBreakdown       `json:"cost_breakdown"`                  // per-component cost detail (full size)
-	CostBreakdownCapped       *tradecost.CostBreakdown      `json:"cost_breakdown_capped,omitempty"` // capped to max fiat limit (only set when limit < offer size)
+	TradeCostPct              float64                       `json:"trade_cost_percent"`                // estimated CEX→DEX arbitrage cost as % of trade value
+	NetPremiumPct             float64                       `json:"net_premium_percent"`               // PriceDiffPct minus TradeCostPct
+	EstimatedProfitBTC        float64                       `json:"estimated_profit_btc"`              // estimated BTC profit for the offer's full trade size
+	EstimatedProfitFiat       float64                       `json:"estimated_profit_fiat"`             // estimated fiat profit for the offer's full trade size
+	CostBreakdown             tradecost.CostBreakdown       `json:"cost_breakdown"`                    // per-component cost detail (full size)
+	CostBreakdownCapped       *tradecost.CostBreakdown      `json:"cost_breakdown_capped,omitempty"`   // capped to max fiat limit (only set when limit < offer size)
+	CappedTradeExecutable     *bool                         `json:"capped_trade_executable,omitempty"` // false when the offer's minimum exceeds the max fiat limit; nil without a limit
 	AbortCost                 tradecost.AbortCostBreakdown  `json:"abort_cost"`
 	AbortCostCapped           *tradecost.AbortCostBreakdown `json:"abort_cost_capped,omitempty"`
 	TradeCostPctCapped        *float64                      `json:"trade_cost_percent_capped,omitempty"`
@@ -535,7 +540,8 @@ func buildLiveOfferAPI(o liveOutOffer, sub liveSubscription) liveOfferAPI {
 		},
 		BTCNetworkFee: buildBTCLiveNetworkFee(o.CostBreakdown, requiredConfirmations),
 		Analysis: liveOfferAnalysis{
-			FullVolume: buildScenarioFromBreakdown(o.CostBreakdown, o.RefPrice, nil, o.TradeCostPct, o.NetPremiumPct, o.ManualRouteOptions),
+			FullVolume:             buildScenarioFromBreakdown(o.CostBreakdown, o.RefPrice, nil, o.TradeCostPct, o.NetPremiumPct, o.ManualRouteOptions),
+			CappedVolumeExecutable: o.CappedTradeExecutable,
 		},
 		Metadata:               liveOfferMetadata{RouteResolution: o.RouteResolution, ResolvedRoute: o.ResolvedRoute},
 		SellerRatingScore:      o.SellerRatingScore,
@@ -585,6 +591,26 @@ func selectBTCTradeSize(btcMax, btcMin *float64) float64 {
 		return *btcMin
 	}
 	return tradecost.DefaultBTCTradeSize()
+}
+
+// cappedTradeIsExecutable reports whether a trade within the max fiat limit
+// reaches the offer's minimum amount. Only the side the maker fixed is
+// compared: the other side is a price conversion that drifts with the market.
+// Offers with no recorded denomination check both sides.
+func cappedTradeIsExecutable(o LiveOffer, btcCap, fiatCap float64) bool {
+	if btcCap <= 0 {
+		return false
+	}
+	denomination := strings.ToUpper(strings.TrimSpace(o.VolumeDenomination))
+	checkBTC := denomination == "" || denomination == "BTC"
+	checkFiat := denomination != "BTC"
+	if checkBTC && o.BTCMin != nil && *o.BTCMin > btcCap+1e-12 {
+		return false
+	}
+	if checkFiat && o.FiatMin != nil && float64(*o.FiatMin) > fiatCap {
+		return false
+	}
+	return true
 }
 
 func routeSizeForSettings(o LiveOffer, refPrice float64, settings transactionalRoutingSettings) (float64, bool) {
@@ -1133,9 +1159,12 @@ func (h *LiveHub) buildOutOffers(settings transactionalRoutingSettings) []liveOu
 		var abortCapped *tradecost.AbortCostBreakdown
 		var tcCapped, npCapped *float64
 		var profitBTCCapped, profitFiatCapped *float64
+		var cappedExecutable *bool
 		if settings.AmountFiat != nil && *settings.AmountFiat > 0 && offerPrice > 0 {
 			btcCap := *settings.AmountFiat / offerPrice
-			if btcSize > btcCap {
+			executable := cappedTradeIsExecutable(o, btcCap, *settings.AmountFiat)
+			cappedExecutable = &executable
+			if executable && btcSize > btcCap {
 				tc2, np2, bd2 := computeNetPremiumFieldsFull(pct, btcCap, offerPrice, o.Exchange, o.Direction, 0, excludedSpotCEXes, excludedHedgeCEXes, settings.FeeTier, settings.CoupledHedge, o.SecurityDepositPct)
 				bdCapped = &bd2
 				if bd2.RouteCEX == "" {
@@ -1188,6 +1217,7 @@ func (h *LiveHub) buildOutOffers(settings transactionalRoutingSettings) []liveOu
 			EstimatedProfitFiat:       tradecost.Round2(bd.EstimatedProfitBTC * offerPrice),
 			CostBreakdown:             bd,
 			CostBreakdownCapped:       bdCapped,
+			CappedTradeExecutable:     cappedExecutable,
 			AbortCost:                 tradecost.AbortCostFromBreakdown(bd),
 			AbortCostCapped:           abortCapped,
 			TradeCostPctCapped:        tcCapped,
