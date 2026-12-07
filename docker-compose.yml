@@ -857,7 +857,7 @@ services:
   # afterwards. Runs with only CHOWN and no network.
   fiat-controller-data-init:
     logging: *default-logging
-    image: alpine:3.24
+    image: alpine:3.25
     command: ["chown", "-R", "10001:10001", "/data"]
     volumes:
       - fiat-controller-data:/data

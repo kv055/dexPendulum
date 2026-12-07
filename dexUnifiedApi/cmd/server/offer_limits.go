@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"commons/tradecost"
@@ -25,10 +27,9 @@ type sizedAmount struct {
 // The maker fixes an offer's volume in one unit, recorded in
 // VolumeDenomination ("BTC" or the fiat code). Only that unit's min/max are
 // binding. The other unit's limits are the snapshot's conversion at its price,
-// stored as whole fiat units (truncated) or rounded sats, so they are off by
-// rounding and go stale as a floating price moves. Checking them would reject
-// sizes the venue accepts: a Bisq offer of 0.02 BTC worth 878.46 EUR is
-// stored with fiat_max 878, so its full size would always fail a fiat check.
+// which is rounded and goes stale as a floating price moves. Checking it would reject
+// sizes the venue accepts: a Bisq offer of 0.02 BTC worth 878.46 EUR was
+// stored with fiat_max 878, so its full size always failed a fiat check.
 //
 // A size within one step (1 sat or 1 cent) outside a binding limit is snapped
 // onto it, because converting a typed amount between units can round across
@@ -62,24 +63,30 @@ func checkOfferAmountLimits(o *LiveOffer, amt sizedAmount, price float64) (sized
 	if checkFiat {
 		snapped := false
 		if o.FiatMin != nil {
-			if lo := float64(*o.FiatMin); amt.Fiat < lo && lo-amt.Fiat < oneCent+1e-9 {
+			if lo := *o.FiatMin; amt.Fiat < lo && lo-amt.Fiat < oneCent+1e-9 {
 				amt.Fiat, snapped = lo, true
 			}
 		}
 		if o.FiatMax != nil {
-			if hi := float64(*o.FiatMax); amt.Fiat > hi && amt.Fiat-hi < oneCent+1e-9 {
+			if hi := *o.FiatMax; amt.Fiat > hi && amt.Fiat-hi < oneCent+1e-9 {
 				amt.Fiat, snapped = hi, true
 			}
 		}
 		if snapped && denomination != "" && price > 0 {
 			amt.BTC = tradecost.Round8(amt.Fiat / price)
 		}
-		if o.FiatMin != nil && amt.Fiat+0.005 < float64(*o.FiatMin) {
-			return amt, fmt.Sprintf("%.2f %s is below this offer's minimum of %d %s. Enter a larger amount.", amt.Fiat, o.FiatCurrency, *o.FiatMin, o.FiatCurrency)
+		if o.FiatMin != nil && amt.Fiat+0.005 < *o.FiatMin {
+			return amt, fmt.Sprintf("%.2f %s is below this offer's minimum of %s %s. Enter a larger amount.", amt.Fiat, o.FiatCurrency, formatFiatLimit(*o.FiatMin), o.FiatCurrency)
 		}
-		if o.FiatMax != nil && amt.Fiat-0.005 > float64(*o.FiatMax) {
-			return amt, fmt.Sprintf("%.2f %s is above this offer's maximum of %d %s. Enter a smaller amount.", amt.Fiat, o.FiatCurrency, *o.FiatMax, o.FiatCurrency)
+		if o.FiatMax != nil && amt.Fiat-0.005 > *o.FiatMax {
+			return amt, fmt.Sprintf("%.2f %s is above this offer's maximum of %s %s. Enter a smaller amount.", amt.Fiat, o.FiatCurrency, formatFiatLimit(*o.FiatMax), o.FiatCurrency)
 		}
 	}
 	return amt, ""
+}
+
+// formatFiatLimit prints a fiat limit without trailing zero cents: "878",
+// "47729.94".
+func formatFiatLimit(v float64) string {
+	return strconv.FormatFloat(math.Round(v*100)/100, 'f', -1, 64)
 }

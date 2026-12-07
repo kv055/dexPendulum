@@ -81,7 +81,7 @@ const closedAnalyzedOffersQuery = "SELECT * FROM offers WHERE is_live = FALSE AN
 const analyticsOffersQuery = `
 SELECT
 	id, exchange, fiat_currency, direction, price,
-	btc_min, btc_max, fiat_min, fiat_max, volume_denomination,
+	btc_min, btc_max, fiat_min, fiat_max, fiat_min_exact, fiat_max_exact, volume_denomination,
 	payment_methods, offer_id,
 	first_seen, last_seen, is_live, duration, historical_analysis_status,
 	avg_ref_price, avg_premium_pct, avg_trade_cost_pct, avg_trade_cost_btc,
@@ -1241,7 +1241,7 @@ func cappedTradeIsExecutable(o map[string]any, btcCap, fiatCap float64) bool {
 	if btcMin := offerFloat(o, "btc_min"); checkBTC && btcMin > btcCap {
 		return false
 	}
-	if fiatMin := offerInt64Ptr(o, "fiat_min"); checkFiat && fiatMin != nil && float64(*fiatMin) > fiatCap {
+	if fiatMin := offerFloat(o, "fiat_min"); checkFiat && fiatMin > fiatCap {
 		return false
 	}
 	return true
@@ -1279,8 +1279,8 @@ type pastOfferPricing struct {
 type pastOfferVolumeLimits struct {
 	BTCMin             *float64 `json:"btc_min"`
 	BTCMax             *float64 `json:"btc_max"`
-	FiatMin            *int64   `json:"fiat_min"`
-	FiatMax            *int64   `json:"fiat_max"`
+	FiatMin            *float64 `json:"fiat_min"`
+	FiatMax            *float64 `json:"fiat_max"`
 	VolumeDenomination string   `json:"volume_denomination,omitempty"`
 }
 
@@ -3606,6 +3606,7 @@ func scanOffers(rows *sql.Rows) ([]map[string]any, error) {
 		for i, col := range cols {
 			row[col] = values[i]
 		}
+		preferExactFiatLimits(row)
 		result = append(result, row)
 	}
 	return result, nil
@@ -3642,8 +3643,8 @@ func buildOfferTablePayload(o map[string]any) map[string]any {
 		"price_diff_percent":            offerFloatPtr(o, "price_diff_percent"),
 		"btc_min":                       offerFloatPtr(o, "btc_min"),
 		"btc_max":                       offerFloatPtr(o, "btc_max"),
-		"fiat_min":                      offerInt64Ptr(o, "fiat_min"),
-		"fiat_max":                      offerInt64Ptr(o, "fiat_max"),
+		"fiat_min":                      offerFloatPtr(o, "fiat_min"),
+		"fiat_max":                      offerFloatPtr(o, "fiat_max"),
 		"volume_denomination":           offerString(o, "volume_denomination"),
 		"payment_methods":               offerStringSlice(o, "payment_methods"),
 		"offer_id":                      offerStringPtr(o, "offer_id"),

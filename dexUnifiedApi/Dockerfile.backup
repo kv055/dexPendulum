@@ -11,7 +11,7 @@ COPY dexUnifiedApi/cmd/pgbackup/ ./cmd/pgbackup/
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o pgbackup ./cmd/pgbackup
 
 # Stage 2: Backup runtime with PostgreSQL client tools and rclone
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates postgresql-client rclone
 

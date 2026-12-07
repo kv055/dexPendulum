@@ -218,14 +218,17 @@ func mapNIP69Event(event nostrreq.Event, platform, wantKind, currency string, bt
 	methods := paymentMethodsFromPM(event.TagValues("pm"))
 
 	out := offer{
-		OfferID:              offerID,
-		FiatCurrency:         fiatCode,
-		VolumeDenomination:   fiatVolumeDenomination(fiatCode),
-		Price:                price,
-		BTCMin:               &btcMin,
-		BTCMax:               &btcMax,
-		FiatMin:              &fiatMin,
-		FiatMax:              &fiatMax,
+		OfferID:            offerID,
+		FiatCurrency:       fiatCode,
+		VolumeDenomination: fiatVolumeDenomination(fiatCode),
+		Price:              price,
+		BTCMin:             &btcMin,
+		BTCMax:             &btcMax,
+		FiatMin:            &fiatMin,
+		FiatMax:            &fiatMax,
+		// Mostro publishes whole fiat amounts, so the integers are exact.
+		FiatMinExact:         exactFiat(fiatMin),
+		FiatMaxExact:         exactFiat(fiatMax),
 		PaymentMethods:       methods,
 		PriceType:            priceType,
 		VenueNodePubKey:      event.PubKey,
@@ -456,4 +459,10 @@ func displayNIP69(platform string) string {
 		return "Mostro"
 	}
 	return platform
+}
+
+// exactFiat is a whole fiat amount as an exact-limit pointer.
+func exactFiat(v int) *float64 {
+	f := float64(v)
+	return &f
 }

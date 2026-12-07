@@ -125,14 +125,20 @@ func (c bisqCreds) RequireTransportSecurity() bool { return false }
 // --- Offer type ---
 
 type offer struct {
-	OfferID        string   `json:"offer_id,omitempty"`
-	FiatCurrency   string   `json:"fiat_currency,omitempty"`
-	Price          float64  `json:"price"`
-	PriceDiffPct   *float64 `json:"price_diff_percent,omitempty"`
-	BTCMin         *float64 `json:"btc_min,omitempty"`
-	BTCMax         *float64 `json:"btc_max,omitempty"`
-	FiatMin        *int     `json:"fiat_min,omitempty"`
-	FiatMax        *int     `json:"fiat_max,omitempty"`
+	OfferID      string   `json:"offer_id,omitempty"`
+	FiatCurrency string   `json:"fiat_currency,omitempty"`
+	Price        float64  `json:"price"`
+	PriceDiffPct *float64 `json:"price_diff_percent,omitempty"`
+	BTCMin       *float64 `json:"btc_min,omitempty"`
+	BTCMax       *float64 `json:"btc_max,omitempty"`
+	FiatMin      *int     `json:"fiat_min,omitempty"`
+	FiatMax      *int     `json:"fiat_max,omitempty"`
+	// FiatMinExact/FiatMaxExact are the fiat limits to the cent, persisted as
+	// offers.fiat_min_exact / fiat_max_exact. FiatMin/FiatMax stay the
+	// truncated whole units the BIGINT columns have always held, so a
+	// rolled-back release reads them unchanged.
+	FiatMinExact   *float64 `json:"fiat_min_exact,omitempty"`
+	FiatMaxExact   *float64 `json:"fiat_max_exact,omitempty"`
 	PaymentMethods []string `json:"payment_methods,omitempty"`
 	PriceType      *string  `json:"price_type,omitempty"`
 	// VolumeDenomination is the unit the maker fixed the offer's volume in:
@@ -413,6 +419,8 @@ func mapBisqOffer(o *bisqgrpc.OfferInfo, direction string, now time.Time) offer 
 	price, _ := strconv.ParseFloat(o.Price, 64)
 	btcMin := float64(o.MinAmount) / 1e8
 	btcMax := float64(o.Amount) / 1e8
+	fiatMinExact := round2(parseFloatStr(o.MinVolume))
+	fiatMaxExact := round2(parseFloatStr(o.Volume))
 	fiatMin := int(parseFloatStr(o.MinVolume))
 	fiatMax := int(parseFloatStr(o.Volume))
 	pt := priceTypeFixed()
@@ -441,6 +449,8 @@ func mapBisqOffer(o *bisqgrpc.OfferInfo, direction string, now time.Time) offer 
 		BTCMax:               &btcMax,
 		FiatMin:              &fiatMin,
 		FiatMax:              &fiatMax,
+		FiatMinExact:         &fiatMinExact,
+		FiatMaxExact:         &fiatMaxExact,
 		PaymentMethods:       []string{o.PaymentMethodShortName},
 		PriceType:            pt,
 		SecurityDepositBTC:   depositBTCPtr,
@@ -583,8 +593,10 @@ func fetchBisq2Currency(ctx context.Context, direction, currency string, btcPric
 
 		fiatMin := int(fiatMinUnits / 10000)
 		fiatMax := int(fiatMaxUnits / 10000)
-		btcMin := float64(fiatMin) / price
-		btcMax := float64(fiatMax) / price
+		fiatMinExact := round2(float64(fiatMinUnits) / 10000)
+		fiatMaxExact := round2(float64(fiatMaxUnits) / 10000)
+		btcMin := fiatMinExact / price
+		btcMax := fiatMaxExact / price
 
 		var methods []string
 		methods = append(methods, item.QuoteSidePaymentMethods...)
@@ -614,6 +626,8 @@ func fetchBisq2Currency(ctx context.Context, direction, currency string, btcPric
 			BTCMax:             &btcMax,
 			FiatMin:            &fiatMin,
 			FiatMax:            &fiatMax,
+			FiatMinExact:       &fiatMinExact,
+			FiatMaxExact:       &fiatMaxExact,
 			PaymentMethods:     methods,
 			PriceType:          pt,
 		}
@@ -907,7 +921,7 @@ func mapPeachOfferCurrency(o peachOffer, direction, currency string, btcPrice in
 	}
 
 	var fiatMin, fiatMax int
-	var price float64
+	var fiatExact, price float64
 
 	switch direction {
 	case "ask":
@@ -917,6 +931,7 @@ func mapPeachOfferCurrency(o peachOffer, direction, currency string, btcPrice in
 		}
 		fiatMin = int(math.Round(currencyFiat))
 		fiatMax = fiatMin
+		fiatExact = round2(currencyFiat)
 		price = currencyFiat / btcMax
 	default: // buy
 		if btcPrice <= 0 {
@@ -926,6 +941,7 @@ func mapPeachOfferCurrency(o peachOffer, direction, currency string, btcPrice in
 		fiat := int(math.Round(btcMax * price))
 		fiatMin = fiat
 		fiatMax = fiat
+		fiatExact = round2(btcMax * price)
 	}
 
 	result := offer{
@@ -937,6 +953,8 @@ func mapPeachOfferCurrency(o peachOffer, direction, currency string, btcPrice in
 		BTCMax:             &btcMax,
 		FiatMin:            &fiatMin,
 		FiatMax:            &fiatMax,
+		FiatMinExact:       &fiatExact,
+		FiatMaxExact:       &fiatExact,
 		PaymentMethods:     normalizeAllPeachMethods(methods),
 		PriceType:          priceTypeFixed(),
 		// Peach's offer listing has no seller rating; the maker id is carried to
@@ -1560,19 +1578,22 @@ func parseRobosatsOffers(rawOffers []json.RawMessage, currency string, btcPrice 
 		}
 
 		var fiatMin, fiatMax int
+		var fiatMinExact, fiatMaxExact float64
 		if line.Amount != nil {
 			v, _ := line.Amount.Float64()
 			fiatMin = int(v)
 			fiatMax = int(v)
+			fiatMinExact, fiatMaxExact = round2(v), round2(v)
 		} else {
 			minV, _ := line.MinAmount.Float64()
 			maxV, _ := line.MaxAmount.Float64()
 			fiatMin = int(minV)
 			fiatMax = int(maxV)
+			fiatMinExact, fiatMaxExact = round2(minV), round2(maxV)
 		}
 
-		btcMin := round8(float64(fiatMin) / price)
-		btcMax := round8(float64(fiatMax) / price)
+		btcMin := round8(fiatMinExact / price)
+		btcMax := round8(fiatMaxExact / price)
 
 		bondPct, _ := line.BondSize.Float64()
 		depositPct := bondPct / 100
@@ -1596,6 +1617,8 @@ func parseRobosatsOffers(rawOffers []json.RawMessage, currency string, btcPrice 
 			BTCMax:               &btcMax,
 			FiatMin:              &fiatMin,
 			FiatMax:              &fiatMax,
+			FiatMinExact:         &fiatMinExact,
+			FiatMaxExact:         &fiatMaxExact,
 			PaymentMethods:       []string{line.PaymentMethod},
 			PriceType:            pt,
 			SecurityDepositBTC:   &depositBTC,
@@ -1919,6 +1942,8 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 				btc_max = ?,
 				fiat_min = ?,
 				fiat_max = ?,
+				fiat_min_exact = ?,
+				fiat_max_exact = ?,
 				volume_denomination = COALESCE(?, volume_denomination),
 				payment_methods = ?,
 				offer_id = COALESCE(offer_id, ?),
@@ -1941,7 +1966,7 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 				RETURNING id,
 					to_char(first_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
 					to_char(last_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
-				o.PriceType, o.Price, o.BTCMin, o.BTCMax, o.FiatMin, o.FiatMax, nilIfEmpty(o.VolumeDenomination), nilIfEmptySlice(o.PaymentMethods), nilIfEmpty(o.OfferID),
+				o.PriceType, o.Price, o.BTCMin, o.BTCMax, o.FiatMin, o.FiatMax, o.FiatMinExact, o.FiatMaxExact, nilIfEmpty(o.VolumeDenomination), nilIfEmptySlice(o.PaymentMethods), nilIfEmpty(o.OfferID),
 				o.SecurityDepositBTC, o.SecurityDepositPct,
 				o.CounterpartyStakeBTC, o.CounterpartyStakePct,
 				o.SellerRatingScore, o.SellerRatingConfidence, nilIfEmptyRawMessage(o.SellerRatingRaw),
@@ -1957,12 +1982,12 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 			// unchanged.
 			upsertErr = tx.QueryRow(`INSERT INTO offers
 				(exchange, fiat_currency, direction, btc_min, btc_max,
-				 fiat_min, fiat_max, volume_denomination, payment_methods, offer_id, price_type, price,
+				 fiat_min, fiat_max, fiat_min_exact, fiat_max_exact, volume_denomination, payment_methods, offer_id, price_type, price,
 				 security_deposit_btc, security_deposit_pct,
 				 counterparty_stake_btc, counterparty_stake_pct,
 				 seller_rating_score, seller_rating_confidence, seller_rating_raw, seller_rating_signals, maker_id,
 				 venue_node_pubkey, venue_node_name, venue_coordinator_id, source_event_id, source_event_created_at, venue_protocol_version)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?, ?, ?, ?)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?, ?, ?, ?)
 				ON CONFLICT (exchange, fiat_currency, offer_id) WHERE offer_id IS NOT NULL DO UPDATE SET
 				last_seen = CURRENT_TIMESTAMP,
 				price_type = ?,
@@ -1971,6 +1996,8 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 				btc_max = ?,
 				fiat_min = ?,
 				fiat_max = ?,
+				fiat_min_exact = ?,
+				fiat_max_exact = ?,
 				volume_denomination = COALESCE(?, offers.volume_denomination),
 				payment_methods = ?,
 				offer_id = COALESCE(offers.offer_id, ?),
@@ -1993,13 +2020,13 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 					to_char(first_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
 					to_char(last_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
 				exchange, fiat, direction, o.BTCMin, o.BTCMax,
-				o.FiatMin, o.FiatMax, nilIfEmpty(o.VolumeDenomination), nilIfEmptySlice(o.PaymentMethods), nilIfEmpty(o.OfferID), o.PriceType, o.Price,
+				o.FiatMin, o.FiatMax, o.FiatMinExact, o.FiatMaxExact, nilIfEmpty(o.VolumeDenomination), nilIfEmptySlice(o.PaymentMethods), nilIfEmpty(o.OfferID), o.PriceType, o.Price,
 				o.SecurityDepositBTC, o.SecurityDepositPct,
 				o.CounterpartyStakeBTC, o.CounterpartyStakePct,
 				o.SellerRatingScore, o.SellerRatingConfidence, nilIfEmptyRawMessage(o.SellerRatingRaw),
 				nilIfEmptyRawMessage(o.SellerRatingSignals),
 				nilIfEmpty(o.MakerID), nilIfEmpty(o.VenueNodePubKey), nilIfEmpty(o.VenueNodeName), nilIfEmpty(o.VenueCoordinatorID), nilIfEmpty(o.SourceEventID), nilIfZeroTime(o.SourceEventCreatedAt), nilIfZeroInt(o.ProtocolVersion),
-				o.PriceType, o.Price, o.BTCMin, o.BTCMax, o.FiatMin, o.FiatMax, nilIfEmpty(o.VolumeDenomination), nilIfEmptySlice(o.PaymentMethods), nilIfEmpty(o.OfferID),
+				o.PriceType, o.Price, o.BTCMin, o.BTCMax, o.FiatMin, o.FiatMax, o.FiatMinExact, o.FiatMaxExact, nilIfEmpty(o.VolumeDenomination), nilIfEmptySlice(o.PaymentMethods), nilIfEmpty(o.OfferID),
 				o.SecurityDepositBTC, o.SecurityDepositPct,
 				o.CounterpartyStakeBTC, o.CounterpartyStakePct,
 				o.SellerRatingScore, o.SellerRatingConfidence, nilIfEmptyRawMessage(o.SellerRatingRaw),
@@ -2860,6 +2887,11 @@ func securityDeposit(depositSats uint64, btcMax float64) (*float64, *float64) {
 	depositBTC := float64(depositSats) / 1e8
 	depositPct := depositBTC / btcMax
 	return &depositBTC, &depositPct
+}
+
+// round2 rounds a fiat amount to the cent.
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
 }
 
 func round8(v float64) float64 {

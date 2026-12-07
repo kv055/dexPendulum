@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func limitOffer(denomination string, btcMin, btcMax float64, fiatMin, fiatMax int64) *LiveOffer {
+func limitOffer(denomination string, btcMin, btcMax, fiatMin, fiatMax float64) *LiveOffer {
 	return &LiveOffer{
 		FiatCurrency:       "EUR",
 		VolumeDenomination: denomination,
@@ -91,5 +91,17 @@ func TestLegacyOfferWithoutDenominationChecksBothUnits(t *testing.T) {
 	o := limitOffer("", 0.01, 0.02, 439, 878)
 	if _, reason := checkOfferAmountLimits(o, sizedAmount{BTC: 0.02, Fiat: 878.46}, 43923); !strings.Contains(reason, "above this offer's maximum of 878 EUR") {
 		t.Fatalf("legacy offer: want fiat max enforced, got %q", reason)
+	}
+}
+
+// With exact fiat limits a fiat-denominated offer's full size passes: a Hodl
+// Hodl offer of 1 BTC at 47729.94 EUR, formerly stored as fiat_max 47729.
+func TestFiatDenominatedExactMaxAcceptsFullSize(t *testing.T) {
+	o := limitOffer("EUR", 0.0021, 1, 100, 47729.94)
+	if _, reason := checkOfferAmountLimits(o, sizedAmount{BTC: 1, Fiat: 47729.94}, 47729.94); reason != "" {
+		t.Fatalf("full size rejected against exact fiat max: %s", reason)
+	}
+	if _, reason := checkOfferAmountLimits(o, sizedAmount{BTC: 1.001, Fiat: 47777.67}, 47729.94); !strings.Contains(reason, "above this offer's maximum of 47729.94 EUR") {
+		t.Fatalf("want exact max in the reason, got %q", reason)
 	}
 }
