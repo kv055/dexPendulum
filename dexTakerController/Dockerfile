@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     -o controller .
 
 # Stage 2: Runtime
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates wget
 
