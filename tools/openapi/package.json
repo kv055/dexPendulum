@@ -9,5 +9,8 @@
     "@redocly/cli": "2.86.0",
     "@stoplight/spectral-cli": "6.17.1",
     "yaml": "2.9.1"
+  },
+  "overrides": {
+    "@rollup/plugin-commonjs": "29.1.0"
   }
 }
