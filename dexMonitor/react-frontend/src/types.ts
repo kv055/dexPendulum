@@ -746,6 +746,10 @@ export interface PastProfitableOrder {
   volume_limits?: LiveOfferVolumeLimits;
   observation_count?: number;
   offer: Record<string, unknown>;
+  seller_rating_score?: number | null;
+  seller_rating_confidence?: SellerRatingConfidence | null;
+  seller_rating_raw?: Record<string, unknown> | null;
+  counterparty_stake_pct?: number | null;
 }
 
 export interface PastProfitableOrderCompact {
@@ -758,6 +762,12 @@ export interface PastProfitableOrderCompact {
   pricing: LiveOfferPricing;
   summary: PastProfitableOrderSummary;
   observation_count?: number;
+  // Maker reputation/stake as last seen before the offer closed; lifted onto
+  // the row (compact and detailed) so the Past trades table can show them.
+  seller_rating_score?: number | null;
+  seller_rating_confidence?: SellerRatingConfidence | null;
+  seller_rating_raw?: Record<string, unknown> | null;
+  counterparty_stake_pct?: number | null;
 }
 
 export type TakerOpportunityMode = 'net_full' | 'net_capped' | 'net_min';

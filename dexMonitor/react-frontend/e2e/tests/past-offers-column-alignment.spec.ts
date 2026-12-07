@@ -28,6 +28,10 @@ test('past-offer headers align with their left-aligned values', async ({ page })
       trade_size_fiat: 600,
       net_percent: 5,
     },
+    seller_rating_score: 82,
+    seller_rating_confidence: 'account_signing',
+    seller_rating_raw: null,
+    counterparty_stake_pct: 0.15,
   };
 
   await page.route('**/api/dashboard/analytics', route => route.fulfill({
@@ -53,9 +57,10 @@ test('past-offer headers align with their left-aligned values', async ({ page })
   const columns = [
     { title: 'first seen', rowIndex: 4 },
     { title: 'last seen', rowIndex: 5 },
-    { title: 'duration', rowIndex: 6 },
-    { title: 'volume', rowIndex: 7 },
-    { title: 'net profit', rowIndex: 8 },
+    { title: 'reputation', rowIndex: 6 },
+    { title: 'duration', rowIndex: 8 },
+    { title: 'volume', rowIndex: 9 },
+    { title: 'net profit', rowIndex: 10 },
   ];
   for (const { title, rowIndex } of columns) {
     const sortButton = header.locator(`button[title="Sort by ${title}"]:visible`);
@@ -70,6 +75,10 @@ test('past-offer headers align with their left-aligned values', async ({ page })
 
   await expect(header.locator('button[title="Sort by premium"]:visible')).toBeVisible();
   await expect(rowCells.nth(2)).toHaveText('3.3%');
+  // Past rows carry the maker's reputation and stake like the live table.
+  await expect(rowCells.nth(6)).toContainText('82');
+  await expect(rowCells.nth(6)).toContainText('signing');
+  await expect(rowCells.nth(7)).toContainText('15');
 
   for (const title of ['volume', 'net profit']) {
     const sortButton = header.locator(`button[title="Sort by ${title}"]:visible`);
