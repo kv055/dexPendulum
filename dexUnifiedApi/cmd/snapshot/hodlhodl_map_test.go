@@ -22,6 +22,9 @@ func TestMapHodlHodlOfferPrefersSatoshiLimits(t *testing.T) {
 	if got.FiatMin == nil || got.FiatMax == nil || *got.FiatMin != 300 || *got.FiatMax != 600 {
 		t.Fatalf("fiat = %v-%v, want truncated 300-600", ptrVal(got.FiatMin), ptrVal(got.FiatMax))
 	}
+	if got.FiatMinExact == nil || got.FiatMaxExact == nil || *got.FiatMinExact != 300.9 || *got.FiatMaxExact != 600.9 {
+		t.Fatalf("exact fiat = %v-%v, want 300.9-600.9", ptrVal(got.FiatMinExact), ptrVal(got.FiatMaxExact))
+	}
 	// Hodl Hodl makers fix a fiat amount; the sats are the current conversion.
 	if got.VolumeDenomination != "EUR" {
 		t.Fatalf("VolumeDenomination = %q, want EUR", got.VolumeDenomination)

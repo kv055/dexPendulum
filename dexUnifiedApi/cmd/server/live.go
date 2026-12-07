@@ -59,10 +59,11 @@ type LiveOffer struct {
 	BTCMin *float64 `json:"btc_min"`
 	// BTCMax is a BTC-denominated btcmax value.
 	BTCMax *float64 `json:"btc_max"`
-	// FiatMin is a fiat-denominated fiat min value.
-	FiatMin *int64 `json:"fiat_min"`
-	// FiatMax is a fiat-denominated fiat max value.
-	FiatMax *int64 `json:"fiat_max"`
+	// FiatMin/FiatMax are the fiat limits to the cent: offers.fiat_*_exact,
+	// or the truncated whole-unit fiat_* column for rows written before the
+	// exact columns existed.
+	FiatMin *float64 `json:"fiat_min"`
+	FiatMax *float64 `json:"fiat_max"`
 	// VolumeDenomination is the unit the maker fixed the volume in: "BTC", or
 	// the fiat currency code. The other unit's min/max are only the conversion
 	// at the current price. Empty for offers persisted before it was recorded.
@@ -133,8 +134,8 @@ type liveOfferPricing struct {
 type liveOfferVolumeLimits struct {
 	BTCMin  *float64 `json:"btc_min"`
 	BTCMax  *float64 `json:"btc_max"`
-	FiatMin *int64   `json:"fiat_min"`
-	FiatMax *int64   `json:"fiat_max"`
+	FiatMin *float64 `json:"fiat_min"`
+	FiatMax *float64 `json:"fiat_max"`
 	// VolumeDenomination names the fixed pair: "BTC" or the fiat code.
 	VolumeDenomination string `json:"volume_denomination,omitempty"`
 }
@@ -359,8 +360,8 @@ type liveOutOffer struct {
 	NetPremiumPctMin          *float64                      `json:"net_premium_percent_min,omitempty"`
 	BTCMin                    *float64                      `json:"btc_min"`
 	BTCMax                    *float64                      `json:"btc_max"`
-	FiatMin                   *int64                        `json:"fiat_min"`
-	FiatMax                   *int64                        `json:"fiat_max"`
+	FiatMin                   *float64                      `json:"fiat_min"`
+	FiatMax                   *float64                      `json:"fiat_max"`
 	VolumeDenomination        string                        `json:"volume_denomination,omitempty"`
 	PaymentMethods            []string                      `json:"payment_methods"`
 	OfferID                   *string                       `json:"offer_id"`

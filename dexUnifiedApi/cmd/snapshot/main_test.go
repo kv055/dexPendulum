@@ -400,6 +400,7 @@ func TestSaveSnapshotUpdatesBTCAndFiatLimitsWithoutChangingIdentity(t *testing.T
 
 	btcMin, btcMax = 0.03, 0.08
 	fiatMin, fiatMax = 1800, 4800
+	fiatMinExact, fiatMaxExact := 1800.55, 4800.99
 	second := saveSnapshot(db, "hodlhodl", "EUR", "ask", 60000, []offer{{
 		OfferID:        "hh-persist-1",
 		FiatCurrency:   "EUR",
@@ -408,6 +409,8 @@ func TestSaveSnapshotUpdatesBTCAndFiatLimitsWithoutChangingIdentity(t *testing.T
 		BTCMax:         &btcMax,
 		FiatMin:        &fiatMin,
 		FiatMax:        &fiatMax,
+		FiatMinExact:   &fiatMinExact,
+		FiatMaxExact:   &fiatMaxExact,
 		PaymentMethods: []string{"SEPA"},
 		PriceType:      priceType,
 	}})
@@ -456,6 +459,14 @@ func TestSaveSnapshotUpdatesBTCAndFiatLimitsWithoutChangingIdentity(t *testing.T
 	}
 	if gotPrice != 62500 || gotBTCMin != 0.03 || gotBTCMax != 0.08 || gotFiatMin != 1800 || gotFiatMax != 4800 {
 		t.Fatalf("db limits price=%v btc=%v-%v fiat=%d-%d, want updated values", gotPrice, gotBTCMin, gotBTCMax, gotFiatMin, gotFiatMax)
+	}
+	var gotExactMin, gotExactMax float64
+	if err := db.QueryRow(`SELECT fiat_min_exact, fiat_max_exact FROM offers WHERE exchange = ? AND offer_id = ?`,
+		"hodlhodl", "hh-persist-1").Scan(&gotExactMin, &gotExactMax); err != nil {
+		t.Fatalf("load exact fiat limits: %v", err)
+	}
+	if gotExactMin != 1800.55 || gotExactMax != 4800.99 {
+		t.Fatalf("db exact fiat = %v-%v, want 1800.55-4800.99", gotExactMin, gotExactMax)
 	}
 }
 

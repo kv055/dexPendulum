@@ -1,7 +1,6 @@
 package main
 
 import (
-	"math"
 	"strings"
 
 	"commons/tradecost"
@@ -89,9 +88,9 @@ func pastOfferBTCBounds(o map[string]any, aggAvgPrice float64) (btcMin, btcMax *
 // conversion, so its fixed BTC bounds are converted at the whole-life average
 // offer price instead. Fiat-denominated and legacy offers keep their stored
 // fiat_min/fiat_max.
-func pastOfferFiatBounds(o map[string]any, aggAvgPrice float64) (fiatMin, fiatMax *int64) {
-	fiatMin = offerInt64Ptr(o, "fiat_min")
-	fiatMax = offerInt64Ptr(o, "fiat_max")
+func pastOfferFiatBounds(o map[string]any, aggAvgPrice float64) (fiatMin, fiatMax *float64) {
+	fiatMin = offerFloatPtr(o, "fiat_min")
+	fiatMax = offerFloatPtr(o, "fiat_max")
 	if !offerVolumeFixedInBTC(o) {
 		return fiatMin, fiatMax
 	}
@@ -99,12 +98,12 @@ func pastOfferFiatBounds(o map[string]any, aggAvgPrice float64) (fiatMin, fiatMa
 	if price <= 0 {
 		return fiatMin, fiatMax
 	}
-	convert := func(btcKey string, fallback *int64) *int64 {
+	convert := func(btcKey string, fallback *float64) *float64 {
 		btc := offerFloat(o, btcKey)
 		if btc <= 0 {
 			return fallback
 		}
-		v := int64(math.Round(btc * price))
+		v := tradecost.Round2(btc * price)
 		return &v
 	}
 	return convert("btc_min", fiatMin), convert("btc_max", fiatMax)
@@ -154,4 +153,18 @@ func derefBounds(lo, hi *float64) (float64, float64) {
 		b = *hi
 	}
 	return a, b
+}
+
+// preferExactFiatLimits makes a scanned offer row's fiat_min / fiat_max the
+// cent-exact fiat_min_exact / fiat_max_exact when the snapshot worker wrote
+// them. The BIGINT columns hold truncated whole units (47729.94 stored as
+// 47729), so every reader of "fiat_min" / "fiat_max" gets the exact limit
+// without knowing about the second pair. Rows written before the exact
+// columns existed keep their integers.
+func preferExactFiatLimits(row map[string]any) {
+	for _, key := range []string{"fiat_min", "fiat_max"} {
+		if exact, ok := row[key+"_exact"]; ok && exact != nil {
+			row[key] = exact
+		}
+	}
 }

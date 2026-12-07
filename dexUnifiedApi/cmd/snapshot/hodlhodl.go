@@ -233,7 +233,7 @@ func mapHodlHodlOffer(raw hodlHodlOfferJSON, direction, currency string) (offer,
 	if !ok {
 		return offer{}, hodlHodlSkipMalformed
 	}
-	fiatMin, fiatMax, ok := hodlHodlFiatRange(raw, price, btcMin, btcMax)
+	fiatMin, fiatMax, fiatMinExact, fiatMaxExact, ok := hodlHodlFiatRange(raw, price, btcMin, btcMax)
 	if !ok {
 		return offer{}, hodlHodlSkipMalformed
 	}
@@ -247,6 +247,8 @@ func mapHodlHodlOffer(raw hodlHodlOfferJSON, direction, currency string) (offer,
 		BTCMax:             &btcMax,
 		FiatMin:            &fiatMin,
 		FiatMax:            &fiatMax,
+		FiatMinExact:       &fiatMinExact,
+		FiatMaxExact:       &fiatMaxExact,
 		PaymentMethods:     hodlHodlPaymentMethodNames(raw, direction),
 		PriceType:          normalizeHodlHodlPriceType(raw.PriceSource),
 	}
@@ -279,7 +281,9 @@ func hodlHodlBTCRange(raw hodlHodlOfferJSON, price float64) (float64, float64, b
 	return btcMin, btcMax, true
 }
 
-func hodlHodlFiatRange(raw hodlHodlOfferJSON, price, btcMin, btcMax float64) (int, int, bool) {
+// hodlHodlFiatRange returns the fiat limits as the truncated whole units the
+// BIGINT columns hold and to the cent for the exact columns.
+func hodlHodlFiatRange(raw hodlHodlOfferJSON, price, btcMin, btcMax float64) (int, int, float64, float64, bool) {
 	var fiatMinDec, fiatMaxDec float64
 	var ok bool
 	if fiatMinDec, ok = parseHodlHodlNonNegativeFloat(raw.MinAmount); !ok {
@@ -291,9 +295,9 @@ func hodlHodlFiatRange(raw hodlHodlOfferJSON, price, btcMin, btcMax float64) (in
 	fiatMin, minOK := truncateFiatAmount(fiatMinDec)
 	fiatMax, maxOK := truncateFiatAmount(fiatMaxDec)
 	if !minOK || !maxOK || fiatMax < fiatMin {
-		return 0, 0, false
+		return 0, 0, 0, 0, false
 	}
-	return fiatMin, fiatMax, true
+	return fiatMin, fiatMax, round2(fiatMinDec), round2(fiatMaxDec), true
 }
 
 func hodlHodlPaymentMethodNames(raw hodlHodlOfferJSON, direction string) []string {

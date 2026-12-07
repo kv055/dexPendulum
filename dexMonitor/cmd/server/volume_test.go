@@ -165,3 +165,20 @@ func TestDashboardAnalyticsServesFixedFiatVolume(t *testing.T) {
 	}
 	t.Fatalf("volume-eur offer missing from %d compact orders", len(resp.PastProfitableOrdersCompact))
 }
+
+func TestPreferExactFiatLimitsOverridesTruncatedIntegers(t *testing.T) {
+	row := map[string]any{"fiat_min": int64(300), "fiat_max": int64(47729), "fiat_min_exact": []byte("300.90"), "fiat_max_exact": []byte("47729.94")}
+	preferExactFiatLimits(row)
+	if got := offerFloat(row, "fiat_min"); got != 300.9 {
+		t.Fatalf("fiat_min = %v, want 300.9", got)
+	}
+	if got := offerFloat(row, "fiat_max"); got != 47729.94 {
+		t.Fatalf("fiat_max = %v, want 47729.94", got)
+	}
+
+	legacy := map[string]any{"fiat_min": int64(300), "fiat_max": int64(600), "fiat_min_exact": nil, "fiat_max_exact": nil}
+	preferExactFiatLimits(legacy)
+	if offerFloat(legacy, "fiat_min") != 300 || offerFloat(legacy, "fiat_max") != 600 {
+		t.Fatalf("legacy row changed: %v", legacy)
+	}
+}
