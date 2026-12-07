@@ -264,3 +264,18 @@ func TestFetchBisqZeroReferencePriceReturnsNil(t *testing.T) {
 		t.Fatalf("fetchBisq = %+v, want nil when reference price unavailable", result)
 	}
 }
+
+// Prod case (offer 763399): 0.02 BTC worth 878.46 EUR. The BIGINT columns keep
+// the truncated 878; the exact columns carry the cents.
+func TestMapBisqOfferKeepsExactFiatVolume(t *testing.T) {
+	got := mapBisqOffer(&bisqgrpc.OfferInfo{
+		Id: "exact", Price: "43923", Amount: 2_000_000, MinAmount: 1_000_000,
+		Volume: "878.46", MinVolume: "439.23", PaymentMethodShortName: "SEPA",
+	}, "bid", time.Now())
+	if got.FiatMax == nil || *got.FiatMax != 878 || got.FiatMin == nil || *got.FiatMin != 439 {
+		t.Fatalf("legacy fiat = %v-%v, want truncated 439-878", got.FiatMin, got.FiatMax)
+	}
+	if got.FiatMaxExact == nil || *got.FiatMaxExact != 878.46 || got.FiatMinExact == nil || *got.FiatMinExact != 439.23 {
+		t.Fatalf("exact fiat = %v-%v, want 439.23-878.46", got.FiatMinExact, got.FiatMaxExact)
+	}
+}

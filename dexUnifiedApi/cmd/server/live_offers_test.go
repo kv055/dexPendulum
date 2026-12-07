@@ -300,7 +300,7 @@ func TestLiveOffersRESTPreservesTradeSizeWhenPremiumNonPositive(t *testing.T) {
 
 	btcMin := 0.01
 	btcMax := 0.1
-	fiatMax := int64(10)
+	fiatMax := 10.0
 	hub.setOffers([]LiveOffer{{
 		ID:        1,
 		Exchange:  "bisq",

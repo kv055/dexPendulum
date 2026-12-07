@@ -18,7 +18,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 go build -ldflags="-s -w" -o server ./cmd/server
 
 # Stage 2: Minimal runtime
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache curl
 

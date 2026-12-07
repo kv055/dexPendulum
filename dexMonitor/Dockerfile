@@ -35,7 +35,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     sh -ec 'for attempt in 1 2 3; do CGO_ENABLED=0 go build -ldflags="-s -w" -o server ./cmd/server && exit 0; echo "go build attempt $attempt failed, retrying..."; sleep $((attempt * 10)); done; exit 1'
 
 # Stage 3: Minimal runtime
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache curl tzdata
 

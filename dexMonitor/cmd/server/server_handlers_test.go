@@ -40,6 +40,8 @@ CREATE TABLE offers (
     btc_max REAL,
     fiat_min INTEGER,
     fiat_max INTEGER,
+    fiat_min_exact REAL,
+    fiat_max_exact REAL,
     volume_denomination TEXT,
     payment_method TEXT,
     payment_methods TEXT,
