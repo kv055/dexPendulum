@@ -62,6 +62,25 @@
       "groupSlug": "go"
     },
     {
+      "description": "Go: gomodTidy only tidies the go.mod files Renovate edited, but the services pull commons in via replace commons => ../commons, so a commons bump can leave a service's go.mod/go.sum stale (PR #84, dexTakerController's go.sum in #94). Whenever the branch carries a Go update, scripts/renovate/go-mod-sync.sh runs go mod tidy in every module (commons first) and fails if a dependency would raise a module's go directive to a newer Go minor.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "postUpgradeTasks": {
+        "commands": [
+          "bash /tmp/renovate-tools/go-mod-sync.sh {{{baseBranch}}}"
+        ],
+        "fileFilters": [
+          "**/go.mod",
+          "**/go.sum"
+        ],
+        "executionMode": "branch",
+        "installTools": {
+          "golang": {}
+        }
+      }
+    },
+    {
       "description": "Every package.json in one PR (renovate/npm branch): the dexMonitor frontend and tools/openapi.",
       "matchManagers": [
         "npm"

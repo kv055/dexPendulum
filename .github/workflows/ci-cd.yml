@@ -217,6 +217,17 @@ jobs:
           go-version-file: ${{ matrix.module }}/go.mod
           cache-dependency-path: ${{ matrix.module }}/go.sum
 
+      - name: Check go.mod and go.sum are tidy
+        working-directory: ${{ matrix.module }}
+        # Fails in seconds with the module's name when go.mod/go.sum drifted
+        # (e.g. a commons bump that did not reach this service) instead of a
+        # cryptic "updates to go.mod needed" deep inside go test.
+        run: |
+          if ! go mod tidy -diff; then
+            echo "::error title=go.mod not tidy::Run 'go mod tidy' in ${{ matrix.module }} and commit go.mod/go.sum (commons first if it changed)."
+            exit 1
+          fi
+
       - name: Run tests
         working-directory: ${{ matrix.module }}
         run: go test ./...
