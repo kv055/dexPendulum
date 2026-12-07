@@ -127,22 +127,12 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 		pct, _ := strconv.ParseFloat(native.BondPercent, 64)
 		offer.SecurityDepositPct = &pct
 	}
-	if offer.BTCMin != nil && btcAmount+1e-12 < *offer.BTCMin {
-		apiFail(w, http.StatusBadRequest, "amount_out_of_range", fmt.Sprintf("%s BTC is below this offer's minimum of %s BTC. Enter a larger amount.", formatBTCAmount(btcAmount), formatBTCAmount(*offer.BTCMin)))
+	sized, reason := checkOfferAmountLimits(offer, sizedAmount{BTC: btcAmount, Fiat: fiatAmount}, offerPrice)
+	if reason != "" {
+		apiFail(w, http.StatusBadRequest, "amount_out_of_range", reason)
 		return
 	}
-	if offer.BTCMax != nil && btcAmount-1e-12 > *offer.BTCMax {
-		apiFail(w, http.StatusBadRequest, "amount_out_of_range", fmt.Sprintf("%s BTC is above this offer's maximum of %s BTC. Enter a smaller amount.", formatBTCAmount(btcAmount), formatBTCAmount(*offer.BTCMax)))
-		return
-	}
-	if offer.FiatMin != nil && fiatAmount+0.005 < float64(*offer.FiatMin) {
-		apiFail(w, http.StatusBadRequest, "amount_out_of_range", fmt.Sprintf("%.2f %s is below this offer's minimum of %v %s. Enter a larger amount.", fiatAmount, offer.FiatCurrency, *offer.FiatMin, offer.FiatCurrency))
-		return
-	}
-	if offer.FiatMax != nil && fiatAmount-0.005 > float64(*offer.FiatMax) {
-		apiFail(w, http.StatusBadRequest, "amount_out_of_range", fmt.Sprintf("%.2f %s is above this offer's maximum of %v %s. Enter a smaller amount.", fiatAmount, offer.FiatCurrency, *offer.FiatMax, offer.FiatCurrency))
-		return
-	}
+	btcAmount, fiatAmount = sized.BTC, sized.Fiat
 
 	settings := hub.snapshotRoutingSettings()
 	pct := computeDirectionalPremiumPct(offer.Direction, offerPrice, offer.ReferencePrice)
