@@ -190,6 +190,16 @@
         "major"
       ],
       "enabled": false
+    },
+    {
+      "description": "lnd tags its pre-releases v<x>-beta.rcN. Because every lnd release is itself a -beta pre-release, Renovate treats rc tags as candidates and, by semver order, ranks v0.19.3-beta.rc2 above the final v0.19.3-beta, so it proposed a downgrade to a release candidate in dexTakerController (#94). Only offer final -beta releases.",
+      "matchDatasources": [
+        "go"
+      ],
+      "matchPackageNames": [
+        "github.com/lightningnetwork/lnd"
+      ],
+      "allowedVersions": "!/\\.rc\\d+$/"
     }
   ],
   "ignoreDeps": [
