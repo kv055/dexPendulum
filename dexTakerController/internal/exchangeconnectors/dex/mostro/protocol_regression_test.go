@@ -7,31 +7,27 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip44"
-	"github.com/tyler-smith/go-bip32"
-	"github.com/tyler-smith/go-bip39"
 	"strings"
 	"testing"
 )
 
 const reviewMnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 
+// Keys for m/44'/1237'/38383'/0/index, recorded from the original go-bip32
+// implementation before DeriveKey moved to btcutil/hdkeychain. A change here
+// would orphan every existing Mostro identity and trade key.
 func TestProtocolRegressionMostroDerivationPath(t *testing.T) {
-	for _, index := range []uint32{0, 1, 2} {
-		key, err := bip32.NewMasterKey(bip39.NewSeed(reviewMnemonic, ""))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, child := range []uint32{bip32.FirstHardenedChild + 44, bip32.FirstHardenedChild + 1237, bip32.FirstHardenedChild + 38383, 0, index} {
-			key, err = key.NewChildKey(child)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
+	want := map[uint32]string{
+		0: "5b3aa1a51bcc7758ef9025bfb249d52a9fcdb88a63eb9d7a7595c95f89ed32ff",
+		1: "43f1ed1ae2f64489f92f4224ac319d8d0c88f674cc03f236219e9c1fa0c4ea2c",
+		2: "6048ac80896c859f976eb40a2918ec7d0782c3d55d348b98b49010b33619e6a5",
+	}
+	for index, expected := range want {
 		actual, err := DeriveKey(reviewMnemonic, index)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if actual != hex.EncodeToString(key.Key) {
+		if actual != expected {
 			t.Errorf("index %d does not match documented m/44'/1237'/38383'/0/index", index)
 		}
 	}
