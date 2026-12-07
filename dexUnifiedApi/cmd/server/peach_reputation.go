@@ -439,19 +439,66 @@ func resolveAndApplyPeachRatings(ctx context.Context, offers []LiveOffer, outOff
 			ratingByMaker[makerID] = s
 		}
 	}
-
-	byOfferID := make(map[int64]peachMakerRating, len(targets))
-	for offerID, makerID := range targets {
-		if s, ok := ratingByMaker[makerID]; ok {
-			byOfferID[offerID] = s
-		}
-	}
+	byOfferID := peachRatingsByOffer(targets, ratingByMaker, offers)
 	if len(byOfferID) == 0 {
 		return
 	}
 
 	hub.applySellerRatings(byOfferID)
 	persistPeachRatings(ctx, byOfferID)
+}
+
+// peachRatingsByOffer picks the rating to apply to each target offer. A rating
+// resolved this cycle (cache hit or fetch) always wins. Makers not resolved
+// this cycle (over the fetch cap, or the cache was lost on a restart) fall
+// back to the rating already stored on another of their live offers, so a
+// maker's new offers are rated immediately; they stay uncached, so they are
+// still refetched as the cap allows. The fallback only fills offers with no
+// rating yet, so already-rated rows are not rewritten every cycle. Pure.
+func peachRatingsByOffer(targets map[int64]string, resolved map[string]peachMakerRating, offers []LiveOffer) map[int64]peachMakerRating {
+	stored := storedPeachRatingsByMaker(offers)
+	rated := make(map[int64]bool, len(offers))
+	for _, o := range offers {
+		if o.SellerRatingConfidence != nil {
+			rated[o.ID] = true
+		}
+	}
+	out := make(map[int64]peachMakerRating, len(targets))
+	for offerID, makerID := range targets {
+		if s, ok := resolved[makerID]; ok {
+			out[offerID] = s
+			continue
+		}
+		if s, ok := stored[makerID]; ok && !rated[offerID] {
+			out[offerID] = s
+		}
+	}
+	return out
+}
+
+// storedPeachRatingsByMaker returns, per Peach maker, a rating already present
+// on one of their live offers (loaded from the offers table, where earlier
+// cycles persisted it). Offers whose stored confidence is NULL were never
+// resolved and are skipped. Pure — unit-testable.
+func storedPeachRatingsByMaker(offers []LiveOffer) map[string]peachMakerRating {
+	out := make(map[string]peachMakerRating)
+	for _, o := range offers {
+		if o.Exchange != peachExchangeName || o.MakerID == "" || o.SellerRatingConfidence == nil {
+			continue
+		}
+		if _, seen := out[o.MakerID]; seen {
+			continue
+		}
+		out[o.MakerID] = peachMakerRating{
+			score: sellerrating.Score{
+				Value:      o.SellerRatingScore,
+				Confidence: sellerrating.Confidence(*o.SellerRatingConfidence),
+				Raw:        o.SellerRatingRaw,
+			},
+			signals: o.SellerRatingSignals,
+		}
+	}
+	return out
 }
 
 // applySellerRatings patches seller-rating fields onto the in-memory offers by

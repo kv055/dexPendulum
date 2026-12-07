@@ -278,3 +278,45 @@ func TestFetchPeachUserRatings(t *testing.T) {
 		t.Fatal("want error for HTTP 404")
 	}
 }
+
+func TestPeachRatingsByOfferFallsBackToStoredMakerRating(t *testing.T) {
+	t.Parallel()
+	strp := func(s string) *string { return &s }
+	f := func(v float64) *float64 { return &v }
+
+	offers := []LiveOffer{
+		// m1: one offer already rated in the DB, one brand-new unrated offer.
+		{ID: 1, Exchange: "peachbitcoin", MakerID: "m1", SellerRatingScore: f(88), SellerRatingConfidence: strp("feedback_verified"), SellerRatingRaw: json.RawMessage(`{"rating":0.9}`)},
+		{ID: 2, Exchange: "peachbitcoin", MakerID: "m1"},
+		// m2: resolved this cycle; the fresh rating wins over what is stored.
+		{ID: 3, Exchange: "peachbitcoin", MakerID: "m2", SellerRatingScore: f(10), SellerRatingConfidence: strp("feedback_new")},
+		// m3: never resolved anywhere — stays unrated.
+		{ID: 4, Exchange: "peachbitcoin", MakerID: "m3"},
+		// Another venue's rating is never borrowed for Peach.
+		{ID: 5, Exchange: "hodlhodl", MakerID: "m3", SellerRatingScore: f(99), SellerRatingConfidence: strp("feedback_verified")},
+	}
+	targets := map[int64]string{1: "m1", 2: "m1", 3: "m2", 4: "m3"}
+	fresh := f(70)
+	resolved := map[string]peachMakerRating{
+		"m2": {score: sellerrating.Score{Value: fresh, Confidence: sellerrating.ConfidenceFeedbackVerified}},
+	}
+
+	got := peachRatingsByOffer(targets, resolved, offers)
+
+	if _, ok := got[1]; ok {
+		t.Fatal("offer 1 already carries its stored rating; it must not be rewritten every cycle")
+	}
+	r2, ok := got[2]
+	if !ok || r2.score.Value == nil || *r2.score.Value != 88 || r2.score.Confidence != sellerrating.ConfidenceFeedbackVerified {
+		t.Fatalf("offer 2 = %+v (ok=%v), want m1's stored 88/feedback_verified", r2, ok)
+	}
+	if string(r2.score.Raw) != `{"rating":0.9}` {
+		t.Fatalf("offer 2 raw = %s, want stored raw", r2.score.Raw)
+	}
+	if r3 := got[3]; r3.score.Value == nil || *r3.score.Value != 70 {
+		t.Fatalf("offer 3 = %+v, want the freshly resolved 70", r3)
+	}
+	if _, ok := got[4]; ok {
+		t.Fatal("offer 4 has no Peach rating anywhere; it must stay unrated")
+	}
+}
