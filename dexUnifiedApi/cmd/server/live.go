@@ -383,6 +383,23 @@ type liveOutOffer struct {
 	Lifecycle                 []LifecyclePoint              `json:"lifecycle,omitempty"`
 	ResolvedRoute             *resolvedRoute                `json:"-"`
 	RouteResolution           routeResolution               `json:"-"`
+	// capInputs is what pricing a trade at a viewer's max position size needs.
+	// The capped fields above are filled per subscription by withPositionCap,
+	// never by the shared book build.
+	capInputs liveCapInputs
+}
+
+// liveCapInputs carries an offer's pricing inputs from the book build so the
+// capped scenario can be computed for each viewer's own cap.
+type liveCapInputs struct {
+	offer              LiveOffer
+	premiumPct         float64
+	btcSize            float64
+	refPrice           float64
+	excludedSpotCEXes  []string
+	excludedHedgeCEXes []string
+	feeTier            string
+	coupledHedge       bool
 }
 
 func normalizePriceType(priceType *string) string {
@@ -607,7 +624,7 @@ func cappedTradeIsExecutable(o LiveOffer, btcCap, fiatCap float64) bool {
 	if checkBTC && o.BTCMin != nil && *o.BTCMin > btcCap+1e-12 {
 		return false
 	}
-	if checkFiat && o.FiatMin != nil && float64(*o.FiatMin) > fiatCap {
+	if checkFiat && o.FiatMin != nil && *o.FiatMin > fiatCap {
 		return false
 	}
 	return true
@@ -769,7 +786,15 @@ type LiveHub struct {
 	book      []liveOutOffer
 	bookReady bool
 	revision  int64
-	rebuildMu sync.Mutex
+	// bookRevision is the revision h.book was built for.
+	bookRevision int64
+	rebuildMu    sync.Mutex
+
+	// cappedBooks caches each (fiat, cap) view of the book for bookRevision
+	// of cappedRevision, so viewers sharing a cap share the computation.
+	cappedMu       sync.Mutex
+	cappedRevision int64
+	cappedBooks    map[liveCapKey][]liveOutOffer
 
 	subsMu      sync.Mutex
 	subscribers map[chan []byte]liveSubscription
@@ -790,6 +815,9 @@ var liveRefreshMu sync.Mutex
 type liveSubscription struct {
 	cex  string
 	fiat string
+	// capFiat is the viewer's max position size in fiat. It only shapes the
+	// displayed capped scenario; routes come from the server's settings.
+	capFiat float64
 }
 
 var hub = &LiveHub{
@@ -829,6 +857,7 @@ func (h *LiveHub) rebuildRouteBook() {
 	h.bookMu.Lock()
 	h.book = book
 	h.bookReady = true
+	h.bookRevision = revision
 	h.bookMu.Unlock()
 	if appMetrics != nil {
 		for _, offer := range book {
@@ -1151,38 +1180,6 @@ func (h *LiveHub) buildOutOffers(settings transactionalRoutingSettings) []liveOu
 			}
 		}
 
-		// If a max fiat limit is set and the offer's full size exceeds it, compute a second
-		// breakdown capped to that fiat amount so the frontend can show both side by side.
-		var bdCapped *tradecost.CostBreakdown
-		var hedgelessOnlyCapped *tradecost.CostBreakdown
-		var manualOptionsCapped *tradecost.ManualRouteOptions
-		var abortCapped *tradecost.AbortCostBreakdown
-		var tcCapped, npCapped *float64
-		var profitBTCCapped, profitFiatCapped *float64
-		var cappedExecutable *bool
-		if settings.AmountFiat != nil && *settings.AmountFiat > 0 && offerPrice > 0 {
-			btcCap := *settings.AmountFiat / offerPrice
-			executable := cappedTradeIsExecutable(o, btcCap, *settings.AmountFiat)
-			cappedExecutable = &executable
-			if executable && btcSize > btcCap {
-				tc2, np2, bd2 := computeNetPremiumFieldsFull(pct, btcCap, offerPrice, o.Exchange, o.Direction, 0, excludedSpotCEXes, excludedHedgeCEXes, settings.FeeTier, settings.CoupledHedge, o.SecurityDepositPct)
-				bdCapped = &bd2
-				if bd2.RouteCEX == "" {
-					hedgelessOnlyCapped = computeHedgelessOnlyBreakdown(pct, btcCap, offerPrice, o.Exchange, o.Direction, 0, excludedSpotCEXes, excludedHedgeCEXes, settings.FeeTier, settings.CoupledHedge, o.SecurityDepositPct)
-				}
-				options := computeManualRouteOptions(btcCap, offerPrice, o.Exchange, o.Direction, 0, excludedSpotCEXes, excludedHedgeCEXes, settings.FeeTier)
-				manualOptionsCapped = &options
-				abort2 := tradecost.AbortCostFromBreakdown(bd2)
-				abortCapped = &abort2
-				tcCapped = &tc2
-				npCapped = &np2
-				profitBTC := bd2.EstimatedProfitBTC
-				profitFiat := tradecost.Round2(profitBTC * offerPrice)
-				profitBTCCapped = &profitBTC
-				profitFiatCapped = &profitFiat
-			}
-		}
-
 		// If the offer has a minimum amount below its full size, compute a third
 		// breakdown at that minimum so the frontend can show the smallest viable trade.
 		var bdMin *tradecost.CostBreakdown
@@ -1203,59 +1200,89 @@ func (h *LiveHub) buildOutOffers(settings transactionalRoutingSettings) []liveOu
 
 		result = append(result, liveOutOffer{
 			VenueNodePubKey: o.VenueNodePubKey, VenueNodeName: o.VenueNodeName, VenueCoordinatorID: o.VenueCoordinatorID, SourceEventID: o.SourceEventID, SourceEventCreatedAt: o.SourceEventCreatedAt, ProtocolVersion: o.ProtocolVersion,
-			ID:                        o.ID,
-			Exchange:                  o.Exchange,
-			FiatCurrency:              o.FiatCurrency,
-			Direction:                 o.Direction,
-			Price:                     o.Price,
-			RawPremiumPct:             pct,
-			PriceDiffPct:              pct,
-			RefPrice:                  offerPrice,
-			TradeCostPct:              tradeCostPct,
-			NetPremiumPct:             netPremium,
-			EstimatedProfitBTC:        bd.EstimatedProfitBTC,
-			EstimatedProfitFiat:       tradecost.Round2(bd.EstimatedProfitBTC * offerPrice),
-			CostBreakdown:             bd,
-			CostBreakdownCapped:       bdCapped,
-			CappedTradeExecutable:     cappedExecutable,
-			AbortCost:                 tradecost.AbortCostFromBreakdown(bd),
-			AbortCostCapped:           abortCapped,
-			TradeCostPctCapped:        tcCapped,
-			NetPremiumPctCapped:       npCapped,
-			EstimatedProfitBTCCapped:  profitBTCCapped,
-			EstimatedProfitFiatCapped: profitFiatCapped,
-			CostBreakdownMin:          bdMin,
-			HedgelessOnlyBreakdown:    hedgelessOnly,
-			HedgelessOnlyCapped:       hedgelessOnlyCapped,
-			HedgelessOnlyMin:          hedgelessOnlyMin,
-			ManualRouteOptions:        manualOptions,
-			ManualRouteOptionsCapped:  manualOptionsCapped,
-			ManualRouteOptionsMin:     manualOptionsMin,
-			TradeCostPctMin:           tcMin,
-			NetPremiumPctMin:          npMin,
-			BTCMin:                    o.BTCMin,
-			BTCMax:                    o.BTCMax,
-			FiatMin:                   o.FiatMin,
-			FiatMax:                   o.FiatMax,
-			VolumeDenomination:        o.VolumeDenomination,
-			PaymentMethods:            o.PaymentMethods,
-			OfferID:                   o.OfferID,
-			FirstSeen:                 o.FirstSeen,
-			LastSeen:                  o.LastSeen,
-			IsLive:                    true,
-			PriceType:                 o.PriceType,
-			SellerRatingScore:         o.SellerRatingScore,
-			SellerRatingConfidence:    o.SellerRatingConfidence,
-			SellerRatingRaw:           o.SellerRatingRaw,
-			SellerRatingSignals:       o.SellerRatingSignals,
-			CounterpartyStakeBTC:      o.CounterpartyStakeBTC,
-			CounterpartyStakePct:      o.CounterpartyStakePct,
-			Lifecycle:                 lc[o.ID],
-			ResolvedRoute:             selectedRoute,
-			RouteResolution:           resolution,
+			ID:                     o.ID,
+			Exchange:               o.Exchange,
+			FiatCurrency:           o.FiatCurrency,
+			Direction:              o.Direction,
+			Price:                  o.Price,
+			RawPremiumPct:          pct,
+			PriceDiffPct:           pct,
+			RefPrice:               offerPrice,
+			TradeCostPct:           tradeCostPct,
+			NetPremiumPct:          netPremium,
+			EstimatedProfitBTC:     bd.EstimatedProfitBTC,
+			EstimatedProfitFiat:    tradecost.Round2(bd.EstimatedProfitBTC * offerPrice),
+			CostBreakdown:          bd,
+			AbortCost:              tradecost.AbortCostFromBreakdown(bd),
+			CostBreakdownMin:       bdMin,
+			HedgelessOnlyBreakdown: hedgelessOnly,
+			HedgelessOnlyMin:       hedgelessOnlyMin,
+			ManualRouteOptions:     manualOptions,
+			ManualRouteOptionsMin:  manualOptionsMin,
+			TradeCostPctMin:        tcMin,
+			NetPremiumPctMin:       npMin,
+			BTCMin:                 o.BTCMin,
+			BTCMax:                 o.BTCMax,
+			FiatMin:                o.FiatMin,
+			FiatMax:                o.FiatMax,
+			VolumeDenomination:     o.VolumeDenomination,
+			PaymentMethods:         o.PaymentMethods,
+			OfferID:                o.OfferID,
+			FirstSeen:              o.FirstSeen,
+			LastSeen:               o.LastSeen,
+			IsLive:                 true,
+			PriceType:              o.PriceType,
+			SellerRatingScore:      o.SellerRatingScore,
+			SellerRatingConfidence: o.SellerRatingConfidence,
+			SellerRatingRaw:        o.SellerRatingRaw,
+			SellerRatingSignals:    o.SellerRatingSignals,
+			CounterpartyStakeBTC:   o.CounterpartyStakeBTC,
+			CounterpartyStakePct:   o.CounterpartyStakePct,
+			Lifecycle:              lc[o.ID],
+			ResolvedRoute:          selectedRoute,
+			RouteResolution:        resolution,
+			capInputs: liveCapInputs{
+				offer: o, premiumPct: pct, btcSize: btcSize, refPrice: offerPrice,
+				excludedSpotCEXes: excludedSpotCEXes, excludedHedgeCEXes: excludedHedgeCEXes,
+				feeTier: settings.FeeTier, coupledHedge: settings.CoupledHedge,
+			},
 		})
 	}
 	return result
+}
+
+// withPositionCap prices the offer at the viewer's max position size. capFiat
+// is in the offer's own currency, so the cap means the same amount of money
+// in every fiat. An offer larger than the cap gets a capped scenario; an
+// offer whose minimum is above the cap is marked not executable.
+func withPositionCap(out liveOutOffer, capFiat float64) liveOutOffer {
+	in := out.capInputs
+	if capFiat <= 0 || in.refPrice <= 0 {
+		return out
+	}
+	btcCap := capFiat / in.refPrice
+	executable := cappedTradeIsExecutable(in.offer, btcCap, capFiat)
+	out.CappedTradeExecutable = &executable
+	if !executable || in.btcSize <= btcCap {
+		return out
+	}
+	o := in.offer
+	tc, np, bd := computeNetPremiumFieldsFull(in.premiumPct, btcCap, in.refPrice, o.Exchange, o.Direction, 0, in.excludedSpotCEXes, in.excludedHedgeCEXes, in.feeTier, in.coupledHedge, o.SecurityDepositPct)
+	out.CostBreakdownCapped = &bd
+	if bd.RouteCEX == "" {
+		out.HedgelessOnlyCapped = computeHedgelessOnlyBreakdown(in.premiumPct, btcCap, in.refPrice, o.Exchange, o.Direction, 0, in.excludedSpotCEXes, in.excludedHedgeCEXes, in.feeTier, in.coupledHedge, o.SecurityDepositPct)
+	}
+	options := computeManualRouteOptions(btcCap, in.refPrice, o.Exchange, o.Direction, 0, in.excludedSpotCEXes, in.excludedHedgeCEXes, in.feeTier)
+	out.ManualRouteOptionsCapped = &options
+	abort := tradecost.AbortCostFromBreakdown(bd)
+	out.AbortCostCapped = &abort
+	out.TradeCostPctCapped = &tc
+	out.NetPremiumPctCapped = &np
+	profitBTC := bd.EstimatedProfitBTC
+	profitFiat := tradecost.Round2(profitBTC * in.refPrice)
+	out.EstimatedProfitBTCCapped = &profitBTC
+	out.EstimatedProfitFiatCapped = &profitFiat
+	return out
 }
 
 // computeOutOffers only filters the already-resolved book. The price and all
@@ -1263,6 +1290,7 @@ func (h *LiveHub) buildOutOffers(settings transactionalRoutingSettings) []liveOu
 func (h *LiveHub) computeOutOffers(_ float64, sub liveSubscription) []liveOutOffer {
 	h.bookMu.RLock()
 	ready := h.bookReady
+	revision := h.bookRevision
 	book := append([]liveOutOffer(nil), h.book...)
 	h.bookMu.RUnlock()
 	if !ready {
@@ -1284,7 +1312,69 @@ func (h *LiveHub) computeOutOffers(_ float64, sub liveSubscription) []liveOutOff
 			filtered = append(filtered, offer)
 		}
 	}
-	return filtered
+	if sub.capFiat <= 0 {
+		return filtered
+	}
+	key := liveCapKey{fiat: strings.ToUpper(sub.fiat), capFiat: sub.capFiat}
+	if ready {
+		if cached, ok := h.cachedCappedBook(revision, key); ok {
+			return cached
+		}
+	}
+	// Every offer here is in sub.fiat, the currency the cap is expressed in.
+	capped := make([]liveOutOffer, len(filtered))
+	for i, offer := range filtered {
+		capped[i] = withPositionCap(offer, sub.capFiat)
+	}
+	if ready {
+		h.storeCappedBook(revision, key, capped)
+	}
+	return capped
+}
+
+// maxPositionCapFiat bounds the ?max_fiat_limit= a viewer may send.
+const maxPositionCapFiat = 1e9
+
+// queryMaxFiatLimit reads the viewer's max position size (?max_fiat_limit=),
+// an amount in the request's fiat. It is rounded to whole units so near-equal
+// caps share one cached view; 0 means no cap.
+func queryMaxFiatLimit(r *http.Request) float64 {
+	v, err := strconv.ParseFloat(r.URL.Query().Get("max_fiat_limit"), 64)
+	if err != nil || math.IsNaN(v) || v < 1 {
+		return 0
+	}
+	return math.Round(math.Min(v, maxPositionCapFiat))
+}
+
+type liveCapKey struct {
+	fiat    string
+	capFiat float64
+}
+
+// maxCappedBooks bounds the per-revision cache; caps are viewer input.
+const maxCappedBooks = 32
+
+func (h *LiveHub) cachedCappedBook(revision int64, key liveCapKey) ([]liveOutOffer, bool) {
+	h.cappedMu.Lock()
+	defer h.cappedMu.Unlock()
+	if h.cappedRevision != revision {
+		return nil, false
+	}
+	book, ok := h.cappedBooks[key]
+	if !ok {
+		return nil, false
+	}
+	return append([]liveOutOffer(nil), book...), true
+}
+
+func (h *LiveHub) storeCappedBook(revision int64, key liveCapKey, book []liveOutOffer) {
+	h.cappedMu.Lock()
+	defer h.cappedMu.Unlock()
+	if h.cappedRevision != revision || h.cappedBooks == nil || len(h.cappedBooks) >= maxCappedBooks {
+		h.cappedRevision = revision
+		h.cappedBooks = make(map[liveCapKey][]liveOutOffer)
+	}
+	h.cappedBooks[key] = append([]liveOutOffer(nil), book...)
 }
 
 // computePayload builds the JSON payload for a given subscription config.
@@ -1357,8 +1447,9 @@ func handleLiveOffersWS(w http.ResponseWriter, r *http.Request) {
 	liveHub := hub
 
 	sub := liveSubscription{
-		cex:  queryCex(r),
-		fiat: queryFiat(r),
+		cex:     queryCex(r),
+		fiat:    queryFiat(r),
+		capFiat: queryMaxFiatLimit(r),
 	}
 
 	ws, err := upgrader.Upgrade(w, r, nil)

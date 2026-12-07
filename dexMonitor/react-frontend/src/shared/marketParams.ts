@@ -34,8 +34,16 @@ export function appendTradeCostParams(search: URLSearchParams, params: MarketReq
   return search;
 }
 
+/**
+ * Live offers come from the server's route book; routing preferences stay
+ * server-side. The max position size is sent because it only prices the
+ * displayed Net Capped scenario, as an amount in the selected fiat.
+ */
 export function buildLiveOffersSearch(params: MarketRequestParams): string {
   const search = new URLSearchParams({ cex: params.cex, fiat: params.fiat });
+  if (params.maxFiatLimit != null && params.maxFiatLimit > 0) {
+    search.set('max_fiat_limit', String(params.maxFiatLimit));
+  }
   return search.toString();
 }
 
