@@ -1351,3 +1351,39 @@ func TestSaveSnapshotKeepsServerResolvedRatingWhenFeedHasNone(t *testing.T) {
 		t.Fatalf("hodlhodl rating = score %v conf %v; want the feed's 'unavailable' to overwrite", score, conf)
 	}
 }
+
+// Regression: prod's offers.seller_rating_confidence is a legacy VARCHAR
+// column (fresh installs get the enum). An explicit enum cast in the upsert's
+// CASE failed there with "CASE types seller_rating_confidence and character
+// varying cannot be matched", so every upsert rolled back and the live book
+// stopped updating. The upsert must work against both column types.
+func TestSaveSnapshotUpsertWorksOnLegacyVarcharRatingConfidence(t *testing.T) {
+	db := testdb.Open(t)
+	if _, err := db.Exec(`ALTER TABLE offers ALTER COLUMN seller_rating_confidence TYPE VARCHAR(32) USING seller_rating_confidence::text`); err != nil {
+		t.Fatalf("simulate legacy varchar column: %v", err)
+	}
+	btcMin := 0.01
+	btcMax := 0.02
+	rated := offer{OfferID: "hh-varchar-1", FiatCurrency: "EUR", Price: 61000, BTCMin: &btcMin, BTCMax: &btcMax, PriceType: priceTypeFixed()}
+	applyRating(&rated, mapHodlHodlTrader(hodlHodlTrader{TradesCount: 42, Rating: floatPtr(0.98)}))
+	// Insert, then the conflict-update path that carries the CASE.
+	for i := 0; i < 2; i++ {
+		if got := saveSnapshot(db, "hodlhodl", "EUR", "ask", 60000, []offer{rated}); len(got) != 1 {
+			t.Fatalf("cycle %d: live len = %d, want 1", i, len(got))
+		}
+	}
+	unrated := offer{OfferID: "peach-varchar-1", FiatCurrency: "EUR", Price: 61000, BTCMin: &btcMin, BTCMax: &btcMax, PriceType: priceTypeFixed(), MakerID: "peach-maker-v"}
+	for i := 0; i < 2; i++ {
+		if got := saveSnapshot(db, "peachbitcoin", "EUR", "ask", 60000, []offer{unrated}); len(got) != 1 {
+			t.Fatalf("peach cycle %d: live len = %d, want 1", i, len(got))
+		}
+	}
+	var conf *string
+	if err := db.QueryRow(`SELECT seller_rating_confidence FROM offers
+		WHERE exchange = 'hodlhodl' AND offer_id = 'hh-varchar-1'`).Scan(&conf); err != nil {
+		t.Fatalf("read hodlhodl offer: %v", err)
+	}
+	if conf == nil || *conf == "" {
+		t.Fatalf("hodlhodl confidence = %v; want the feed's rating stored", conf)
+	}
+}
