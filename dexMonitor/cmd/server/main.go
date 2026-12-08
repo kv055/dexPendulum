@@ -94,7 +94,8 @@ SELECT
 	avg_lifecycle_price, avg_hedge_notional_fiat, avg_leverage_used,
 	avg_recommended_collateral_fiat, lifecycle_observation_count,
 	price_type, best_route_cex, routing_profile, routing_fee_detail, security_deposit_pct,
-	counterparty_stake_btc, counterparty_stake_pct
+	counterparty_stake_btc, counterparty_stake_pct,
+	seller_rating_score, seller_rating_confidence, seller_rating_raw
 FROM offers
 WHERE last_seen >= ?
 ORDER BY last_seen DESC
@@ -633,6 +634,27 @@ type pastProfitableOrderAPI struct {
 	Analysis       pastOfferAnalysisAPI       `json:"analysis"`
 	VolumeLimits   pastOfferVolumeLimits      `json:"volume_limits"`
 	Offer          map[string]any             `json:"offer"`
+	pastOrderMakerTrust
+}
+
+// pastOrderMakerTrust lifts the maker's reputation and stake onto every past
+// order row (compact and detailed), so the Past trades table can render the
+// same Reputation/Stake columns as the live table without waiting for the
+// detailed payload's nested offer map.
+type pastOrderMakerTrust struct {
+	SellerRatingScore      *float64 `json:"seller_rating_score"`
+	SellerRatingConfidence any      `json:"seller_rating_confidence"`
+	SellerRatingRaw        any      `json:"seller_rating_raw,omitempty"`
+	CounterpartyStakePct   *float64 `json:"counterparty_stake_pct"`
+}
+
+func buildPastOrderMakerTrust(o map[string]any) pastOrderMakerTrust {
+	return pastOrderMakerTrust{
+		SellerRatingScore:      offerFloatPtrPreserveZero(o, "seller_rating_score"),
+		SellerRatingConfidence: nilIfEmpty(offerString(o, "seller_rating_confidence")),
+		SellerRatingRaw:        offerRawJSON(o, "seller_rating_raw"),
+		CounterpartyStakePct:   offerFloatPtr(o, "counterparty_stake_pct"),
+	}
 }
 
 type pastProfitableOrderCompactAPI struct {
@@ -644,6 +666,7 @@ type pastProfitableOrderCompactAPI struct {
 	Status         pastOfferStatus            `json:"status"`
 	Pricing        pastOfferPricing           `json:"pricing"`
 	Summary        pastProfitableOrderSummary `json:"summary"`
+	pastOrderMakerTrust
 }
 
 func handlePastProfitableOrders(w http.ResponseWriter, r *http.Request) {
@@ -1748,6 +1771,8 @@ func buildPastProfitableOrderAPI(o map[string]any, analysis pastOfferAnalysis, a
 		Analysis:       pastOffer.Analysis,
 		VolumeLimits:   pastOffer.VolumeLimits,
 		Offer:          buildOfferTablePayload(o),
+
+		pastOrderMakerTrust: buildPastOrderMakerTrust(o),
 	}
 }
 
@@ -1799,6 +1824,8 @@ func buildPastProfitableOrderCompactAPI(o map[string]any, analysis pastOfferAnal
 		Status:         pastOffer.Status,
 		Pricing:        pastOffer.Pricing,
 		Summary:        buildPastProfitableOrderSummary(analysis, offerAnalysis, takerOpportunityModeNetFull),
+
+		pastOrderMakerTrust: buildPastOrderMakerTrust(o),
 	}
 }
 

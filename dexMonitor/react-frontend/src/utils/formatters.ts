@@ -59,15 +59,19 @@ export function formatTimeOnly(ts: string | Date | number, timezone: string): st
 export function formatDateTimeLabel(ts: string | Date | number, timezone: string): string {
   const date = ts instanceof Date ? ts : typeof ts === 'number' ? new Date(ts * 1000) : parseUtcTimestamp(ts);
   if (!date) return '—';
-  return date.toLocaleString('en-GB', {
+  // Compact dd.mm.yy HH:MM (e.g. "20.12.26 14:05") for the table columns.
+  // Built from parts so the output does not depend on a locale's separators.
+  const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: timezone,
-    year: 'numeric',
-    month: 'short',
+    year: '2-digit',
+    month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
-    hour12: false,
-  });
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find(p => p.type === type)?.value ?? '';
+  return `${part('day')}.${part('month')}.${part('year')} ${part('hour')}:${part('minute')}`;
 }
 
 export function durationMinutes(first: string | null, last: string | null): number {

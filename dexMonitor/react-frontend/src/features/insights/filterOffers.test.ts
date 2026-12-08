@@ -83,4 +83,38 @@ describe('offer filtering', () => {
 
     expect(applyOfferFilters(offers, filters, null, { tradeMode: 'hedgeless_double_collateral' }).map(item => item.id)).toEqual([1]);
   });
+  it('net capped prices an offer below the cap at its full size', () => {
+    const costs = {} as LiveOfferScenarioCosts;
+    const scenario = (fiat: number, netPct: number, profitFiat: number): LiveOfferScenario => ({
+      trade_size_btc: fiat / 50000, trade_size_fiat: fiat,
+      route: { cex: 'kraken', settlement: '' },
+      premium: { trade_cost_percent: 1, net_percent: netPct },
+      profit: { btc: profitFiat / 50000, fiat: profitFiat },
+      costs,
+    });
+    const live = { is_live: true, first_seen: '2026-12-07 10:00:00', last_seen: '2026-12-07 10:05:00' };
+    const large: Offer = {
+      id: 1, exchange: 'bisq', direction: 'bid', payment_methods: ['SEPA'], offer_id: '1', status: live,
+      analysis: { full_volume: scenario(2000, 5, 100), capped_volume: { ...scenario(800, 4, 32), cap_fiat: 800 } },
+    };
+    const small: Offer = {
+      id: 2, exchange: 'bisq', direction: 'bid', payment_methods: ['SEPA'], offer_id: '2', status: live,
+      analysis: { full_volume: scenario(500, 6, 30) },
+    };
+    const filtered = applyOfferFilters([large, small], {
+      ...INITIAL_FILTERS,
+      status: '', premiumOnly: true, premiumMode: 'net_capped',
+      rangeMetric: 'profit', profitMin: '20', profitMax: '50',
+    }, null);
+    expect(filtered.map(item => item.id)).toEqual([1, 2]);
+
+    // An offer whose minimum is above the cap cannot be taken within it.
+    const minAboveCap: Offer = {
+      ...small, id: 3, offer_id: '3',
+      analysis: { full_volume: scenario(1746, 6, 90), capped_volume_executable: false },
+    };
+    const capped = { ...INITIAL_FILTERS, status: '', premiumOnly: false, premiumMode: 'net_capped' as const };
+    expect(applyOfferFilters([large, small, minAboveCap], capped, null).map(item => item.id)).not.toContain(3);
+    expect(applyOfferFilters([minAboveCap], { ...capped, premiumMode: 'net_full' }, null).map(item => item.id)).toEqual([3]);
+  });
 });

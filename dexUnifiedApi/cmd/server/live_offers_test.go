@@ -637,8 +637,10 @@ func TestHandleLiveOffersRESTIncludesCappedProfitFields(t *testing.T) {
 	est := tradecost.NewFixedEstimatorForTesting("kraken", "bisq", 0.0025, 0.00015, 0.001, 0.00005)
 	tradeCostEstimators = map[string]*tradecost.TradeCostEstimator{"kraken": est}
 	tradeRouteOptimizer = tradecost.NewTradeRouteOptimizer(tradeCostEstimators)
-	capAmount := 5.0
-	hub.setTransactionalRoutingSettings(transactionalRoutingSettings{AmountSource: "capped_volume", AmountFiat: &capAmount, FeeTier: "economic"})
+	// The routing amount must not leak into the displayed cap: the viewer's
+	// max_fiat_limit decides the capped scenario.
+	routingAmount := 1000.0
+	hub.setTransactionalRoutingSettings(transactionalRoutingSettings{AmountSource: "custom", AmountFiat: &routingAmount, FeeTier: "economic"})
 
 	btcMin := 0.02
 	btcMax := 0.1
@@ -653,7 +655,7 @@ func TestHandleLiveOffersRESTIncludesCappedProfitFields(t *testing.T) {
 		LastSeen:  "2026-04-01 12:00:00",
 	}})
 
-	req := httptest.NewRequest(http.MethodGet, "/api/live_offers?cex=kraken", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/live_offers?cex=kraken&max_fiat_limit=5", nil)
 	rec := httptest.NewRecorder()
 
 	handleLiveOffersREST(rec, req)
@@ -673,6 +675,9 @@ func TestHandleLiveOffersRESTIncludesCappedProfitFields(t *testing.T) {
 	offer := offers[0]
 	if offer.Analysis.CappedVolume == nil {
 		t.Fatal("expected capped cost breakdown")
+	}
+	if offer.Analysis.CappedVolumeExecutable == nil || !*offer.Analysis.CappedVolumeExecutable {
+		t.Fatal("expected the capped trade to be executable")
 	}
 	assertFloat(t, offer.BTCNetworkFee.BTC, 0.00005)
 	if offer.Analysis.CappedVolume.CapFiat == nil {
@@ -1163,5 +1168,78 @@ func TestLiveOffersRESTReturns503WhenPayloadUnavailable(t *testing.T) {
 	}
 	if rec.Body.String() == "[]\n" || rec.Body.String() == "[]" {
 		t.Fatal("REST marshal failure returned empty offer list")
+	}
+}
+
+// The viewer's cap is an amount in the requested fiat: a USD view caps USD
+// offers at that many dollars, and an offer whose minimum is above the cap
+// has no capped trade.
+func TestLiveOffersCapIsInTheRequestedFiat(t *testing.T) {
+	oldOptimizer := tradeRouteOptimizer
+	oldEstimators := tradeCostEstimators
+	oldHubOffers := hub.getOffers()
+	oldKrakenPrice := getCexPrice("kraken")
+	defer func() {
+		tradeRouteOptimizer = oldOptimizer
+		tradeCostEstimators = oldEstimators
+		setCexPrice("kraken", oldKrakenPrice)
+		hub.setOffers(oldHubOffers)
+	}()
+
+	setCexPrice("kraken", 100)
+	est := tradecost.NewFixedEstimatorForTesting("kraken", "bisq", 0.0025, 0.00015, 0.001, 0.00005)
+	tradeCostEstimators = map[string]*tradecost.TradeCostEstimator{"kraken": est}
+	tradeRouteOptimizer = tradecost.NewTradeRouteOptimizer(tradeCostEstimators)
+
+	f64 := func(v float64) *float64 { return &v }
+	hub.setOffers([]LiveOffer{
+		// USD reference 200/BTC: 0.1 BTC is a $20 offer with a $2 minimum.
+		{ID: 1, Exchange: "bisq", Direction: "bid", FiatCurrency: "USD", Price: 205, ReferencePrice: 200,
+			BTCMin: f64(0.01), BTCMax: f64(0.1), FiatMin: f64(2), FiatMax: f64(20), VolumeDenomination: "USD",
+			FirstSeen: "2026-04-01 12:00:00", LastSeen: "2026-04-01 12:00:00"},
+		// A fixed $15 offer cannot be taken within a $5 cap.
+		{ID: 2, Exchange: "bisq", Direction: "bid", FiatCurrency: "USD", Price: 205, ReferencePrice: 200,
+			BTCMin: f64(0.075), BTCMax: f64(0.075), FiatMin: f64(15), FiatMax: f64(15), VolumeDenomination: "USD",
+			FirstSeen: "2026-04-01 12:00:00", LastSeen: "2026-04-01 12:00:00"},
+	})
+
+	get := func(query string) map[int64]liveOfferAPI {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handleLiveOffersREST(rec, httptest.NewRequest(http.MethodGet, "/api/live_offers?"+query, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d", query, rec.Code)
+		}
+		var offers []liveOfferAPI
+		if err := json.Unmarshal(rec.Body.Bytes(), &offers); err != nil {
+			t.Fatalf("%s: decode: %v", query, err)
+		}
+		byID := make(map[int64]liveOfferAPI, len(offers))
+		for _, offer := range offers {
+			byID[offer.ID] = offer
+		}
+		return byID
+	}
+
+	// Twice: the second response comes from the per-revision cache.
+	for range 2 {
+		offers := get("cex=kraken&fiat=USD&max_fiat_limit=5")
+		ranged, fixed := offers[1], offers[2]
+		if ranged.Analysis.CappedVolume == nil {
+			t.Fatal("expected a capped scenario for the $20 offer")
+		}
+		assertFloat(t, *ranged.Analysis.CappedVolume.CapFiat, 5)
+		assertFloat(t, ranged.Analysis.CappedVolume.TradeSizeBTC, 0.025) // $5 at $200/BTC
+		if fixed.Analysis.CappedVolumeExecutable == nil || *fixed.Analysis.CappedVolumeExecutable {
+			t.Fatal("a fixed $15 offer must not be executable within a $5 cap")
+		}
+		if fixed.Analysis.CappedVolume != nil {
+			t.Fatal("a non-executable offer must not get a capped scenario")
+		}
+	}
+
+	uncapped := get("cex=kraken&fiat=USD")[1]
+	if uncapped.Analysis.CappedVolume != nil || uncapped.Analysis.CappedVolumeExecutable != nil {
+		t.Fatal("without max_fiat_limit there must be no capped scenario")
 	}
 }

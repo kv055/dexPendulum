@@ -160,7 +160,11 @@ function scenarioKind(sel: ScenarioSelector): ScenarioKind {
 function pickScenario(offer: Offer, sel: ScenarioSelector) {
   switch (scenarioKind(sel)) {
     case 'capped':
-      return offer.analysis?.capped_volume;
+      // No trade within the cap reaches the offer's minimum amount.
+      if (!isCappedTradeExecutable(offer)) return undefined;
+      // The server only builds a capped scenario when the offer is larger than
+      // the cap; a smaller offer's capped trade is its full trade.
+      return offer.analysis?.capped_volume ?? offer.analysis?.full_volume;
     case 'min':
       return offer.analysis?.min_volume;
     default:
@@ -212,6 +216,14 @@ export function getEstimatedProfitFiat(offer: Offer, sel: ScenarioSelector = fal
 export function getCappedTradeSizeBtc(offer: Offer): number | null {
   if (offer.analysis?.capped_volume) return offer.analysis.capped_volume.trade_size_btc;
   return offer.cost_breakdown_capped?.btc_amount ?? null;
+}
+
+/**
+ * False when the offer's minimum amount is above the max fiat limit, so the
+ * offer cannot be taken within the cap and has no Net Capped trade.
+ */
+export function isCappedTradeExecutable(offer: Offer): boolean {
+  return offer.analysis?.capped_volume_executable !== false;
 }
 
 export function hasCappedScenario(offer: Offer): boolean {

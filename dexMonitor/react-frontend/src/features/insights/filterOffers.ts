@@ -2,6 +2,7 @@ import type { Filters, Offer, TradeMode } from '../../types';
 import {
   getEstimatedProfitFiat,
   getPremiumMetricValue,
+  isCappedTradeExecutable,
   isOfferLive,
   profitScenarioForPremiumMode,
 } from '../../utils/offerAccess';
@@ -39,6 +40,7 @@ export function applyOfferFilters(
     const excluded = new Set(filters.excludedExchanges);
     filtered = filtered.filter(offer => !excluded.has(offer.exchange));
   }
+  if (filters.premiumMode === 'net_capped') filtered = filtered.filter(isCappedTradeExecutable);
   if (!options?.skipPayment && paymentFilter) filtered = filtered.filter(paymentFilter);
   if (filters.status === 'open') filtered = filtered.filter(isOfferLive);
   if (filters.status === 'closed') filtered = filtered.filter(offer => !isOfferLive(offer));

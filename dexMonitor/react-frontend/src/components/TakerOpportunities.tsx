@@ -246,6 +246,7 @@ type SortColumn =
   | 'first_seen'
   | 'last_seen'
   | 'duration'
+  | 'reputation'
   | 'size'
   | 'net_profit';
 
@@ -269,6 +270,7 @@ const DEFAULT_SORT_DIR: Record<SortColumn, SortDir> = {
   first_seen: 'desc',
   last_seen: 'desc',
   duration: 'desc',
+  reputation: 'desc',
   size: 'desc',
   net_profit: 'desc',
 };
@@ -340,6 +342,7 @@ const VALID_SORT_COLUMNS = new Set<SortColumn>([
   'first_seen',
   'last_seen',
   'duration',
+  'reputation',
   'size',
   'net_profit',
 ]);
@@ -522,6 +525,11 @@ function computeProfitMetricBounds(
   };
 }
 
+function orderReputationScore(order: DisplayOrder): number | null {
+  const score = order.seller_rating_score;
+  return score != null && Number.isFinite(score) ? score : null;
+}
+
 function sortProfitableOrders(
   orders: DisplayOrder[],
   sort: SortState,
@@ -530,6 +538,17 @@ function sortProfitableOrders(
   sizeUnit: SizeUnit,
 ): DisplayOrder[] {
   if (sort == null) return [...orders];
+  if (sort.column === 'reputation') {
+    // Unrated makers sort last in both directions, so flipping the order never
+    // floods the top of the table with "—" rows.
+    const sign = sort.dir === 'desc' ? -1 : 1;
+    return [...orders].sort((a, b) => {
+      const ra = orderReputationScore(a);
+      const rb = orderReputationScore(b);
+      if (ra == null || rb == null) return ra == null ? (rb == null ? 0 : 1) : -1;
+      return sign * (ra - rb);
+    });
+  }
   // Each comparator sorts ascending; the sign flip below applies the direction.
   const compare = (a: DisplayOrder, b: DisplayOrder): number => {
     switch (sort.column) {
@@ -645,7 +664,7 @@ function computeFilteredSummary(orders: DisplayOrder[], mode: TakerOpportunityMo
 }
 
 const PROFITABLE_TRADES_GRID_COLS =
-  'grid min-w-[40rem] grid-cols-[minmax(7rem,0.85fr)_minmax(2.75rem,0.3fr)_minmax(4rem,0.45fr)_minmax(8rem,1fr)_minmax(5.5rem,0.75fr)_minmax(6.75rem,0.95fr)_1.25rem_1.25rem] items-center gap-2 sm:min-w-[48rem] sm:grid-cols-[minmax(7rem,0.75fr)_minmax(2.75rem,0.3fr)_minmax(4rem,0.4fr)_minmax(8rem,1fr)_minmax(5.25rem,0.6fr)_minmax(5.75rem,0.75fr)_minmax(6.5rem,0.85fr)_1.25rem_1.25rem] lg:min-w-0 lg:w-full lg:grid-cols-[minmax(0,0.55fr)_minmax(0,0.28fr)_minmax(0,0.42fr)_minmax(0,0.85fr)_minmax(0,0.65fr)_minmax(0,0.65fr)_minmax(0,0.55fr)_minmax(0,0.95fr)_minmax(0,1.15fr)_1.25rem_1.25rem] sm:gap-3';
+  'grid min-w-[48rem] grid-cols-[minmax(7rem,0.85fr)_minmax(2.75rem,0.3fr)_minmax(4rem,0.45fr)_minmax(8rem,1fr)_minmax(4rem,0.45fr)_minmax(4.25rem,0.5fr)_minmax(5.5rem,0.75fr)_minmax(6.75rem,0.95fr)_1.25rem_1.25rem] items-center gap-2 sm:min-w-[58rem] sm:grid-cols-[minmax(7rem,0.75fr)_minmax(2.75rem,0.3fr)_minmax(4rem,0.4fr)_minmax(8rem,1fr)_minmax(4rem,0.45fr)_minmax(4.25rem,0.5fr)_minmax(5.25rem,0.6fr)_minmax(5.75rem,0.75fr)_minmax(6.5rem,0.85fr)_1.25rem_1.25rem] lg:min-w-0 lg:w-full lg:grid-cols-[minmax(0,0.55fr)_minmax(0,0.28fr)_minmax(0,0.42fr)_minmax(0,0.85fr)_minmax(0,0.65fr)_minmax(0,0.65fr)_minmax(0,0.42fr)_minmax(0,0.42fr)_minmax(0,0.55fr)_minmax(0,0.95fr)_minmax(0,1.15fr)_1.25rem_1.25rem] sm:gap-3';
 
 interface TradeRowMetricProps {
   value: string;
@@ -730,6 +749,10 @@ function ProfitableTradesHeader({ fiat, sizeUnit, onSizeUnitChange, netProfitUni
       <span className="hidden lg:flex">
 		<SortHeaderButton label="Last seen" column="last_seen" sort={sort} onSort={onSort} />
       </span>
+      <span className="flex min-w-0" title="Maker reputation score when the offer was last seen">
+        <SortHeaderButton label="Reputation" column="reputation" sort={sort} onSort={onSort} />
+      </span>
+      <span className={th} title="Counterparty security deposit / bond">Stake</span>
       <span className="hidden sm:flex lg:hidden">
         <SortHeaderButton label="Duration" column="duration" sort={sort} onSort={onSort} />
       </span>
@@ -1195,7 +1218,7 @@ function LiveOfferBreakdown({ offer, fiat, scenarioMode, onScenarioModeChange, t
   );
 }
 
-function LiveOffersList({ offers, observedLiveCount, fiat, timezone, loading, chartEnabled, isChartOfferVisible, toggleChartOfferKey, setChartOfferKeysVisible, onSelectOffer, onCloseOffer, tradeMode, onTradeModeChange, scenarioMode, onScenarioModeChange, manualSelection, onManualSelectionChange }: {
+function LiveOffersList({ offers, observedLiveCount, fiat, timezone, loading, chartEnabled, isChartOfferVisible, toggleChartOfferKey, setChartOfferKeysVisible, onSelectOffer, onCloseOffer, tradeMode, onTradeModeChange, scenarioMode, defaultScenarioMode, onScenarioModeChange, manualSelection, onManualSelectionChange }: {
   offers: Offer[];
   observedLiveCount: number;
   fiat: string;
@@ -1210,6 +1233,8 @@ function LiveOffersList({ offers, observedLiveCount, fiat, timezone, loading, ch
   tradeMode: TradeMode;
   onTradeModeChange: (mode: TradeMode) => void;
   scenarioMode: SizeMode;
+  /** Size the rail's premium mode prices rows at; a newly opened row starts here. */
+  defaultScenarioMode: SizeMode;
   onScenarioModeChange: (mode: SizeMode) => void;
   manualSelection: ManualRouteSelection;
   onManualSelectionChange: (selection: ManualRouteSelection) => void;
@@ -1355,11 +1380,11 @@ function LiveOffersList({ offers, observedLiveCount, fiat, timezone, loading, ch
               role="button"
               tabIndex={0}
               data-testid="live-offers-row"
-              onClick={() => { onScenarioModeChange('full'); setExpandedKey(stableKey); onSelectOffer(offer); }}
+              onClick={() => { onScenarioModeChange(defaultScenarioMode); setExpandedKey(stableKey); onSelectOffer(offer); }}
               onKeyDown={event => {
                 if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault();
-                  onScenarioModeChange('full');
+                  onScenarioModeChange(defaultScenarioMode);
                   setExpandedKey(stableKey);
                   onSelectOffer(offer);
                 }
@@ -1449,7 +1474,13 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
   const [expandedScenarioMode, setExpandedScenarioMode] = useState<SizeMode>('full');
   const { exchanges: cexExchanges } = useCEXPermissions();
   const hedgeVenueAvailable = hasEffectiveHedgeVenue(cexExchanges);
-  const [liveScenarioMode, setLiveScenarioMode] = useState<SizeMode>('full');
+  // The live list prices every row at the trade size the rail's premium mode
+  // names, so Net Capped shows (and filters on) the capped volume and profit.
+  const livePremiumScenario: SizeMode = liveFilters.premiumMode === 'net_capped' ? 'capped' : 'full';
+  const [liveScenarioMode, setLiveScenarioMode] = useState<SizeMode>(livePremiumScenario);
+  useEffect(() => {
+    setLiveScenarioMode(livePremiumScenario);
+  }, [livePremiumScenario]);
   const [manualRouteSelection, setManualRouteSelection] = useState<ManualRouteSelection>(DEFAULT_MANUAL_ROUTE_SELECTION);
   const [chartCollapsed, setChartCollapsed] = useState(false);
   const [depthCollapsed, setDepthCollapsed] = useState(false);
@@ -2487,6 +2518,7 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
               tradeMode={liveTradeMode}
               onTradeModeChange={setLiveTradeMode}
               scenarioMode={liveScenarioMode}
+              defaultScenarioMode={livePremiumScenario}
               onScenarioModeChange={setLiveScenarioMode}
               manualSelection={manualRouteSelection}
               onManualSelectionChange={setManualRouteSelection}
@@ -2553,7 +2585,7 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
                 </div>
               ) : (
                 <div
-                  className="relative min-w-[40rem] sm:min-w-[48rem] lg:min-w-0 lg:w-full"
+                  className="relative min-w-[48rem] sm:min-w-[58rem] lg:min-w-0 lg:w-full"
                   style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
                 >
                 {rowVirtualizer.getVirtualItems().map(virtualRow => {
@@ -2608,6 +2640,10 @@ export function TakerOpportunities({ stats, statsNetCapped, statsNetMin, fastOrd
                           </span>
                           <TradeRowMetric value={firstSeenLabel} className="hidden lg:block" />
                           <TradeRowMetric value={seenLabel} className="hidden lg:block" />
+                          <span className="min-w-0 truncate">
+                            <SellerRatingBadge score={order.seller_rating_score} confidence={order.seller_rating_confidence} raw={order.seller_rating_raw} compact />
+                          </span>
+                          <span className="min-w-0 truncate"><CounterpartyStakeBadge pct={order.counterparty_stake_pct ?? null} /></span>
                           <TradeRowMetric value={order.status.duration?.display || '—'} className="hidden sm:block" />
                           {(() => {
                             if (scenarioDataPending) return <TradeRowMetric value="Calculating…" />;

@@ -477,8 +477,9 @@ func corsMiddleware(next http.Handler) http.Handler {
 
 func handleLiveOffersREST(w http.ResponseWriter, r *http.Request) {
 	sub := liveSubscription{
-		cex:  queryCex(r),
-		fiat: queryFiat(r),
+		cex:     queryCex(r),
+		fiat:    queryFiat(r),
+		capFiat: queryMaxFiatLimit(r),
 	}
 	payload := hub.computePayload(getCexPrice(sub.cex), sub)
 	if payload == nil {

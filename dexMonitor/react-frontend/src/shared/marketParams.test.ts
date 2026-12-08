@@ -23,7 +23,7 @@ describe('market request parameters', () => {
     expect(marketRequestKey(params)).not.toBe(marketRequestKey({ ...params, capabilityRevision: 1 }));
   });
 
-  it('does not serialize browser routing preferences into live requests', () => {
+  it('sends only the display cap, not browser routing preferences, with live requests', () => {
     const live = new URLSearchParams(buildLiveOffersSearch(params));
     const past = new URLSearchParams(buildPastOffersSearch(params));
     for (const search of [live, past]) {
@@ -32,7 +32,8 @@ describe('market request parameters', () => {
     }
 	 expect(live.has('coupled_hedge')).toBe(false);
 	 expect(live.has('fee_tier')).toBe(false);
-	 expect(live.has('max_fiat_limit')).toBe(false);
+	 expect(live.get('max_fiat_limit')).toBe('5000');
+	 expect(new URLSearchParams(buildLiveOffersSearch({ ...params, maxFiatLimit: null })).has('max_fiat_limit')).toBe(false);
 	 expect(past.get('max_fiat_limit')).toBe('5000');
     expect(past.has('exclude_payment_methods')).toBe(false);
   });

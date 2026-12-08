@@ -1296,3 +1296,58 @@ func TestSaveSnapshotMostroOfferConflictUpserts(t *testing.T) {
 		t.Fatalf("rows = %d, want 1", count)
 	}
 }
+
+// Regression: Peach listings carry no rating, so every snapshot cycle wrote
+// NULL over the rating the API server had resolved and persisted. Only makers
+// still in the server's in-memory cache got it back, and a restart blanked the
+// whole Peach book (and the ratings of offers that closed meanwhile).
+func TestSaveSnapshotKeepsServerResolvedRatingWhenFeedHasNone(t *testing.T) {
+	db := testdb.Open(t)
+	btcMin := 0.01
+	btcMax := 0.02
+	peach := offer{
+		OfferID:      "peach-keep-1",
+		FiatCurrency: "EUR",
+		Price:        61000,
+		BTCMin:       &btcMin,
+		BTCMax:       &btcMax,
+		PriceType:    priceTypeFixed(),
+		MakerID:      "peach-maker-1",
+	}
+	saveSnapshot(db, "peachbitcoin", "EUR", "ask", 60000, []offer{peach})
+
+	// What the API server's persistPeachRatings writes after resolving.
+	if _, err := db.Exec(`UPDATE offers SET seller_rating_score = 88, seller_rating_confidence = 'feedback_verified',
+		seller_rating_raw = '{"rating":0.9}'::jsonb, seller_rating_signals = '{"source":"peach"}'::jsonb
+		WHERE exchange = 'peachbitcoin' AND offer_id = 'peach-keep-1'`); err != nil {
+		t.Fatalf("simulate server rating persist: %v", err)
+	}
+
+	// Next cycle: same offer, still no rating in the feed.
+	saveSnapshot(db, "peachbitcoin", "EUR", "ask", 60000, []offer{peach})
+
+	var score *float64
+	var conf, raw, signals *string
+	if err := db.QueryRow(`SELECT seller_rating_score, seller_rating_confidence, seller_rating_raw::text, seller_rating_signals::text
+		FROM offers WHERE exchange = 'peachbitcoin' AND offer_id = 'peach-keep-1'`).Scan(&score, &conf, &raw, &signals); err != nil {
+		t.Fatalf("read peach offer: %v", err)
+	}
+	if score == nil || *score != 88 || conf == nil || *conf != "feedback_verified" || raw == nil || signals == nil {
+		t.Fatalf("rating after re-snapshot = score %v conf %v raw %v signals %v; want the server-resolved values kept", score, conf, raw, signals)
+	}
+
+	// A venue whose feed does rate still overwrites — including down to
+	// 'unavailable' with a NULL score.
+	rated := offer{OfferID: "hh-overwrite-1", FiatCurrency: "EUR", Price: 61000, BTCMin: &btcMin, BTCMax: &btcMax, PriceType: priceTypeFixed()}
+	applyRating(&rated, mapHodlHodlTrader(hodlHodlTrader{TradesCount: 42, Rating: floatPtr(0.98)}))
+	saveSnapshot(db, "hodlhodl", "EUR", "ask", 60000, []offer{rated})
+	applyRating(&rated, sellerrating.Unavailable())
+	saveSnapshot(db, "hodlhodl", "EUR", "ask", 60000, []offer{rated})
+	if err := db.QueryRow(`SELECT seller_rating_score, seller_rating_confidence FROM offers
+		WHERE exchange = 'hodlhodl' AND offer_id = 'hh-overwrite-1'`).Scan(&score, &conf); err != nil {
+		t.Fatalf("read hodlhodl offer: %v", err)
+	}
+	if score != nil || conf == nil || *conf != "unavailable" {
+		t.Fatalf("hodlhodl rating = score %v conf %v; want the feed's 'unavailable' to overwrite", score, conf)
+	}
+}

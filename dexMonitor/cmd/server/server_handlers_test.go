@@ -89,7 +89,10 @@ CREATE TABLE offers (
     routing_profile TEXT,
     security_deposit_pct REAL,
     counterparty_stake_btc REAL,
-    counterparty_stake_pct REAL
+    counterparty_stake_pct REAL,
+    seller_rating_score REAL,
+    seller_rating_confidence TEXT,
+    seller_rating_raw TEXT
 );
 
 CREATE TABLE order_lifecycle (
@@ -1151,6 +1154,77 @@ func TestDashboardAnalyticsCustomRangeLoadsRetainedHistoryAtDayBoundaries(t *tes
 // Regression: analyticsOffersQuery once omitted fiat_currency, so the Go-side
 // fiat filter defaulted every row to EUR and the EUR view listed USD/CAD
 // offers with their native-currency sizes and profits labelled as euros.
+// Regression: past orders dropped the maker's reputation — analyticsOffersQuery
+// never selected seller_rating_*, and the compact row had no field for it — so
+// the Past trades table could not show the Reputation column the live table has.
+func TestDashboardAnalyticsPastOrdersCarryMakerReputation(t *testing.T) {
+	withTempOrdersDB(t)
+
+	if _, err := db.Exec(`
+		INSERT INTO offers (exchange, fiat_currency, direction, price, btc_min, btc_max, fiat_min, fiat_max, payment_method, offer_id, avg_ref_price, avg_premium_pct, avg_net_premium_pct, historical_analysis_status, first_seen, last_seen, is_live, seller_rating_score, seller_rating_confidence, seller_rating_raw, counterparty_stake_pct)
+		VALUES
+			('hodlhodl', 'EUR', 'bid', 105, .1, 1, 10, 100, 'SEPA', 'rep-rated', 100, 5, 3, 'analyzed', datetime('now', '-3 hours'), datetime('now', '-1 hour'), 0, 87.5, 'feedback_verified', '{"rating":4.8}', 0.03),
+			('bisq', 'EUR', 'bid', 105, .1, 1, 10, 100, 'SEPA', 'rep-zero', 100, 5, 3, 'analyzed', datetime('now', '-3 hours'), datetime('now', '-1 hour'), 0, 0, 'account_signing', NULL, NULL),
+			('bisq2', 'EUR', 'bid', 105, .1, 1, 10, 100, 'SEPA', 'rep-unstaked', 100, 5, 3, 'analyzed', datetime('now', '-3 hours'), datetime('now', '-1 hour'), 0, NULL, 'unavailable', '{"total_score":0,"five_system_score":0,"ranking":2830}', NULL)
+	`); err != nil {
+		t.Fatalf("insert rated offers: %v", err)
+	}
+
+	body := `{"hours":24,"cex":"kraken","fiat":"EUR","sections":["taker_orders_full","taker_orders"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/dashboard/analytics", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	handleDashboardAnalytics(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Compact  []map[string]any `json:"past_profitable_orders_compact"`
+		Detailed []map[string]any `json:"past_profitable_orders"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	byOfferID := func(rows []map[string]any) map[string]map[string]any {
+		out := map[string]map[string]any{}
+		for _, r := range rows {
+			if id, _ := r["offer_id"].(string); strings.HasPrefix(id, "rep-") {
+				out[id] = r
+			}
+		}
+		return out
+	}
+
+	for name, rows := range map[string][]map[string]any{"compact": resp.Compact, "detailed": resp.Detailed} {
+		got := byOfferID(rows)
+		if len(got) != 3 {
+			t.Fatalf("%s: got %d rep-* orders, want 3 (%v)", name, len(got), got)
+		}
+		rated := got["rep-rated"]
+		if rated["seller_rating_score"] != 87.5 || rated["seller_rating_confidence"] != "feedback_verified" {
+			t.Fatalf("%s: rated row = %v", name, rated)
+		}
+		if raw, ok := rated["seller_rating_raw"].(map[string]any); !ok || raw["rating"] != 4.8 {
+			t.Fatalf("%s: rated raw = %#v, want nested JSON object", name, rated["seller_rating_raw"])
+		}
+		if rated["counterparty_stake_pct"] != 0.03 {
+			t.Fatalf("%s: stake = %v", name, rated["counterparty_stake_pct"])
+		}
+		// A genuine 0 (banned / zero-trust maker) must stay 0, not become "no rating".
+		if score, present := got["rep-zero"]["seller_rating_score"]; !present || score != 0.0 {
+			t.Fatalf("%s: zero score = %v (present=%v), want 0", name, score, present)
+		}
+		unstaked := got["rep-unstaked"]
+		if unstaked["seller_rating_score"] != nil || unstaked["seller_rating_confidence"] != "unavailable" {
+			t.Fatalf("%s: unstaked row = %v", name, unstaked)
+		}
+		if raw, ok := unstaked["seller_rating_raw"].(map[string]any); !ok || raw["total_score"] != 0.0 {
+			t.Fatalf("%s: unstaked raw = %#v, want bisq2 total_score for the unstaked chip", name, unstaked["seller_rating_raw"])
+		}
+	}
+}
+
 func TestDashboardAnalyticsPastOrdersOnlyIncludeRequestedFiat(t *testing.T) {
 	withTempOrdersDB(t)
 

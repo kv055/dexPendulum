@@ -1932,6 +1932,14 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 			live.OfferID = &offerID
 		}
 
+		// keepRating: this venue's listing carries no rating at all (Peach —
+		// reputation is resolved later by the API server and written onto the
+		// row). Overwriting with NULL here wiped that every cycle, so only
+		// makers still in the server's in-memory cache kept a rating, and a
+		// server restart blanked the whole Peach book. Venues that rate in-feed
+		// always set a confidence (even 'unavailable') and still overwrite.
+		keepRating := o.SellerRatingConfidence == nil
+
 		var upsertErr error
 		if found {
 			upsertErr = tx.QueryRow(`UPDATE offers SET
@@ -1951,10 +1959,10 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 				security_deposit_pct = ?,
 				counterparty_stake_btc = ?,
 				counterparty_stake_pct = ?,
-				seller_rating_score = ?,
-				seller_rating_confidence = ?,
-				seller_rating_raw = ?::jsonb,
-				seller_rating_signals = ?::jsonb,
+				seller_rating_score = CASE WHEN ?::boolean THEN offers.seller_rating_score ELSE ?::double precision END,
+				seller_rating_confidence = CASE WHEN ?::boolean THEN offers.seller_rating_confidence ELSE ?::seller_rating_confidence END,
+				seller_rating_raw = CASE WHEN ?::boolean THEN offers.seller_rating_raw ELSE ?::jsonb END,
+				seller_rating_signals = CASE WHEN ?::boolean THEN offers.seller_rating_signals ELSE ?::jsonb END,
 				maker_id = COALESCE(?, maker_id),
 				venue_node_pubkey = COALESCE(?, venue_node_pubkey),
 				venue_node_name = COALESCE(?, venue_node_name),
@@ -1969,8 +1977,8 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 				o.PriceType, o.Price, o.BTCMin, o.BTCMax, o.FiatMin, o.FiatMax, o.FiatMinExact, o.FiatMaxExact, nilIfEmpty(o.VolumeDenomination), nilIfEmptySlice(o.PaymentMethods), nilIfEmpty(o.OfferID),
 				o.SecurityDepositBTC, o.SecurityDepositPct,
 				o.CounterpartyStakeBTC, o.CounterpartyStakePct,
-				o.SellerRatingScore, o.SellerRatingConfidence, nilIfEmptyRawMessage(o.SellerRatingRaw),
-				nilIfEmptyRawMessage(o.SellerRatingSignals),
+				keepRating, o.SellerRatingScore, keepRating, o.SellerRatingConfidence,
+				keepRating, nilIfEmptyRawMessage(o.SellerRatingRaw), keepRating, nilIfEmptyRawMessage(o.SellerRatingSignals),
 				nilIfEmpty(o.MakerID), nilIfEmpty(o.VenueNodePubKey), nilIfEmpty(o.VenueNodeName), nilIfEmpty(o.VenueCoordinatorID), nilIfEmpty(o.SourceEventID), nilIfZeroTime(o.SourceEventCreatedAt), nilIfZeroInt(o.ProtocolVersion), existingID,
 			).Scan(&live.ID, &live.FirstSeen, &live.LastSeen)
 		} else {
@@ -2005,10 +2013,10 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 				security_deposit_pct = ?,
 				counterparty_stake_btc = ?,
 				counterparty_stake_pct = ?,
-				seller_rating_score = ?,
-				seller_rating_confidence = ?,
-				seller_rating_raw = ?::jsonb,
-				seller_rating_signals = ?::jsonb,
+				seller_rating_score = CASE WHEN ?::boolean THEN offers.seller_rating_score ELSE ?::double precision END,
+				seller_rating_confidence = CASE WHEN ?::boolean THEN offers.seller_rating_confidence ELSE ?::seller_rating_confidence END,
+				seller_rating_raw = CASE WHEN ?::boolean THEN offers.seller_rating_raw ELSE ?::jsonb END,
+				seller_rating_signals = CASE WHEN ?::boolean THEN offers.seller_rating_signals ELSE ?::jsonb END,
 				maker_id = COALESCE(?, offers.maker_id),
 				venue_node_pubkey = COALESCE(?, offers.venue_node_pubkey),
 				venue_node_name = COALESCE(?, offers.venue_node_name),
@@ -2029,8 +2037,8 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 				o.PriceType, o.Price, o.BTCMin, o.BTCMax, o.FiatMin, o.FiatMax, o.FiatMinExact, o.FiatMaxExact, nilIfEmpty(o.VolumeDenomination), nilIfEmptySlice(o.PaymentMethods), nilIfEmpty(o.OfferID),
 				o.SecurityDepositBTC, o.SecurityDepositPct,
 				o.CounterpartyStakeBTC, o.CounterpartyStakePct,
-				o.SellerRatingScore, o.SellerRatingConfidence, nilIfEmptyRawMessage(o.SellerRatingRaw),
-				nilIfEmptyRawMessage(o.SellerRatingSignals),
+				keepRating, o.SellerRatingScore, keepRating, o.SellerRatingConfidence,
+				keepRating, nilIfEmptyRawMessage(o.SellerRatingRaw), keepRating, nilIfEmptyRawMessage(o.SellerRatingSignals),
 				nilIfEmpty(o.MakerID), nilIfEmpty(o.VenueNodePubKey), nilIfEmpty(o.VenueNodeName), nilIfEmpty(o.VenueCoordinatorID), nilIfEmpty(o.SourceEventID), nilIfZeroTime(o.SourceEventCreatedAt), nilIfZeroInt(o.ProtocolVersion),
 			).Scan(&live.ID, &live.FirstSeen, &live.LastSeen)
 		}
