@@ -200,6 +200,24 @@
         "github.com/lightningnetwork/lnd"
       ],
       "allowedVersions": "!/\\.rc\\d+$/"
+    },
+    {
+      "description": "lnd's dependency stack (btcwallet, neutrino, lightning-onion, the lnd/* submodules) moved to the split btcd v0.26 modules (chaincfg/v2, wire/v2, txscript/v2) before lnd itself did. dexTakerController lists them only as // indirect; bumped on their own, MVS drags btcd to v0.26, which no longer contains github.com/btcsuite/btcd/chaincfg|wire|txscript, and the build breaks (PR #104). Let them follow lnd: go mod tidy raises them when lnd is bumped. Lift together with the btcd hold above.",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchDepTypes": [
+        "indirect"
+      ],
+      "matchPackageNames": [
+        "github.com/btcsuite/btcwallet",
+        "github.com/btcsuite/btcwallet/**",
+        "github.com/lightninglabs/neutrino",
+        "github.com/lightninglabs/neutrino/**",
+        "github.com/lightningnetwork/lightning-onion",
+        "github.com/lightningnetwork/lnd/**"
+      ],
+      "enabled": false
     }
   ],
   "ignoreDeps": [
