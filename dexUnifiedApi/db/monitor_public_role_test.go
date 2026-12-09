@@ -17,12 +17,12 @@ func publicRoleConfig(db *dbutil.DB, t *testing.T, password string) dbutil.RoleB
 		t.Fatalf("current database: %v", err)
 	}
 	return dbutil.RoleBootstrapConfig{
-		DatabaseName:           name,
-		UnifiedAPIPassword:     "unified",
-		MonitorPassword:        "monitor",
-		MMControllerPassword:   "mm",
-		FiatControllerPassword: "fiat",
-		MonitorPublicPassword:  password,
+		DatabaseName:            name,
+		UnifiedAPIPassword:      "unified",
+		MonitorPassword:         "monitor",
+		TakerControllerPassword: "mm",
+		FiatControllerPassword:  "fiat",
+		MonitorPublicPassword:   password,
 	}
 }
 

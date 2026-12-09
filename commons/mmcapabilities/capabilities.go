@@ -85,7 +85,7 @@ func CostSupportedProviderIDs() []string {
 	return result
 }
 
-// ExecutionProviders returns canonical names accepted by the MM controller.
+// ExecutionProviders returns canonical names accepted by the taker controller.
 func ExecutionProviders() []string {
 	result := make([]string, 0, len(providers))
 	for _, provider := range providers {

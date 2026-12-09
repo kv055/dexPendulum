@@ -11,13 +11,13 @@ test('generates communication QR codes locally without third-party requests', as
   let telegramConfig = {
     bot_token_present: false,
     chat_id: '',
-    dexmm_webhook_url: 'https://203.0.113.10/telegram-webhook',
+    dextaker_webhook_url: 'https://203.0.113.10/telegram-webhook',
     pushpush_webhook_url: '',
-    dexmm_webhook_set: false,
+    dextaker_webhook_set: false,
     pushpush_webhook_set: false,
     config_version: 1,
   };
-  await page.route('**/api/mm-controller/telegram/config', async route => {
+  await page.route('**/api/taker-controller/telegram/config', async route => {
     if (route.request().method() === 'PUT') {
       telegramConfig = {
         ...telegramConfig,
@@ -27,7 +27,7 @@ test('generates communication QR codes locally without third-party requests', as
     }
     await route.fulfill({ json: telegramConfig });
   });
-  await page.route('**/api/mm-controller/telegram/pair', route =>
+  await page.route('**/api/taker-controller/telegram/pair', route =>
     route.fulfill({
       json: {
         deep_link: 'https://t.me/dexarb_test_bot?start=temporary-pairing-token',

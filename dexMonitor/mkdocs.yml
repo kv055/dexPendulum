@@ -23,9 +23,9 @@ nav:
       - lifecycle:
           - Overview: internal/lifecycle/README.md
           - lifecycle.go: internal/lifecycle/lifecycle.md
-      - mmproxy:
-          - Overview: internal/mmproxy/README.md
-          - mmproxy.go: internal/mmproxy/mmproxy.md
+      - takerproxy:
+          - Overview: internal/takerproxy/README.md
+          - takerproxy.go: internal/takerproxy/takerproxy.md
       - ohlc:
           - Overview: internal/ohlc/README.md
           - ohlc.go: internal/ohlc/ohlc.md

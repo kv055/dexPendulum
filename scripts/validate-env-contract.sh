@@ -25,7 +25,7 @@ ROOT_REQUIRED=(
   POSTGRES_ADMIN_PASSWORD
   POSTGRES_UNIFIED_API_PASSWORD
   POSTGRES_MONITOR_PASSWORD
-  POSTGRES_MM_CONTROLLER_PASSWORD
+  POSTGRES_TAKER_CONTROLLER_PASSWORD
   POSTGRES_FIAT_CONTROLLER_PASSWORD
   GRAFANA_ADMIN_PASSWORD
   GRAFANA_TELEGRAM_BOT_TOKEN
@@ -38,7 +38,7 @@ ROOT_PRESENT=(
   LETSENCRYPT_EMAIL
   # VPS deployments derive this from /etc/dexarb/edge.env. Keep the dotenv key
   # as a local-development fallback, but allow it to be empty.
-  DEXMM_TELEGRAM_WEBHOOK_URL
+  DEXTAKER_TELEGRAM_WEBHOOK_URL
   # Co-hosted public monitor (profile "public", see deploy/public/README.md).
   # All four stay empty when the public monitor is off; enabling it means
   # COMPOSE_PROFILES=public, PUBLIC_LISTEN_ADDR=:5011 on unified-api, a
@@ -61,7 +61,7 @@ UNIFIED_API_REQUIRED=(
   POSTGRES_ADMIN_PASSWORD
   POSTGRES_UNIFIED_API_PASSWORD
   POSTGRES_MONITOR_PASSWORD
-  POSTGRES_MM_CONTROLLER_PASSWORD
+  POSTGRES_TAKER_CONTROLLER_PASSWORD
   POSTGRES_FIAT_CONTROLLER_PASSWORD
 )
 
@@ -82,7 +82,7 @@ MONITOR_PRESENT=(
   BISQ_API_PASSWORD
 )
 
-MM_CONTROLLER_REQUIRED=(
+TAKER_CONTROLLER_REQUIRED=(
   DATABASE_URL
   POSTGRES_DB
   POSTGRES_HOST
@@ -110,7 +110,7 @@ contract_keys() {
     root) printf '%s\n' "${ROOT_REQUIRED[@]}" ;;
     unified-api) printf '%s\n' "${UNIFIED_API_REQUIRED[@]}" ;;
     monitor) printf '%s\n' "${MONITOR_REQUIRED[@]}" ;;
-    mm-controller) printf '%s\n' "${MM_CONTROLLER_REQUIRED[@]}" ;;
+    taker-controller) printf '%s\n' "${TAKER_CONTROLLER_REQUIRED[@]}" ;;
     fiat-controller) printf '%s\n' "${FIAT_CONTROLLER_REQUIRED[@]}" ;;
     *) echo "unknown environment contract: $1" >&2; return 2 ;;
   esac
@@ -121,7 +121,7 @@ contract_present_keys() {
     root) printf '%s\n' "${ROOT_PRESENT[@]}" ;;
     unified-api) printf '%s\n' "${UNIFIED_API_PRESENT[@]}" ;;
     monitor) printf '%s\n' "${MONITOR_PRESENT[@]}" ;;
-    mm-controller|fiat-controller) ;;
+    taker-controller|fiat-controller) ;;
     *) echo "unknown environment contract: $1" >&2; return 2 ;;
   esac
 }
@@ -198,7 +198,7 @@ validate_tree() {
   validate_file root "$mode" "$root/$suffix"
   validate_file unified-api "$mode" "$root/dexUnifiedApi/$suffix"
   validate_file monitor "$mode" "$root/dexMonitor/$suffix"
-  validate_file mm-controller "$mode" "$root/dexTakerController/$suffix"
+  validate_file taker-controller "$mode" "$root/dexTakerController/$suffix"
   validate_file fiat-controller "$mode" "$root/dexFiatController/$suffix"
 
   # The co-hosted public monitor must not be enabled half-way: with its

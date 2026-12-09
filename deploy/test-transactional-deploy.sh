@@ -62,7 +62,7 @@ write_bundle() {
 ROOT|.
 UNIFIED_API|dexUnifiedApi
 MONITOR|dexMonitor
-MM_CONTROLLER|dexTakerController
+TAKER_CONTROLLER|dexTakerController
 FIAT_CONTROLLER|dexFiatController
 EOF
 }
@@ -74,14 +74,14 @@ cat >"$fake_bin/docker" <<'EOF'
 set -euo pipefail
 if [ "${1:-}" = compose ] && [ "${2:-}" = config ] &&
    [ "${3:-}" = --services ]; then
-  printf '%s\n' tor bisq bisq2 unified-api unified-snapshot dexmonitor mm-controller fiat-controller
+  printf '%s\n' tor bisq bisq2 unified-api unified-snapshot dexmonitor taker-controller fiat-controller
   exit 0
 fi
 if [[ "${1:-} ${2:-} ${3:-}" == 'compose config --format' ]]; then
   python3 - <<'PY'
 import json, os
 services = {}
-for service in ['tor', 'bisq', 'bisq2', 'unified-api', 'unified-snapshot', 'dexmonitor', 'mm-controller', 'fiat-controller']:
+for service in ['tor', 'bisq', 'bisq2', 'unified-api', 'unified-snapshot', 'dexmonitor', 'taker-controller', 'fiat-controller']:
     variable = service.upper().replace('-', '_') + '_IMAGE_TAG'
     sha = os.environ.get(variable, os.environ.get('IMAGE_TAG', 'a' * 40))
     services[service] = {'image': 'ghcr.io/test/dexarbtrading-' + service + ':' + sha}

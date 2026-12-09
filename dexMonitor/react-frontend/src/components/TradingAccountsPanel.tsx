@@ -92,7 +92,7 @@ import type { DetailTab } from './accounts/AccountDetailPrimitives';
 import { BisqWalletSection } from './accounts/BisqWalletSection';
 import { DexConnectionsPanel } from './accounts/DexConnectionsPanel';
 import { connectionCounts } from './accounts/dexConnectionCounts';
-import type { DexConnectionReport } from '../api/mmControllerContract';
+import type { DexConnectionReport } from '../api/takerControllerContract';
 import {
   LND_WALLET_PROVIDER,
   TRADING_CATEGORIES,
@@ -2489,7 +2489,7 @@ export function TradingAccountsPanel() {
     setLndWalletNotice(null);
     try {
       const status = await fetchLNDWalletStatus();
-      // The mm-controller API serializes empty Go slices as null, but the type
+      // The taker-controller API serializes empty Go slices as null, but the type
       // (and every render path below) assumes arrays. Normalize so a wallet with
       // no channels/peers/addresses doesn't crash the panel.
       setLndWalletStatus(
@@ -2824,7 +2824,7 @@ export function TradingAccountsPanel() {
       setLndWalletNotice(null);
       try {
         // Save the password through the unified-api accounts path, then ask
-        // mm-controller to generate the wallet from it.
+        // taker-controller to generate the wallet from it.
         await updateAccount(account.id, {
           provider: account.provider,
           email: account.email ?? '',
@@ -3355,7 +3355,7 @@ export function TradingAccountsPanel() {
                 revealLabel="wallet password"
               />
             ) : (
-              <div className="text-[0.65rem] text-muted">Set the wallet password in Account → Edit before starting mm-controller.</div>
+              <div className="text-[0.65rem] text-muted">Set the wallet password in Account → Edit before starting taker-controller.</div>
             )}
           </BackupField>
 
@@ -3370,7 +3370,7 @@ export function TradingAccountsPanel() {
               />
             ) : (
               <div className="text-[0.65rem] text-muted">
-                No aezeed stored yet — set the wallet password and start mm-controller to generate one.
+                No aezeed stored yet — set the wallet password and start taker-controller to generate one.
               </div>
             )}
           </BackupField>
@@ -3385,7 +3385,7 @@ export function TradingAccountsPanel() {
               </div>
             ) : (
               <div className="text-[0.65rem] text-muted">
-                No static channel backup in the database yet — mm-controller exports after LND starts.
+                No static channel backup in the database yet — taker-controller exports after LND starts.
               </div>
             )}
           </BackupField>
@@ -3423,7 +3423,7 @@ export function TradingAccountsPanel() {
       >
         {showManagement ? (
           <p className="text-[0.65rem] text-muted leading-relaxed px-1">
-            Live channel and peer status from LND via mm-controller. Open or close channels below.
+            Live channel and peer status from LND via taker-controller. Open or close channels below.
           </p>
         ) : null}
         {lndWalletNotice ? (
@@ -3440,7 +3440,7 @@ export function TradingAccountsPanel() {
             <div className="text-xs font-semibold text-text">Create a new Lightning wallet</div>
             <p className="text-[0.65rem] text-muted leading-relaxed">
               No LND wallet exists yet. Choose a wallet password (min. 8 characters) — it
-              encrypts the wallet and is required to unlock it on every restart. mm-controller
+              encrypts the wallet and is required to unlock it on every restart. taker-controller
               generates a fresh 24-word seed and stores it under this account&apos;s backup.
             </p>
             <input
@@ -3477,7 +3477,7 @@ export function TradingAccountsPanel() {
         ) : null}
         {showLockedNotice ? (
           <div className="text-[0.65rem] text-red px-1 leading-relaxed">
-            LND wallet is unavailable: {state?.last_init_error || 'mm-controller has not completed LND initialization yet.'}
+            LND wallet is unavailable: {state?.last_init_error || 'taker-controller has not completed LND initialization yet.'}
           </div>
         ) : null}
         {showUnreachable ? (
@@ -3932,7 +3932,7 @@ export function TradingAccountsPanel() {
         ) : null}
         {account.seeds.length === 0 ? (
           <div className="text-[0.65rem] text-muted px-1">
-            {isLndWallet ? 'No aezeed stored yet — set the wallet password and start mm-controller to generate one.' : 'No seeds yet.'}
+            {isLndWallet ? 'No aezeed stored yet — set the wallet password and start taker-controller to generate one.' : 'No seeds yet.'}
           </div>
         ) : null}
       </CollapsibleSection>

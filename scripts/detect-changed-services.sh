@@ -112,7 +112,7 @@ test_modules_for_services() {
     *,dexmonitor,*) modules=$(add_csv "$modules" dexMonitor) ;;
   esac
   case ",$services," in
-    *,mm-controller,*) modules=$(add_csv "$modules" dexTakerController) ;;
+    *,taker-controller,*) modules=$(add_csv "$modules" dexTakerController) ;;
   esac
   case ",$services," in
     *,fiat-controller,*) modules=$(add_csv "$modules" dexFiatController) ;;

@@ -30,7 +30,7 @@ const StatisticsView = lazy(() => import('./components/StatisticsView').then(mod
 const ResourcesView = lazy(() => import('./features/resources/ResourcesView').then(module => ({ default: module.ResourcesView })));
 const AppSettingsPage = lazy(() => import('./components/AppSettingsPage').then(module => ({ default: module.AppSettingsPage })));
 
-function MmControllerView() {
+function TakerControllerView() {
   return (
     <div className="lg:flex-1 lg:min-h-0 flex flex-col gap-2 sm:gap-3">
       <ResizableColumns
@@ -228,8 +228,8 @@ function AppShell() {
           </ErrorBoundary>
         )}
 
-        {activeTab === 'mmcontroller' && (
-          <MmControllerView />
+        {activeTab === 'takercontroller' && (
+          <TakerControllerView />
         )}
 
         {activeTab === 'insights' && (

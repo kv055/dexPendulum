@@ -21,7 +21,7 @@ At runtime the stack centers on Postgres:
 1. The `dexUnifiedApi` migration command bootstraps roles, applies schema migrations, and seeds payment methods before apps start.
 2. The Bisq and snapshot containers gather live and historical offers.
 3. `dexUnifiedApi` keeps live offer state in memory and exposes `/api/live_offers` plus `/ws/live_offers`.
-4. `dexMonitor` reads shared tables, serves the dashboard, enriches offer data with trade-cost and premium calculations, and proxies selected MM controller data.
+4. `dexMonitor` reads shared tables, serves the dashboard, enriches offer data with trade-cost and premium calculations, and proxies selected taker controller data.
 5. `dexTakerController` consumes premium offer streams, records transactions, tracks account health, manages wallet-address state, and can take qualified DEX offers.
 6. `dexFiatController` reads connector credentials from the shared database, monitors fiat services, and forwards payment events to `dexUnifiedApi`.
 7. `postgres-backup` periodically creates compressed logical backups and uploads them with `rclone`.
@@ -68,7 +68,7 @@ Main local URLs:
 
 - Dashboard and monitor API: `http://localhost:5000`
 - Unified API: `http://localhost:5010`
-- MM controller API: `http://localhost:5001`
+- Taker controller API: `http://localhost:5001`
 
 Useful health checks:
 
@@ -89,7 +89,7 @@ Important root settings:
 - `POSTGRES_ADMIN_PASSWORD`
 - `POSTGRES_UNIFIED_API_PASSWORD`
 - `POSTGRES_MONITOR_PASSWORD`
-- `POSTGRES_MM_CONTROLLER_PASSWORD`
+- `POSTGRES_TAKER_CONTROLLER_PASSWORD`
 - `POSTGRES_FIAT_CONTROLLER_PASSWORD`
 - `PG_BACKUP_*`
 - `RCLONE_CONFIG_*`
@@ -122,7 +122,7 @@ Restart discipline:
 
 | Action | Effect |
 |--------|--------|
-| Rebuild `mm-controller` / `dexmonitor` only | Does not recreate `lnd` — preferred for app changes. |
+| Rebuild `taker-controller` / `dexmonitor` only | Does not recreate `lnd` — preferred for app changes. |
 | `docker compose stop` / `down` (no `-v`) | Volume kept. The next LND start re-runs a near-tip wallet rescan (often 1–4 hours). |
 | Recreate `lnd` (`up -d lnd` after a compose/image change) | Restarts that rescan cycle. Avoid unless LND config or image changed. |
 | `docker compose down -v` | Deletes `dexarbtrading_lnd-data` and forces a full Neutrino resync. Never use this to “unstick” sync. |
@@ -225,5 +225,5 @@ For full-stack verification, prefer Compose because several services expect the 
 
 - Do not commit `.env` files or files under service `secrets/` directories.
 - Fiat account passwords, TOTP secrets, passkeys, API keys, and Bisq seeds should be stored through the shared account/secret storage flow rather than hard-coded in service env files.
-- The MM controller restores LND wallets from their 24-word aezeed mnemonic and the latest static channel backup.
+- The taker controller restores LND wallets from their 24-word aezeed mnemonic and the latest static channel backup.
 - The VPS deploy script intentionally refuses dirty worktrees before rebuilding containers.

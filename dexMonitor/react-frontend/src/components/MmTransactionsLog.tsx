@@ -90,7 +90,7 @@ export function MmTransactionsLog() {
 
     setDetailLoading(entry.id);
     try {
-      const detail = await apiFetch<MmTransaction>(`/api/mm-controller/transactions/${entry.id}`);
+      const detail = await apiFetch<MmTransaction>(`/api/taker-controller/transactions/${entry.id}`);
       if (detail?.id === entry.id && typeof detail.status === 'string') {
         setDetails(current => ({ ...current, [entry.id]: detail }));
       }
@@ -107,7 +107,7 @@ export function MmTransactionsLog() {
 
     const load = async () => {
       try {
-        const data = await apiFetch<MmTransactionListResponse>('/api/mm-controller/transactions?limit=20');
+        const data = await apiFetch<MmTransactionListResponse>('/api/taker-controller/transactions?limit=20');
         if (!active) return;
         setEntries(data.transactions);
         setError(null);
@@ -135,7 +135,7 @@ export function MmTransactionsLog() {
         <span className="text-red text-[0.75rem] px-1">{error}</span>
       )}
       {!loading && !error && entries.length === 0 && (
-        <span className="text-muted text-[0.75rem] px-1">No MM controller transactions yet.</span>
+        <span className="text-muted text-[0.75rem] px-1">No taker controller transactions yet.</span>
       )}
 
       {entries.map(entry => {

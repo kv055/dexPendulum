@@ -10,7 +10,7 @@ On startup the server:
 
 1. Loads `.env`.
 2. Connects to Postgres as the admin role.
-3. Ensures application roles exist for the unified API, monitor, MM controller, and fiat controller.
+3. Ensures application roles exist for the unified API, monitor, taker controller, and fiat controller.
 4. Opens the unified API database connection.
 5. Checks that the required schema and migration files have already been applied; fails with a migration instruction if any are missing.
 6. Starts CEX price feeds and trade-cost estimators.
@@ -105,7 +105,7 @@ Important variables:
 - `POSTGRES_ADMIN_PASSWORD`
 - `POSTGRES_UNIFIED_API_PASSWORD`
 - `POSTGRES_MONITOR_PASSWORD`
-- `POSTGRES_MM_CONTROLLER_PASSWORD`
+- `POSTGRES_TAKER_CONTROLLER_PASSWORD`
 - `POSTGRES_FIAT_CONTROLLER_PASSWORD`
 - `LISTEN_ADDR`
 - `SNAPSHOT_INTERVAL_MIN` (floor for the closed-offer grace window; the real cadence is one cycle per process)

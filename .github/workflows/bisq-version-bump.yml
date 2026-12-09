@@ -36,10 +36,10 @@ jobs:
         include:
           - flavor: bisq
             var: BISQ
-            compose_lines: 3   # build arg (override) + bisq env + mm-controller env
+            compose_lines: 3   # build arg (override) + bisq env + taker-controller env
           - flavor: bisq2
             var: BISQ2
-            compose_lines: 3   # build arg (override) + bisq2 env + mm-controller env
+            compose_lines: 3   # build arg (override) + bisq2 env + taker-controller env
     env:
       BISQ_FLAVOR: ${{ matrix.flavor }}
       VAR: ${{ matrix.var }}

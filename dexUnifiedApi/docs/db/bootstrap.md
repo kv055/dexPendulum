@@ -26,7 +26,7 @@ Fields:
 - `DatabaseName` `string`: DatabaseName is the database name value for the role bootstrap config.
 - `UnifiedAPIPassword` `string`: UnifiedAPIPassword is the unified apipassword value for the role bootstrap config.
 - `MonitorPassword` `string`: MonitorPassword is the monitor password value for the role bootstrap config.
-- `MMControllerPassword` `string`: MMControllerPassword is the mmcontroller password value for the role bootstrap config.
+- `TakerControllerPassword` `string`: TakerControllerPassword is the takercontroller password value for the role bootstrap config.
 - `FiatControllerPassword` `string`: FiatControllerPassword is a fiat-denominated fiat controller password value.
 
 ## Functions and Methods
@@ -53,7 +53,7 @@ Signature: `func quoteLiteral(value string) string`
 
 - `roleUnifiedAPI`: No inline declaration comment is present.
 - `roleMonitor`: No inline declaration comment is present.
-- `roleMMController`: No inline declaration comment is present.
+- `roleTakerController`: No inline declaration comment is present.
 - `roleFiatController`: No inline declaration comment is present.
 
 ## Key Dependencies

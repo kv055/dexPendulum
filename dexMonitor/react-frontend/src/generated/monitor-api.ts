@@ -265,7 +265,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/payment-accounts": {
+    "/api/taker-controller/bisq/payment-accounts": {
         parameters: {
             query?: never;
             header?: never;
@@ -273,23 +273,23 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/bisq/payment-accounts
-         * @description GET /api/mm-controller/bisq/payment-accounts
+         * GET /api/taker-controller/bisq/payment-accounts
+         * @description GET /api/taker-controller/bisq/payment-accounts
          */
-        get: operations["getApiMmControllerBisqPaymentAccounts"];
+        get: operations["getApiTakerControllerBisqPaymentAccounts"];
         put?: never;
         /**
-         * POST /api/mm-controller/bisq/payment-accounts
-         * @description POST /api/mm-controller/bisq/payment-accounts
+         * POST /api/taker-controller/bisq/payment-accounts
+         * @description POST /api/taker-controller/bisq/payment-accounts
          */
-        post: operations["postApiMmControllerBisqPaymentAccounts"];
+        post: operations["postApiTakerControllerBisqPaymentAccounts"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/payment-accounts/{id}": {
+    "/api/taker-controller/bisq/payment-accounts/{id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -300,16 +300,16 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * DELETE /api/mm-controller/bisq/payment-accounts/{id}
-         * @description DELETE /api/mm-controller/bisq/payment-accounts/{id}
+         * DELETE /api/taker-controller/bisq/payment-accounts/{id}
+         * @description DELETE /api/taker-controller/bisq/payment-accounts/{id}
          */
-        delete: operations["deleteApiMmControllerBisqPaymentAccountsId"];
+        delete: operations["deleteApiTakerControllerBisqPaymentAccountsId"];
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/payment-methods": {
+    "/api/taker-controller/bisq/payment-methods": {
         parameters: {
             query?: never;
             header?: never;
@@ -317,10 +317,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/bisq/payment-methods
-         * @description GET /api/mm-controller/bisq/payment-methods
+         * GET /api/taker-controller/bisq/payment-methods
+         * @description GET /api/taker-controller/bisq/payment-methods
          */
-        get: operations["getApiMmControllerBisqPaymentMethods"];
+        get: operations["getApiTakerControllerBisqPaymentMethods"];
         put?: never;
         post?: never;
         delete?: never;
@@ -329,7 +329,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/payment-methods/{id}/form": {
+    "/api/taker-controller/bisq/payment-methods/{id}/form": {
         parameters: {
             query?: never;
             header?: never;
@@ -337,10 +337,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/bisq/payment-methods/{id}/form
-         * @description GET /api/mm-controller/bisq/payment-methods/{id}/form
+         * GET /api/taker-controller/bisq/payment-methods/{id}/form
+         * @description GET /api/taker-controller/bisq/payment-methods/{id}/form
          */
-        get: operations["getApiMmControllerBisqPaymentMethodsIdForm"];
+        get: operations["getApiTakerControllerBisqPaymentMethodsIdForm"];
         put?: never;
         post?: never;
         delete?: never;
@@ -349,7 +349,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/execution/accept": {
+    "/api/taker-controller/bisq/execution/accept": {
         parameters: {
             query?: never;
             header?: never;
@@ -369,7 +369,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/execution/quote": {
+    "/api/taker-controller/bisq/execution/quote": {
         parameters: {
             query?: never;
             header?: never;
@@ -389,7 +389,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/payment-account-mappings": {
+    "/api/taker-controller/bisq/payment-account-mappings": {
         parameters: {
             query?: never;
             header?: never;
@@ -413,7 +413,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/payment-methods/dex-connections": {
+    "/api/taker-controller/payment-methods/dex-connections": {
         parameters: {
             query?: never;
             header?: never;
@@ -433,7 +433,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/hodlhodl/payment-instruction-mappings": {
+    "/api/taker-controller/hodlhodl/payment-instruction-mappings": {
         parameters: {
             query?: never;
             header?: never;
@@ -453,7 +453,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/hodlhodl/payment-instructions": {
+    "/api/taker-controller/hodlhodl/payment-instructions": {
         parameters: {
             query?: never;
             header?: never;
@@ -473,7 +473,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/funding-destination": {
+    "/api/taker-controller/bisq/funding-destination": {
         parameters: {
             query?: never;
             header?: never;
@@ -497,7 +497,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/wallet/balances": {
+    "/api/taker-controller/bisq/wallet/balances": {
         parameters: {
             query?: never;
             header?: never;
@@ -505,10 +505,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/bisq/wallet/balances
-         * @description GET /api/mm-controller/bisq/wallet/balances
+         * GET /api/taker-controller/bisq/wallet/balances
+         * @description GET /api/taker-controller/bisq/wallet/balances
          */
-        get: operations["getApiMmControllerBisqWalletBalances"];
+        get: operations["getApiTakerControllerBisqWalletBalances"];
         put?: never;
         post?: never;
         delete?: never;
@@ -517,7 +517,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/wallet/addresses": {
+    "/api/taker-controller/bisq/wallet/addresses": {
         parameters: {
             query?: never;
             header?: never;
@@ -525,10 +525,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/bisq/wallet/addresses
-         * @description GET /api/mm-controller/bisq/wallet/addresses
+         * GET /api/taker-controller/bisq/wallet/addresses
+         * @description GET /api/taker-controller/bisq/wallet/addresses
          */
-        get: operations["getApiMmControllerBisqWalletAddresses"];
+        get: operations["getApiTakerControllerBisqWalletAddresses"];
         put?: never;
         post?: never;
         delete?: never;
@@ -537,7 +537,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/wallet/transactions": {
+    "/api/taker-controller/bisq/wallet/transactions": {
         parameters: {
             query?: never;
             header?: never;
@@ -545,10 +545,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/bisq/wallet/transactions
-         * @description GET /api/mm-controller/bisq/wallet/transactions
+         * GET /api/taker-controller/bisq/wallet/transactions
+         * @description GET /api/taker-controller/bisq/wallet/transactions
          */
-        get: operations["getApiMmControllerBisqWalletTransactions"];
+        get: operations["getApiTakerControllerBisqWalletTransactions"];
         put?: never;
         post?: never;
         delete?: never;
@@ -557,7 +557,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/wallet/withdraw": {
+    "/api/taker-controller/bisq/wallet/withdraw": {
         parameters: {
             query?: never;
             header?: never;
@@ -567,17 +567,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * POST /api/mm-controller/bisq/wallet/withdraw
-         * @description POST /api/mm-controller/bisq/wallet/withdraw
+         * POST /api/taker-controller/bisq/wallet/withdraw
+         * @description POST /api/taker-controller/bisq/wallet/withdraw
          */
-        post: operations["postApiMmControllerBisqWalletWithdraw"];
+        post: operations["postApiTakerControllerBisqWalletWithdraw"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/bisq/wallet/unlock": {
+    "/api/taker-controller/bisq/wallet/unlock": {
         parameters: {
             query?: never;
             header?: never;
@@ -587,17 +587,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * POST /api/mm-controller/bisq/wallet/unlock
-         * @description POST /api/mm-controller/bisq/wallet/unlock
+         * POST /api/taker-controller/bisq/wallet/unlock
+         * @description POST /api/taker-controller/bisq/wallet/unlock
          */
-        post: operations["postApiMmControllerBisqWalletUnlock"];
+        post: operations["postApiTakerControllerBisqWalletUnlock"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/cex/pre-trade-check": {
+    "/api/taker-controller/cex/pre-trade-check": {
         parameters: {
             query?: never;
             header?: never;
@@ -617,7 +617,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/cex/tradeflow": {
+    "/api/taker-controller/cex/tradeflow": {
         parameters: {
             query?: never;
             header?: never;
@@ -637,7 +637,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/cex/withdrawal-track": {
+    "/api/taker-controller/cex/withdrawal-track": {
         parameters: {
             query?: never;
             header?: never;
@@ -657,7 +657,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/addresses": {
+    "/api/taker-controller/lnd/addresses": {
         parameters: {
             query?: never;
             header?: never;
@@ -667,17 +667,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * POST /api/mm-controller/lnd/addresses
-         * @description POST /api/mm-controller/lnd/addresses
+         * POST /api/taker-controller/lnd/addresses
+         * @description POST /api/taker-controller/lnd/addresses
          */
-        post: operations["postApiMmControllerLndAddresses"];
+        post: operations["postApiTakerControllerLndAddresses"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/channel-presets": {
+    "/api/taker-controller/lnd/channel-presets": {
         parameters: {
             query?: never;
             header?: never;
@@ -685,10 +685,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/channel-presets
-         * @description GET /api/mm-controller/lnd/channel-presets
+         * GET /api/taker-controller/lnd/channel-presets
+         * @description GET /api/taker-controller/lnd/channel-presets
          */
-        get: operations["getApiMmControllerLndChannelPresets"];
+        get: operations["getApiTakerControllerLndChannelPresets"];
         put?: never;
         post?: never;
         delete?: never;
@@ -697,7 +697,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/channels/close": {
+    "/api/taker-controller/lnd/channels/close": {
         parameters: {
             query?: never;
             header?: never;
@@ -707,17 +707,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * POST /api/mm-controller/lnd/channels/close
-         * @description POST /api/mm-controller/lnd/channels/close
+         * POST /api/taker-controller/lnd/channels/close
+         * @description POST /api/taker-controller/lnd/channels/close
          */
-        post: operations["postApiMmControllerLndChannelsClose"];
+        post: operations["postApiTakerControllerLndChannelsClose"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/channels/open": {
+    "/api/taker-controller/lnd/channels/open": {
         parameters: {
             query?: never;
             header?: never;
@@ -727,17 +727,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * POST /api/mm-controller/lnd/channels/open
-         * @description POST /api/mm-controller/lnd/channels/open
+         * POST /api/taker-controller/lnd/channels/open
+         * @description POST /api/taker-controller/lnd/channels/open
          */
-        post: operations["postApiMmControllerLndChannelsOpen"];
+        post: operations["postApiTakerControllerLndChannelsOpen"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/lsp-channel": {
+    "/api/taker-controller/lnd/lsp-channel": {
         parameters: {
             query?: never;
             header?: never;
@@ -745,15 +745,15 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/lsp-channel
-         * @description GET /api/mm-controller/lnd/lsp-channel
+         * GET /api/taker-controller/lnd/lsp-channel
+         * @description GET /api/taker-controller/lnd/lsp-channel
          */
-        get: operations["getApiMmControllerLndLspChannel"];
+        get: operations["getApiTakerControllerLndLspChannel"];
         /**
-         * PUT /api/mm-controller/lnd/lsp-channel
-         * @description PUT /api/mm-controller/lnd/lsp-channel
+         * PUT /api/taker-controller/lnd/lsp-channel
+         * @description PUT /api/taker-controller/lnd/lsp-channel
          */
-        put: operations["putApiMmControllerLndLspChannel"];
+        put: operations["putApiTakerControllerLndLspChannel"];
         post?: never;
         delete?: never;
         options?: never;
@@ -761,7 +761,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/lsp-channel/candidates": {
+    "/api/taker-controller/lnd/lsp-channel/candidates": {
         parameters: {
             query?: never;
             header?: never;
@@ -769,10 +769,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/lsp-channel/candidates
-         * @description GET /api/mm-controller/lnd/lsp-channel/candidates
+         * GET /api/taker-controller/lnd/lsp-channel/candidates
+         * @description GET /api/taker-controller/lnd/lsp-channel/candidates
          */
-        get: operations["getApiMmControllerLndLspChannelCandidates"];
+        get: operations["getApiTakerControllerLndLspChannelCandidates"];
         put?: never;
         post?: never;
         delete?: never;
@@ -781,7 +781,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/lsp-channel/magma/info": {
+    "/api/taker-controller/lnd/lsp-channel/magma/info": {
         parameters: {
             query?: never;
             header?: never;
@@ -789,10 +789,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/lsp-channel/magma/info
-         * @description GET /api/mm-controller/lnd/lsp-channel/magma/info
+         * GET /api/taker-controller/lnd/lsp-channel/magma/info
+         * @description GET /api/taker-controller/lnd/lsp-channel/magma/info
          */
-        get: operations["getApiMmControllerLndLspChannelMagmaInfo"];
+        get: operations["getApiTakerControllerLndLspChannelMagmaInfo"];
         put?: never;
         post?: never;
         delete?: never;
@@ -801,7 +801,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/lsp-channel/magma/offers": {
+    "/api/taker-controller/lnd/lsp-channel/magma/offers": {
         parameters: {
             query?: never;
             header?: never;
@@ -809,10 +809,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/lsp-channel/magma/offers
-         * @description GET /api/mm-controller/lnd/lsp-channel/magma/offers
+         * GET /api/taker-controller/lnd/lsp-channel/magma/offers
+         * @description GET /api/taker-controller/lnd/lsp-channel/magma/offers
          */
-        get: operations["getApiMmControllerLndLspChannelMagmaOffers"];
+        get: operations["getApiTakerControllerLndLspChannelMagmaOffers"];
         put?: never;
         post?: never;
         delete?: never;
@@ -821,7 +821,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/lsp-channel/magma/orders": {
+    "/api/taker-controller/lnd/lsp-channel/magma/orders": {
         parameters: {
             query?: never;
             header?: never;
@@ -829,23 +829,23 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/lsp-channel/magma/orders
-         * @description GET /api/mm-controller/lnd/lsp-channel/magma/orders
+         * GET /api/taker-controller/lnd/lsp-channel/magma/orders
+         * @description GET /api/taker-controller/lnd/lsp-channel/magma/orders
          */
-        get: operations["getApiMmControllerLndLspChannelMagmaOrders"];
+        get: operations["getApiTakerControllerLndLspChannelMagmaOrders"];
         put?: never;
         /**
-         * POST /api/mm-controller/lnd/lsp-channel/magma/orders
-         * @description POST /api/mm-controller/lnd/lsp-channel/magma/orders
+         * POST /api/taker-controller/lnd/lsp-channel/magma/orders
+         * @description POST /api/taker-controller/lnd/lsp-channel/magma/orders
          */
-        post: operations["postApiMmControllerLndLspChannelMagmaOrders"];
+        post: operations["postApiTakerControllerLndLspChannelMagmaOrders"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/lsp-channel/magma/orders/{id}": {
+    "/api/taker-controller/lnd/lsp-channel/magma/orders/{id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -853,10 +853,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/lsp-channel/magma/orders/{id}
-         * @description GET /api/mm-controller/lnd/lsp-channel/magma/orders/{id}
+         * GET /api/taker-controller/lnd/lsp-channel/magma/orders/{id}
+         * @description GET /api/taker-controller/lnd/lsp-channel/magma/orders/{id}
          */
-        get: operations["getApiMmControllerLndLspChannelMagmaOrdersId"];
+        get: operations["getApiTakerControllerLndLspChannelMagmaOrdersId"];
         put?: never;
         post?: never;
         delete?: never;
@@ -865,7 +865,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/lsp-channel/magma/orders/{id}/pay": {
+    "/api/taker-controller/lnd/lsp-channel/magma/orders/{id}/pay": {
         parameters: {
             query?: never;
             header?: never;
@@ -875,17 +875,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * POST /api/mm-controller/lnd/lsp-channel/magma/orders/{id}/pay
-         * @description POST /api/mm-controller/lnd/lsp-channel/magma/orders/{id}/pay
+         * POST /api/taker-controller/lnd/lsp-channel/magma/orders/{id}/pay
+         * @description POST /api/taker-controller/lnd/lsp-channel/magma/orders/{id}/pay
          */
-        post: operations["postApiMmControllerLndLspChannelMagmaOrdersIdPay"];
+        post: operations["postApiTakerControllerLndLspChannelMagmaOrdersIdPay"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/lsp-channel/status": {
+    "/api/taker-controller/lnd/lsp-channel/status": {
         parameters: {
             query?: never;
             header?: never;
@@ -893,10 +893,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/lsp-channel/status
-         * @description GET /api/mm-controller/lnd/lsp-channel/status
+         * GET /api/taker-controller/lnd/lsp-channel/status
+         * @description GET /api/taker-controller/lnd/lsp-channel/status
          */
-        get: operations["getApiMmControllerLndLspChannelStatus"];
+        get: operations["getApiTakerControllerLndLspChannelStatus"];
         put?: never;
         post?: never;
         delete?: never;
@@ -905,7 +905,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/submarine-swaps": {
+    "/api/taker-controller/lnd/submarine-swaps": {
         parameters: {
             query?: never;
             header?: never;
@@ -913,10 +913,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/submarine-swaps
-         * @description GET /api/mm-controller/lnd/submarine-swaps
+         * GET /api/taker-controller/lnd/submarine-swaps
+         * @description GET /api/taker-controller/lnd/submarine-swaps
          */
-        get: operations["getApiMmControllerLndSubmarineSwaps"];
+        get: operations["getApiTakerControllerLndSubmarineSwaps"];
         put?: never;
         post?: never;
         delete?: never;
@@ -925,7 +925,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/wallet": {
+    "/api/taker-controller/lnd/wallet": {
         parameters: {
             query?: never;
             header?: never;
@@ -933,10 +933,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/wallet
-         * @description GET /api/mm-controller/lnd/wallet
+         * GET /api/taker-controller/lnd/wallet
+         * @description GET /api/taker-controller/lnd/wallet
          */
-        get: operations["getApiMmControllerLndWallet"];
+        get: operations["getApiTakerControllerLndWallet"];
         put?: never;
         post?: never;
         delete?: never;
@@ -945,7 +945,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/wallet/init": {
+    "/api/taker-controller/lnd/wallet/init": {
         parameters: {
             query?: never;
             header?: never;
@@ -955,17 +955,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * POST /api/mm-controller/lnd/wallet/init
-         * @description POST /api/mm-controller/lnd/wallet/init
+         * POST /api/taker-controller/lnd/wallet/init
+         * @description POST /api/taker-controller/lnd/wallet/init
          */
-        post: operations["postApiMmControllerLndWalletInit"];
+        post: operations["postApiTakerControllerLndWalletInit"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/lnd/wallet/state": {
+    "/api/taker-controller/lnd/wallet/state": {
         parameters: {
             query?: never;
             header?: never;
@@ -973,10 +973,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/lnd/wallet/state
-         * @description GET /api/mm-controller/lnd/wallet/state
+         * GET /api/taker-controller/lnd/wallet/state
+         * @description GET /api/taker-controller/lnd/wallet/state
          */
-        get: operations["getApiMmControllerLndWalletState"];
+        get: operations["getApiTakerControllerLndWalletState"];
         put?: never;
         post?: never;
         delete?: never;
@@ -985,7 +985,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/service-versions": {
+    "/api/taker-controller/service-versions": {
         parameters: {
             query?: never;
             header?: never;
@@ -993,10 +993,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/service-versions
-         * @description GET /api/mm-controller/service-versions
+         * GET /api/taker-controller/service-versions
+         * @description GET /api/taker-controller/service-versions
          */
-        get: operations["getApiMmControllerServiceVersions"];
+        get: operations["getApiTakerControllerServiceVersions"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1005,7 +1005,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/telegram/config": {
+    "/api/taker-controller/telegram/config": {
         parameters: {
             query?: never;
             header?: never;
@@ -1013,15 +1013,15 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/telegram/config
-         * @description GET /api/mm-controller/telegram/config
+         * GET /api/taker-controller/telegram/config
+         * @description GET /api/taker-controller/telegram/config
          */
-        get: operations["getApiMmControllerTelegramConfig"];
+        get: operations["getApiTakerControllerTelegramConfig"];
         /**
-         * PUT /api/mm-controller/telegram/config
-         * @description PUT /api/mm-controller/telegram/config
+         * PUT /api/taker-controller/telegram/config
+         * @description PUT /api/taker-controller/telegram/config
          */
-        put: operations["putApiMmControllerTelegramConfig"];
+        put: operations["putApiTakerControllerTelegramConfig"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1029,7 +1029,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/telegram/pair": {
+    "/api/taker-controller/telegram/pair": {
         parameters: {
             query?: never;
             header?: never;
@@ -1039,17 +1039,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * POST /api/mm-controller/telegram/pair
-         * @description POST /api/mm-controller/telegram/pair
+         * POST /api/taker-controller/telegram/pair
+         * @description POST /api/taker-controller/telegram/pair
          */
-        post: operations["postApiMmControllerTelegramPair"];
+        post: operations["postApiTakerControllerTelegramPair"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/telegram/set-webhook": {
+    "/api/taker-controller/telegram/set-webhook": {
         parameters: {
             query?: never;
             header?: never;
@@ -1059,17 +1059,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * POST /api/mm-controller/telegram/set-webhook
-         * @description POST /api/mm-controller/telegram/set-webhook
+         * POST /api/taker-controller/telegram/set-webhook
+         * @description POST /api/taker-controller/telegram/set-webhook
          */
-        post: operations["postApiMmControllerTelegramSetWebhook"];
+        post: operations["postApiTakerControllerTelegramSetWebhook"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/telegram/test": {
+    "/api/taker-controller/telegram/test": {
         parameters: {
             query?: never;
             header?: never;
@@ -1079,17 +1079,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * POST /api/mm-controller/telegram/test
-         * @description POST /api/mm-controller/telegram/test
+         * POST /api/taker-controller/telegram/test
+         * @description POST /api/taker-controller/telegram/test
          */
-        post: operations["postApiMmControllerTelegramTest"];
+        post: operations["postApiTakerControllerTelegramTest"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/transactional-liquidity": {
+    "/api/taker-controller/transactional-liquidity": {
         parameters: {
             query?: never;
             header?: never;
@@ -1097,15 +1097,15 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/transactional-liquidity
-         * @description GET /api/mm-controller/transactional-liquidity
+         * GET /api/taker-controller/transactional-liquidity
+         * @description GET /api/taker-controller/transactional-liquidity
          */
-        get: operations["getApiMmControllerTransactionalLiquidity"];
+        get: operations["getApiTakerControllerTransactionalLiquidity"];
         /**
-         * PUT /api/mm-controller/transactional-liquidity
-         * @description PUT /api/mm-controller/transactional-liquidity
+         * PUT /api/taker-controller/transactional-liquidity
+         * @description PUT /api/taker-controller/transactional-liquidity
          */
-        put: operations["putApiMmControllerTransactionalLiquidity"];
+        put: operations["putApiTakerControllerTransactionalLiquidity"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1113,7 +1113,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/transactions": {
+    "/api/taker-controller/transactions": {
         parameters: {
             query?: never;
             header?: never;
@@ -1121,10 +1121,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/transactions
-         * @description GET /api/mm-controller/transactions
+         * GET /api/taker-controller/transactions
+         * @description GET /api/taker-controller/transactions
          */
-        get: operations["getApiMmControllerTransactions"];
+        get: operations["getApiTakerControllerTransactions"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1133,7 +1133,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/transactions/dex-pending-liquidity": {
+    "/api/taker-controller/transactions/dex-pending-liquidity": {
         parameters: {
             query?: never;
             header?: never;
@@ -1141,10 +1141,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * GET /api/mm-controller/transactions/dex-pending-liquidity
-         * @description GET /api/mm-controller/transactions/dex-pending-liquidity
+         * GET /api/taker-controller/transactions/dex-pending-liquidity
+         * @description GET /api/taker-controller/transactions/dex-pending-liquidity
          */
-        get: operations["getApiMmControllerTransactionsDexPendingLiquidity"];
+        get: operations["getApiTakerControllerTransactionsDexPendingLiquidity"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1153,7 +1153,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/mm-controller/transactions/{id}": {
+    "/api/taker-controller/transactions/{id}": {
         parameters: {
             query?: never;
             header?: never;
@@ -3117,7 +3117,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerBisqPaymentAccounts: {
+    getApiTakerControllerBisqPaymentAccounts: {
         parameters: {
             query?: never;
             header?: never;
@@ -3151,7 +3151,7 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerBisqPaymentAccounts: {
+    postApiTakerControllerBisqPaymentAccounts: {
         parameters: {
             query?: never;
             header?: never;
@@ -3185,7 +3185,7 @@ export interface operations {
             };
         };
     };
-    deleteApiMmControllerBisqPaymentAccountsId: {
+    deleteApiTakerControllerBisqPaymentAccountsId: {
         parameters: {
             query?: never;
             header?: never;
@@ -3221,7 +3221,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerBisqPaymentMethods: {
+    getApiTakerControllerBisqPaymentMethods: {
         parameters: {
             query?: never;
             header?: never;
@@ -3255,7 +3255,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerBisqPaymentMethodsIdForm: {
+    getApiTakerControllerBisqPaymentMethodsIdForm: {
         parameters: {
             query?: never;
             header?: never;
@@ -3513,7 +3513,7 @@ export interface operations {
             503: components["responses"]["Unavailable"];
         };
     };
-    getApiMmControllerBisqWalletBalances: {
+    getApiTakerControllerBisqWalletBalances: {
         parameters: {
             query?: never;
             header?: never;
@@ -3547,7 +3547,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerBisqWalletAddresses: {
+    getApiTakerControllerBisqWalletAddresses: {
         parameters: {
             query?: never;
             header?: never;
@@ -3581,7 +3581,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerBisqWalletTransactions: {
+    getApiTakerControllerBisqWalletTransactions: {
         parameters: {
             query?: never;
             header?: never;
@@ -3615,7 +3615,7 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerBisqWalletWithdraw: {
+    postApiTakerControllerBisqWalletWithdraw: {
         parameters: {
             query?: never;
             header?: never;
@@ -3655,7 +3655,7 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerBisqWalletUnlock: {
+    postApiTakerControllerBisqWalletUnlock: {
         parameters: {
             query?: never;
             header?: never;
@@ -3787,7 +3787,7 @@ export interface operations {
             503: components["responses"]["Unavailable"];
         };
     };
-    postApiMmControllerLndAddresses: {
+    postApiTakerControllerLndAddresses: {
         parameters: {
             query?: never;
             header?: never;
@@ -3821,7 +3821,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerLndChannelPresets: {
+    getApiTakerControllerLndChannelPresets: {
         parameters: {
             query?: never;
             header?: never;
@@ -3855,7 +3855,7 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerLndChannelsClose: {
+    postApiTakerControllerLndChannelsClose: {
         parameters: {
             query?: never;
             header?: never;
@@ -3889,7 +3889,7 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerLndChannelsOpen: {
+    postApiTakerControllerLndChannelsOpen: {
         parameters: {
             query?: never;
             header?: never;
@@ -3923,7 +3923,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerLndLspChannel: {
+    getApiTakerControllerLndLspChannel: {
         parameters: {
             query?: never;
             header?: never;
@@ -3957,7 +3957,7 @@ export interface operations {
             };
         };
     };
-    putApiMmControllerLndLspChannel: {
+    putApiTakerControllerLndLspChannel: {
         parameters: {
             query?: never;
             header?: never;
@@ -3991,75 +3991,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerLndLspChannelCandidates: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    }[];
-                };
-            };
-            /** @description Error response */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                    "text/plain": string;
-                };
-            };
-        };
-    };
-    getApiMmControllerLndLspChannelMagmaInfo: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Error response */
-            default: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                    "text/plain": string;
-                };
-            };
-        };
-    };
-    getApiMmControllerLndLspChannelMagmaOffers: {
+    getApiTakerControllerLndLspChannelCandidates: {
         parameters: {
             query?: never;
             header?: never;
@@ -4093,7 +4025,41 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerLndLspChannelMagmaOrders: {
+    getApiTakerControllerLndLspChannelMagmaInfo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Error response */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "text/plain": string;
+                };
+            };
+        };
+    };
+    getApiTakerControllerLndLspChannelMagmaOffers: {
         parameters: {
             query?: never;
             header?: never;
@@ -4127,7 +4093,41 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerLndLspChannelMagmaOrders: {
+    getApiTakerControllerLndLspChannelMagmaOrders: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+            /** @description Error response */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "text/plain": string;
+                };
+            };
+        };
+    };
+    postApiTakerControllerLndLspChannelMagmaOrders: {
         parameters: {
             query?: never;
             header?: never;
@@ -4161,7 +4161,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerLndLspChannelMagmaOrdersId: {
+    getApiTakerControllerLndLspChannelMagmaOrdersId: {
         parameters: {
             query?: never;
             header?: never;
@@ -4197,7 +4197,7 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerLndLspChannelMagmaOrdersIdPay: {
+    postApiTakerControllerLndLspChannelMagmaOrdersIdPay: {
         parameters: {
             query?: never;
             header?: never;
@@ -4233,7 +4233,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerLndLspChannelStatus: {
+    getApiTakerControllerLndLspChannelStatus: {
         parameters: {
             query?: never;
             header?: never;
@@ -4267,7 +4267,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerLndSubmarineSwaps: {
+    getApiTakerControllerLndSubmarineSwaps: {
         parameters: {
             query?: never;
             header?: never;
@@ -4301,7 +4301,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerLndWallet: {
+    getApiTakerControllerLndWallet: {
         parameters: {
             query?: never;
             header?: never;
@@ -4335,7 +4335,7 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerLndWalletInit: {
+    postApiTakerControllerLndWalletInit: {
         parameters: {
             query?: never;
             header?: never;
@@ -4369,7 +4369,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerLndWalletState: {
+    getApiTakerControllerLndWalletState: {
         parameters: {
             query?: never;
             header?: never;
@@ -4403,7 +4403,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerServiceVersions: {
+    getApiTakerControllerServiceVersions: {
         parameters: {
             query?: never;
             header?: never;
@@ -4437,7 +4437,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerTelegramConfig: {
+    getApiTakerControllerTelegramConfig: {
         parameters: {
             query?: never;
             header?: never;
@@ -4471,7 +4471,7 @@ export interface operations {
             };
         };
     };
-    putApiMmControllerTelegramConfig: {
+    putApiTakerControllerTelegramConfig: {
         parameters: {
             query?: never;
             header?: never;
@@ -4505,7 +4505,7 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerTelegramPair: {
+    postApiTakerControllerTelegramPair: {
         parameters: {
             query?: never;
             header?: never;
@@ -4539,7 +4539,7 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerTelegramSetWebhook: {
+    postApiTakerControllerTelegramSetWebhook: {
         parameters: {
             query?: never;
             header?: never;
@@ -4573,7 +4573,7 @@ export interface operations {
             };
         };
     };
-    postApiMmControllerTelegramTest: {
+    postApiTakerControllerTelegramTest: {
         parameters: {
             query?: never;
             header?: never;
@@ -4607,7 +4607,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerTransactionalLiquidity: {
+    getApiTakerControllerTransactionalLiquidity: {
         parameters: {
             query?: never;
             header?: never;
@@ -4641,7 +4641,7 @@ export interface operations {
             };
         };
     };
-    putApiMmControllerTransactionalLiquidity: {
+    putApiTakerControllerTransactionalLiquidity: {
         parameters: {
             query?: never;
             header?: never;
@@ -4675,7 +4675,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerTransactions: {
+    getApiTakerControllerTransactions: {
         parameters: {
             query?: never;
             header?: never;
@@ -4709,7 +4709,7 @@ export interface operations {
             };
         };
     };
-    getApiMmControllerTransactionsDexPendingLiquidity: {
+    getApiTakerControllerTransactionsDexPendingLiquidity: {
         parameters: {
             query?: never;
             header?: never;

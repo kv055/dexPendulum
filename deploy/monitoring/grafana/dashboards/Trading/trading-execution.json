@@ -10,7 +10,7 @@
  "tags": [
   "dexarbtrading",
   "trading",
-  "mm-controller"
+  "taker-controller"
  ],
  "timezone": "",
  "time": {
@@ -212,7 +212,7 @@
   {
    "id": 5,
    "type": "stat",
-   "title": "mm-controller scrape",
+   "title": "taker-controller scrape",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -260,7 +260,7 @@
    },
    "targets": [
     {
-     "expr": "up{job=\"mm-controller\"}",
+     "expr": "up{job=\"taker-controller\"}",
      "refId": "A"
     }
    ]

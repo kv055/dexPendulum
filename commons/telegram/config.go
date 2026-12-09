@@ -13,7 +13,7 @@ type Config struct {
 }
 
 // LoadConfig reads TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, and <prefix>_TELEGRAM_WEBHOOK_URL.
-// Pass an empty prefix for the generic names only; pass "PUSHPUSH" or "DEXMM" for service-specific webhooks.
+// Pass an empty prefix for the generic names only; pass "PUSHPUSH" or "DEXTAKER" for service-specific webhooks.
 func LoadConfig(prefix string) Config {
 	prefix = strings.TrimSpace(prefix)
 	webhookKey := "TELEGRAM_WEBHOOK_URL"

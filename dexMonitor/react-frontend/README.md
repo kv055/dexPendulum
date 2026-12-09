@@ -65,7 +65,7 @@ The UI expects the monitor server to expose endpoints such as:
 - `/api/general_stats/overview`
 - `/api/payment_method_groups`
 - `/api/trade_cost_config`
-- `/api/mm-controller/transactions`
+- `/api/taker-controller/transactions`
 - `/api/trading/accounts`
 
 Most data ultimately comes from the shared Postgres database and from the unified API/snapshot services in the parent Compose stack.

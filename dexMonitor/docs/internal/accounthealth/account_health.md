@@ -21,17 +21,17 @@ This file defines 2 type(s), implements 2 function or method entry point(s).
 
 ## Types
 
-### `MMControllerResponse`
+### `TakerControllerResponse`
 
-MMControllerResponse represents a mmcontroller response.
+TakerControllerResponse represents a takercontroller response.
 
 Fields:
 
-- `Provider` `string`: Provider is the provider value for the mmcontroller response.
-- `Status` `string`: Status is the current status of the mmcontroller response.
-- `Healthy` `bool`: Healthy reports whether the mmcontroller response condition is true.
-- `Message` `string`: Message carries a human-readable message for the mmcontroller response.
-- `CheckedAt` `string`: CheckedAt records the relevant time for the mmcontroller response.
+- `Provider` `string`: Provider is the provider value for the takercontroller response.
+- `Status` `string`: Status is the current status of the takercontroller response.
+- `Healthy` `bool`: Healthy reports whether the takercontroller response condition is true.
+- `Message` `string`: Message carries a human-readable message for the takercontroller response.
+- `CheckedAt` `string`: CheckedAt records the relevant time for the takercontroller response.
 
 ### `Service`
 
@@ -54,7 +54,7 @@ Signature: `func NewService(baseURL string) *Service`
 
 Check checks value.
 
-Signature: `func (s *Service) Check(ctx context.Context, provider string) (*MMControllerResponse, int, error)`
+Signature: `func (s *Service) Check(ctx context.Context, provider string) (*TakerControllerResponse, int, error)`
 
 ## Key Dependencies
 

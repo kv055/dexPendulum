@@ -16,11 +16,11 @@ type Status = 'idle' | 'saving' | 'ok' | 'error';
 interface FieldState {
   botToken: string;
   chatId: string;
-  dexmmWebhookUrl: string;
+  dextakerWebhookUrl: string;
   pushpushWebhookUrl: string;
 }
 
-const EMPTY: FieldState = { botToken: '', chatId: '', dexmmWebhookUrl: '', pushpushWebhookUrl: '' };
+const EMPTY: FieldState = { botToken: '', chatId: '', dextakerWebhookUrl: '', pushpushWebhookUrl: '' };
 
 function TelegramIcon() {
   return (
@@ -49,7 +49,7 @@ export function TelegramBotSection() {
         setFields({
           botToken: '',
           chatId: cfg.chat_id,
-          dexmmWebhookUrl: cfg.dexmm_webhook_url,
+          dextakerWebhookUrl: cfg.dextaker_webhook_url,
           pushpushWebhookUrl: cfg.pushpush_webhook_url,
         });
       })
@@ -101,7 +101,7 @@ export function TelegramBotSection() {
         ...prev,
         botToken: '',
         chatId: saved.chat_id,
-        dexmmWebhookUrl: saved.dexmm_webhook_url,
+        dextakerWebhookUrl: saved.dextaker_webhook_url,
         pushpushWebhookUrl: saved.pushpush_webhook_url,
       }));
       if (!saved.chat_id && fields.botToken.trim() !== '') {
@@ -111,7 +111,7 @@ export function TelegramBotSection() {
         setMessage('Scan the pairing QR code in Telegram, then press Start.');
       } else {
         setStatus('ok');
-        setMessage('Saved. DEXMM webhook re-registered with Telegram.');
+        setMessage('Saved. DEXTAKER webhook re-registered with Telegram.');
       }
     } catch (err) {
       setStatus('error');
@@ -128,11 +128,11 @@ export function TelegramBotSection() {
       const res = await setTelegramWebhook(service);
       if (res.ok) {
         setStatus('ok');
-        setMessage(`${service === 'dexmm' ? 'DEXMM' : 'PUSHPUSH'} webhook registered with Telegram.`);
+        setMessage(`${service === 'dextaker' ? 'DEXTAKER' : 'PUSHPUSH'} webhook registered with Telegram.`);
         if (config) {
           setConfig({
             ...config,
-            dexmm_webhook_set: service === 'dexmm' ? true : config.dexmm_webhook_set,
+            dextaker_webhook_set: service === 'dextaker' ? true : config.dextaker_webhook_set,
             pushpush_webhook_set: service === 'pushpush' ? true : config.pushpush_webhook_set,
           });
         }
@@ -296,12 +296,12 @@ export function TelegramBotSection() {
 
         <div className="mt-3 rounded-lg border border-border/70 bg-surface/60 px-2.5 py-2">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[0.58rem] font-semibold uppercase tracking-wider text-muted">DEXMM webhook</span>
-            <span className={`text-[0.55rem] uppercase tracking-wide ${config?.dexmm_webhook_set ? 'text-green' : 'text-muted'}`}>
-              {config?.dexmm_webhook_set ? 'registered' : 'managed by deployment'}
+            <span className="text-[0.58rem] font-semibold uppercase tracking-wider text-muted">DEXTAKER webhook</span>
+            <span className={`text-[0.55rem] uppercase tracking-wide ${config?.dextaker_webhook_set ? 'text-green' : 'text-muted'}`}>
+              {config?.dextaker_webhook_set ? 'registered' : 'managed by deployment'}
             </span>
           </div>
-          <p className="mt-1 break-all font-mono text-[0.62rem] text-text">{config?.dexmm_webhook_url || 'Waiting for deployment configuration'}</p>
+          <p className="mt-1 break-all font-mono text-[0.62rem] text-text">{config?.dextaker_webhook_url || 'Waiting for deployment configuration'}</p>
           <p className="mt-1 text-[0.58rem] text-muted">This public endpoint is derived from the active server edge and cannot be edited here.</p>
         </div>
 
@@ -358,11 +358,11 @@ export function TelegramBotSection() {
         )}
         <button
           type="button"
-          onClick={() => handleTest('dexmm')}
-          disabled={busy === 'test:dexmm' || !config?.bot_token_present}
+          onClick={() => handleTest('dextaker')}
+          disabled={busy === 'test:dextaker' || !config?.bot_token_present}
           className="rounded-md border border-border px-2.5 py-1.5 text-[0.65rem] text-muted transition hover:border-purple/40 hover:text-purple disabled:opacity-40"
         >
-          {busy === 'test:dexmm' ? 'Sending…' : 'Send test message'}
+          {busy === 'test:dextaker' ? 'Sending…' : 'Send test message'}
         </button>
         {message && (
           <span className={`basis-full rounded-md border px-2.5 py-1.5 text-[0.61rem] ${

@@ -56,7 +56,7 @@
   {
    "id": 2,
    "type": "row",
-   "title": "1 · Execution gates (mm-controller + LND)",
+   "title": "1 · Execution gates (taker-controller + LND)",
    "collapsed": false,
    "gridPos": {
     "h": 1,
@@ -68,7 +68,7 @@
   },
   {
    "type": "stat",
-   "title": "mm-controller",
+   "title": "taker-controller",
    "description": "Prometheus can scrape the trade engine.",
    "datasource": {
     "type": "prometheus",
@@ -80,7 +80,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "up{job=\"mm-controller\"}",
+     "expr": "up{job=\"taker-controller\"}",
      "refId": "A",
      "instant": true,
      "range": false
@@ -1210,7 +1210,7 @@
   {
    "type": "stat",
    "title": "MM CEX policy fail-closed (1h)",
-   "description": "dexMonitor could not load mm-controller CEX capabilities and closed routing.",
+   "description": "dexMonitor could not load taker-controller CEX capabilities and closed routing.",
    "datasource": {
     "type": "loki",
     "uid": "loki"
@@ -1464,7 +1464,7 @@
   {
    "type": "logs",
    "title": "Errors & warnings on the trade path",
-   "description": "mm-controller, dexMonitor, unified-api and fiat-controller. mm-controller still logs plain text, so this matches both JSON levels and error words.",
+   "description": "taker-controller, dexMonitor, unified-api and fiat-controller. taker-controller still logs plain text, so this matches both JSON levels and error words.",
    "datasource": {
     "type": "loki",
     "uid": "loki"
@@ -1475,7 +1475,7 @@
       "type": "loki",
       "uid": "loki"
      },
-     "expr": "{service=~\"mm-controller|mmcontroller|dexmonitor|unified-api|fiatcontroller\"} |~ `\"level\":\"(ERROR|WARN)\"|(?i)\\b(error|failed|refused)\\b`",
+     "expr": "{service=~\"taker-controller|takercontroller|mm-controller|mmcontroller|dexmonitor|unified-api|fiatcontroller\"} |~ `\"level\":\"(ERROR|WARN)\"|(?i)\\b(error|failed|refused)\\b`",
      "refId": "A",
      "queryType": "range"
     }

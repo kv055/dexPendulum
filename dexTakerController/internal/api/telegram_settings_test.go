@@ -43,7 +43,7 @@ func TestTelegramConfigUnavailableWhenNotWired(t *testing.T) {
 
 func TestTelegramConfigGetMasksToken(t *testing.T) {
 	repo := &fakeTelegramSettingsRepo{row: db.TelegramSettings{
-		BotToken: "secret-token", ChatID: "123", DexmmWebhookURL: "https://h/wh",
+		BotToken: "secret-token", ChatID: "123", DextakerWebhookURL: "https://h/wh",
 		PushpushWebhookURL: "https://h/pp", ConfigVersion: 7,
 	}}
 	store := telegram.NewStore(telegram.Config{Token: "secret-token", ChatID: "123", WebhookURL: "https://h/wh"}, nil)
@@ -72,8 +72,8 @@ func TestTelegramConfigGetMasksToken(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "secret-token") {
 		t.Fatalf("token leaked in response: %s", rec.Body.String())
 	}
-	if !body.DexmmWebhookSet {
-		t.Error("expected dexmm_webhook_set=true")
+	if !body.DextakerWebhookSet {
+		t.Error("expected dextaker_webhook_set=true")
 	}
 }
 
@@ -90,15 +90,15 @@ func TestTelegramConfigGetUsesManagedWebhookWhenRowIsEmpty(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if body.DexmmWebhookURL != "https://203.0.113.10/telegram-webhook" {
-		t.Errorf("managed webhook = %q", body.DexmmWebhookURL)
+	if body.DextakerWebhookURL != "https://203.0.113.10/telegram-webhook" {
+		t.Errorf("managed webhook = %q", body.DextakerWebhookURL)
 	}
 }
 
 func TestTelegramConfigPutPersistsAndBumpsVersion(t *testing.T) {
 	const webhookURL = "https://203.0.113.10/telegram-webhook"
 	repo := &fakeTelegramSettingsRepo{updated: db.TelegramSettings{
-		BotToken: "newtok", ChatID: "999", DexmmWebhookURL: webhookURL,
+		BotToken: "newtok", ChatID: "999", DextakerWebhookURL: webhookURL,
 		ConfigVersion: 3,
 	}}
 	store := telegram.NewStore(telegram.Config{WebhookURL: webhookURL}, nil) // no token → no Telegram calls
@@ -118,7 +118,7 @@ func TestTelegramConfigPutPersistsAndBumpsVersion(t *testing.T) {
 	if repo.update.ChatID == nil || *repo.update.ChatID != "999" {
 		t.Fatalf("chat_id not forwarded: %+v", repo.update)
 	}
-	if repo.update.DexmmWebhookURL == nil || *repo.update.DexmmWebhookURL != webhookURL {
+	if repo.update.DextakerWebhookURL == nil || *repo.update.DextakerWebhookURL != webhookURL {
 		t.Fatalf("managed webhook not persisted: %+v", repo.update)
 	}
 	// With token+chatID present, the store should now be enabled and reflect the
@@ -149,10 +149,10 @@ func TestTelegramSetWebhookRequiresService(t *testing.T) {
 }
 
 func TestTelegramSetWebhookDisabledWhenBotNotConfigured(t *testing.T) {
-	repo := &fakeTelegramSettingsRepo{row: db.TelegramSettings{DexmmWebhookURL: "https://h/wh"}}
+	repo := &fakeTelegramSettingsRepo{row: db.TelegramSettings{DextakerWebhookURL: "https://h/wh"}}
 	store := telegram.NewStore(telegram.Config{}, nil) // no token → disabled
 	s := (&Server{}).WithTelegramSettings(repo, store)
-	req := httptest.NewRequest(http.MethodPost, "/api/telegram/set-webhook?service=dexmm", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/telegram/set-webhook?service=dextaker", nil)
 	rec := httptest.NewRecorder()
 	s.handleTelegramSetWebhook(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -160,7 +160,7 @@ func TestTelegramSetWebhookDisabledWhenBotNotConfigured(t *testing.T) {
 	}
 }
 
-func TestTelegramTestDefaultsToDexmmAndRejectsBadService(t *testing.T) {
+func TestTelegramTestDefaultsToDextakerAndRejectsBadService(t *testing.T) {
 	s := (&Server{}).WithTelegramSettings(&fakeTelegramSettingsRepo{}, telegram.NewStore(telegram.Config{}, nil))
 	req := httptest.NewRequest(http.MethodPost, "/api/telegram/test?service=bogus", nil)
 	rec := httptest.NewRecorder()

@@ -480,9 +480,9 @@ export const MOCK_CEX_BALANCES: Record<number, {
 export const MOCK_TELEGRAM_CONFIG = {
   bot_token_present: true,
   chat_id: '123456789',
-  dexmm_webhook_url: 'https://dexmm.example.test/telegram',
+  dextaker_webhook_url: 'https://dextaker.example.test/telegram',
   pushpush_webhook_url: 'https://pushpush.example.test/telegram',
-  dexmm_webhook_set: true,
+  dextaker_webhook_set: true,
   pushpush_webhook_set: false,
   config_version: 3,
 };

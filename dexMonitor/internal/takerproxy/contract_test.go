@@ -1,4 +1,4 @@
-package mmproxy
+package takerproxy
 
 import (
 	publicapi "dexmonitor/internal/api/gen/public"

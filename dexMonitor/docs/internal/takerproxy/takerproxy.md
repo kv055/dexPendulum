@@ -1,11 +1,11 @@
-# `internal/mmproxy/mmproxy.go`
+# `internal/takerproxy/takerproxy.go`
 
-Source package: `mmproxy`  
+Source package: `takerproxy`  
 Source lines: `70`
 
 ## Package Purpose
 
-This file contributes to the `mmproxy` package.
+This file contributes to the `takerproxy` package.
 
 ## File Role
 

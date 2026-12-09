@@ -40,7 +40,7 @@ describe('API errors', () => {
 
   it('keeps the operator message, code, detail, leg and reference of a structured error', async () => {
     respond('{"error":"Opening the hedge on kraken failed.","code":"hedge_failed","detail":"kraken futures: HTTP 400","leg":"hedge","ref":"ab12"}', 502);
-    const error = await fetchResponse('/api/mm-controller/cex/tradeflow').catch((e: unknown) => e);
+    const error = await fetchResponse('/api/taker-controller/cex/tradeflow').catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ApiError);
     expect(error).toMatchObject({ message: 'Opening the hedge on kraken failed.', status: 502, code: 'hedge_failed', detail: 'kraken futures: HTTP 400', leg: 'hedge', ref: 'ab12' });
   });

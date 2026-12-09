@@ -20,19 +20,19 @@ type KeyPermissionResult struct {
 	Error       string            `json:"error,omitempty"`
 }
 
-// MMControllerResponse represents a mmcontroller response.
-type MMControllerResponse struct {
-	// Provider is the provider value for the mmcontroller response.
+// TakerControllerResponse represents a takercontroller response.
+type TakerControllerResponse struct {
+	// Provider is the provider value for the takercontroller response.
 	Provider string `json:"provider"`
-	// Status is the current status of the mmcontroller response.
+	// Status is the current status of the takercontroller response.
 	Status string `json:"status"`
-	// Healthy reports whether the mmcontroller response condition is true.
+	// Healthy reports whether the takercontroller response condition is true.
 	Healthy bool `json:"healthy"`
-	// Message carries a human-readable message for the mmcontroller response.
+	// Message carries a human-readable message for the takercontroller response.
 	Message string `json:"message"`
 	// Keys reports per-key permission details for CEX providers.
 	Keys []KeyPermissionResult `json:"keys,omitempty"`
-	// CheckedAt records the relevant time for the mmcontroller response.
+	// CheckedAt records the relevant time for the takercontroller response.
 	CheckedAt string `json:"checked_at"`
 }
 
@@ -42,7 +42,7 @@ type Service struct {
 	BaseURL string
 	// Client is the client value for the service.
 	Client *http.Client
-	// InternalSecret is sent as X-Internal-Secret; mm-controller rejects the
+	// InternalSecret is sent as X-Internal-Secret; taker-controller rejects the
 	// health-check call without it.
 	InternalSecret string
 	// Name is the checked service in operator messages, e.g. "the Taker Controller".
@@ -57,7 +57,7 @@ func NewService(baseURL string) *Service {
 	}
 }
 
-// WithInternalSecret sets the shared secret sent to mm-controller.
+// WithInternalSecret sets the shared secret sent to taker-controller.
 func (s *Service) WithInternalSecret(secret string) *Service {
 	s.InternalSecret = secret
 	return s
@@ -77,14 +77,14 @@ func (s *Service) name() string {
 }
 
 // Check checks value.
-func (s *Service) Check(ctx context.Context, provider string) (*MMControllerResponse, int, error) {
+func (s *Service) Check(ctx context.Context, provider string) (*TakerControllerResponse, int, error) {
 	baseURL, err := url.Parse(s.BaseURL)
 	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("mm controller api url is invalid")
+		return nil, http.StatusInternalServerError, fmt.Errorf("taker controller api url is invalid")
 	}
 	targetURL, err := baseURL.Parse("/api/accounts/health_check")
 	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to build mm controller health request")
+		return nil, http.StatusInternalServerError, fmt.Errorf("failed to build taker controller health request")
 	}
 	q := targetURL.Query()
 	q.Set("provider", provider)
@@ -92,7 +92,7 @@ func (s *Service) Check(ctx context.Context, provider string) (*MMControllerResp
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL.String(), nil)
 	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to create mm controller health request")
+		return nil, http.StatusInternalServerError, fmt.Errorf("failed to create taker controller health request")
 	}
 	if s.InternalSecret != "" {
 		req.Header.Set("X-Internal-Secret", s.InternalSecret)
@@ -115,7 +115,7 @@ func (s *Service) Check(ctx context.Context, provider string) (*MMControllerResp
 		return nil, resp.StatusCode, apierror.Wrapf(apierror.FromBody(resp.StatusCode, nil, s.name()), "account_health_failed", "%s couldn't check this account's health (HTTP %d) and didn't say why. Check its log.", capitalizeFirst(s.name()), resp.StatusCode)
 	}
 
-	var result MMControllerResponse
+	var result TakerControllerResponse
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, http.StatusBadGateway, apierror.Wrapf(err, "account_health_failed", "%s sent an account-health answer the dashboard can't read. Make sure both services run the same release.", capitalizeFirst(s.name()))
 	}

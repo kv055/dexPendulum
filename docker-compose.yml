@@ -17,7 +17,7 @@ x-logging: &default-logging
 
 # Container hardening for first-party services: no Linux capabilities, and
 # no-new-privileges blocks regaining privileges through setuid binaries. All of
-# them run as non-root users except mm-controller (see its comment).
+# them run as non-root users except taker-controller (see its comment).
 x-hardened: &hardened
   security_opt:
     - no-new-privileges:true
@@ -135,7 +135,7 @@ services:
       - BISQ_SEED_BACKUP_DATABASE_URL=postgres://dex_unified_api:${POSTGRES_UNIFIED_API_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
       - BISQ_WALLET_PASSWORD=${BISQ_WALLET_PASSWORD:-}
       # gRPC --apiPassword for :9998; must match the BISQ_API_PASSWORD the
-      # client services (unified-api, snapshot, dexmonitor, mm-controller) send.
+      # client services (unified-api, snapshot, dexmonitor, taker-controller) send.
       - BISQ_API_PASSWORD=${BISQ_API_PASSWORD:-}
       # Java heap ceiling (bisq-startup.sh). Bisq 1.10.12 holds ~2.1 GB of live
       # data; at 2400m it ran out of heap about every 2.5h. Raise the memory
@@ -214,7 +214,7 @@ services:
     environment:
       - POSTGRES_HOST=postgres
       - LISTEN_ADDR=:5010
-      - MM_CONTROLLER_API_URL=http://mm-controller:5001
+      - TAKER_CONTROLLER_API_URL=http://taker-controller:5001
       - INTERNAL_API_SECRET=${INTERNAL_API_SECRET:-}
       # The internal ingest endpoints fail CLOSED when INTERNAL_API_SECRET is
       # empty. Set ALLOW_INSECURE_INTERNAL=true to intentionally run them open
@@ -390,9 +390,9 @@ services:
       - DATABASE_URL=postgres://dex_monitor:${POSTGRES_MONITOR_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
       - SNAPSHOT_INTERVAL_MIN=${SNAPSHOT_INTERVAL_MIN:-1}
       - FRONTEND_DIR=/app/react-frontend/dist
-      - MM_CONTROLLER_API_URL=http://mm-controller:5001
-      # Must match mm-controller's INTERNAL_API_SECRET: every proxied
-      # /api/mm-controller/* call carries it as X-Internal-Secret.
+      - TAKER_CONTROLLER_API_URL=http://taker-controller:5001
+      # Must match taker-controller's INTERNAL_API_SECRET: every proxied
+      # /api/taker-controller/* call carries it as X-Internal-Secret.
       - INTERNAL_API_SECRET=${INTERNAL_API_SECRET:-}
       - UNIFIED_API_URL=http://unified-api:5010
       # Private controller access is used only to show authenticated operators
@@ -598,19 +598,19 @@ services:
       - ./deploy/nginx/acme-webroot:/var/www/certbot
       - ./deploy/nginx/letsencrypt:/etc/letsencrypt
 
-  # mm-controller keeps UID 0 on purpose: lnd (also root) creates its data
+  # taker-controller keeps UID 0 on purpose: lnd (also root) creates its data
   # dirs 0700, so only the owning UID can reach admin.macaroon. It runs with
   # zero capabilities, no-new-privileges, a read-only root filesystem and the
-  # LND volume mounted read-only. Running lnd and mm-controller under one
+  # LND volume mounted read-only. Running lnd and taker-controller under one
   # shared non-root UID would remove the need for UID 0 (needs an lnd volume
   # ownership migration and restart).
-  mm-controller:
+  taker-controller:
     <<: *hardened
     read_only: true
     tmpfs:
       - /tmp
     logging: *default-logging
-    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_OWNER:-kv055}/dexarbtrading-mm-controller:${MM_CONTROLLER_IMAGE_TAG:-${IMAGE_TAG:-latest}}
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_OWNER:-kv055}/dexarbtrading-taker-controller:${TAKER_CONTROLLER_IMAGE_TAG:-${IMAGE_TAG:-latest}}
     # Bridge network: all upstreams (lnd, tor, unified-api, bisq) are reached
     # via docker DNS, not localhost. The 127.0.0.1:5001 publish below keeps
     # host-side callers (dev tooling, curl localhost:5001) working.
@@ -624,7 +624,7 @@ services:
       unified-api:
         condition: service_healthy
     environment:
-      - DB_PATH=/app/mm-controller.db
+      - DB_PATH=/app/taker-controller.db
       - API_ADDR=:5001
       - ENABLE_AUTOMATED_TRADEFLOW_WORKERS=${ENABLE_AUTOMATED_TRADEFLOW_WORKERS:-false}
       - ROBOSATS_ENABLED=${ROBOSATS_ENABLED:-false}
@@ -632,12 +632,12 @@ services:
       - ROBOSATS_FEDERATION_URL=${ROBOSATS_FEDERATION_URL:-https://raw.githubusercontent.com/RoboSats/robosats/main/frontend/static/federation.json}
       # OpenTelemetry: traces -> Alloy -> Tempo; structured logs scraped from stdout.
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-alloy:4317}
-      - OTEL_SERVICE_NAME=mm-controller
+      - OTEL_SERVICE_NAME=taker-controller
       - LOG_LEVEL=${LOG_LEVEL:-info}
       # Keep the displayed daemon version available even while the encrypted
       # LND wallet is locked and /v1/getinfo cannot be queried.
       - LND_VERSION=${LND_VERSION:-0.18.4-beta}
-      # Postgres reached via docker DNS. mm-controller builds DATABASE_URL from
+      # Postgres reached via docker DNS. taker-controller builds DATABASE_URL from
       # POSTGRES_HOST/PORT/DB/USER/PASSWORD (see resolveDatabaseURL in main.go),
       # so the bridge-network host is set here without re-stating credentials.
       - POSTGRES_HOST=postgres
@@ -674,7 +674,7 @@ services:
       # tor sidecar's SOCKS port on the bridge network (tor:9050).
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
-      - DEXMM_TELEGRAM_WEBHOOK_URL=${DEXMM_TELEGRAM_WEBHOOK_URL:-}
+      - DEXTAKER_TELEGRAM_WEBHOOK_URL=${DEXTAKER_TELEGRAM_WEBHOOK_URL:-}
       # Bid-side pre-trade checks fail closed unless the fiat controller is
       # reachable and the MacroDroid phone heartbeat is fresh.
       - FIAT_CONTROLLER_URL=${FIAT_CONTROLLER_URL:-http://fiat-controller:8080}
@@ -690,7 +690,7 @@ services:
       # - LND_RECOVERY_WINDOW=250
     ports:
       # Loopback only: host-side dev tooling / curl reaches the API. Sibling
-      # containers use http://mm-controller:5001, not this publish.
+      # containers use http://taker-controller:5001, not this publish.
       - "127.0.0.1:5001:5001"
     volumes:
       - lnd-data-fresh:/lnd:ro
@@ -705,7 +705,7 @@ services:
     deploy:
       resources:
         limits:
-          # 128M OOM-killed mm-controller (~129M RSS) during account-health
+          # 128M OOM-killed taker-controller (~129M RSS) during account-health
           # probes; 256M absorbs bursts while host swap covers host pressure.
           memory: 256M
           cpus: '0.5'
@@ -948,7 +948,7 @@ services:
       - PAYMENT_EMAIL_ACTIVATION_UID=${PAYMENT_EMAIL_ACTIVATION_UID:-0}
       - PAYMENT_EMAIL_ACTIVATION_TIME=${PAYMENT_EMAIL_ACTIVATION_TIME:-}
       - PUSHPUSH_DATA_DIR=/data
-      - PUSHPUSH_DEX_RELEASE_URL=${PUSHPUSH_DEX_RELEASE_URL:-http://dexmmcontroller:8080/api/webhooks/dex-release}
+      - PUSHPUSH_DEX_RELEASE_URL=${PUSHPUSH_DEX_RELEASE_URL:-http://taker-controller:5001/api/webhooks/dex-release}
       - PUSHPUSH_DEX_RELEASE_TOKEN=${PUSHPUSH_DEX_RELEASE_TOKEN:-}
       - PUSHPUSH_RELEASE_TIMEOUT=${PUSHPUSH_RELEASE_TIMEOUT:-10s}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
@@ -1149,7 +1149,7 @@ services:
       - docs
     environment:
       URLS: >-
-        [{"name":"dexUnifiedApi — public","url":"/specs/dex-unified-api/public.openapi.yaml"},{"name":"dexUnifiedApi — internal","url":"/specs/dex-unified-api/internal.openapi.yaml"},{"name":"dexTakerController — public","url":"/specs/dex-mm-controller/public.openapi.yaml"},{"name":"dexTakerController — internal","url":"/specs/dex-mm-controller/internal.openapi.yaml"},{"name":"dexMonitor — public","url":"/specs/dex-monitor/public.openapi.yaml"},{"name":"dexMonitor — bisqstats","url":"/specs/dex-monitor/bisqstats.public.openapi.yaml"},{"name":"dexFiatController — public","url":"/specs/dex-fiat-controller/public.openapi.yaml"},{"name":"dexFiatController — internal","url":"/specs/dex-fiat-controller/internal.openapi.yaml"}]
+        [{"name":"dexUnifiedApi — public","url":"/specs/dex-unified-api/public.openapi.yaml"},{"name":"dexUnifiedApi — internal","url":"/specs/dex-unified-api/internal.openapi.yaml"},{"name":"dexTakerController — public","url":"/specs/dex-taker-controller/public.openapi.yaml"},{"name":"dexTakerController — internal","url":"/specs/dex-taker-controller/internal.openapi.yaml"},{"name":"dexMonitor — public","url":"/specs/dex-monitor/public.openapi.yaml"},{"name":"dexMonitor — bisqstats","url":"/specs/dex-monitor/bisqstats.public.openapi.yaml"},{"name":"dexFiatController — public","url":"/specs/dex-fiat-controller/public.openapi.yaml"},{"name":"dexFiatController — internal","url":"/specs/dex-fiat-controller/internal.openapi.yaml"}]
       URLS_PRIMARY_NAME: dexMonitor — public
       DISPLAY_REQUEST_DURATION: "true"
       PERSIST_AUTHORIZATION: "true"
@@ -1169,7 +1169,7 @@ volumes:
   postgres-backups:
   bisq-data:
   bisq2-data:
-  # mm-controller-data:
+  # taker-controller-data:
   fiat-controller-data:
   maddy-data:
   maddy-backups:
