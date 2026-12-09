@@ -193,6 +193,7 @@ jobs:
           bash deploy/test-transactional-deploy.sh
           DEPLOY_TEST_DIGEST=1 bash deploy/test-transactional-deploy.sh
           bash deploy/test-ci-activate.sh
+          bash deploy/test-dependency-wait.sh
           bash deploy/test-prune-images.sh
 
   test-go:
@@ -805,7 +806,7 @@ jobs:
       needs.pre-deploy.result == 'success'
     runs-on: ubuntu-latest
     # ci-activate polls for up to 120m, plus staging and cleanup headroom.
-    timeout-minutes: 140
+    timeout-minutes: 145
     steps:
       - uses: actions/checkout@v7
         with:
@@ -878,7 +879,7 @@ jobs:
             git push --force "ssh://$SSH_USER@$SSH_HOST$REPO_DIR" "HEAD:refs/deploy/$NEW_SHA"
 
       - name: Activate staged release transactionally
-        timeout-minutes: 130
+        timeout-minutes: 135
         env:
           SSH_HOST: ${{ secrets.VPS_SSH_HOST }}
           SSH_USER: ${{ secrets.VPS_SSH_USER }}

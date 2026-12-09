@@ -19,7 +19,7 @@ POLL_INTERVAL_SEC="${POLL_INTERVAL_SEC:-15}"
 # Includes migration, candidate and rollback health waits, role restoration,
 # smoke probes and transfer overhead. Both CI activation steps allow 130m and
 # their deploy jobs allow 140m; test-ci-activate.sh checks these budgets agree.
-POLL_TIMEOUT_SEC="${POLL_TIMEOUT_SEC:-7200}"
+POLL_TIMEOUT_SEC="${POLL_TIMEOUT_SEC:-7800}"
 
 [[ "$REPO_DIR" == /* && "$REPO_DIR" != "/" ]] || {
   echo "REPO_DIR must be a specific absolute path" >&2

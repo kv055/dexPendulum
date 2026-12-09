@@ -182,11 +182,11 @@ groups:
           severity: warning
         annotations:
           summary: "Root filesystem projected to fill within 14 days"
-          description: "Linear forecast over the last 24h. Postgres (order_lifecycle has no retention) is the main grower — see Observability health → Capacity runway."
+          description: "Linear forecast over the last 7 days (a 24h window let one day of deploy image pulls trip it). Check `docker system df` for reclaimable images and the Postgres table sizes (order_lifecycle is pruned to LIFECYCLE_RETENTION_DAYS) — see Observability health → Capacity runway."
         data:
           - refId: A
             relativeTimeRange:
-              from: 86400
+              from: 604800
               to: 0
             datasourceUid: prometheus
             model:
@@ -194,7 +194,7 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
-              expr: 'predict_linear(node_filesystem_avail_bytes{mountpoint="/"}[24h], 14 * 86400)'
+              expr: 'predict_linear(node_filesystem_avail_bytes{mountpoint="/"}[7d], 14 * 86400)'
               instant: true
               range: false
               intervalMs: 1000

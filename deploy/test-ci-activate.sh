@@ -29,11 +29,12 @@ reconcile_pg = seconds(r'^RECONCILE_PG_WAIT_SEC=([0-9]+)$', transaction, 'reconc
 reconcile_api = seconds(r'^RECONCILE_API_WAIT_SEC=([0-9]+)$', transaction, 'reconcile API wait')
 stack = seconds(r'^STACK_WAIT_SEC=([0-9]+)$', transaction, 'stack health wait')
 restart = seconds(r'^RESTART_WAIT_SEC=([0-9]+)$', transaction, 'config restart wait')
-# Worst-case critical path: migration once, then the stack and restart waits
+dependency = seconds(r'^DEPENDENCY_WAIT_SEC=([0-9]+)$', transaction, 'dependency health wait')
+# Worst-case critical path: migration once, then the dependency, stack and restart waits
 # for both candidate and rollback, plus the rollback-only role restoration,
 # plus 20 minutes for smoke probes, pulls and other I/O.
 minimum_poll = (migration_pg + migration + kill_grace
-                + 2 * (stack + restart)
+                + 2 * (dependency + stack + restart)
                 + reconcile_pg + reconcile_api
                 + 20 * 60)
 assert poll >= minimum_poll, f'polling budget {poll}s is below remote waits/headroom {minimum_poll}s'

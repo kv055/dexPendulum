@@ -48,6 +48,8 @@ MIGRATION_PG_WAIT_SEC=180
 RECONCILE_PG_WAIT_SEC=180
 RECONCILE_API_WAIT_SEC=600
 STACK_WAIT_SEC=1800
+DEPENDENCY_WAIT_SEC=300
+DEPENDENCY_POLL_SEC=10
 RESTART_WAIT_SEC=120
 
 repo_dir="$(cd "$repo_dir" && pwd)"
@@ -735,6 +737,7 @@ start_release() {
   # legitimately exceed twenty minutes before writing its success marker. With
   # per-service tags, Compose keeps its existing container unless its image or
   # service configuration actually changed.
+  wait_for_running_dependencies
   docker compose up -d --remove-orphans \
     --wait --wait-timeout "$STACK_WAIT_SEC" --no-build || return 1
   mapfile -t restart_services < <(
@@ -745,6 +748,42 @@ start_release() {
       --wait --wait-timeout "$RESTART_WAIT_SEC" --no-build "${restart_services[@]}" || return 1
   fi
   smoke || return 1
+}
+
+# `compose up` fails at once when a depends_on target with
+# condition: service_healthy is already running but unhealthy; it does not wait
+# for it to recover. On 2026-12-08 a ~2 minute Tor probe flap failed both the
+# candidate and the rollback that way, leaving unified-snapshot in `Created`
+# (never started, so no restart policy applied) for 18 hours. Give
+# running health-gated dependencies a bounded chance to recover first.
+healthy_dependency_services() {
+  docker compose config --format json 2>/dev/null | python3 -c '
+import json, sys
+services = json.load(sys.stdin).get("services") or {}
+deps = {dep for svc in services.values()
+        for dep, spec in (svc.get("depends_on") or {}).items()
+        if (spec or {}).get("condition") == "service_healthy"}
+print("\n".join(sorted(deps)))
+' || true
+}
+
+wait_for_running_dependencies() {
+  local deadline=$((SECONDS + DEPENDENCY_WAIT_SEC)) pending
+  local -a deps
+  mapfile -t deps < <(healthy_dependency_services)
+  ((${#deps[@]})) || return 0
+  while :; do
+    # Only running containers are listed; missing ones are created by `up`.
+    pending="$(docker compose ps --format '{{.Service}}\t{{.Health}}' "${deps[@]}" 2>/dev/null |
+      awk -F '\t' '$2 == "unhealthy" || $2 == "starting" {print $1}' | paste -sd ' ' -)"
+    [[ -n "$pending" ]] || return 0
+    if ((SECONDS >= deadline)); then
+      echo "dependencies still not healthy after ${DEPENDENCY_WAIT_SEC}s: $pending" >&2
+      return 0
+    fi
+    echo "waiting for running dependencies to become healthy: $pending"
+    sleep "$DEPENDENCY_POLL_SEC"
+  done
 }
 
 dump_failing_logs() {

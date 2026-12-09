@@ -1053,7 +1053,7 @@
   {
    "type": "stat",
    "title": "Days until disk full",
-   "description": "Linear extrapolation of the last 24h of free-space change.",
+   "description": "Linear extrapolation of the last 7 days of free-space change (24h swings with deploy image pulls and prunes).",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -1064,7 +1064,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "node_filesystem_avail_bytes{mountpoint=\"/\"} / clamp_min(-deriv(node_filesystem_avail_bytes{mountpoint=\"/\"}[24h]), 1) / 86400",
+     "expr": "node_filesystem_avail_bytes{mountpoint=\"/\"} / clamp_min(-deriv(node_filesystem_avail_bytes{mountpoint=\"/\"}[7d]), 1) / 86400",
      "refId": "A",
      "instant": true,
      "range": false
@@ -1392,7 +1392,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "predict_linear(node_filesystem_avail_bytes{mountpoint=\"/\"}[24h], 30 * 86400)",
+     "expr": "predict_linear(node_filesystem_avail_bytes{mountpoint=\"/\"}[7d], 30 * 86400)",
      "refId": "B",
      "legendFormat": "forecast +30d"
     }
