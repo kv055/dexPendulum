@@ -798,8 +798,13 @@ type LiveHub struct {
 
 	subsMu      sync.Mutex
 	subscribers map[chan []byte]liveSubscription
-	payloadMu   sync.Mutex
-	payloads    map[liveSubscription][]byte
+	// payloads caches each subscription's serialized book for
+	// payloadRevision; stalePayloads keeps the previous revision's bytes as
+	// the marshal-failure fallback. Both are bounded by maxCachedPayloads.
+	payloadMu       sync.Mutex
+	payloadRevision int64
+	payloads        map[liveSubscription]*livePayload
+	stalePayloads   map[liveSubscription][]byte
 
 	capabilitiesMu     sync.RWMutex
 	excludedSpotCEXes  string
@@ -1377,9 +1382,86 @@ func (h *LiveHub) storeCappedBook(revision int64, key liveCapKey, book []liveOut
 	h.cappedBooks[key] = append([]liveOutOffer(nil), book...)
 }
 
-// computePayload builds the JSON payload for a given subscription config.
-// Returns nil on marshal error.
+// maxCachedPayloads bounds the serialized books kept per revision. Each is the
+// full book as JSON (~17 MB at 7k offers in Dec 2026); the public monitor uses
+// one or two configs, so the bound only matters for unusual viewer caps.
+const maxCachedPayloads = 4
+
+// livePayload is one subscription's serialized book; ready closes once data is
+// set, so concurrent requests for the same config wait instead of each
+// marshalling their own copy.
+type livePayload struct {
+	ready chan struct{}
+	data  []byte
+}
+
+// computePayload returns the JSON payload for a subscription config. The book
+// only changes on rebuild, so one marshal per (revision, config) serves every
+// REST request, websocket connect and broadcast until the next rebuild.
+// Re-marshalling per request held several 17 MB copies at once under the
+// public monitor's polling and OOM-killed the server at its 384M limit.
+// Returns nil if marshalling fails and no earlier payload exists.
 func (h *LiveHub) computePayload(price float64, sub liveSubscription) []byte {
+	h.bookMu.RLock()
+	ready := h.bookReady
+	revision := h.bookRevision
+	h.bookMu.RUnlock()
+	if !ready {
+		return h.marshalPayload(price, sub)
+	}
+
+	h.payloadMu.Lock()
+	if h.payloadRevision != revision || h.payloads == nil {
+		stale := make(map[liveSubscription][]byte, len(h.payloads))
+		for key, entry := range h.payloads {
+			select {
+			case <-entry.ready:
+				if entry.data != nil {
+					stale[key] = entry.data
+				}
+			default: // still marshalling an outdated revision; drop it
+			}
+		}
+		h.payloadRevision = revision
+		h.payloads = make(map[liveSubscription]*livePayload)
+		h.stalePayloads = stale
+	}
+	if entry, ok := h.payloads[sub]; ok {
+		h.payloadMu.Unlock()
+		<-entry.ready
+		if entry.data != nil {
+			return entry.data
+		}
+		return h.cachedPayload(sub)
+	}
+	if len(h.payloads) >= maxCachedPayloads {
+		h.payloadMu.Unlock()
+		return h.marshalPayload(price, sub)
+	}
+	entry := &livePayload{ready: make(chan struct{})}
+	h.payloads[sub] = entry
+	h.payloadMu.Unlock()
+
+	entry.data = h.marshalPayload(price, sub)
+	close(entry.ready)
+	if entry.data == nil {
+		h.payloadMu.Lock()
+		if h.payloads[sub] == entry {
+			delete(h.payloads, sub)
+		}
+		h.payloadMu.Unlock()
+		return h.cachedPayload(sub)
+	}
+	h.payloadMu.Lock()
+	if h.payloadRevision == revision {
+		delete(h.stalePayloads, sub)
+	}
+	h.payloadMu.Unlock()
+	return entry.data
+}
+
+// marshalPayload serializes the current book for sub without caching.
+func (h *LiveHub) marshalPayload(price float64, sub liveSubscription) []byte {
 	internal := h.computeOutOffers(price, sub)
 	result := make([]liveOfferAPI, 0, len(internal))
 	for _, offer := range internal {
@@ -1388,27 +1470,26 @@ func (h *LiveHub) computePayload(price float64, sub liveSubscription) []byte {
 	data, err := json.Marshal(result)
 	if err != nil {
 		fmt.Printf("[LiveHub] marshal error: %v\n", err)
-		return h.cachedPayload(sub)
+		return nil
 	}
-	h.storePayload(sub, data)
 	return data
 }
 
-func (h *LiveHub) storePayload(sub liveSubscription, data []byte) {
-	h.payloadMu.Lock()
-	defer h.payloadMu.Unlock()
-	if h.payloads == nil {
-		h.payloads = make(map[liveSubscription][]byte)
-	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	h.payloads[sub] = cp
-}
-
+// cachedPayload returns the last successfully marshalled payload for sub, from
+// the current revision or the one before it.
 func (h *LiveHub) cachedPayload(sub liveSubscription) []byte {
 	h.payloadMu.Lock()
 	defer h.payloadMu.Unlock()
-	return h.payloads[sub]
+	if entry, ok := h.payloads[sub]; ok {
+		select {
+		case <-entry.ready:
+			if entry.data != nil {
+				return entry.data
+			}
+		default:
+		}
+	}
+	return h.stalePayloads[sub]
 }
 
 func handleLiveOfferLifecycleREST(w http.ResponseWriter, r *http.Request) {
