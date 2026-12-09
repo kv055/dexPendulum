@@ -133,6 +133,14 @@ const compactPrimaryButtonCls =
 const primaryButtonCls =
   'rounded-md border border-accent bg-accent/10 px-3 py-2 text-sm font-medium text-accent transition hover:bg-accent/20';
 
+type BisqLink = { payment_method_name: string; currency: string; bisq_payment_account_id: string };
+
+// The link badges are secondary: a failed links request yields null instead of
+// failing the whole Bisq section.
+function fetchBisqLinks(): Promise<BisqLink[] | null> {
+  return fetchBisqPaymentAccountMappings().then(response => response.mappings, () => null);
+}
+
 function formatDate(value: string | null | undefined) {
   if (!value) return '—';
   const d = new Date(value);
@@ -2049,7 +2057,8 @@ export function TradingAccountsPanel() {
   // opened (it needs the DEX stack, which may be down independently of the panel).
   const [bisqPmAccounts, setBisqPmAccounts] = useState<BisqPaymentAccount[]>([]);
   // Links from our payment methods to daemon accounts; drives the per-card badge.
-  const [bisqPmMappings, setBisqPmMappings] = useState<Array<{ payment_method_name: string; currency: string; bisq_payment_account_id: string }>>([]);
+  // null means the links could not be loaded, which must not hide the accounts.
+  const [bisqPmMappings, setBisqPmMappings] = useState<BisqLink[] | null>([]);
   const [bisqSupportedMethods, setBisqSupportedMethods] = useState<BisqPaymentMethod[]>([]);
   const [bisqCatalogRows, setBisqCatalogRows] = useState<PaymentMethodRow[]>([]);
   const [paymentCatalogRows, setPaymentCatalogRows] = useState<PaymentMethodRow[]>([]);
@@ -2397,9 +2406,9 @@ export function TradingAccountsPanel() {
   }, [activeGroups, load]);
 
   const loadBisqPaymentAccounts = useCallback(async () => {
-    const [response, mappings] = await Promise.all([fetchBisqPaymentAccounts(), fetchBisqPaymentAccountMappings()]);
+    const [response, mappings] = await Promise.all([fetchBisqPaymentAccounts(), fetchBisqLinks()]);
     setBisqPmAccounts(response.payment_accounts);
-    setBisqPmMappings(mappings.mappings);
+    setBisqPmMappings(mappings);
   }, []);
 
   // Load the three independent sources needed by the creation flow: daemon accounts,
@@ -2412,10 +2421,10 @@ export function TradingAccountsPanel() {
         fetchBisqPaymentAccounts(),
         fetchBisqPaymentMethods(),
         fetchPaymentMethods(),
-        fetchBisqPaymentAccountMappings(),
+        fetchBisqLinks(),
       ]);
       setBisqPmAccounts(bisq.payment_accounts);
-      setBisqPmMappings(mappings.mappings);
+      setBisqPmMappings(mappings);
       setBisqSupportedMethods(supported.payment_methods);
       setBisqCatalogRows(catalog.payment_methods);
       setBisqPmLoaded(true);
@@ -4374,6 +4383,9 @@ export function TradingAccountsPanel() {
                 <ResourceCard key={acct.id} title={acct.account_name} meta={`${bisqPaymentMethodLabel(acct.payment_method_id)}${acct.trade_currency ? ` · ${acct.trade_currency}` : ''}`}>
                   <div className="flex items-center justify-between gap-1.5">
                     {(() => {
+                      if (bisqPmMappings === null) {
+                        return <span className="text-[0.65rem] text-muted">Link status unavailable</span>;
+                      }
                       const links = bisqPmMappings.filter(mapping => mapping.bisq_payment_account_id === acct.id);
                       return links.length > 0 ? (
                         <span className="text-[0.65rem] text-green">
