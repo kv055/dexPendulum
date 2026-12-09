@@ -514,6 +514,7 @@ func normalizeChatTradeDirection(direction string) (string, error) {
 var allowedChatExchanges = map[string]bool{
 	"robosats": true,
 	"bisq2":    true,
+	"mostro":   true,
 }
 
 // ListChatTemplates returns all chat templates for a single payment method.
@@ -544,7 +545,7 @@ func (r *Repo) ListChatTemplates(ctx context.Context, paymentMethodID int64) ([]
 func (r *Repo) UpsertChatTemplate(ctx context.Context, paymentMethodID int64, exchange string, p ChatTemplatePayload) error {
 	exchange = strings.TrimSpace(exchange)
 	if !allowedChatExchanges[exchange] {
-		return ValidationError{fmt.Errorf("exchange %q is not a chat-venue DEX (allowed: robosats, bisq2)", exchange)}
+		return ValidationError{fmt.Errorf("exchange %q is not a chat-venue DEX (allowed: robosats, bisq2, mostro)", exchange)}
 	}
 	template := strings.TrimSpace(p.Template)
 	if template == "" {
@@ -580,7 +581,7 @@ func (r *Repo) UpsertChatTemplate(ctx context.Context, paymentMethodID int64, ex
 func (r *Repo) DeleteChatTemplate(ctx context.Context, paymentMethodID int64, exchange, direction string) error {
 	exchange = strings.TrimSpace(exchange)
 	if !allowedChatExchanges[exchange] {
-		return ValidationError{fmt.Errorf("exchange %q is not a chat-venue DEX (allowed: robosats, bisq2)", exchange)}
+		return ValidationError{fmt.Errorf("exchange %q is not a chat-venue DEX (allowed: robosats, bisq2, mostro)", exchange)}
 	}
 	tradeDirection, err := normalizeChatTradeDirection(direction)
 	if err != nil {

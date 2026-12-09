@@ -413,6 +413,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/mm-controller/payment-methods/dex-connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Show which DEXes each linked payment method is connected to
+         * @description Show which DEXes each linked payment method is connected to
+         */
+        get: operations["proxyListDexPaymentConnections"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mm-controller/hodlhodl/payment-instruction-mappings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Link a HodlHodl payment instruction to a linked payment method
+         * @description Link a HodlHodl payment instruction to a linked payment method
+         */
+        put: operations["proxyUpsertHodlHodlInstructionMapping"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mm-controller/hodlhodl/payment-instructions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a HodlHodl payment instruction and link it to a payment method
+         * @description Create a HodlHodl payment instruction and link it to a payment method
+         */
+        post: operations["proxyCreateHodlHodlInstruction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/mm-controller/bisq/funding-destination": {
         parameters: {
             query?: never;
@@ -2252,6 +2312,101 @@ export interface components {
         BisqPaymentAccountMappingList: {
             mappings: components["schemas"]["BisqPaymentAccountMapping"][];
         };
+        DexConnectionReport: {
+            methods: components["schemas"]["DexConnectionMethod"][];
+            /** @description Venue-level problems keyed by DEX slug (unreachable daemon, missing API key). */
+            errors: {
+                [key: string]: string;
+            };
+        };
+        DexConnectionMethod: {
+            payment_method_id: number;
+            name: string;
+            category: string;
+            account_id: number;
+            account_provider: string;
+            currencies: string[];
+            venues: components["schemas"]["DexVenueConnection"][];
+        };
+        DexVenueConnection: {
+            /** @enum {string} */
+            dex: "bisq" | "bisq2" | "robosats" | "mostro" | "hodlhodl" | "peachbitcoin";
+            label: string;
+            /** @enum {string} */
+            status: "connected" | "missing" | "broken" | "needs_setup" | "unavailable" | "unsupported";
+            summary: string;
+            /** @description Whether this DEX's offers have listed the payment method. */
+            offered: boolean;
+            bisq?: components["schemas"]["DexBisqConnection"];
+            chat?: components["schemas"]["DexChatConnection"];
+            hodlhodl?: components["schemas"]["DexHodlHodlConnection"];
+        };
+        DexBisqConnection: {
+            links: components["schemas"]["DexBisqLink"][];
+            candidates: components["schemas"]["DexBisqAccount"][];
+        };
+        DexBisqLink: {
+            currency: string;
+            bisq_payment_account_id: string;
+            bisq_account_name: string;
+            valid: boolean;
+            problem?: string;
+        };
+        DexBisqAccount: {
+            id: string;
+            account_name: string;
+            payment_method_id: string;
+            trade_currency: string;
+        };
+        DexChatConnection: {
+            template: string;
+        };
+        DexHodlHodlConnection: {
+            link?: components["schemas"]["DexHodlHodlLink"];
+            candidates: components["schemas"]["DexHodlHodlInstruction"][];
+            /** @description HodlHodl payment methods that mean this catalog method; a new instruction can be created for one of them. */
+            method_options: components["schemas"]["DexHodlHodlMethod"][];
+        };
+        DexHodlHodlMethod: {
+            id: string;
+            name: string;
+            type: string;
+        };
+        HodlHodlInstructionCreateRequest: {
+            payment_method_name: string;
+            hodlhodl_payment_method_id: string;
+            name: string;
+            details: string;
+        };
+        DexHodlHodlLink: {
+            instruction_id: string;
+            instruction_name: string;
+            valid: boolean;
+            problem?: string;
+        };
+        DexHodlHodlInstruction: {
+            id: string;
+            name: string;
+            payment_method_id: string;
+            payment_method_name: string;
+            matches: boolean;
+        };
+        HodlHodlInstructionMappingRequest: {
+            payment_method_name: string;
+            hodlhodl_instruction_id: string;
+        };
+        HodlHodlInstructionMapping: {
+            id: number;
+            local_account_id: number;
+            payment_method_name: string;
+            hodlhodl_instruction_id: string;
+            hodlhodl_payment_method_id: string;
+            hodlhodl_instruction_name: string;
+            /** Format: date-time */
+            created_at?: string;
+            /** Format: date-time */
+            updated_at?: string;
+        };
         BisqFundingDestinationRequest: {
             address: string;
         };
@@ -3231,6 +3386,80 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BisqPaymentAccountMapping"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    proxyListDexPaymentConnections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Per-method, per-DEX connection state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DexConnectionReport"];
+                };
+            };
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    proxyUpsertHodlHodlInstructionMapping: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HodlHodlInstructionMappingRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved mapping */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HodlHodlInstructionMapping"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    proxyCreateHodlHodlInstruction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HodlHodlInstructionCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Created instruction, now linked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HodlHodlInstructionMapping"];
                 };
             };
             400: components["responses"]["BadRequest"];

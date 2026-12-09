@@ -336,6 +336,78 @@ paths:
       security:
         - internalSecret: []
       description: Bind a local receiving account to a Bisq daemon payment account
+  /api/payment-methods/dex-connections:
+    get:
+      operationId: listDexPaymentConnections
+      summary: Show which DEXes each linked payment method is connected to
+      tags:
+        - accounts
+      responses:
+        "200":
+          description: Per-method, per-DEX connection state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DexConnectionReport"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+      security:
+        - internalSecret: []
+      description: Show which DEXes each linked payment method is connected to
+  /api/hodlhodl/payment-instruction-mappings:
+    put:
+      operationId: upsertHodlHodlInstructionMapping
+      summary: Link a HodlHodl payment instruction to a linked payment method
+      tags:
+        - accounts
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HodlHodlInstructionMappingRequest"
+      responses:
+        "200":
+          description: Saved mapping
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HodlHodlInstructionMapping"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+      security:
+        - internalSecret: []
+      description: Link a HodlHodl payment instruction to a linked payment method
+  /api/hodlhodl/payment-instructions:
+    post:
+      operationId: createHodlHodlInstruction
+      summary: Create a HodlHodl payment instruction and link it to a payment method
+      tags:
+        - accounts
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HodlHodlInstructionCreateRequest"
+      responses:
+        "200":
+          description: Created instruction, now linked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HodlHodlInstructionMapping"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+      security:
+        - internalSecret: []
+      description: Create a HodlHodl payment instruction and link it to a payment method
   /api/bisq/funding-destination:
     get:
       operationId: getBisqFundingDestination
@@ -2510,6 +2582,216 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/BisqPaymentAccountMapping"
+    DexConnectionReport:
+      type: object
+      additionalProperties: false
+      required: [methods, errors]
+      properties:
+        methods:
+          type: array
+          items:
+            $ref: "#/components/schemas/DexConnectionMethod"
+        errors:
+          type: object
+          description: Venue-level problems keyed by DEX slug (unreachable daemon, missing API key).
+          additionalProperties:
+            type: string
+    DexConnectionMethod:
+      type: object
+      additionalProperties: false
+      required: [payment_method_id, name, category, account_id, account_provider, currencies, venues]
+      properties:
+        payment_method_id:
+          type: integer
+        name:
+          type: string
+        category:
+          type: string
+        account_id:
+          type: integer
+        account_provider:
+          type: string
+        currencies:
+          type: array
+          items:
+            type: string
+        venues:
+          type: array
+          items:
+            $ref: "#/components/schemas/DexVenueConnection"
+    DexVenueConnection:
+      type: object
+      additionalProperties: false
+      required: [dex, label, status, summary, offered]
+      properties:
+        dex:
+          type: string
+          enum: [bisq, bisq2, robosats, mostro, hodlhodl, peachbitcoin]
+        label:
+          type: string
+        status:
+          type: string
+          enum: [connected, missing, broken, needs_setup, unavailable, unsupported]
+        summary:
+          type: string
+        offered:
+          type: boolean
+          description: Whether this DEX's offers have listed the payment method.
+        bisq:
+          $ref: "#/components/schemas/DexBisqConnection"
+        chat:
+          $ref: "#/components/schemas/DexChatConnection"
+        hodlhodl:
+          $ref: "#/components/schemas/DexHodlHodlConnection"
+    DexBisqConnection:
+      type: object
+      additionalProperties: false
+      required: [links, candidates]
+      properties:
+        links:
+          type: array
+          items:
+            $ref: "#/components/schemas/DexBisqLink"
+        candidates:
+          type: array
+          items:
+            $ref: "#/components/schemas/DexBisqAccount"
+    DexBisqLink:
+      type: object
+      additionalProperties: false
+      required: [currency, bisq_payment_account_id, bisq_account_name, valid]
+      properties:
+        currency:
+          type: string
+        bisq_payment_account_id:
+          type: string
+        bisq_account_name:
+          type: string
+        valid:
+          type: boolean
+        problem:
+          type: string
+    DexBisqAccount:
+      type: object
+      additionalProperties: false
+      required: [id, account_name, payment_method_id, trade_currency]
+      properties:
+        id:
+          type: string
+        account_name:
+          type: string
+        payment_method_id:
+          type: string
+        trade_currency:
+          type: string
+    DexChatConnection:
+      type: object
+      additionalProperties: false
+      required: [template]
+      properties:
+        template:
+          type: string
+    DexHodlHodlConnection:
+      type: object
+      additionalProperties: false
+      required: [candidates, method_options]
+      properties:
+        link:
+          $ref: "#/components/schemas/DexHodlHodlLink"
+        candidates:
+          type: array
+          items:
+            $ref: "#/components/schemas/DexHodlHodlInstruction"
+        method_options:
+          type: array
+          description: HodlHodl payment methods that mean this catalog method; a new instruction can be created for one of them.
+          items:
+            $ref: "#/components/schemas/DexHodlHodlMethod"
+    DexHodlHodlMethod:
+      type: object
+      additionalProperties: false
+      required: [id, name, type]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        type:
+          type: string
+    HodlHodlInstructionCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [payment_method_name, hodlhodl_payment_method_id, name, details]
+      properties:
+        payment_method_name:
+          type: string
+        hodlhodl_payment_method_id:
+          type: string
+        name:
+          type: string
+          maxLength: 40
+        details:
+          type: string
+    DexHodlHodlLink:
+      type: object
+      additionalProperties: false
+      required: [instruction_id, instruction_name, valid]
+      properties:
+        instruction_id:
+          type: string
+        instruction_name:
+          type: string
+        valid:
+          type: boolean
+        problem:
+          type: string
+    DexHodlHodlInstruction:
+      type: object
+      additionalProperties: false
+      required: [id, name, payment_method_id, payment_method_name, matches]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        payment_method_id:
+          type: string
+        payment_method_name:
+          type: string
+        matches:
+          type: boolean
+    HodlHodlInstructionMappingRequest:
+      type: object
+      additionalProperties: false
+      required: [payment_method_name, hodlhodl_instruction_id]
+      properties:
+        payment_method_name:
+          type: string
+        hodlhodl_instruction_id:
+          type: string
+    HodlHodlInstructionMapping:
+      type: object
+      additionalProperties: false
+      required: [id, local_account_id, payment_method_name, hodlhodl_instruction_id, hodlhodl_payment_method_id, hodlhodl_instruction_name]
+      properties:
+        id:
+          type: integer
+        local_account_id:
+          type: integer
+        payment_method_name:
+          type: string
+        hodlhodl_instruction_id:
+          type: string
+        hodlhodl_payment_method_id:
+          type: string
+        hodlhodl_instruction_name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
     BisqFundingDestinationRequest:
       type: object
       additionalProperties: false

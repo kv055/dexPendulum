@@ -21,6 +21,7 @@ import (
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
+	"dexTakerController/internal/dexconnections"
 	"dexTakerController/internal/dexnotify"
 	"dexTakerController/internal/dexrelay"
 	"dexTakerController/internal/dexrelease"
@@ -515,6 +516,16 @@ func main() {
 		fiatControllerHeartbeatSecret,
 		&http.Client{Timeout: 5 * time.Second},
 	))
+	dexConnections := dexconnections.New(repo, bq, func(ctx context.Context) (dexconnections.HodlHodlInstructions, error) {
+		// Read the current credentials each time so a key added in the
+		// dashboard shows up here without a restart.
+		client, err := hodlHodlClientFromDB(ctx, repo, hhBaseURL)
+		if err != nil {
+			return nil, err
+		}
+		return client, nil
+	})
+	preTradeChecker.SetDexConnections(dexConnections)
 	cexAccountService.WithPreTradeChecker(preTradeChecker)
 	dexRelayWorker := dexrelay.NewWorker(repo, cexAccountService, btc, dexTaker, dexPaymentResolver)
 	lndHealthChecker := lndhealth.NewChecker(repo, nil).
@@ -577,6 +588,7 @@ func main() {
 		WithBisqPayments(bq).
 		WithBisqWallet(bq).
 		WithBisqExec(bisqExec).
+		WithDexConnections(dexConnections).
 		WithServiceVersions(func(versionCtx context.Context) api.ServiceVersions {
 			result := api.ServiceVersions{
 				Bisq1: strings.TrimPrefix(envOr("BISQ_VERSION", ""), "v"),

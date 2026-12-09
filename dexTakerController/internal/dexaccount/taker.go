@@ -122,7 +122,7 @@ func (t *Taker) Take(ctx context.Context, in OfferInput) (*TakeResult, error) {
 
 	switch db.DexPlatformFromSlug(in.Exchange) {
 	case db.DexHodlHodl:
-		return t.takeHodlHodl(ctx, offerID, in.FiatAmount)
+		return t.takeHodlHodl(ctx, offerID, in.FiatAmount, in.PaymentMethod)
 	case db.DexBisq:
 		return t.takeBisq(ctx, in)
 	case db.DexBisq2:
@@ -224,23 +224,36 @@ func (t *Taker) ResolveDeposit(ctx context.Context, exchange string, execution m
 	return "", "", fmt.Errorf("dexaccount: deposit destination not available for %s after %s", exchange, depositPollTimeout)
 }
 
-func (t *Taker) takeHodlHodl(ctx context.Context, offerID string, fiatAmount float64) (*TakeResult, error) {
+func (t *Taker) takeHodlHodl(ctx context.Context, offerID string, fiatAmount float64, paymentMethod string) (*TakeResult, error) {
 	if t.hodlhodl == nil {
 		return nil, fmt.Errorf("hodlhodl client is not configured")
 	}
+	if t.repo == nil {
+		return nil, fmt.Errorf("hodlhodl: database is not configured")
+	}
+	// The buyer pays into whatever instruction we send, and the fiat controller
+	// only watches the account linked to this payment method. Never guess.
+	mapping, err := t.repo.GetHodlHodlInstructionMapping(ctx, paymentMethod)
+	if err != nil {
+		return nil, err
+	}
+	if mapping == nil {
+		return nil, fmt.Errorf("hodlhodl: no HodlHodl payment instruction is connected to %q; connect one under Trading Accounts → payment method → DEX connections", paymentMethod)
+	}
 	fiatStr := strconv.FormatFloat(fiatAmount, 'f', 2, 64)
-	escrowAddress, contract, err := t.hodlhodl.TakeOffer(ctx, offerID, fiatStr)
+	escrowAddress, contract, err := t.hodlhodl.TakeOffer(ctx, offerID, fiatStr, mapping.HodlHodlInstructionID)
 	if err != nil {
 		return nil, err
 	}
 	return &TakeResult{
 		Execution: map[string]any{
-			"exchange":       "hodlhodl",
-			"offer_id":       offerID,
-			"fiat_amount":    fiatStr,
-			"escrow_address": escrowAddress,
-			"contract_id":    contract.ID,
-			"contract":       contract,
+			"exchange":                      "hodlhodl",
+			"offer_id":                      offerID,
+			"fiat_amount":                   fiatStr,
+			"escrow_address":                escrowAddress,
+			"contract_id":                   contract.ID,
+			"payment_method_instruction_id": mapping.HodlHodlInstructionID,
+			"contract":                      contract,
 		},
 		DepositAddress: escrowAddress,
 	}, nil

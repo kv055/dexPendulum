@@ -100,6 +100,66 @@ func (e CexTradeflowRequestMarketSide) Valid() bool {
 	}
 }
 
+// Defines values for DexVenueConnectionDex.
+const (
+	Bisq         DexVenueConnectionDex = "bisq"
+	Bisq2        DexVenueConnectionDex = "bisq2"
+	Hodlhodl     DexVenueConnectionDex = "hodlhodl"
+	Mostro       DexVenueConnectionDex = "mostro"
+	Peachbitcoin DexVenueConnectionDex = "peachbitcoin"
+	Robosats     DexVenueConnectionDex = "robosats"
+)
+
+// Valid indicates whether the value is a known member of the DexVenueConnectionDex enum.
+func (e DexVenueConnectionDex) Valid() bool {
+	switch e {
+	case Bisq:
+		return true
+	case Bisq2:
+		return true
+	case Hodlhodl:
+		return true
+	case Mostro:
+		return true
+	case Peachbitcoin:
+		return true
+	case Robosats:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DexVenueConnectionStatus.
+const (
+	DexVenueConnectionStatusBroken      DexVenueConnectionStatus = "broken"
+	DexVenueConnectionStatusConnected   DexVenueConnectionStatus = "connected"
+	DexVenueConnectionStatusMissing     DexVenueConnectionStatus = "missing"
+	DexVenueConnectionStatusNeedsSetup  DexVenueConnectionStatus = "needs_setup"
+	DexVenueConnectionStatusUnavailable DexVenueConnectionStatus = "unavailable"
+	DexVenueConnectionStatusUnsupported DexVenueConnectionStatus = "unsupported"
+)
+
+// Valid indicates whether the value is a known member of the DexVenueConnectionStatus enum.
+func (e DexVenueConnectionStatus) Valid() bool {
+	switch e {
+	case DexVenueConnectionStatusBroken:
+		return true
+	case DexVenueConnectionStatusConnected:
+		return true
+	case DexVenueConnectionStatusMissing:
+		return true
+	case DexVenueConnectionStatusNeedsSetup:
+		return true
+	case DexVenueConnectionStatusUnavailable:
+		return true
+	case DexVenueConnectionStatusUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PreTradeCheckReportLightningLiquiditySource.
 const (
 	LspChannel  PreTradeCheckReportLightningLiquiditySource = "lsp_channel"
@@ -447,6 +507,105 @@ type DEXFundingResult struct {
 	Txid        *string `json:"txid,omitempty"`
 }
 
+// DexBisqAccount defines model for DexBisqAccount.
+type DexBisqAccount struct {
+	AccountName     string `json:"account_name"`
+	Id              string `json:"id"`
+	PaymentMethodId string `json:"payment_method_id"`
+	TradeCurrency   string `json:"trade_currency"`
+}
+
+// DexBisqConnection defines model for DexBisqConnection.
+type DexBisqConnection struct {
+	Candidates []DexBisqAccount `json:"candidates"`
+	Links      []DexBisqLink    `json:"links"`
+}
+
+// DexBisqLink defines model for DexBisqLink.
+type DexBisqLink struct {
+	BisqAccountName      string  `json:"bisq_account_name"`
+	BisqPaymentAccountId string  `json:"bisq_payment_account_id"`
+	Currency             string  `json:"currency"`
+	Problem              *string `json:"problem,omitempty"`
+	Valid                bool    `json:"valid"`
+}
+
+// DexChatConnection defines model for DexChatConnection.
+type DexChatConnection struct {
+	Template string `json:"template"`
+}
+
+// DexConnectionMethod defines model for DexConnectionMethod.
+type DexConnectionMethod struct {
+	AccountId       int                  `json:"account_id"`
+	AccountProvider string               `json:"account_provider"`
+	Category        string               `json:"category"`
+	Currencies      []string             `json:"currencies"`
+	Name            string               `json:"name"`
+	PaymentMethodId int                  `json:"payment_method_id"`
+	Venues          []DexVenueConnection `json:"venues"`
+}
+
+// DexConnectionReport defines model for DexConnectionReport.
+type DexConnectionReport struct {
+	// Errors Venue-level problems keyed by DEX slug (unreachable daemon, missing API key).
+	Errors  map[string]string     `json:"errors"`
+	Methods []DexConnectionMethod `json:"methods"`
+}
+
+// DexHodlHodlConnection defines model for DexHodlHodlConnection.
+type DexHodlHodlConnection struct {
+	Candidates []DexHodlHodlInstruction `json:"candidates"`
+	Link       *DexHodlHodlLink         `json:"link,omitempty"`
+
+	// MethodOptions HodlHodl payment methods that mean this catalog method; a new instruction can be created for one of them.
+	MethodOptions []DexHodlHodlMethod `json:"method_options"`
+}
+
+// DexHodlHodlInstruction defines model for DexHodlHodlInstruction.
+type DexHodlHodlInstruction struct {
+	Id                string `json:"id"`
+	Matches           bool   `json:"matches"`
+	Name              string `json:"name"`
+	PaymentMethodId   string `json:"payment_method_id"`
+	PaymentMethodName string `json:"payment_method_name"`
+}
+
+// DexHodlHodlLink defines model for DexHodlHodlLink.
+type DexHodlHodlLink struct {
+	InstructionId   string  `json:"instruction_id"`
+	InstructionName string  `json:"instruction_name"`
+	Problem         *string `json:"problem,omitempty"`
+	Valid           bool    `json:"valid"`
+}
+
+// DexHodlHodlMethod defines model for DexHodlHodlMethod.
+type DexHodlHodlMethod struct {
+	Id   string `json:"id"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// DexVenueConnection defines model for DexVenueConnection.
+type DexVenueConnection struct {
+	Bisq     *DexBisqConnection     `json:"bisq,omitempty"`
+	Chat     *DexChatConnection     `json:"chat,omitempty"`
+	Dex      DexVenueConnectionDex  `json:"dex"`
+	Hodlhodl *DexHodlHodlConnection `json:"hodlhodl,omitempty"`
+	Label    string                 `json:"label"`
+
+	// Offered Whether this DEX's offers have listed the payment method.
+	Offered bool                     `json:"offered"`
+	Status  DexVenueConnectionStatus `json:"status"`
+	Summary string                   `json:"summary"`
+}
+
+// DexVenueConnectionDex defines model for DexVenueConnection.Dex.
+type DexVenueConnectionDex string
+
+// DexVenueConnectionStatus defines model for DexVenueConnection.Status.
+type DexVenueConnectionStatus string
+
 // ExecutionDetail defines model for ExecutionDetail.
 type ExecutionDetail struct {
 	AverageRate    float32    `json:"average_rate"`
@@ -468,6 +627,32 @@ type Health struct {
 	Checks               *map[string]any `json:"checks,omitempty"`
 	Status               string          `json:"status"`
 	AdditionalProperties map[string]any  `json:"-"`
+}
+
+// HodlHodlInstructionCreateRequest defines model for HodlHodlInstructionCreateRequest.
+type HodlHodlInstructionCreateRequest struct {
+	Details                 string `json:"details"`
+	HodlhodlPaymentMethodId string `json:"hodlhodl_payment_method_id"`
+	Name                    string `json:"name"`
+	PaymentMethodName       string `json:"payment_method_name"`
+}
+
+// HodlHodlInstructionMapping defines model for HodlHodlInstructionMapping.
+type HodlHodlInstructionMapping struct {
+	CreatedAt               *time.Time `json:"created_at,omitempty"`
+	HodlhodlInstructionId   string     `json:"hodlhodl_instruction_id"`
+	HodlhodlInstructionName string     `json:"hodlhodl_instruction_name"`
+	HodlhodlPaymentMethodId string     `json:"hodlhodl_payment_method_id"`
+	Id                      int        `json:"id"`
+	LocalAccountId          int        `json:"local_account_id"`
+	PaymentMethodName       string     `json:"payment_method_name"`
+	UpdatedAt               *time.Time `json:"updated_at,omitempty"`
+}
+
+// HodlHodlInstructionMappingRequest defines model for HodlHodlInstructionMappingRequest.
+type HodlHodlInstructionMappingRequest struct {
+	HodlhodlInstructionId string `json:"hodlhodl_instruction_id"`
+	PaymentMethodName     string `json:"payment_method_name"`
 }
 
 // MMTransactionStatus defines model for MMTransactionStatus.
@@ -729,6 +914,12 @@ type RunCexPreTradeCheckJSONRequestBody = CexPreTradeCheckRequest
 
 // StartCexTradeflowJSONRequestBody defines body for StartCexTradeflow for application/json ContentType.
 type StartCexTradeflowJSONRequestBody = CexTradeflowRequest
+
+// UpsertHodlHodlInstructionMappingJSONRequestBody defines body for UpsertHodlHodlInstructionMapping for application/json ContentType.
+type UpsertHodlHodlInstructionMappingJSONRequestBody = HodlHodlInstructionMappingRequest
+
+// CreateHodlHodlInstructionJSONRequestBody defines body for CreateHodlHodlInstruction for application/json ContentType.
+type CreateHodlHodlInstructionJSONRequestBody = HodlHodlInstructionCreateRequest
 
 // PostApiLndAddressesJSONRequestBody defines body for PostApiLndAddresses for application/json ContentType.
 type PostApiLndAddressesJSONRequestBody PostApiLndAddressesJSONBody
@@ -1546,6 +1737,12 @@ type ServerInterface interface {
 	// TrackCexWithdrawal Combine a CEX withdrawal status with optional mempool data
 	// (GET /api/cex/withdrawal-track)
 	TrackCexWithdrawal(w http.ResponseWriter, r *http.Request, params TrackCexWithdrawalParams)
+	// UpsertHodlHodlInstructionMapping Link a HodlHodl payment instruction to a linked payment method
+	// (PUT /api/hodlhodl/payment-instruction-mappings)
+	UpsertHodlHodlInstructionMapping(w http.ResponseWriter, r *http.Request)
+	// CreateHodlHodlInstruction Create a HodlHodl payment instruction and link it to a payment method
+	// (POST /api/hodlhodl/payment-instructions)
+	CreateHodlHodlInstruction(w http.ResponseWriter, r *http.Request)
 	// PostApiLndAddresses POST /api/lnd/addresses
 	// (POST /api/lnd/addresses)
 	PostApiLndAddresses(w http.ResponseWriter, r *http.Request)
@@ -1600,6 +1797,9 @@ type ServerInterface interface {
 	// GetApiLndWalletState GET /api/lnd/wallet/state
 	// (GET /api/lnd/wallet/state)
 	GetApiLndWalletState(w http.ResponseWriter, r *http.Request)
+	// ListDexPaymentConnections Show which DEXes each linked payment method is connected to
+	// (GET /api/payment-methods/dex-connections)
+	ListDexPaymentConnections(w http.ResponseWriter, r *http.Request)
 	// GetApiServiceVersions GET /api/service-versions
 	// (GET /api/service-versions)
 	GetApiServiceVersions(w http.ResponseWriter, r *http.Request)
@@ -2081,6 +2281,34 @@ func (siw *ServerInterfaceWrapper) TrackCexWithdrawal(w http.ResponseWriter, r *
 	handler.ServeHTTP(w, r)
 }
 
+// UpsertHodlHodlInstructionMapping operation middleware
+func (siw *ServerInterfaceWrapper) UpsertHodlHodlInstructionMapping(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.UpsertHodlHodlInstructionMapping(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CreateHodlHodlInstruction operation middleware
+func (siw *ServerInterfaceWrapper) CreateHodlHodlInstruction(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateHodlHodlInstruction(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // PostApiLndAddresses operation middleware
 func (siw *ServerInterfaceWrapper) PostApiLndAddresses(w http.ResponseWriter, r *http.Request) {
 
@@ -2348,6 +2576,20 @@ func (siw *ServerInterfaceWrapper) GetApiLndWalletState(w http.ResponseWriter, r
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetApiLndWalletState(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListDexPaymentConnections operation middleware
+func (siw *ServerInterfaceWrapper) ListDexPaymentConnections(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListDexPaymentConnections(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -2761,6 +3003,9 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/bisq/execution/quote", wrapper.QuoteBisqExecution)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/bisq/payment-account-mappings", wrapper.ListBisqPaymentAccountMappings)
 	m.HandleFunc(http.MethodPut+" "+options.BaseURL+"/api/bisq/payment-account-mappings", wrapper.UpsertBisqPaymentAccountMapping)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/payment-methods/dex-connections", wrapper.ListDexPaymentConnections)
+	m.HandleFunc(http.MethodPut+" "+options.BaseURL+"/api/hodlhodl/payment-instruction-mappings", wrapper.UpsertHodlHodlInstructionMapping)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/hodlhodl/payment-instructions", wrapper.CreateHodlHodlInstruction)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/bisq/funding-destination", wrapper.GetBisqFundingDestination)
 	m.HandleFunc(http.MethodPut+" "+options.BaseURL+"/api/bisq/funding-destination", wrapper.SetBisqFundingDestination)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/bisq/wallet/balances", wrapper.GetApiBisqWalletBalances)
@@ -4195,6 +4440,106 @@ func (response TrackCexWithdrawal503JSONResponse) VisitTrackCexWithdrawalRespons
 	return err
 }
 
+type UpsertHodlHodlInstructionMappingRequestObject struct {
+	Body *UpsertHodlHodlInstructionMappingJSONRequestBody
+}
+
+type UpsertHodlHodlInstructionMappingResponseObject interface {
+	VisitUpsertHodlHodlInstructionMappingResponse(w http.ResponseWriter) error
+}
+
+type UpsertHodlHodlInstructionMapping200JSONResponse HodlHodlInstructionMapping
+
+func (response UpsertHodlHodlInstructionMapping200JSONResponse) VisitUpsertHodlHodlInstructionMappingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpsertHodlHodlInstructionMapping400JSONResponse struct{ BadRequestJSONResponse }
+
+func (response UpsertHodlHodlInstructionMapping400JSONResponse) VisitUpsertHodlHodlInstructionMappingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpsertHodlHodlInstructionMapping503JSONResponse struct{ UnavailableJSONResponse }
+
+func (response UpsertHodlHodlInstructionMapping503JSONResponse) VisitUpsertHodlHodlInstructionMappingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnavailableJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateHodlHodlInstructionRequestObject struct {
+	Body *CreateHodlHodlInstructionJSONRequestBody
+}
+
+type CreateHodlHodlInstructionResponseObject interface {
+	VisitCreateHodlHodlInstructionResponse(w http.ResponseWriter) error
+}
+
+type CreateHodlHodlInstruction200JSONResponse HodlHodlInstructionMapping
+
+func (response CreateHodlHodlInstruction200JSONResponse) VisitCreateHodlHodlInstructionResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateHodlHodlInstruction400JSONResponse struct{ BadRequestJSONResponse }
+
+func (response CreateHodlHodlInstruction400JSONResponse) VisitCreateHodlHodlInstructionResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type CreateHodlHodlInstruction503JSONResponse struct{ UnavailableJSONResponse }
+
+func (response CreateHodlHodlInstruction503JSONResponse) VisitCreateHodlHodlInstructionResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnavailableJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type PostApiLndAddressesRequestObject struct {
 	Body *PostApiLndAddressesJSONRequestBody
 }
@@ -5179,6 +5524,55 @@ func (response GetApiLndWalletStatedefaultTextResponse) VisitGetApiLndWalletStat
 	w.WriteHeader(response.StatusCode)
 
 	_, err := w.Write([]byte(fmt.Sprint(response.Body)))
+	return err
+}
+
+type ListDexPaymentConnectionsRequestObject struct {
+}
+
+type ListDexPaymentConnectionsResponseObject interface {
+	VisitListDexPaymentConnectionsResponse(w http.ResponseWriter) error
+}
+
+type ListDexPaymentConnections200JSONResponse DexConnectionReport
+
+func (response ListDexPaymentConnections200JSONResponse) VisitListDexPaymentConnectionsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDexPaymentConnections502JSONResponse struct{ BadGatewayJSONResponse }
+
+func (response ListDexPaymentConnections502JSONResponse) VisitListDexPaymentConnectionsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadGatewayJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(502)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ListDexPaymentConnections503JSONResponse struct{ UnavailableJSONResponse }
+
+func (response ListDexPaymentConnections503JSONResponse) VisitListDexPaymentConnectionsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnavailableJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
 	return err
 }
 
@@ -6201,6 +6595,12 @@ type StrictServerInterface interface {
 	// TrackCexWithdrawal Combine a CEX withdrawal status with optional mempool data
 	// (GET /api/cex/withdrawal-track)
 	TrackCexWithdrawal(ctx context.Context, request TrackCexWithdrawalRequestObject) (TrackCexWithdrawalResponseObject, error)
+	// UpsertHodlHodlInstructionMapping Link a HodlHodl payment instruction to a linked payment method
+	// (PUT /api/hodlhodl/payment-instruction-mappings)
+	UpsertHodlHodlInstructionMapping(ctx context.Context, request UpsertHodlHodlInstructionMappingRequestObject) (UpsertHodlHodlInstructionMappingResponseObject, error)
+	// CreateHodlHodlInstruction Create a HodlHodl payment instruction and link it to a payment method
+	// (POST /api/hodlhodl/payment-instructions)
+	CreateHodlHodlInstruction(ctx context.Context, request CreateHodlHodlInstructionRequestObject) (CreateHodlHodlInstructionResponseObject, error)
 	// PostApiLndAddresses POST /api/lnd/addresses
 	// (POST /api/lnd/addresses)
 	PostApiLndAddresses(ctx context.Context, request PostApiLndAddressesRequestObject) (PostApiLndAddressesResponseObject, error)
@@ -6255,6 +6655,9 @@ type StrictServerInterface interface {
 	// GetApiLndWalletState GET /api/lnd/wallet/state
 	// (GET /api/lnd/wallet/state)
 	GetApiLndWalletState(ctx context.Context, request GetApiLndWalletStateRequestObject) (GetApiLndWalletStateResponseObject, error)
+	// ListDexPaymentConnections Show which DEXes each linked payment method is connected to
+	// (GET /api/payment-methods/dex-connections)
+	ListDexPaymentConnections(ctx context.Context, request ListDexPaymentConnectionsRequestObject) (ListDexPaymentConnectionsResponseObject, error)
 	// GetApiServiceVersions GET /api/service-versions
 	// (GET /api/service-versions)
 	GetApiServiceVersions(ctx context.Context, request GetApiServiceVersionsRequestObject) (GetApiServiceVersionsResponseObject, error)
@@ -7038,6 +7441,68 @@ func (sh *strictHandler) TrackCexWithdrawal(w http.ResponseWriter, r *http.Reque
 	}
 }
 
+// UpsertHodlHodlInstructionMapping operation middleware
+func (sh *strictHandler) UpsertHodlHodlInstructionMapping(w http.ResponseWriter, r *http.Request) {
+	var request UpsertHodlHodlInstructionMappingRequestObject
+
+	var body UpsertHodlHodlInstructionMappingJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error) {
+		return sh.ssi.UpsertHodlHodlInstructionMapping(ctx, request.(UpsertHodlHodlInstructionMappingRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "UpsertHodlHodlInstructionMapping")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(UpsertHodlHodlInstructionMappingResponseObject); ok {
+		if err := validResponse.VisitUpsertHodlHodlInstructionMappingResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// CreateHodlHodlInstruction operation middleware
+func (sh *strictHandler) CreateHodlHodlInstruction(w http.ResponseWriter, r *http.Request) {
+	var request CreateHodlHodlInstructionRequestObject
+
+	var body CreateHodlHodlInstructionJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error) {
+		return sh.ssi.CreateHodlHodlInstruction(ctx, request.(CreateHodlHodlInstructionRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "CreateHodlHodlInstruction")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(CreateHodlHodlInstructionResponseObject); ok {
+		if err := validResponse.VisitCreateHodlHodlInstructionResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // PostApiLndAddresses operation middleware
 func (sh *strictHandler) PostApiLndAddresses(w http.ResponseWriter, r *http.Request) {
 	var request PostApiLndAddressesRequestObject
@@ -7544,6 +8009,30 @@ func (sh *strictHandler) GetApiLndWalletState(w http.ResponseWriter, r *http.Req
 	}
 }
 
+// ListDexPaymentConnections operation middleware
+func (sh *strictHandler) ListDexPaymentConnections(w http.ResponseWriter, r *http.Request) {
+	var request ListDexPaymentConnectionsRequestObject
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error) {
+		return sh.ssi.ListDexPaymentConnections(ctx, request.(ListDexPaymentConnectionsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ListDexPaymentConnections")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(ListDexPaymentConnectionsResponseObject); ok {
+		if err := validResponse.VisitListDexPaymentConnectionsResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // GetApiServiceVersions operation middleware
 func (sh *strictHandler) GetApiServiceVersions(w http.ResponseWriter, r *http.Request) {
 	var request GetApiServiceVersionsRequestObject
@@ -8023,102 +8512,117 @@ func (sh *strictHandler) GetReadyz(w http.ResponseWriter, r *http.Request) {
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
+	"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",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

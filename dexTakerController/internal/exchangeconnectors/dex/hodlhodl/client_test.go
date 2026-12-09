@@ -300,7 +300,8 @@ func TestTakeOffer(t *testing.T) {
 	// Offer detail endpoint.
 	offerBody, _ := json.Marshal(map[string]any{
 		"status": "success",
-		"offer":  map[string]any{"id": "o1", "version": "v3", "status": "active"},
+		"offer": map[string]any{"id": "o1", "version": "v3", "status": "active",
+			"payment_methods": []map[string]any{{"id": "pm-revolut", "name": "Revolut"}}},
 	})
 	mux.HandleFunc("/api/v1/offers/o1", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -310,7 +311,8 @@ func TestTakeOffer(t *testing.T) {
 	pmiBody, _ := json.Marshal(map[string]any{
 		"status": "success",
 		"payment_method_instructions": []map[string]any{
-			{"id": "pmi-42", "version": "pv1", "name": "My Bank Account"},
+			{"id": "pmi-1", "version": "pv1", "name": "Other account", "payment_method_id": "pm-sepa"},
+			{"id": "pmi-42", "version": "pv1", "name": "My Bank Account", "payment_method_id": "pm-revolut"},
 		},
 	})
 	mux.HandleFunc("/api/v1/payment_method_instructions", func(w http.ResponseWriter, r *http.Request) {
@@ -348,7 +350,7 @@ func TestTakeOffer(t *testing.T) {
 	t.Cleanup(srv.Close)
 	c := NewClient(srv.URL, "test-key")
 
-	escrowAddr, contract, err := c.TakeOffer(context.Background(), "o1", "1000")
+	escrowAddr, contract, err := c.TakeOffer(context.Background(), "o1", "1000", "pmi-42")
 	if err != nil {
 		t.Fatalf("TakeOffer: %v", err)
 	}
@@ -369,6 +371,34 @@ func TestTakeOffer(t *testing.T) {
 	}
 }
 
+func TestTakeOfferRejectsUnsafeInstruction(t *testing.T) {
+	var posted bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/offers/o1", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "offer": map[string]any{
+			"id": "o1", "version": "v3", "payment_methods": []map[string]any{{"id": "pm-revolut"}},
+		}})
+	})
+	mux.HandleFunc("/api/v1/payment_method_instructions", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "payment_method_instructions": []map[string]any{
+			{"id": "pmi-sepa", "version": "1", "name": "SEPA", "payment_method_id": "pm-sepa"},
+		}})
+	})
+	mux.HandleFunc("/api/v1/contracts", func(w http.ResponseWriter, r *http.Request) { posted = true })
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := NewClient(srv.URL, "test-key")
+
+	for name, id := range map[string]string{"empty": "", "missing": "pmi-gone", "wrong method": "pmi-sepa"} {
+		if _, _, err := c.TakeOffer(context.Background(), "o1", "1000", id); err == nil {
+			t.Errorf("%s instruction: TakeOffer succeeded, want error", name)
+		}
+	}
+	if posted {
+		t.Fatal("a contract was created with an unsafe payment instruction")
+	}
+}
+
 func TestAuthHeaderSent(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -386,5 +416,30 @@ func TestAuthHeaderSent(t *testing.T) {
 
 	if gotAuth != "Bearer my-secret-key" {
 		t.Errorf("got Authorization=%q, want 'Bearer my-secret-key'", gotAuth)
+	}
+}
+
+func TestCreatePaymentMethodInstruction(t *testing.T) {
+	var got map[string]map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/payment_method_instructions" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "payment_method_instruction": map[string]any{
+			"id": "220", "version": "v1", "payment_method_id": "52", "name": "Payouts", "details": "Revolut @me",
+		}})
+	}))
+	t.Cleanup(srv.Close)
+	created, err := NewClient(srv.URL, "k").CreatePaymentMethodInstruction(context.Background(), "52", "Payouts", "Revolut @me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.ID != "220" {
+		t.Fatalf("created = %+v", created)
+	}
+	body := got["payment_method_instruction"]
+	if body["payment_method_id"] != float64(52) || body["name"] != "Payouts" || body["details"] != "Revolut @me" {
+		t.Fatalf("posted %+v", body)
 	}
 }

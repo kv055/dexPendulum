@@ -16,6 +16,7 @@ import (
 
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
+	"dexTakerController/internal/dexconnections"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/pretrade"
 	"dexTakerController/internal/tradeflow"
@@ -492,7 +493,7 @@ func matchPaymentAccount(accounts []bisq.PaymentAccount, id, method, currency st
 		if account.ID != id {
 			continue
 		}
-		if method != "" && account.PaymentMethodID != "" && !strings.EqualFold(account.PaymentMethodID, method) && !strings.Contains(strings.ToLower(method), strings.ToLower(account.PaymentMethodID)) {
+		if method != "" && account.PaymentMethodID != "" && !dexconnections.MethodMatches(method, account.PaymentMethodID) && !strings.Contains(strings.ToLower(method), strings.ToLower(account.PaymentMethodID)) {
 			return bisq.PaymentAccount{}, setupProblem(fmt.Sprintf("mapped Bisq account %s payment method %s does not match %s", id, account.PaymentMethodID, method),
 				"The Bisq account linked to %s uses %s instead. Re-link the right Bisq account under Trading Accounts → Bisq.", displayMethod(method), account.PaymentMethodID)
 		}
