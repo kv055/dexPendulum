@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # go-mod-sync.sh — Renovate post-upgrade task for Go (scripts/renovate-run.sh
-# copies it into the Renovate container; renovate/shared.json runs it).
+# copies it into the Renovate container; scripts/renovate/post-upgrade.sh runs it).
 #
 # Renovate's gomodTidy only tidies the go.mod files it edited itself. The
 # services pull commons in via `replace commons => ../commons`, so a commons
@@ -17,8 +17,8 @@
 # an artifact error naming the module instead of a quietly bumped directive.
 # Patch raises (1.26.8 -> 1.26.10) stay allowed; they happen routinely.
 #
-# It runs once per Renovate branch, only when that branch carries a gomod
-# update, before Renovate commits.
+# It runs once per Renovate branch, only when that branch changes a go.mod/go.sum
+# (scripts/renovate/post-upgrade.sh decides), before Renovate commits.
 #
 # Usage: go-mod-sync.sh <base-branch>     (run from the repository root)
 set -Eeuo pipefail

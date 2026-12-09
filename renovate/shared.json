@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Dependency policy for the dexPendulum monorepo, applied by the self-hosted bot as the repo's defaults (scripts/renovate-run.sh merges it into the global config). One run = one PR per ecosystem, each refreshed every run: 'Go modules' (every go.mod: commons and the services together), 'npm' (every package.json), and 'all dependencies' for the rest (Docker, Actions, pinned tools) plus security fixes. Exceptions: oapi-codegen and the approval-gated stateful services get their own PR. The CI job's 24h last-checked stamp is the only throttle; there is no Renovate schedule. The root renovate.json only adds repo-specific rules.",
+  "description": "Dependency policy for the dexPendulum monorepo, applied by the self-hosted bot as the repo's defaults (scripts/renovate-run.sh merges it into the global config). ONE open PR at a time: every update (Go, npm, Docker, Actions, pinned tools, security fixes) goes into the single 'all dependencies' PR on branch renovate/all, and each run rebases/refreshes that same PR with whatever is new instead of opening another. The only exception is the approval-gated stateful group, which never opens unless ticked on the Dependency Dashboard. The CI job's 24h last-checked stamp is the only throttle; there is no Renovate schedule. The root renovate.json only adds repo-specific rules.",
   "extends": [
     "config:recommended",
     ":semanticCommits",
@@ -46,7 +46,7 @@
       "minimumReleaseAgeBehaviour": "timestamp-optional"
     },
     {
-      "description": "Catch-all: every update not claimed by a later group joins the 'all dependencies' PR (renovate/all branch).",
+      "description": "Single PR: every update joins the 'all dependencies' PR (renovate/all branch); a run with new updates refreshes that PR rather than opening another. Go must stay in one PR anyway (the services pull commons in via replace commons => ../commons, so a commons bump and the services' matching bumps have to land together), and oapi-codegen bumps are safe here because the post-upgrade task regenerates the API code.",
       "matchPackageNames": [
         "*"
       ],
@@ -54,42 +54,26 @@
       "groupSlug": "all"
     },
     {
-      "description": "Every go.mod in one PR (renovate/go branch). The services pull commons in via replace commons => ../commons, so a commons bump and the services' matching bumps must land together; split per folder, the service PRs would fail with 'updates to go.mod needed' until the commons PR merged.",
-      "matchManagers": [
-        "gomod"
-      ],
-      "groupName": "Go modules",
-      "groupSlug": "go"
-    },
-    {
-      "description": "Go: gomodTidy only tidies the go.mod files Renovate edited, but the services pull commons in via replace commons => ../commons, so a commons bump can leave a service's go.mod/go.sum stale (PR #84, dexTakerController's go.sum in #94). Whenever the branch carries a Go update, scripts/renovate/go-mod-sync.sh runs go mod tidy in every module (commons first) and fails if a dependency would raise a module's go directive to a newer Go minor.",
-      "matchManagers": [
-        "gomod"
+      "description": "One branch-mode post-upgrade task for the whole PR: scripts/renovate/post-upgrade.sh looks at what the branch changed and runs npm-peer-sync.sh (peer-compatible npm set + lock), go-mod-sync.sh (go mod tidy in every module, commons first; fails on a Go minor raise) and the OpenAPI regeneration (make api-generate) only where needed. One script instead of per-manager task rules so the order is fixed (npm first, since it picks the redocly/openapi-typescript versions, then Go, then API regeneration with both in place); Renovate dedupes identical branch-mode tasks, so it runs once per branch. Renovate's own npm lock step still runs before the task, so the top-level npmrc (legacy-peer-deps, allow-remote for tarball-URL deps such as Tailwind's wasm package) keeps that superseded step from failing; npm-peer-sync itself resolves peers strictly.",
+      "matchPackageNames": [
+        "*"
       ],
       "postUpgradeTasks": {
         "commands": [
-          "bash /tmp/renovate-tools/go-mod-sync.sh {{{baseBranch}}}"
+          "bash /tmp/renovate-tools/post-upgrade.sh {{{baseBranch}}}"
         ],
         "fileFilters": [
-          "**/go.mod",
-          "**/go.sum"
+          "**/*"
         ],
         "executionMode": "branch",
         "installTools": {
+          "node": {},
           "golang": {}
         }
       }
     },
     {
-      "description": "Every package.json in one PR (renovate/npm branch): the dexMonitor frontend and tools/openapi.",
-      "matchManagers": [
-        "npm"
-      ],
-      "groupName": "npm",
-      "groupSlug": "npm"
-    },
-    {
-      "description": "Go: also update // indirect requires (Renovate skips them by default). A service lists every commons dependency it does not import itself as // indirect (e.g. binance-connector-go in dexUnifiedApi and dexMonitor), and pulls commons in via replace commons => ../commons. When commons/go.mod bumps such a package, the service's go.mod must list at least that version or its go test stops with 'updates to go.mod needed'. With this rule the Go modules PR bumps it in every go.mod at once.",
+      "description": "Go: also update // indirect requires (Renovate skips them by default). A service lists every commons dependency it does not import itself as // indirect (e.g. binance-connector-go in dexUnifiedApi and dexMonitor), and pulls commons in via replace commons => ../commons. When commons/go.mod bumps such a package, the service's go.mod must list at least that version or its go test stops with 'updates to go.mod needed'. With this rule the dependency PR bumps it in every go.mod at once.",
       "matchManagers": [
         "gomod"
       ],
@@ -110,30 +94,6 @@
         "major"
       ],
       "enabled": false
-    },
-    {
-      "description": "oapi-codegen writes its version into every committed *.gen.go file (8 in commons, 8 in the service folders), so after a bump make api-check fails until make api-generate is run and the result committed. Keep it in its own PR so it cannot hold the Go modules PR red.",
-      "matchPackageNames": [
-        "github.com/oapi-codegen/oapi-codegen/v2"
-      ],
-      "groupName": "oapi-codegen (regenerate API code)",
-      "groupSlug": "oapi-codegen"
-    },
-    {
-      "description": "npm: Renovate bumps each package independently and never checks peer ranges, so the npm PR can be uninstallable (ERESOLVE). Whenever the branch carries an npm update, scripts/renovate/npm-peer-sync.sh replaces Renovate's npm edits with the newest peer-compatible set (npm-check-updates --peer) and regenerates the lock file. Renovate's own npm lock step still runs first, so the top-level npmrc (legacy-peer-deps, allow-remote for tarball-URL deps such as Tailwind's wasm package) keeps that superseded step from failing; the task itself resolves peers strictly.",
-      "matchManagers": [
-        "npm"
-      ],
-      "postUpgradeTasks": {
-        "commands": [
-          "bash /tmp/renovate-tools/npm-peer-sync.sh {{{baseBranch}}}"
-        ],
-        "fileFilters": [
-          "**/package.json",
-          "**/package-lock.json"
-        ],
-        "executionMode": "branch"
-      }
     },
     {
       "description": "Label PRs that carry a major update; the (future) LLM fix-up pipeline keys on it.",
