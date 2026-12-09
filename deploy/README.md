@@ -206,17 +206,21 @@ The migrate step is bounded while the previous release keeps serving:
 - Each migration waits at most 5 seconds for a table lock and retries up to 10
   times, so a long application transaction cannot queue live queries behind a
   pending exclusive lock.
+- Before starting the stack, activation waits up to 5 minutes for running
+  services that others gate on (`condition: service_healthy`, e.g. Tor) to
+  turn healthy again; `compose up` would otherwise fail at once on a
+  transient health flap and leave dependent containers never started.
 - The migrate step applies the candidate's database role passwords. If
   activation then fails and those passwords differ from the previous release,
   rollback starts Postgres and recreates `unified-api` with the restored
   environment before waiting for the whole stack. Its startup reapplies the
   previous passwords, allowing unhealthy containers to reconnect.
 
-CI polls the detached deployment for up to 120 minutes. Both GitHub and Gitea
-allow 130 minutes for activation and 140 minutes for the deploy job, reserving
+CI polls the detached deployment for up to 130 minutes. Both GitHub and Gitea
+allow 135 minutes for activation and 145 minutes for the deploy job, reserving
 time for staging and cleanup. This covers the worst-case critical path —
-migration, both 30-minute stack health waits, password restoration — plus
-smoke probes and transfer overhead. These are maximum waits; successful
+migration, both 5-minute dependency and 30-minute stack health waits, password
+restoration — plus smoke probes and transfer overhead. These are maximum waits; successful
 deployments finish immediately. When overriding migration or polling limits,
 adjust the enclosing CI limits too.
 
