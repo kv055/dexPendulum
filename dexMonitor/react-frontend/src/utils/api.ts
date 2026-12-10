@@ -41,6 +41,7 @@ import type {
 } from '../types';
 import { fetchResponse, request } from '../api/client';
 import type { ApiJson } from '../api/openapi';
+import type { DexConnectionReport, HodlHodlInstructionMapping } from '../api/mmControllerContract';
 export { apiFetch, apiPost, apiPostWithHeaders } from '../api/client';
 export type { ApiResponseWithHeaders } from '../api/client';
 
@@ -418,6 +419,34 @@ export function upsertBisqPaymentAccountMapping(payload: {
 }) {
   return request('/api/mm-controller/bisq/payment-account-mappings', {
     method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+// --- Per-payment-method DEX connections (proxied to dexTakerController) ---
+
+export function fetchDexConnections() {
+  return request<DexConnectionReport>('/api/mm-controller/payment-methods/dex-connections');
+}
+
+export function upsertHodlHodlInstructionMapping(payload: {
+  payment_method_name: string;
+  hodlhodl_instruction_id: string;
+}) {
+  return request<HodlHodlInstructionMapping>('/api/mm-controller/hodlhodl/payment-instruction-mappings', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createHodlHodlInstruction(payload: {
+  payment_method_name: string;
+  hodlhodl_payment_method_id: string;
+  name: string;
+  details: string;
+}) {
+  return request<HodlHodlInstructionMapping>('/api/mm-controller/hodlhodl/payment-instructions', {
+    method: 'POST',
     body: JSON.stringify(payload),
   });
 }

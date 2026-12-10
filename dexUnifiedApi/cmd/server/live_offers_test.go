@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1241,5 +1242,69 @@ func TestLiveOffersCapIsInTheRequestedFiat(t *testing.T) {
 	uncapped := get("cex=kraken&fiat=USD")[1]
 	if uncapped.Analysis.CappedVolume != nil || uncapped.Analysis.CappedVolumeExecutable != nil {
 		t.Fatal("without max_fiat_limit there must be no capped scenario")
+	}
+}
+
+func TestLiveHubPayloadCachedPerRevision(t *testing.T) {
+	oldHub := hub
+	t.Cleanup(func() { hub = oldHub })
+	hub = &LiveHub{subscribers: map[chan []byte]liveSubscription{}}
+	hub.setOffers([]LiveOffer{{
+		ID: 1, Exchange: "bisq", FiatCurrency: "EUR", Direction: "bid",
+		Price: 100, ReferencePrice: 100,
+	}})
+	sub := liveSubscription{cex: "kraken", fiat: "EUR"}
+
+	var wg sync.WaitGroup
+	payloads := make([][]byte, 8)
+	for i := range payloads {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			payloads[i] = hub.computePayload(100, sub)
+		}(i)
+	}
+	wg.Wait()
+	for i, payload := range payloads {
+		if payload == nil || &payload[0] != &payloads[0][0] {
+			t.Fatalf("payload %d was marshalled separately instead of shared", i)
+		}
+	}
+
+	hub.setOffers([]LiveOffer{{
+		ID: 2, Exchange: "bisq", FiatCurrency: "EUR", Direction: "bid",
+		Price: 100, ReferencePrice: 100,
+	}})
+	next := hub.computePayload(100, sub)
+	if !bytes.Contains(next, []byte(`"id":2`)) || bytes.Contains(next, []byte(`"id":1`)) {
+		t.Fatalf("rebuild did not invalidate the cached payload: %s", next)
+	}
+	hub.payloadMu.Lock()
+	stale := len(hub.stalePayloads)
+	hub.payloadMu.Unlock()
+	if stale != 0 {
+		t.Fatalf("stale payloads kept after recompute: %d", stale)
+	}
+}
+
+func TestLiveHubPayloadCacheIsBounded(t *testing.T) {
+	oldHub := hub
+	t.Cleanup(func() { hub = oldHub })
+	hub = &LiveHub{subscribers: map[chan []byte]liveSubscription{}}
+	hub.setOffers([]LiveOffer{{
+		ID: 1, Exchange: "bisq", FiatCurrency: "EUR", Direction: "bid",
+		Price: 100, ReferencePrice: 100,
+	}})
+	for capFiat := 1; capFiat <= 3*maxCachedPayloads; capFiat++ {
+		sub := liveSubscription{cex: "kraken", fiat: "EUR", capFiat: float64(capFiat * 100)}
+		if hub.computePayload(100, sub) == nil {
+			t.Fatalf("cap %d: no payload", capFiat)
+		}
+	}
+	hub.payloadMu.Lock()
+	cached := len(hub.payloads)
+	hub.payloadMu.Unlock()
+	if cached > maxCachedPayloads {
+		t.Fatalf("cached %d payloads, bound is %d", cached, maxCachedPayloads)
 	}
 }

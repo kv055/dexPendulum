@@ -188,12 +188,29 @@ type PaymentMethodInstruction struct {
 	Version string `json:"version"`
 	// PaymentMethodID is the payment method id value for the payment method instruction.
 	PaymentMethodID string `json:"payment_method_id"`
-	// Type is the type value for the payment method instruction.
-	Type string `json:"type"`
-	// Name is the name value for the payment method instruction.
+	// PaymentMethodType is HodlHodl's category for the payment method (e.g. "Bank wire").
+	PaymentMethodType string `json:"payment_method_type"`
+	// PaymentMethodName is HodlHodl's name for the payment method (e.g. "Revolut").
+	PaymentMethodName string `json:"payment_method_name"`
+	// Name is the operator's own label for the saved instruction.
 	Name string `json:"name"`
 	// Details is the details value for the payment method instruction.
 	Details string `json:"details"`
+}
+
+// PaymentMethod is one entry of HodlHodl's public payment method catalog.
+type PaymentMethod struct {
+	ID   string `json:"id"`
+	Type string `json:"type"`
+	Name string `json:"name"`
+}
+
+type paymentMethodsResponse struct {
+	PaymentMethods []PaymentMethod `json:"payment_methods"`
+}
+
+type paymentMethodInstructionResponse struct {
+	PaymentMethodInstruction PaymentMethodInstruction `json:"payment_method_instruction"`
 }
 
 // paymentMethodInstructionsResponse wraps the list returned by

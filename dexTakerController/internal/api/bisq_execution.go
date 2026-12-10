@@ -126,6 +126,14 @@ func (s *Server) handleBisqPaymentAccountMappings(w http.ResponseWriter, r *http
 			}
 			localID = *method.AccountID
 		}
+		if s.dexConnections != nil {
+			// Refuse a link the quote would reject later: wrong method,
+			// wrong currency, or an account the daemon no longer has.
+			if err := s.dexConnections.ValidateBisqLink(r.Context(), req.PaymentMethodName, req.Currency, req.BisqPaymentAccountID); err != nil {
+				writeError(w, http.StatusBadRequest, err)
+				return
+			}
+		}
 		row, err := repo.UpsertBisqPaymentAccountMapping(r.Context(), db.BisqPaymentAccountMapping{
 			LocalAccountID:       localID,
 			PaymentMethodName:    req.PaymentMethodName,

@@ -2733,6 +2733,18 @@ func handleMmControllerBisqFundingDestination(w http.ResponseWriter, r *http.Req
 	forwardMMControllerJSON(w, r, "/api/bisq/funding-destination")
 }
 
+func handleMmControllerDexConnections(w http.ResponseWriter, r *http.Request) {
+	forwardMMControllerJSON(w, r, "/api/payment-methods/dex-connections")
+}
+
+func handleMmControllerHodlHodlInstructionMappings(w http.ResponseWriter, r *http.Request) {
+	forwardMMControllerJSON(w, r, "/api/hodlhodl/payment-instruction-mappings")
+}
+
+func handleMmControllerHodlHodlInstructions(w http.ResponseWriter, r *http.Request) {
+	forwardMMControllerJSON(w, r, "/api/hodlhodl/payment-instructions")
+}
+
 // handleMmControllerBisqWalletBalances proxies the bisq1 wallet balance summary.
 func handleMmControllerBisqWalletBalances(w http.ResponseWriter, r *http.Request) {
 	forwardMMControllerJSON(w, r, "/api/bisq/wallet/balances")

@@ -352,13 +352,70 @@ func (c *Client) GetMyPaymentMethodInstructions(ctx context.Context) ([]PaymentM
 	return resp.PaymentMethodInstructions, nil
 }
 
+// ListPaymentMethods returns HodlHodl's public payment method catalog. Saved
+// instructions only carry a payment_method_id; this resolves it to a name.
+func (c *Client) ListPaymentMethods(ctx context.Context) ([]PaymentMethod, error) {
+	var resp paymentMethodsResponse
+	if err := c.get(ctx, "/api/v1/payment_methods", &resp); err != nil {
+		return nil, err
+	}
+	return resp.PaymentMethods, nil
+}
+
+// CreatePaymentMethodInstruction saves a new payout instruction on the
+// authenticated account. name is only visible to us (max 40 characters);
+// details is the text the buyer is shown.
+func (c *Client) CreatePaymentMethodInstruction(ctx context.Context, paymentMethodID, name, details string) (*PaymentMethodInstruction, error) {
+	var id any = strings.TrimSpace(paymentMethodID)
+	if n, err := strconv.Atoi(strings.TrimSpace(paymentMethodID)); err == nil {
+		id = n
+	}
+	body := map[string]any{"payment_method_instruction": map[string]any{
+		"payment_method_id": id,
+		"name":              name,
+		"details":           details,
+	}}
+	var resp paymentMethodInstructionResponse
+	if err := c.post(ctx, "/api/v1/payment_method_instructions", body, &resp); err != nil {
+		return nil, err
+	}
+	if resp.PaymentMethodInstruction.ID == "" {
+		return nil, fmt.Errorf("hodlhodl: create payment method instruction: response carried no id")
+	}
+	return &resp.PaymentMethodInstruction, nil
+}
+
 // ---------- Position taking ----------
 
+// OfferPaymentMethodIDs returns the HodlHodl payment method ids a buy offer
+// accepts. Entries without an id are ignored.
+func OfferPaymentMethodIDs(offer *Offer) map[string]struct{} {
+	out := map[string]struct{}{}
+	if offer == nil {
+		return out
+	}
+	for _, raw := range offer.PaymentMethods {
+		var method struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &method); err == nil && strings.TrimSpace(method.ID) != "" {
+			out[strings.TrimSpace(method.ID)] = struct{}{}
+		}
+	}
+	return out
+}
+
 // TakeOffer accepts an offer by ID with a fiat amount and returns the escrow
-// bitcoin address to deposit BTC into. It fetches the offer version, looks up
-// the first payment method instruction from your account, creates the contract,
-// and polls until HodlHodl provisions the escrow address.
-func (c *Client) TakeOffer(ctx context.Context, offerID string, fiatAmount string) (escrowAddress string, contract *Contract, err error) {
+// bitcoin address to deposit BTC into. instructionID names the saved payment
+// method instruction (our payout details) that HodlHodl shows the buyer; it must
+// exist on the account and, when the offer lists accepted payment methods, its
+// payment method must be one of them. The client then creates the contract and
+// polls until HodlHodl provisions the escrow address.
+func (c *Client) TakeOffer(ctx context.Context, offerID, fiatAmount, instructionID string) (escrowAddress string, contract *Contract, err error) {
+	instructionID = strings.TrimSpace(instructionID)
+	if instructionID == "" {
+		return "", nil, fmt.Errorf("TakeOffer: a payment method instruction must be selected")
+	}
 	offer, err := c.GetOffer(ctx, offerID)
 	if err != nil {
 		return "", nil, fmt.Errorf("TakeOffer: fetch offer: %w", err)
@@ -368,10 +425,21 @@ func (c *Client) TakeOffer(ctx context.Context, offerID string, fiatAmount strin
 	if err != nil {
 		return "", nil, fmt.Errorf("TakeOffer: fetch payment methods: %w", err)
 	}
-	if len(pmis) == 0 {
-		return "", nil, fmt.Errorf("TakeOffer: no payment method instructions configured on your HodlHodl account")
+	var pmi *PaymentMethodInstruction
+	for i := range pmis {
+		if pmis[i].ID == instructionID {
+			pmi = &pmis[i]
+			break
+		}
 	}
-	pmi := pmis[0]
+	if pmi == nil {
+		return "", nil, fmt.Errorf("TakeOffer: payment method instruction %s no longer exists on your HodlHodl account", instructionID)
+	}
+	if accepted := OfferPaymentMethodIDs(offer); len(accepted) > 0 {
+		if _, ok := accepted[pmi.PaymentMethodID]; !ok || pmi.PaymentMethodID == "" {
+			return "", nil, fmt.Errorf("TakeOffer: offer %s does not accept the payment method of instruction %q", offer.ID, pmi.Name)
+		}
+	}
 
 	contract, err = c.CreateContract(ctx, CreateContractParams{
 		OfferID:                     offer.ID,

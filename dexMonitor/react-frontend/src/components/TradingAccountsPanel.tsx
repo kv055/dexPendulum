@@ -37,6 +37,8 @@ import {
   deletePaymentMethodChatTemplate,
   deleteBisqPaymentAccount,
   upsertBisqPaymentAccountMapping,
+  fetchDexConnections,
+  fetchBisqPaymentAccountMappings,
   fetchPaymentMethodChatTemplates,
   initLNDWallet,
   openLNDChannel,
@@ -88,6 +90,9 @@ import {
 } from './accounts/AccountDetailPrimitives';
 import type { DetailTab } from './accounts/AccountDetailPrimitives';
 import { BisqWalletSection } from './accounts/BisqWalletSection';
+import { DexConnectionsPanel } from './accounts/DexConnectionsPanel';
+import { connectionCounts } from './accounts/dexConnectionCounts';
+import type { DexConnectionReport } from '../api/mmControllerContract';
 import {
   LND_WALLET_PROVIDER,
   TRADING_CATEGORIES,
@@ -127,6 +132,14 @@ const compactPrimaryButtonCls =
   'rounded-md border border-accent bg-accent/10 px-2 py-1 text-xs font-medium text-accent transition hover:bg-accent/20';
 const primaryButtonCls =
   'rounded-md border border-accent bg-accent/10 px-3 py-2 text-sm font-medium text-accent transition hover:bg-accent/20';
+
+type BisqLink = { payment_method_name: string; currency: string; bisq_payment_account_id: string };
+
+// The link badges are secondary: a failed links request yields null instead of
+// failing the whole Bisq section.
+function fetchBisqLinks(): Promise<BisqLink[] | null> {
+  return fetchBisqPaymentAccountMappings().then(response => response.mappings, () => null);
+}
 
 function formatDate(value: string | null | undefined) {
   if (!value) return '—';
@@ -777,6 +790,28 @@ function CatalogMethodLinks({
   );
   const [busyId, setBusyId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [connections, setConnections] = useState<DexConnectionReport | null>(null);
+  const [connectionsError, setConnectionsError] = useState<string | null>(null);
+  const [connectionsLoading, setConnectionsLoading] = useState(false);
+  const [openConnectionsId, setOpenConnectionsId] = useState<number | null>(null);
+
+  const loadConnections = useCallback(async () => {
+    setConnectionsLoading(true);
+    setConnectionsError(null);
+    try {
+      setConnections(await fetchDexConnections());
+    } catch (err) {
+      setConnectionsError(err instanceof Error ? err.message : 'Failed to load DEX connections');
+    } finally {
+      setConnectionsLoading(false);
+    }
+  }, []);
+
+  function toggleConnections(row: PaymentMethodRow) {
+    const next = openConnectionsId === row.id ? null : row.id;
+    setOpenConnectionsId(next);
+    if (next !== null) void loadConnections();
+  }
 
   async function setMethodLink(row: PaymentMethodRow, accountId: number | null) {
     if (busyId != null) return;
@@ -815,9 +850,12 @@ function CatalogMethodLinks({
           const linkedElsewhere = otherId != null && otherId !== targetId;
           const linkedHere = otherId === targetId;
           const busy = busyId === row.id;
+          const connectionsOpen = openConnectionsId === row.id;
+          const methodConnections = connections?.methods.find(method => method.payment_method_id === row.id);
+          const counts = connectionCounts(methodConnections);
           return (
+            <div key={row.id} className="grid gap-1">
             <div
-              key={row.id}
               className={`flex items-center gap-2 text-xs ${linkedElsewhere ? 'text-muted' : 'text-text'}`}
             >
               <span className="min-w-0 flex-1 truncate">{row.name}</span>
@@ -830,6 +868,16 @@ function CatalogMethodLinks({
                   ) : (
                     <span className="shrink-0 text-[0.62rem] text-muted">linked</span>
                   )}
+                  <button
+                    type="button"
+                    className={connectionsOpen ? compactPrimaryButtonCls : compactButtonCls}
+                    aria-expanded={connectionsOpen}
+                    onClick={() => toggleConnections(row)}
+                    title="Show which DEXes can pay into this method"
+                  >
+                    DEX connections{methodConnections ? ` · ${counts.connected}/${counts.total}` : ''}
+                    {counts.problems > 0 ? <span className="ml-1 text-red">!</span> : null}
+                  </button>
                   <button
                     type="button"
                     className={compactButtonCls}
@@ -849,6 +897,24 @@ function CatalogMethodLinks({
                   {busy ? '…' : 'Link'}
                 </button>
               )}
+            </div>
+            {connectionsOpen && linkedHere ? (
+              methodConnections ? (
+                <DexConnectionsPanel
+                  method={methodConnections}
+                  venueErrors={connections?.errors ?? {}}
+                  onChanged={loadConnections}
+                />
+              ) : connectionsLoading ? (
+                <p className="text-[0.65rem] text-muted">Checking DEX connections…</p>
+              ) : connectionsError ? (
+                <p className="text-[0.65rem] text-red">{connectionsError}</p>
+              ) : (
+                <p className="text-[0.65rem] text-muted">
+                  {row.is_active ? 'This method is not linked to an active account yet.' : 'Activate this method to connect it to DEXes.'}
+                </p>
+              )
+            ) : null}
             </div>
           );
         })}
@@ -1990,6 +2056,9 @@ export function TradingAccountsPanel() {
   // Bisq1 "Saved payment methods" section state. Loaded lazily when the section is first
   // opened (it needs the DEX stack, which may be down independently of the panel).
   const [bisqPmAccounts, setBisqPmAccounts] = useState<BisqPaymentAccount[]>([]);
+  // Links from our payment methods to daemon accounts; drives the per-card badge.
+  // null means the links could not be loaded, which must not hide the accounts.
+  const [bisqPmMappings, setBisqPmMappings] = useState<BisqLink[] | null>([]);
   const [bisqSupportedMethods, setBisqSupportedMethods] = useState<BisqPaymentMethod[]>([]);
   const [bisqCatalogRows, setBisqCatalogRows] = useState<PaymentMethodRow[]>([]);
   const [paymentCatalogRows, setPaymentCatalogRows] = useState<PaymentMethodRow[]>([]);
@@ -2337,8 +2406,9 @@ export function TradingAccountsPanel() {
   }, [activeGroups, load]);
 
   const loadBisqPaymentAccounts = useCallback(async () => {
-    const response = await fetchBisqPaymentAccounts();
+    const [response, mappings] = await Promise.all([fetchBisqPaymentAccounts(), fetchBisqLinks()]);
     setBisqPmAccounts(response.payment_accounts);
+    setBisqPmMappings(mappings);
   }, []);
 
   // Load the three independent sources needed by the creation flow: daemon accounts,
@@ -2347,12 +2417,14 @@ export function TradingAccountsPanel() {
     setBisqPmLoading(true);
     setBisqPmError(null);
     try {
-      const [bisq, supported, catalog] = await Promise.all([
+      const [bisq, supported, catalog, mappings] = await Promise.all([
         fetchBisqPaymentAccounts(),
         fetchBisqPaymentMethods(),
         fetchPaymentMethods(),
+        fetchBisqLinks(),
       ]);
       setBisqPmAccounts(bisq.payment_accounts);
+      setBisqPmMappings(mappings);
       setBisqSupportedMethods(supported.payment_methods);
       setBisqCatalogRows(catalog.payment_methods);
       setBisqPmLoaded(true);
@@ -4310,7 +4382,19 @@ export function TradingAccountsPanel() {
               return (
                 <ResourceCard key={acct.id} title={acct.account_name} meta={`${bisqPaymentMethodLabel(acct.payment_method_id)}${acct.trade_currency ? ` · ${acct.trade_currency}` : ''}`}>
                   <div className="flex items-center justify-between gap-1.5">
-                    <span className="text-[0.65rem] text-green">Linked ✓</span>
+                    {(() => {
+                      if (bisqPmMappings === null) {
+                        return <span className="text-[0.65rem] text-muted">Link status unavailable</span>;
+                      }
+                      const links = bisqPmMappings.filter(mapping => mapping.bisq_payment_account_id === acct.id);
+                      return links.length > 0 ? (
+                        <span className="text-[0.65rem] text-green">
+                          Linked: {links.map(link => `${link.payment_method_name} ${link.currency}`).join(', ')}
+                        </span>
+                      ) : (
+                        <span className="text-[0.65rem] text-yellow">Not linked to a payment method</span>
+                      );
+                    })()}
                     <button
                       type="button"
                       className={compactButtonCls}

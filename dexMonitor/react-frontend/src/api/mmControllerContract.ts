@@ -19,3 +19,7 @@ export type MempoolTxStatus = Schemas['MempoolTxStatus'];
 export type CexDepositAddress = Schemas['CexDepositAddress'];
 export type CexWithdrawalAddress = Schemas['CexWithdrawalAddress'];
 export type CexSpotTrade = Schemas['CexSpotTrade'];
+export type DexConnectionReport = Schemas['DexConnectionReport'];
+export type DexConnectionMethod = Schemas['DexConnectionMethod'];
+export type DexVenueConnection = Schemas['DexVenueConnection'];
+export type HodlHodlInstructionMapping = Schemas['HodlHodlInstructionMapping'];

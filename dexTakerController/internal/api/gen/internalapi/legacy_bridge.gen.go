@@ -366,6 +366,24 @@ func (response legacyTrackCexWithdrawalResponse) VisitTrackCexWithdrawalResponse
 	return response.server.serveLegacy(w, response.request)
 }
 
+type legacyUpsertHodlHodlInstructionMappingResponse struct {
+	server  *LegacyStrictServer
+	request *legacyRequest
+}
+
+func (response legacyUpsertHodlHodlInstructionMappingResponse) VisitUpsertHodlHodlInstructionMappingResponse(w http.ResponseWriter) error {
+	return response.server.serveLegacy(w, response.request)
+}
+
+type legacyCreateHodlHodlInstructionResponse struct {
+	server  *LegacyStrictServer
+	request *legacyRequest
+}
+
+func (response legacyCreateHodlHodlInstructionResponse) VisitCreateHodlHodlInstructionResponse(w http.ResponseWriter) error {
+	return response.server.serveLegacy(w, response.request)
+}
+
 type legacyPostApiLndAddressesResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
@@ -525,6 +543,15 @@ type legacyGetApiLndWalletStateResponse struct {
 }
 
 func (response legacyGetApiLndWalletStateResponse) VisitGetApiLndWalletStateResponse(w http.ResponseWriter) error {
+	return response.server.serveLegacy(w, response.request)
+}
+
+type legacyListDexPaymentConnectionsResponse struct {
+	server  *LegacyStrictServer
+	request *legacyRequest
+}
+
+func (response legacyListDexPaymentConnectionsResponse) VisitListDexPaymentConnectionsResponse(w http.ResponseWriter) error {
 	return response.server.serveLegacy(w, response.request)
 }
 
@@ -856,6 +883,20 @@ func (server *LegacyStrictServer) TrackCexWithdrawal(ctx context.Context, _ Trac
 	}
 	return legacyTrackCexWithdrawalResponse{server: server, request: request}, nil
 }
+func (server *LegacyStrictServer) UpsertHodlHodlInstructionMapping(ctx context.Context, _ UpsertHodlHodlInstructionMappingRequestObject) (UpsertHodlHodlInstructionMappingResponseObject, error) {
+	request, err := legacyRequestFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return legacyUpsertHodlHodlInstructionMappingResponse{server: server, request: request}, nil
+}
+func (server *LegacyStrictServer) CreateHodlHodlInstruction(ctx context.Context, _ CreateHodlHodlInstructionRequestObject) (CreateHodlHodlInstructionResponseObject, error) {
+	request, err := legacyRequestFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return legacyCreateHodlHodlInstructionResponse{server: server, request: request}, nil
+}
 func (server *LegacyStrictServer) PostApiLndAddresses(ctx context.Context, _ PostApiLndAddressesRequestObject) (PostApiLndAddressesResponseObject, error) {
 	request, err := legacyRequestFromContext(ctx)
 	if err != nil {
@@ -981,6 +1022,13 @@ func (server *LegacyStrictServer) GetApiLndWalletState(ctx context.Context, _ Ge
 		return nil, err
 	}
 	return legacyGetApiLndWalletStateResponse{server: server, request: request}, nil
+}
+func (server *LegacyStrictServer) ListDexPaymentConnections(ctx context.Context, _ ListDexPaymentConnectionsRequestObject) (ListDexPaymentConnectionsResponseObject, error) {
+	request, err := legacyRequestFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return legacyListDexPaymentConnectionsResponse{server: server, request: request}, nil
 }
 func (server *LegacyStrictServer) GetApiServiceVersions(ctx context.Context, _ GetApiServiceVersionsRequestObject) (GetApiServiceVersionsResponseObject, error) {
 	request, err := legacyRequestFromContext(ctx)

@@ -273,6 +273,9 @@ export const test = base.extend<Fixtures>({
       }
       await route.fulfill({ json: bisqAccountsState });
     });
+    await page.route('**/api/mm-controller/bisq/payment-account-mappings', route =>
+      route.fulfill({ json: { mappings: [] } }),
+    );
     await page.route('**/api/mm-controller/bisq/payment-methods', route =>
       route.fulfill({
         json: {

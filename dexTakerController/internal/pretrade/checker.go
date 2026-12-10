@@ -30,6 +30,7 @@ type BidChecker struct {
 	chatTemplates     ChatTemplateFetcher
 	communication     CommunicationGateway
 	fiatController    FiatControllerChecker
+	dexConnections    DexConnectionChecker
 	walletMu          sync.RWMutex
 	wallet            WalletSource
 	btcBalance        BTCBalanceSource
@@ -137,6 +138,11 @@ func (c *BidChecker) SetFiatControllerChecker(checker FiatControllerChecker) {
 }
 
 // SetChatTemplates injects the venue message-template source.
+// SetDexConnections enables the DEX payment-connection check.
+func (c *BidChecker) SetDexConnections(checker DexConnectionChecker) {
+	c.dexConnections = checker
+}
+
 func (c *BidChecker) SetChatTemplates(fetcher ChatTemplateFetcher) {
 	c.chatTemplates = fetcher
 }
@@ -251,6 +257,22 @@ func (c *BidChecker) Run(ctx context.Context, p Params) Report {
 		report.OK = false
 	}
 	report.Checks = append(report.Checks, paymentRes)
+
+	if c.dexConnections != nil && strings.TrimSpace(p.Dex) != "" {
+		connectionRes := CheckResult{Name: "dex_payment_connection", Label: "DEX payment connection", Passed: true}
+		var connErr error
+		if strings.TrimSpace(resolved) == "" {
+			connErr = fmt.Errorf("cannot check the DEX payment connection without a resolved payment method")
+		} else {
+			connErr = c.dexConnections.CheckConnection(ctx, p.Dex, resolved, p.FiatCurrency)
+		}
+		if connErr != nil {
+			connectionRes.Passed = false
+			connectionRes.Message = connErr.Error()
+			report.OK = false
+		}
+		report.Checks = append(report.Checks, connectionRes)
+	}
 
 	templateRes := CheckResult{Name: "message_template", Label: "Payment message template", Passed: true}
 	if err := c.checkMessageTemplate(ctx, p.Dex, resolved); err != nil {

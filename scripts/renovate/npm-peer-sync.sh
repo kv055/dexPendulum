@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # npm-peer-sync.sh — Renovate post-upgrade task for npm (scripts/renovate-run.sh
-# copies it into the Renovate container; renovate/shared.json runs it).
+# copies it into the Renovate container; scripts/renovate/post-upgrade.sh runs it).
 #
 # Renovate picks the newest version of every npm package independently and
 # never checks peer ranges, so a single all-dependencies PR can contain an
@@ -16,8 +16,8 @@
 #                                     honouring the same 3-day release age),
 #     4. npm install --package-lock-only (regenerate the lock file).
 #
-# It runs once per Renovate branch, only when that branch carries an npm
-# update, before Renovate commits, so the PR arrives already consistent.
+# It runs once per Renovate branch, only when that branch changes a package file
+# (scripts/renovate/post-upgrade.sh decides), before Renovate commits, so the PR arrives already consistent.
 #
 # Usage: npm-peer-sync.sh <base-branch>     (run from the repository root)
 set -Eeuo pipefail

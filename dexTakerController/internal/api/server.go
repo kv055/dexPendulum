@@ -19,6 +19,7 @@ import (
 	"dexTakerController/internal/bisqexec"
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
+	"dexTakerController/internal/dexconnections"
 	"dexTakerController/internal/hedgestream"
 	"dexTakerController/internal/lndhealth"
 
@@ -74,6 +75,9 @@ type Server struct {
 
 	// bisqExec quotes and accepts durable Bisq v1 bid execution.
 	bisqExec *bisqexec.Service
+
+	// dexConnections reports and validates per-payment-method DEX connections.
+	dexConnections *dexconnections.Service
 
 	// telegramRelay forwards operator Telegram replies into active DEX trade chats.
 	telegramRelay *telegram.ChatRelay
@@ -379,6 +383,9 @@ func (s *Server) registerLegacyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bisq/execution/accept", s.handleBisqExecutionAccept)
 	mux.HandleFunc("GET /api/bisq/payment-account-mappings", s.handleBisqPaymentAccountMappings)
 	mux.HandleFunc("PUT /api/bisq/payment-account-mappings", s.handleBisqPaymentAccountMappings)
+	mux.HandleFunc("GET /api/payment-methods/dex-connections", s.handleDexConnections)
+	mux.HandleFunc("PUT /api/hodlhodl/payment-instruction-mappings", s.handleHodlHodlInstructionMapping)
+	mux.HandleFunc("POST /api/hodlhodl/payment-instructions", s.handleHodlHodlInstructionCreate)
 	mux.HandleFunc("GET /api/bisq/funding-destination", s.handleBisqFundingDestination)
 	mux.HandleFunc("PUT /api/bisq/funding-destination", s.handleBisqFundingDestination)
 	mux.HandleFunc("GET /api/bisq/wallet/balances", s.handleBisqWalletBalances)

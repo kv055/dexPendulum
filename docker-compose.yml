@@ -227,6 +227,11 @@ services:
       - BISQ2_API_PASSWORD=${BISQ2_API_PASSWORD:-}
       - ACCOUNT_HEALTH_INTERVAL=${ACCOUNT_HEALTH_INTERVAL:-10m}
       - MM_CEX_CAPABILITY_MAX_AGE=${MM_CEX_CAPABILITY_MAX_AGE:-30m}
+      # Go does not read the cgroup limit: without a soft limit the GC lets the
+      # heap reach 2x the live set (peaks of 500-700 MiB were recorded against
+      # the 384M limit), so the kernel OOM-killed the server instead. Keep it
+      # ~60M under deploy.resources.limits.memory.
+      - GOMEMLIMIT=320MiB
       # Co-hosted public monitor (see deploy/public/README.md): with
       # PUBLIC_LISTEN_ADDR set (e.g. :5011) the container serves a second,
       # session-less read-only listener for the public edge's live-offer

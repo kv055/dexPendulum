@@ -12,7 +12,6 @@
   "repositoryCache": "enabled",
   "persistRepoData": false,
   "allowedCommands": [
-    "^bash /tmp/renovate-tools/npm-peer-sync\\.sh [A-Za-z0-9._/-]+$",
-    "^bash /tmp/renovate-tools/go-mod-sync\\.sh [A-Za-z0-9._/-]+$"
+    "^bash /tmp/renovate-tools/post-upgrade\\.sh [A-Za-z0-9._/-]+$"
   ]
 }

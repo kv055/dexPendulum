@@ -242,3 +242,9 @@ func (f PaymentSetupFetcherFuncs) BankAccountForAccount(ctx context.Context, acc
 	}
 	return f.BankFn(ctx, accountID)
 }
+
+// DexConnectionChecker verifies that the DEX knows which of our payout
+// details to give the buyer for a payment method and currency.
+type DexConnectionChecker interface {
+	CheckConnection(ctx context.Context, dex, paymentMethod, currency string) error
+}

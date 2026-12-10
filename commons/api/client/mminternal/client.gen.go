@@ -93,6 +93,66 @@ func (e CexTradeflowRequestMarketSide) Valid() bool {
 	}
 }
 
+// Defines values for DexVenueConnectionDex.
+const (
+	Bisq         DexVenueConnectionDex = "bisq"
+	Bisq2        DexVenueConnectionDex = "bisq2"
+	Hodlhodl     DexVenueConnectionDex = "hodlhodl"
+	Mostro       DexVenueConnectionDex = "mostro"
+	Peachbitcoin DexVenueConnectionDex = "peachbitcoin"
+	Robosats     DexVenueConnectionDex = "robosats"
+)
+
+// Valid indicates whether the value is a known member of the DexVenueConnectionDex enum.
+func (e DexVenueConnectionDex) Valid() bool {
+	switch e {
+	case Bisq:
+		return true
+	case Bisq2:
+		return true
+	case Hodlhodl:
+		return true
+	case Mostro:
+		return true
+	case Peachbitcoin:
+		return true
+	case Robosats:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for DexVenueConnectionStatus.
+const (
+	DexVenueConnectionStatusBroken      DexVenueConnectionStatus = "broken"
+	DexVenueConnectionStatusConnected   DexVenueConnectionStatus = "connected"
+	DexVenueConnectionStatusMissing     DexVenueConnectionStatus = "missing"
+	DexVenueConnectionStatusNeedsSetup  DexVenueConnectionStatus = "needs_setup"
+	DexVenueConnectionStatusUnavailable DexVenueConnectionStatus = "unavailable"
+	DexVenueConnectionStatusUnsupported DexVenueConnectionStatus = "unsupported"
+)
+
+// Valid indicates whether the value is a known member of the DexVenueConnectionStatus enum.
+func (e DexVenueConnectionStatus) Valid() bool {
+	switch e {
+	case DexVenueConnectionStatusBroken:
+		return true
+	case DexVenueConnectionStatusConnected:
+		return true
+	case DexVenueConnectionStatusMissing:
+		return true
+	case DexVenueConnectionStatusNeedsSetup:
+		return true
+	case DexVenueConnectionStatusUnavailable:
+		return true
+	case DexVenueConnectionStatusUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PreTradeCheckReportLightningLiquiditySource.
 const (
 	LspChannel  PreTradeCheckReportLightningLiquiditySource = "lsp_channel"
@@ -440,6 +500,105 @@ type DEXFundingResult struct {
 	Txid        *string `json:"txid,omitempty"`
 }
 
+// DexBisqAccount defines model for DexBisqAccount.
+type DexBisqAccount struct {
+	AccountName     string `json:"account_name"`
+	Id              string `json:"id"`
+	PaymentMethodId string `json:"payment_method_id"`
+	TradeCurrency   string `json:"trade_currency"`
+}
+
+// DexBisqConnection defines model for DexBisqConnection.
+type DexBisqConnection struct {
+	Candidates []DexBisqAccount `json:"candidates"`
+	Links      []DexBisqLink    `json:"links"`
+}
+
+// DexBisqLink defines model for DexBisqLink.
+type DexBisqLink struct {
+	BisqAccountName      string  `json:"bisq_account_name"`
+	BisqPaymentAccountId string  `json:"bisq_payment_account_id"`
+	Currency             string  `json:"currency"`
+	Problem              *string `json:"problem,omitempty"`
+	Valid                bool    `json:"valid"`
+}
+
+// DexChatConnection defines model for DexChatConnection.
+type DexChatConnection struct {
+	Template string `json:"template"`
+}
+
+// DexConnectionMethod defines model for DexConnectionMethod.
+type DexConnectionMethod struct {
+	AccountId       int                  `json:"account_id"`
+	AccountProvider string               `json:"account_provider"`
+	Category        string               `json:"category"`
+	Currencies      []string             `json:"currencies"`
+	Name            string               `json:"name"`
+	PaymentMethodId int                  `json:"payment_method_id"`
+	Venues          []DexVenueConnection `json:"venues"`
+}
+
+// DexConnectionReport defines model for DexConnectionReport.
+type DexConnectionReport struct {
+	// Errors Venue-level problems keyed by DEX slug (unreachable daemon, missing API key).
+	Errors  map[string]string     `json:"errors"`
+	Methods []DexConnectionMethod `json:"methods"`
+}
+
+// DexHodlHodlConnection defines model for DexHodlHodlConnection.
+type DexHodlHodlConnection struct {
+	Candidates []DexHodlHodlInstruction `json:"candidates"`
+	Link       *DexHodlHodlLink         `json:"link,omitempty"`
+
+	// MethodOptions HodlHodl payment methods that mean this catalog method; a new instruction can be created for one of them.
+	MethodOptions []DexHodlHodlMethod `json:"method_options"`
+}
+
+// DexHodlHodlInstruction defines model for DexHodlHodlInstruction.
+type DexHodlHodlInstruction struct {
+	Id                string `json:"id"`
+	Matches           bool   `json:"matches"`
+	Name              string `json:"name"`
+	PaymentMethodId   string `json:"payment_method_id"`
+	PaymentMethodName string `json:"payment_method_name"`
+}
+
+// DexHodlHodlLink defines model for DexHodlHodlLink.
+type DexHodlHodlLink struct {
+	InstructionId   string  `json:"instruction_id"`
+	InstructionName string  `json:"instruction_name"`
+	Problem         *string `json:"problem,omitempty"`
+	Valid           bool    `json:"valid"`
+}
+
+// DexHodlHodlMethod defines model for DexHodlHodlMethod.
+type DexHodlHodlMethod struct {
+	Id   string `json:"id"`
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+// DexVenueConnection defines model for DexVenueConnection.
+type DexVenueConnection struct {
+	Bisq     *DexBisqConnection     `json:"bisq,omitempty"`
+	Chat     *DexChatConnection     `json:"chat,omitempty"`
+	Dex      DexVenueConnectionDex  `json:"dex"`
+	Hodlhodl *DexHodlHodlConnection `json:"hodlhodl,omitempty"`
+	Label    string                 `json:"label"`
+
+	// Offered Whether this DEX's offers have listed the payment method.
+	Offered bool                     `json:"offered"`
+	Status  DexVenueConnectionStatus `json:"status"`
+	Summary string                   `json:"summary"`
+}
+
+// DexVenueConnectionDex defines model for DexVenueConnection.Dex.
+type DexVenueConnectionDex string
+
+// DexVenueConnectionStatus defines model for DexVenueConnection.Status.
+type DexVenueConnectionStatus string
+
 // ExecutionDetail defines model for ExecutionDetail.
 type ExecutionDetail struct {
 	AverageRate    float32    `json:"average_rate"`
@@ -461,6 +620,32 @@ type Health struct {
 	Checks               *map[string]any `json:"checks,omitempty"`
 	Status               string          `json:"status"`
 	AdditionalProperties map[string]any  `json:"-"`
+}
+
+// HodlHodlInstructionCreateRequest defines model for HodlHodlInstructionCreateRequest.
+type HodlHodlInstructionCreateRequest struct {
+	Details                 string `json:"details"`
+	HodlhodlPaymentMethodId string `json:"hodlhodl_payment_method_id"`
+	Name                    string `json:"name"`
+	PaymentMethodName       string `json:"payment_method_name"`
+}
+
+// HodlHodlInstructionMapping defines model for HodlHodlInstructionMapping.
+type HodlHodlInstructionMapping struct {
+	CreatedAt               *time.Time `json:"created_at,omitempty"`
+	HodlhodlInstructionId   string     `json:"hodlhodl_instruction_id"`
+	HodlhodlInstructionName string     `json:"hodlhodl_instruction_name"`
+	HodlhodlPaymentMethodId string     `json:"hodlhodl_payment_method_id"`
+	Id                      int        `json:"id"`
+	LocalAccountId          int        `json:"local_account_id"`
+	PaymentMethodName       string     `json:"payment_method_name"`
+	UpdatedAt               *time.Time `json:"updated_at,omitempty"`
+}
+
+// HodlHodlInstructionMappingRequest defines model for HodlHodlInstructionMappingRequest.
+type HodlHodlInstructionMappingRequest struct {
+	HodlhodlInstructionId string `json:"hodlhodl_instruction_id"`
+	PaymentMethodName     string `json:"payment_method_name"`
 }
 
 // MMTransactionStatus defines model for MMTransactionStatus.
@@ -722,6 +907,12 @@ type RunCexPreTradeCheckJSONRequestBody = CexPreTradeCheckRequest
 
 // StartCexTradeflowJSONRequestBody defines body for StartCexTradeflow for application/json ContentType.
 type StartCexTradeflowJSONRequestBody = CexTradeflowRequest
+
+// UpsertHodlHodlInstructionMappingJSONRequestBody defines body for UpsertHodlHodlInstructionMapping for application/json ContentType.
+type UpsertHodlHodlInstructionMappingJSONRequestBody = HodlHodlInstructionMappingRequest
+
+// CreateHodlHodlInstructionJSONRequestBody defines body for CreateHodlHodlInstruction for application/json ContentType.
+type CreateHodlHodlInstructionJSONRequestBody = HodlHodlInstructionCreateRequest
 
 // PostApiLndAddressesJSONRequestBody defines body for PostApiLndAddresses for application/json ContentType.
 type PostApiLndAddressesJSONRequestBody PostApiLndAddressesJSONBody
@@ -1755,6 +1946,34 @@ type ClientInterface interface {
 	// Corresponds with GET /api/cex/withdrawal-track (the `TrackCexWithdrawal` operationId).
 	TrackCexWithdrawal(ctx context.Context, params *TrackCexWithdrawalParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// UpsertHodlHodlInstructionMappingWithBody Link a HodlHodl payment instruction to a linked payment method
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with PUT /api/hodlhodl/payment-instruction-mappings (the `UpsertHodlHodlInstructionMapping` operationId).
+	UpsertHodlHodlInstructionMappingWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// UpsertHodlHodlInstructionMapping Link a HodlHodl payment instruction to a linked payment method
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with PUT /api/hodlhodl/payment-instruction-mappings (the `UpsertHodlHodlInstructionMapping` operationId).
+	UpsertHodlHodlInstructionMapping(ctx context.Context, body UpsertHodlHodlInstructionMappingJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CreateHodlHodlInstructionWithBody Create a HodlHodl payment instruction and link it to a payment method
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /api/hodlhodl/payment-instructions (the `CreateHodlHodlInstruction` operationId).
+	CreateHodlHodlInstructionWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CreateHodlHodlInstruction Create a HodlHodl payment instruction and link it to a payment method
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /api/hodlhodl/payment-instructions (the `CreateHodlHodlInstruction` operationId).
+	CreateHodlHodlInstruction(ctx context.Context, body CreateHodlHodlInstructionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// PostApiLndAddressesWithBody POST /api/lnd/addresses
 	//
 	// Takes any type of body and a specified content type.
@@ -1907,6 +2126,11 @@ type ClientInterface interface {
 	//
 	// Corresponds with GET /api/lnd/wallet/state (the `GetApiLndWalletState` operationId).
 	GetApiLndWalletState(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ListDexPaymentConnections Show which DEXes each linked payment method is connected to
+	//
+	// Corresponds with GET /api/payment-methods/dex-connections (the `ListDexPaymentConnections` operationId).
+	ListDexPaymentConnections(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetApiServiceVersions GET /api/service-versions
 	//
@@ -2617,6 +2841,74 @@ func (c *Client) TrackCexWithdrawal(ctx context.Context, params *TrackCexWithdra
 	return c.Client.Do(req)
 }
 
+// UpsertHodlHodlInstructionMappingWithBody Link a HodlHodl payment instruction to a linked payment method
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with PUT /api/hodlhodl/payment-instruction-mappings (the `UpsertHodlHodlInstructionMapping` operationId).
+func (c *Client) UpsertHodlHodlInstructionMappingWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewUpsertHodlHodlInstructionMappingRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// UpsertHodlHodlInstructionMapping Link a HodlHodl payment instruction to a linked payment method
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with PUT /api/hodlhodl/payment-instruction-mappings (the `UpsertHodlHodlInstructionMapping` operationId).
+func (c *Client) UpsertHodlHodlInstructionMapping(ctx context.Context, body UpsertHodlHodlInstructionMappingJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewUpsertHodlHodlInstructionMappingRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CreateHodlHodlInstructionWithBody Create a HodlHodl payment instruction and link it to a payment method
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /api/hodlhodl/payment-instructions (the `CreateHodlHodlInstruction` operationId).
+func (c *Client) CreateHodlHodlInstructionWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCreateHodlHodlInstructionRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CreateHodlHodlInstruction Create a HodlHodl payment instruction and link it to a payment method
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /api/hodlhodl/payment-instructions (the `CreateHodlHodlInstruction` operationId).
+func (c *Client) CreateHodlHodlInstruction(ctx context.Context, body CreateHodlHodlInstructionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCreateHodlHodlInstructionRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 // PostApiLndAddressesWithBody POST /api/lnd/addresses
 //
 // Takes any type of body and a specified content type.
@@ -3010,6 +3302,21 @@ func (c *Client) PostApiLndWalletInit(ctx context.Context, body PostApiLndWallet
 // Corresponds with GET /api/lnd/wallet/state (the `GetApiLndWalletState` operationId).
 func (c *Client) GetApiLndWalletState(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetApiLndWalletStateRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ListDexPaymentConnections Show which DEXes each linked payment method is connected to
+//
+// Corresponds with GET /api/payment-methods/dex-connections (the `ListDexPaymentConnections` operationId).
+func (c *Client) ListDexPaymentConnections(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewListDexPaymentConnectionsRequest(c.Server)
 	if err != nil {
 		return nil, err
 	}
@@ -4251,6 +4558,86 @@ func NewTrackCexWithdrawalRequest(server string, params *TrackCexWithdrawalParam
 	return req, nil
 }
 
+// NewUpsertHodlHodlInstructionMappingRequest calls the generic UpsertHodlHodlInstructionMapping builder with application/json body
+func NewUpsertHodlHodlInstructionMappingRequest(server string, body UpsertHodlHodlInstructionMappingJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewUpsertHodlHodlInstructionMappingRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewUpsertHodlHodlInstructionMappingRequestWithBody constructs an http.Request for the UpsertHodlHodlInstructionMapping method, with any body, and a specified content type
+func NewUpsertHodlHodlInstructionMappingRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/hodlhodl/payment-instruction-mappings"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPut, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewCreateHodlHodlInstructionRequest calls the generic CreateHodlHodlInstruction builder with application/json body
+func NewCreateHodlHodlInstructionRequest(server string, body CreateHodlHodlInstructionJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewCreateHodlHodlInstructionRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewCreateHodlHodlInstructionRequestWithBody constructs an http.Request for the CreateHodlHodlInstruction method, with any body, and a specified content type
+func NewCreateHodlHodlInstructionRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/hodlhodl/payment-instructions"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
 // NewPostApiLndAddressesRequest calls the generic PostApiLndAddresses builder with application/json body
 func NewPostApiLndAddressesRequest(server string, body PostApiLndAddressesJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -4825,6 +5212,33 @@ func NewGetApiLndWalletStateRequest(server string) (*http.Request, error) {
 	}
 
 	operationPath := "/api/lnd/wallet/state"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewListDexPaymentConnectionsRequest constructs an http.Request for the ListDexPaymentConnections method
+func NewListDexPaymentConnectionsRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/payment-methods/dex-connections"
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -5693,6 +6107,34 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with GET /api/cex/withdrawal-track (the `TrackCexWithdrawal` operationId).
 	TrackCexWithdrawalWithResponse(ctx context.Context, params *TrackCexWithdrawalParams, reqEditors ...RequestEditorFn) (*TrackCexWithdrawalResponse, error)
 
+	// UpsertHodlHodlInstructionMappingWithBodyWithResponse Link a HodlHodl payment instruction to a linked payment method
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /api/hodlhodl/payment-instruction-mappings (the `UpsertHodlHodlInstructionMapping` operationId).
+	UpsertHodlHodlInstructionMappingWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpsertHodlHodlInstructionMappingResponse, error)
+
+	// UpsertHodlHodlInstructionMappingWithResponse Link a HodlHodl payment instruction to a linked payment method
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /api/hodlhodl/payment-instruction-mappings (the `UpsertHodlHodlInstructionMapping` operationId).
+	UpsertHodlHodlInstructionMappingWithResponse(ctx context.Context, body UpsertHodlHodlInstructionMappingJSONRequestBody, reqEditors ...RequestEditorFn) (*UpsertHodlHodlInstructionMappingResponse, error)
+
+	// CreateHodlHodlInstructionWithBodyWithResponse Create a HodlHodl payment instruction and link it to a payment method
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/hodlhodl/payment-instructions (the `CreateHodlHodlInstruction` operationId).
+	CreateHodlHodlInstructionWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CreateHodlHodlInstructionResponse, error)
+
+	// CreateHodlHodlInstructionWithResponse Create a HodlHodl payment instruction and link it to a payment method
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/hodlhodl/payment-instructions (the `CreateHodlHodlInstruction` operationId).
+	CreateHodlHodlInstructionWithResponse(ctx context.Context, body CreateHodlHodlInstructionJSONRequestBody, reqEditors ...RequestEditorFn) (*CreateHodlHodlInstructionResponse, error)
+
 	// PostApiLndAddressesWithBodyWithResponse POST /api/lnd/addresses
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
@@ -5867,6 +6309,13 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with GET /api/lnd/wallet/state (the `GetApiLndWalletState` operationId).
 	GetApiLndWalletStateWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetApiLndWalletStateResponse, error)
+
+	// ListDexPaymentConnectionsWithResponse Show which DEXes each linked payment method is connected to
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /api/payment-methods/dex-connections (the `ListDexPaymentConnections` operationId).
+	ListDexPaymentConnectionsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListDexPaymentConnectionsResponse, error)
 
 	// GetApiServiceVersionsWithResponse GET /api/service-versions
 	//
@@ -7335,6 +7784,116 @@ func (r TrackCexWithdrawalResponse) ContentType() string {
 	return ""
 }
 
+type UpsertHodlHodlInstructionMappingResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *HodlHodlInstructionMapping
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Unavailable
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r UpsertHodlHodlInstructionMappingResponse) GetJSON200() *HodlHodlInstructionMapping {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r UpsertHodlHodlInstructionMappingResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r UpsertHodlHodlInstructionMappingResponse) GetJSON503() *Unavailable {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r UpsertHodlHodlInstructionMappingResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r UpsertHodlHodlInstructionMappingResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r UpsertHodlHodlInstructionMappingResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r UpsertHodlHodlInstructionMappingResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type CreateHodlHodlInstructionResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *HodlHodlInstructionMapping
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Unavailable
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r CreateHodlHodlInstructionResponse) GetJSON200() *HodlHodlInstructionMapping {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r CreateHodlHodlInstructionResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r CreateHodlHodlInstructionResponse) GetJSON503() *Unavailable {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r CreateHodlHodlInstructionResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r CreateHodlHodlInstructionResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r CreateHodlHodlInstructionResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r CreateHodlHodlInstructionResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type PostApiLndAddressesResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -8214,6 +8773,61 @@ func (r GetApiLndWalletStateResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r GetApiLndWalletStateResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type ListDexPaymentConnectionsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *DexConnectionReport
+	// JSON502 the response for an HTTP 502 `application/json` response
+	JSON502 *BadGateway
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Unavailable
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ListDexPaymentConnectionsResponse) GetJSON200() *DexConnectionReport {
+	return r.JSON200
+}
+
+// GetJSON502 returns the response for an HTTP 502 `application/json` response
+func (r ListDexPaymentConnectionsResponse) GetJSON502() *BadGateway {
+	return r.JSON502
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r ListDexPaymentConnectionsResponse) GetJSON503() *Unavailable {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r ListDexPaymentConnectionsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ListDexPaymentConnectionsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ListDexPaymentConnectionsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ListDexPaymentConnectionsResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -9516,6 +10130,58 @@ func (c *ClientWithResponses) TrackCexWithdrawalWithResponse(ctx context.Context
 	return ParseTrackCexWithdrawalResponse(rsp)
 }
 
+// UpsertHodlHodlInstructionMappingWithBodyWithResponse Link a HodlHodl payment instruction to a linked payment method
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /api/hodlhodl/payment-instruction-mappings (the `UpsertHodlHodlInstructionMapping` operationId).
+func (c *ClientWithResponses) UpsertHodlHodlInstructionMappingWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpsertHodlHodlInstructionMappingResponse, error) {
+	rsp, err := c.UpsertHodlHodlInstructionMappingWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseUpsertHodlHodlInstructionMappingResponse(rsp)
+}
+
+// UpsertHodlHodlInstructionMappingWithResponse Link a HodlHodl payment instruction to a linked payment method
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /api/hodlhodl/payment-instruction-mappings (the `UpsertHodlHodlInstructionMapping` operationId).
+func (c *ClientWithResponses) UpsertHodlHodlInstructionMappingWithResponse(ctx context.Context, body UpsertHodlHodlInstructionMappingJSONRequestBody, reqEditors ...RequestEditorFn) (*UpsertHodlHodlInstructionMappingResponse, error) {
+	rsp, err := c.UpsertHodlHodlInstructionMapping(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseUpsertHodlHodlInstructionMappingResponse(rsp)
+}
+
+// CreateHodlHodlInstructionWithBodyWithResponse Create a HodlHodl payment instruction and link it to a payment method
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/hodlhodl/payment-instructions (the `CreateHodlHodlInstruction` operationId).
+func (c *ClientWithResponses) CreateHodlHodlInstructionWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CreateHodlHodlInstructionResponse, error) {
+	rsp, err := c.CreateHodlHodlInstructionWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCreateHodlHodlInstructionResponse(rsp)
+}
+
+// CreateHodlHodlInstructionWithResponse Create a HodlHodl payment instruction and link it to a payment method
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/hodlhodl/payment-instructions (the `CreateHodlHodlInstruction` operationId).
+func (c *ClientWithResponses) CreateHodlHodlInstructionWithResponse(ctx context.Context, body CreateHodlHodlInstructionJSONRequestBody, reqEditors ...RequestEditorFn) (*CreateHodlHodlInstructionResponse, error) {
+	rsp, err := c.CreateHodlHodlInstruction(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCreateHodlHodlInstructionResponse(rsp)
+}
+
 // PostApiLndAddressesWithBodyWithResponse POST /api/lnd/addresses
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
@@ -9839,6 +10505,19 @@ func (c *ClientWithResponses) GetApiLndWalletStateWithResponse(ctx context.Conte
 		return nil, err
 	}
 	return ParseGetApiLndWalletStateResponse(rsp)
+}
+
+// ListDexPaymentConnectionsWithResponse Show which DEXes each linked payment method is connected to
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /api/payment-methods/dex-connections (the `ListDexPaymentConnections` operationId).
+func (c *ClientWithResponses) ListDexPaymentConnectionsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListDexPaymentConnectionsResponse, error) {
+	rsp, err := c.ListDexPaymentConnections(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseListDexPaymentConnectionsResponse(rsp)
 }
 
 // GetApiServiceVersionsWithResponse GET /api/service-versions
@@ -11118,6 +11797,86 @@ func ParseTrackCexWithdrawalResponse(rsp *http.Response) (*TrackCexWithdrawalRes
 	return response, nil
 }
 
+// ParseUpsertHodlHodlInstructionMappingResponse parses an HTTP response from a UpsertHodlHodlInstructionMappingWithResponse call
+func ParseUpsertHodlHodlInstructionMappingResponse(rsp *http.Response) (*UpsertHodlHodlInstructionMappingResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &UpsertHodlHodlInstructionMappingResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest HodlHodlInstructionMapping
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Unavailable
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseCreateHodlHodlInstructionResponse parses an HTTP response from a CreateHodlHodlInstructionWithResponse call
+func ParseCreateHodlHodlInstructionResponse(rsp *http.Response) (*CreateHodlHodlInstructionResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &CreateHodlHodlInstructionResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest HodlHodlInstructionMapping
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Unavailable
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
 // ParsePostApiLndAddressesResponse parses an HTTP response from a PostApiLndAddressesWithResponse call
 func ParsePostApiLndAddressesResponse(rsp *http.Response) (*PostApiLndAddressesResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -11781,6 +12540,46 @@ func ParseGetApiLndWalletStateResponse(rsp *http.Response) (*GetApiLndWalletStat
 
 	case true:
 		// Content-type (text/plain) unsupported
+
+	}
+
+	return response, nil
+}
+
+// ParseListDexPaymentConnectionsResponse parses an HTTP response from a ListDexPaymentConnectionsWithResponse call
+func ParseListDexPaymentConnectionsResponse(rsp *http.Response) (*ListDexPaymentConnectionsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ListDexPaymentConnectionsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest DexConnectionReport
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 502:
+		var dest BadGateway
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON502 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Unavailable
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
 
 	}
 
