@@ -10,7 +10,7 @@ set -euo pipefail
 : "${KEY_ROOT:?KEY_ROOT is required}"
 : "${KEY_UNIFIED_API:?KEY_UNIFIED_API is required}"
 : "${KEY_MONITOR:?KEY_MONITOR is required}"
-: "${KEY_MM_CONTROLLER:?KEY_MM_CONTROLLER is required}"
+: "${KEY_TAKER_CONTROLLER:?KEY_TAKER_CONTROLLER is required}"
 : "${KEY_FIAT_CONTROLLER:?KEY_FIAT_CONTROLLER is required}"
 
 [[ "$REPO_DIR" == /* && "$REPO_DIR" != "/" ]] || {
@@ -67,7 +67,7 @@ decrypt_copy dexUnifiedApi/.env.enc "$bundle/dexUnifiedApi/.env" \
 decrypt_copy dexMonitor/.env.enc "$bundle/dexMonitor/.env" \
   "$KEY_MONITOR" DOTENV_PRIVATE_KEY_MONITOR
 decrypt_copy dexTakerController/.env.enc "$bundle/dexTakerController/.env" \
-  "$KEY_MM_CONTROLLER" DOTENV_PRIVATE_KEY_MM_CONTROLLER
+  "$KEY_TAKER_CONTROLLER" DOTENV_PRIVATE_KEY_TAKER_CONTROLLER
 decrypt_copy dexFiatController/.env.enc "$bundle/dexFiatController/.env" \
   "$KEY_FIAT_CONTROLLER" DOTENV_PRIVATE_KEY_FIAT_CONTROLLER
 

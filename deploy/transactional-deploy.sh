@@ -222,30 +222,30 @@ activate_bundle() {
   done
 }
 
-# The public DEXMM Telegram endpoint follows the active edge identity, not the
+# The public DEXTAKER Telegram endpoint follows the active edge identity, not the
 # generic PUBLIC_HOSTNAME kept in the encrypted environment bundle. This keeps
 # IP-edge development deployments reachable by Telegram without a manual UI
 # override, while production derives the equivalent domain URL.
-configure_dexmm_telegram_webhook() {
+configure_dextaker_telegram_webhook() {
   local identifier url temporary found
   [[ -r /etc/dexarb/edge.env ]] || return 0
 
   identifier="$(sed -nE 's/^EDGE_CERT_IDENTIFIER="?([^"[:space:]]+)"?$/\1/p' /etc/dexarb/edge.env | tail -n 1)"
   [[ "$identifier" =~ ^[A-Za-z0-9.-]+$ ]] || {
-    echo "invalid EDGE_CERT_IDENTIFIER for DEXMM Telegram webhook" >&2
+    echo "invalid EDGE_CERT_IDENTIFIER for DEXTAKER Telegram webhook" >&2
     return 1
   }
   url="https://${identifier}/telegram-webhook"
   temporary=".env.telegram-webhook.$$"
   found=false
   awk -v url="$url" '
-    /^DEXMM_TELEGRAM_WEBHOOK_URL=/ { print "DEXMM_TELEGRAM_WEBHOOK_URL=" url; found=1; next }
+    /^DEXTAKER_TELEGRAM_WEBHOOK_URL=/ { print "DEXTAKER_TELEGRAM_WEBHOOK_URL=" url; found=1; next }
     { print }
-    END { if (!found) print "DEXMM_TELEGRAM_WEBHOOK_URL=" url }
+    END { if (!found) print "DEXTAKER_TELEGRAM_WEBHOOK_URL=" url }
   ' .env >"$temporary" || return 1
   chmod 600 "$temporary" || return 1
   mv -f "$temporary" .env || return 1
-  echo "configured system-managed DEXMM Telegram webhook: $url"
+  echo "configured system-managed DEXTAKER Telegram webhook: $url"
 }
 
 snapshot_active_bundle() {
@@ -349,6 +349,11 @@ normalize_image_manifest() {
     }
     variable="${BASH_REMATCH[1]}"
     value="${BASH_REMATCH[2]}"
+    # mm-controller was renamed to taker-controller; carry its tag over.
+    if [[ "$variable" == MM_CONTROLLER_IMAGE_TAG ]]; then
+      variable=TAKER_CONTROLLER_IMAGE_TAG
+      changed=true
+    fi
     expected=false
     for variable_name in "${image_vars[@]}"; do
       if [[ "$variable_name" == "$variable" ]]; then
@@ -684,7 +689,7 @@ start_release() {
   export COMPOSE_FILE="$base_compose_file"
   sync_tree "$sha" || return 1
   activate_bundle "$bundle" || return 1
-  configure_dexmm_telegram_webhook || return 1
+  configure_dextaker_telegram_webhook || return 1
   load_image_manifest "$manifest" || return 1
   if ! "$legacy_images"; then
     local digest_manifest="$release_root/$sha/images.json"

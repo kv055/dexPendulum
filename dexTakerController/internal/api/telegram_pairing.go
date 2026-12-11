@@ -26,7 +26,7 @@ type telegramPairingResponse struct {
 }
 
 // handleTelegramPair creates a one-time private-chat Telegram deep link. The
-// caller must have already saved a bot token and public DEXMM webhook URL.
+// caller must have already saved a bot token and public DEXTAKER webhook URL.
 func (s *Server) handleTelegramPair(w http.ResponseWriter, r *http.Request) {
 	if s.telegramSettingsRepo == nil || s.telegramStore == nil {
 		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("telegram settings not configured"))
@@ -41,9 +41,9 @@ func (s *Server) handleTelegramPair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("save a Telegram bot token before pairing"))
 		return
 	}
-	webhookURL := firstNonEmpty(row.DexmmWebhookURL, s.telegramStore.Get().WebhookURL)
+	webhookURL := firstNonEmpty(row.DextakerWebhookURL, s.telegramStore.Get().WebhookURL)
 	if webhookURL == "" {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("configure a public DEXMM webhook URL before pairing"))
+		writeError(w, http.StatusBadRequest, fmt.Errorf("configure a public DEXTAKER webhook URL before pairing"))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)

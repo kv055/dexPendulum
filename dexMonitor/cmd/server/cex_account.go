@@ -26,7 +26,7 @@ func handleTradingAccountCexSpotTrades(w http.ResponseWriter, r *http.Request) {
 	forwardTradingAccountCexRequest(w, r, "/api/cex/spot-trades")
 }
 
-func forwardTradingAccountCexRequest(w http.ResponseWriter, r *http.Request, mmPath string) {
+func forwardTradingAccountCexRequest(w http.ResponseWriter, r *http.Request, takerPath string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -48,11 +48,11 @@ func forwardTradingAccountCexRequest(w http.ResponseWriter, r *http.Request, mmP
 		return
 	}
 
-	target := mmPath + "?provider=" + url.QueryEscape(strings.TrimSpace(account.Provider))
-	if mmPath == "/api/cex/spot-trades" {
+	target := takerPath + "?provider=" + url.QueryEscape(strings.TrimSpace(account.Provider))
+	if takerPath == "/api/cex/spot-trades" {
 		if limit := strings.TrimSpace(r.URL.Query().Get("limit")); limit != "" {
 			target += "&limit=" + url.QueryEscape(limit)
 		}
 	}
-	forwardMMControllerJSON(w, r, target)
+	forwardTakerControllerJSON(w, r, target)
 }

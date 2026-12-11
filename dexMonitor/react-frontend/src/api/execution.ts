@@ -8,10 +8,10 @@ import type {
   PreTradeCheckReport,
   ResolvedRoute,
   WithdrawalTrackResult,
-} from './mmControllerContract';
+} from './takerControllerContract';
 
 export function cexPreTradeCheck(payload: CexPreTradeCheckRequest) {
-  return apiPost<PreTradeCheckReport>('/api/mm-controller/cex/pre-trade-check', payload);
+  return apiPost<PreTradeCheckReport>('/api/taker-controller/cex/pre-trade-check', payload);
 }
 
 export function quoteBisqExecution(payload: {
@@ -46,17 +46,17 @@ export function quoteBisqExecution(payload: {
     limits: { max_cex_fiat_spend?: number; max_wallet_debit_sats?: number; min_fiat_proceeds?: number };
     is_btc_wallet_funded: boolean;
     missing_sats: number;
-  }>('/api/mm-controller/bisq/execution/quote', payload);
+  }>('/api/taker-controller/bisq/execution/quote', payload);
 }
 
 export function cexTradeflow(payload: CexTradeflowRequest & { quote_id?: string; idempotency_key?: string }) {
-  return apiPost<CexTradeflowResult | CexTradeflowAccepted | (CexTradeflowResult & { accepted?: boolean; stage?: string })>('/api/mm-controller/cex/tradeflow', payload);
+  return apiPost<CexTradeflowResult | CexTradeflowAccepted | (CexTradeflowResult & { accepted?: boolean; stage?: string })>('/api/taker-controller/cex/tradeflow', payload);
 }
 
 export type BisqAcceptance = { quote_id: string; idempotency_key: string };
 export function acceptBisqExecution(payload: BisqAcceptance) {
   return apiPost<{ accepted: boolean; transaction_id: number; stage: string }>(
-    '/api/mm-controller/bisq/execution/accept', payload,
+    '/api/taker-controller/bisq/execution/accept', payload,
   );
 }
 
@@ -90,11 +90,11 @@ export function createExecutionQuote(payload: {
 }
 
 export function fetchMMTransaction(id: number) {
-  return request<MMTransactionStatus>(`/api/mm-controller/transactions/${id}`);
+  return request<MMTransactionStatus>(`/api/taker-controller/transactions/${id}`);
 }
 
 export function cexWithdrawalTrack(provider: string, withdrawalId: string, clientRequestId?: string) {
   const params = new URLSearchParams({ provider, withdrawal_id: withdrawalId });
   if (clientRequestId) params.set('client_request_id', clientRequestId);
-  return request<WithdrawalTrackResult>(`/api/mm-controller/cex/withdrawal-track?${params}`);
+  return request<WithdrawalTrackResult>(`/api/taker-controller/cex/withdrawal-track?${params}`);
 }

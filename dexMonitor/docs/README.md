@@ -10,7 +10,7 @@ This documentation mirrors the production Go source tree. Each Markdown file des
 - [internal/bisqstats/reader.go](internal/bisqstats/reader.md) - package `bisqstats`
 - [internal/bisqstats/stats.go](internal/bisqstats/stats.md) - package `bisqstats`
 - [internal/lifecycle/lifecycle.go](internal/lifecycle/lifecycle.md) - package `lifecycle`
-- [internal/mmproxy/mmproxy.go](internal/mmproxy/mmproxy.md) - package `mmproxy`
+- [internal/takerproxy/takerproxy.go](internal/takerproxy/takerproxy.md) - package `takerproxy`
 - [internal/ohlc/ohlc.go](internal/ohlc/ohlc.md) - package `ohlc`
 - [internal/pastorders/stats.go](internal/pastorders/stats.md) - package `pastorders`
 - [internal/paymentmethods/groups.go](internal/paymentmethods/groups.md) - package `paymentmethods`

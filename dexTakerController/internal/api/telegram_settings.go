@@ -25,9 +25,9 @@ type telegramClientSetter interface {
 type telegramSettingsResponse struct {
 	BotTokenPresent    bool   `json:"bot_token_present"`
 	ChatID             string `json:"chat_id"`
-	DexmmWebhookURL    string `json:"dexmm_webhook_url"`
+	DextakerWebhookURL string `json:"dextaker_webhook_url"`
 	PushpushWebhookURL string `json:"pushpush_webhook_url"`
-	DexmmWebhookSet    bool   `json:"dexmm_webhook_set"`
+	DextakerWebhookSet bool   `json:"dextaker_webhook_set"`
 	PushpushWebhookSet bool   `json:"pushpush_webhook_set"`
 	ConfigVersion      int64  `json:"config_version"`
 }
@@ -64,8 +64,8 @@ func (s *Server) WithTelegramSettings(repo telegramSettingsBackend, store *teleg
 
 // handleTelegramSettingsConfig serves GET (read) and PUT (update) for the shared
 // Telegram bot configuration. PUT persists, bumps config_version, applies the
-// change in-process via the store, and re-registers the DEXMM webhook with
-// Telegram when both token+chat ID and a DEXMM webhook URL are present.
+// change in-process via the store, and re-registers the DEXTAKER webhook with
+// Telegram when both token+chat ID and a DEXTAKER webhook URL are present.
 func (s *Server) handleTelegramSettingsConfig(w http.ResponseWriter, r *http.Request) {
 	if s.telegramSettingsRepo == nil || s.telegramStore == nil {
 		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("telegram settings not configured"))
@@ -99,13 +99,13 @@ func (s *Server) updateTelegramSettings(w http.ResponseWriter, r *http.Request) 
 
 	managedWebhookURL := strings.TrimSpace(s.telegramStore.Get().WebhookURL)
 	if managedWebhookURL == "" {
-		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("DEXMM webhook URL is not configured by this deployment"))
+		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("DEXTAKER webhook URL is not configured by this deployment"))
 		return
 	}
 	updated, err := s.telegramSettingsRepo.Update(r.Context(), db.TelegramSettingsUpdate{
 		BotToken:           req.BotToken,
 		ChatID:             req.ChatID,
-		DexmmWebhookURL:    &managedWebhookURL,
+		DextakerWebhookURL: &managedWebhookURL,
 		PushpushWebhookURL: req.PushpushWebhookURL,
 	})
 	if err != nil {
@@ -117,14 +117,14 @@ func (s *Server) updateTelegramSettings(w http.ResponseWriter, r *http.Request) 
 	// immediately (the poller would also catch it within ~10s).
 	s.applyTelegramConfig(updated)
 
-	// Re-register the DEXMM webhook with Telegram when fully configured.
-	if s.telegramStore.Enabled() && strings.TrimSpace(updated.DexmmWebhookURL) != "" {
+	// Re-register the DEXTAKER webhook with Telegram when fully configured.
+	if s.telegramStore.Enabled() && strings.TrimSpace(updated.DextakerWebhookURL) != "" {
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		if err := s.telegramStore.Client().SetWebhook(ctx, updated.DexmmWebhookURL); err != nil {
+		if err := s.telegramStore.Client().SetWebhook(ctx, updated.DextakerWebhookURL); err != nil {
 			cancel()
 			// Non-fatal: row is persisted. Surface via a warning header so the UI
 			// can still read the saved config from the body.
-			w.Header().Set("X-Telegram-Warning", "dexmm setWebhook: "+err.Error())
+			w.Header().Set("X-Telegram-Warning", "dextaker setWebhook: "+err.Error())
 			writeJSON(w, http.StatusOK, rowToResponse(updated, s.telegramStore))
 			return
 		}
@@ -135,7 +135,7 @@ func (s *Server) updateTelegramSettings(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) applyTelegramConfig(row db.TelegramSettings) {
-	s.telegramStore.Set(telegram.Config{Token: row.BotToken, ChatID: row.ChatID, WebhookURL: firstNonEmpty(row.DexmmWebhookURL, s.telegramStore.Get().WebhookURL)})
+	s.telegramStore.Set(telegram.Config{Token: row.BotToken, ChatID: row.ChatID, WebhookURL: firstNonEmpty(row.DextakerWebhookURL, s.telegramStore.Get().WebhookURL)})
 	client := s.telegramStore.Client()
 	if s.telegramRelay != nil {
 		s.telegramRelay.SetClient(client)
@@ -148,7 +148,7 @@ func (s *Server) applyTelegramConfig(row db.TelegramSettings) {
 }
 
 // handleTelegramSetWebhook re-registers one service's webhook URL with Telegram.
-// service=dexmm uses the dexmm_webhook_url column; service=pushpush uses
+// service=dextaker uses the dextaker_webhook_url column; service=pushpush uses
 // pushpush_webhook_url. Both share the single bot token.
 func (s *Server) handleTelegramSetWebhook(w http.ResponseWriter, r *http.Request) {
 	if s.telegramSettingsRepo == nil || s.telegramStore == nil {
@@ -156,8 +156,8 @@ func (s *Server) handleTelegramSetWebhook(w http.ResponseWriter, r *http.Request
 		return
 	}
 	service := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("service")))
-	if service != "dexmm" && service != "pushpush" {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("service query parameter must be 'dexmm' or 'pushpush'"))
+	if service != "dextaker" && service != "pushpush" {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("service query parameter must be 'dextaker' or 'pushpush'"))
 		return
 	}
 	row, err := s.telegramSettingsRepo.Get(r.Context())
@@ -165,7 +165,7 @@ func (s *Server) handleTelegramSetWebhook(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	url := firstNonEmpty(row.DexmmWebhookURL, s.telegramStore.Get().WebhookURL)
+	url := firstNonEmpty(row.DextakerWebhookURL, s.telegramStore.Get().WebhookURL)
 	if service == "pushpush" {
 		url = row.PushpushWebhookURL
 	}
@@ -196,10 +196,10 @@ func (s *Server) handleTelegramTest(w http.ResponseWriter, r *http.Request) {
 	}
 	service := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("service")))
 	if service == "" {
-		service = "dexmm"
+		service = "dextaker"
 	}
-	if service != "dexmm" && service != "pushpush" {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("service query parameter must be 'dexmm' or 'pushpush'"))
+	if service != "dextaker" && service != "pushpush" {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("service query parameter must be 'dextaker' or 'pushpush'"))
 		return
 	}
 	if !s.telegramStore.Enabled() {
@@ -218,13 +218,13 @@ func (s *Server) handleTelegramTest(w http.ResponseWriter, r *http.Request) {
 
 func rowToResponse(row db.TelegramSettings, store *telegram.Store) telegramSettingsResponse {
 	cfg := store.Get()
-	dexmmWebhookURL := firstNonEmpty(row.DexmmWebhookURL, cfg.WebhookURL)
+	dextakerWebhookURL := firstNonEmpty(row.DextakerWebhookURL, cfg.WebhookURL)
 	return telegramSettingsResponse{
 		BotTokenPresent:    cfg.Token != "",
 		ChatID:             row.ChatID,
-		DexmmWebhookURL:    dexmmWebhookURL,
+		DextakerWebhookURL: dextakerWebhookURL,
 		PushpushWebhookURL: row.PushpushWebhookURL,
-		DexmmWebhookSet:    strings.TrimSpace(cfg.WebhookURL) != "" && store.Enabled(),
+		DextakerWebhookSet: strings.TrimSpace(cfg.WebhookURL) != "" && store.Enabled(),
 		PushpushWebhookSet: strings.TrimSpace(row.PushpushWebhookURL) != "" && store.Enabled(),
 		ConfigVersion:      row.ConfigVersion,
 	}

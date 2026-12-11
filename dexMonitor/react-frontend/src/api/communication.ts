@@ -3,14 +3,14 @@ import { request } from './client';
 export interface TelegramConfig {
   bot_token_present: boolean;
   chat_id: string;
-  dexmm_webhook_url: string;
+  dextaker_webhook_url: string;
   pushpush_webhook_url: string;
-  dexmm_webhook_set: boolean;
+  dextaker_webhook_set: boolean;
   pushpush_webhook_set: boolean;
   config_version: number;
 }
 
-export type TelegramService = 'dexmm' | 'pushpush';
+export type TelegramService = 'dextaker' | 'pushpush';
 
 export interface TelegramActionResult {
   ok: boolean;
@@ -24,31 +24,31 @@ export interface TelegramPairing {
 }
 
 export function fetchTelegramConfig() {
-  return request<TelegramConfig>('/api/mm-controller/telegram/config');
+  return request<TelegramConfig>('/api/taker-controller/telegram/config');
 }
 
 export function saveTelegramConfig(payload: {
   bot_token?: string;
   chat_id?: string;
-  dexmm_webhook_url?: string;
+  dextaker_webhook_url?: string;
   pushpush_webhook_url?: string;
 }) {
-  return request<TelegramConfig>('/api/mm-controller/telegram/config', {
+  return request<TelegramConfig>('/api/taker-controller/telegram/config', {
     method: 'PUT',
     body: JSON.stringify(payload),
   });
 }
 
 export function setTelegramWebhook(service: TelegramService) {
-  return request<TelegramActionResult>(`/api/mm-controller/telegram/set-webhook?service=${service}`, { method: 'POST' });
+  return request<TelegramActionResult>(`/api/taker-controller/telegram/set-webhook?service=${service}`, { method: 'POST' });
 }
 
 export function createTelegramPairing() {
-  return request<TelegramPairing>('/api/mm-controller/telegram/pair', { method: 'POST' });
+  return request<TelegramPairing>('/api/taker-controller/telegram/pair', { method: 'POST' });
 }
 
 export function testTelegram(service: TelegramService) {
-  return request<TelegramActionResult>(`/api/mm-controller/telegram/test?service=${service}`, { method: 'POST' });
+  return request<TelegramActionResult>(`/api/taker-controller/telegram/test?service=${service}`, { method: 'POST' });
 }
 
 export interface PhoneCallbackAttempt {

@@ -29,7 +29,7 @@ func TestPublicProtected(t *testing.T) {
 		"/api/past_offers/123/lifecycle/extra",
 		"/api/trading/accounts",
 		"/api/app-settings",
-		"/api/mm-controller/transactions",
+		"/api/taker-controller/transactions",
 		"/api/execution-quotes",
 		"/api/phone-push/setup",
 		"/api/past_order_stats",

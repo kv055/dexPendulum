@@ -32,7 +32,7 @@ func TestNativeQuoteUsesAuthenticatedMMBoundary(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(terms)
 	}))
 	defer upstream.Close()
-	t.Setenv("MM_CONTROLLER_API_URL", upstream.URL)
+	t.Setenv("TAKER_CONTROLLER_API_URL", upstream.URL)
 	id := "42"
 	offer := &LiveOffer{OfferID: &id, VenueCoordinatorID: "lake", FiatCurrency: "EUR"}
 	request := executionQuoteRequest{Amount: "100", Unit: "fiat"}
@@ -60,7 +60,7 @@ func TestNativeQuoteRelaysTheControllersReason(t *testing.T) {
 			_, _ = w.Write([]byte(body))
 		}))
 		t.Cleanup(upstream.Close)
-		t.Setenv("MM_CONTROLLER_API_URL", upstream.URL)
+		t.Setenv("TAKER_CONTROLLER_API_URL", upstream.URL)
 	}
 
 	answer(http.StatusServiceUnavailable, `{"error":"RoboSats trading is turned off on this server.","code":"robosats_disabled"}`)
@@ -76,7 +76,7 @@ func TestNativeQuoteRelaysTheControllersReason(t *testing.T) {
 		t.Fatalf("empty refusal = %v", err)
 	}
 
-	t.Setenv("MM_CONTROLLER_API_URL", "http://127.0.0.1:1")
+	t.Setenv("TAKER_CONTROLLER_API_URL", "http://127.0.0.1:1")
 	_, err = loadRoboNativeTerms(context.Background(), request, offer, "SEPA")
 	if apierror.CodeOf(err) != "taker_controller_unreachable" {
 		t.Fatalf("unreachable controller = %v", err)

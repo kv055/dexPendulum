@@ -14,7 +14,7 @@ import (
 const defaultTimeout = 20 * time.Second
 
 // Options configures official SDK clients. Retries are always disabled because
-// MM Controller owns reconciliation of potentially mutating requests.
+// Taker Controller owns reconciliation of potentially mutating requests.
 type Options struct {
 	BaseURL             string
 	WebsocketAPIBaseURL string

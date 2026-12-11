@@ -9,7 +9,7 @@ export const appSettingDescriptions: Record<string, string> = {
     'The domain name visitors use to reach this deployment over HTTPS (e.g. dex.example.com). Nginx uses it for the TLS certificate, and the API services use it to build correct links.',
   LETSENCRYPT_EMAIL:
     "Email address Let's Encrypt uses for certificate expiry warnings and security notices. Should be a mailbox you actually check.",
-  DEXMM_TELEGRAM_WEBHOOK_URL:
+  DEXTAKER_TELEGRAM_WEBHOOK_URL:
     'The public URL where Telegram delivers your replies. When you answer a bot message, Telegram posts it to this address so the bot can act on it.',
   SESSION_COOKIE_SECURE:
     'When true, login cookies are only sent over HTTPS. Keep this on in production; only turn it off when testing locally over plain HTTP.',
@@ -24,9 +24,9 @@ export const appSettingDescriptions: Record<string, string> = {
   PUSHPUSH_HEARTBEAT_MAX_AGE:
     "How long without a heartbeat from your phone before it's reported as offline in the dashboard. Default: 15m.",
   PUSHPUSH_DEX_RELEASE_URL:
-    'The mm-controller endpoint that the fiat controller calls to release BTC from escrow once a fiat payment is confirmed.',
+    'The taker-controller endpoint that the fiat controller calls to release BTC from escrow once a fiat payment is confirmed.',
   PUSHPUSH_DEX_RELEASE_TOKEN:
-    'The bearer token that authenticates the DEX release webhook call between the fiat controller and mm-controller.',
+    'The bearer token that authenticates the DEX release webhook call between the fiat controller and taker-controller.',
   PUSHPUSH_RELEASE_TIMEOUT:
     'How long the fiat controller waits for the DEX release webhook to respond before giving up. Default: 10s.',
   PUSHPUSH_TELEGRAM_WEBHOOK_URL:

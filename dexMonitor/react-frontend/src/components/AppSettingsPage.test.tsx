@@ -19,7 +19,7 @@ const schema = {
       id: 'notifications',
       title: 'Notifications',
       fields: [
-        { key: 'TELEGRAM_BOT_TOKEN', label: 'Telegram bot token', type: 'secret', owner: 'mm-controller / fiat-controller' },
+        { key: 'TELEGRAM_BOT_TOKEN', label: 'Telegram bot token', type: 'secret', owner: 'taker-controller / fiat-controller' },
         { key: 'PAYMENT_EMAIL_MODE', label: 'Payment email mode', type: 'enum', owner: 'fiat-controller', enum: ['capture', 'shadow', 'active'], default: 'capture' },
       ],
     },

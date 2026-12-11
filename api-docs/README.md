@@ -53,7 +53,7 @@ semantic drift that schema linting alone cannot detect, such as a handler
 returning a JSON array when the successful response is declared as an object.
 CI runs this check before any service image can be built or deployed.
 
-WebSockets, transparent MM-controller proxies, binary downloads, metrics, and
+WebSockets, transparent taker-controller proxies, binary downloads, metrics, and
 Fiat capture mode are deliberately handwritten transports. Contract operations
 for these routes carry the `raw` tag and an `x-raw-reason`; ordinary JSON routes
 are owned by generated strict routers.

@@ -1,4 +1,4 @@
-package mmproxy
+package takerproxy
 
 import (
 	"io"
@@ -88,7 +88,7 @@ func TestForwardJSONForwardsAuthBodyAndValidationResponse(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	proxy := New(srv.URL).WithInternalSecret("monitor-secret")
-	req := httptest.NewRequest(http.MethodPost, "/api/mm-controller/bisq/payment-accounts",
+	req := httptest.NewRequest(http.MethodPost, "/api/taker-controller/bisq/payment-accounts",
 		strings.NewReader(`{"payment_method_id":"REVOLUT","fields":{"bad":"value"}}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -136,7 +136,7 @@ func TestForwardJSONForwardsBisqFormPath(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	proxy := New(srv.URL)
-	req := httptest.NewRequest(http.MethodGet, "/api/mm-controller/bisq/payment-methods/REVOLUT/form", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/taker-controller/bisq/payment-methods/REVOLUT/form", nil)
 	rec := httptest.NewRecorder()
 	proxy.ForwardJSON(rec, req, "/api/bisq/payment-methods/REVOLUT/form")
 	if gotPath != "/api/bisq/payment-methods/REVOLUT/form" || rec.Code != http.StatusOK {

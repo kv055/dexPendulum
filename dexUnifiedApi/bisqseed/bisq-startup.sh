@@ -173,7 +173,7 @@ if [ -d "$DB_DIR" ]; then
 fi
 
 # Require gRPC credentials on :9998. All Go clients (unified-api, snapshot,
-# dexmonitor, mm-controller) send BISQ_API_PASSWORD as the gRPC "password"
+# dexmonitor, taker-controller) send BISQ_API_PASSWORD as the gRPC "password"
 # call credential; an empty value would leave the trading API open to any
 # container on the bridge network, so warn loudly when unset.
 if [ -z "${BISQ_API_PASSWORD:-}" ]; then

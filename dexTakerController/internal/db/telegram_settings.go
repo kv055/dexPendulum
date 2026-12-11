@@ -11,17 +11,17 @@ import (
 )
 
 // TelegramSettings is the single-row shared Telegram bot configuration consumed by
-// dexTakerController (DEXMM webhook + trade-chat relay + anomaly alerts) and
+// dexTakerController (DEXTAKER webhook + trade-chat relay + anomaly alerts) and
 // dexFiatController pushpush (PUSHPUSH webhook + fiat-arrival escalation). The
 // schema is created by dexUnifiedApi/db/schema/22_telegram_settings.sql.
 type TelegramSettings struct {
-	ID                int    `gorm:"primaryKey" json:"-"`
-	BotToken          string `gorm:"column:bot_token" json:"-"`
-	ChatID            string `gorm:"column:chat_id" json:"chat_id"`
-	DexmmWebhookURL   string `gorm:"column:dexmm_webhook_url" json:"dexmm_webhook_url"`
-	PushpushWebhookURL string `gorm:"column:pushpush_webhook_url" json:"pushpush_webhook_url"`
-	ConfigVersion     int64  `gorm:"column:config_version" json:"config_version"`
-	UpdatedAt         time.Time `gorm:"column:updated_at" json:"updated_at"`
+	ID                 int       `gorm:"primaryKey" json:"-"`
+	BotToken           string    `gorm:"column:bot_token" json:"-"`
+	ChatID             string    `gorm:"column:chat_id" json:"chat_id"`
+	DextakerWebhookURL string    `gorm:"column:dextaker_webhook_url" json:"dextaker_webhook_url"`
+	PushpushWebhookURL string    `gorm:"column:pushpush_webhook_url" json:"pushpush_webhook_url"`
+	ConfigVersion      int64     `gorm:"column:config_version" json:"config_version"`
+	UpdatedAt          time.Time `gorm:"column:updated_at" json:"updated_at"`
 }
 
 // TableName returns the database table name for the model.
@@ -81,7 +81,7 @@ func (r *TelegramSettingsRepository) ConfigVersion(ctx context.Context) (int64, 
 type TelegramSettingsUpdate struct {
 	BotToken           *string
 	ChatID             *string
-	DexmmWebhookURL    *string
+	DextakerWebhookURL *string
 	PushpushWebhookURL *string
 }
 
@@ -98,8 +98,8 @@ func (r *TelegramSettingsRepository) Update(ctx context.Context, u TelegramSetti
 	if u.ChatID != nil {
 		updates["chat_id"] = strings.TrimSpace(*u.ChatID)
 	}
-	if u.DexmmWebhookURL != nil {
-		updates["dexmm_webhook_url"] = strings.TrimSpace(*u.DexmmWebhookURL)
+	if u.DextakerWebhookURL != nil {
+		updates["dextaker_webhook_url"] = strings.TrimSpace(*u.DextakerWebhookURL)
 	}
 	if u.PushpushWebhookURL != nil {
 		updates["pushpush_webhook_url"] = strings.TrimSpace(*u.PushpushWebhookURL)
@@ -124,8 +124,8 @@ func (r *TelegramSettingsRepository) Update(ctx context.Context, u TelegramSetti
 		if u.ChatID != nil {
 			row.ChatID = strings.TrimSpace(*u.ChatID)
 		}
-		if u.DexmmWebhookURL != nil {
-			row.DexmmWebhookURL = strings.TrimSpace(*u.DexmmWebhookURL)
+		if u.DextakerWebhookURL != nil {
+			row.DextakerWebhookURL = strings.TrimSpace(*u.DextakerWebhookURL)
 		}
 		if u.PushpushWebhookURL != nil {
 			row.PushpushWebhookURL = strings.TrimSpace(*u.PushpushWebhookURL)

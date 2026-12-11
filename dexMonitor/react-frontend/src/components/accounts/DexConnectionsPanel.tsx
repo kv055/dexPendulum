@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { DexConnectionMethod, DexVenueConnection } from '../../api/mmControllerContract';
+import type { DexConnectionMethod, DexVenueConnection } from '../../api/takerControllerContract';
 import {
   createHodlHodlInstruction,
   updatePaymentMethodChatTemplate,

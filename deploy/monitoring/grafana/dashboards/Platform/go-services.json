@@ -31,10 +31,10 @@
      "refId": "StandardVariableQuery"
     },
     "definition": "label_values(up, job)",
-    "regex": "/^(unified-api|dexmonitor|mm-controller|fiat-controller)$/",
+    "regex": "/^(unified-api|dexmonitor|taker-controller|fiat-controller)$/",
     "includeAll": true,
     "multi": true,
-    "allValue": "unified-api|dexmonitor|mm-controller|fiat-controller",
+    "allValue": "unified-api|dexmonitor|taker-controller|fiat-controller",
     "current": {
      "selected": true,
      "text": [
@@ -302,7 +302,7 @@
   }
  ],
  "uid": "dexarb-go-services",
- "description": "Go runtime + HTTP RED for the Go services. Filtered on the Prometheus `job` label: go_*/process_* series have no `service` label, and the HTTP const label differs from the job for mm-controller (`mmcontroller`). WebSocket routes are excluded from latency — their duration is the connection lifetime.",
+ "description": "Go runtime + HTTP RED for the Go services. Filtered on the Prometheus `job` label: go_*/process_* series have no `service` label, and the HTTP const label differs from the job for taker-controller (`takercontroller`). WebSocket routes are excluded from latency — their duration is the connection lifetime.",
  "links": [
   {
    "title": "Dashboards",

@@ -135,7 +135,7 @@ fi
 # Shared source must invalidate every consumer, even when its folder did not change.
 printf 'commons-new\n' >commons/mod.go
 shared="$(commit commons commons/mod.go)"
-for service in unified-api unified-snapshot postgres-backup dexmonitor mm-controller fiat-controller; do
+for service in unified-api unified-snapshot postgres-backup dexmonitor taker-controller fiat-controller; do
   image_service_inputs_changed "$service" "$gowork" "$shared" || {
     echo "commons must rebuild $service" >&2; exit 1;
   }
@@ -158,7 +158,7 @@ fi
 
 printf 'ignore new\n' >.dockerignore
 ignores="$(commit ignores .dockerignore)"
-for service in unified-api unified-snapshot postgres-backup dexmonitor mm-controller fiat-controller; do
+for service in unified-api unified-snapshot postgres-backup dexmonitor taker-controller fiat-controller; do
   image_service_inputs_changed "$service" "$tests" "$ignores" || {
     echo "root context rules must rebuild $service" >&2; exit 1;
   }

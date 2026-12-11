@@ -56,9 +56,9 @@ scrape_configs:
     static_configs:
       - targets: ["postgres-exporter:9187"]
 
-  - job_name: mm-controller
+  - job_name: taker-controller
     static_configs:
-      - targets: ["mm-controller:5001"]
+      - targets: ["taker-controller:5001"]
 
   # fiat-controller: push-notification pipeline + scraping-connector counters
   # (dex_fiat_push_pipeline_total, dex_scrape_*), served by the pushpush server.

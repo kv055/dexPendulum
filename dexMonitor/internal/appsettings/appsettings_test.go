@@ -34,8 +34,8 @@ func TestValidate(t *testing.T) {
 		{"PUBLIC_HOSTNAME", "", true}, // required
 		{"LETSENCRYPT_EMAIL", "ops@example.com", false},
 		{"LETSENCRYPT_EMAIL", "not-an-email", true},
-		{"DEXMM_TELEGRAM_WEBHOOK_URL", "https://example.com/hook", false},
-		{"DEXMM_TELEGRAM_WEBHOOK_URL", "ftp://example.com/hook", true},
+		{"DEXTAKER_TELEGRAM_WEBHOOK_URL", "https://example.com/hook", false},
+		{"DEXTAKER_TELEGRAM_WEBHOOK_URL", "ftp://example.com/hook", true},
 		{"SESSION_COOKIE_SECURE", "true", false},
 		{"SESSION_COOKIE_SECURE", "yes", true},
 		{"PAYMENT_EMAIL_MODE", "shadow", false},

@@ -64,7 +64,7 @@ Default listen address: `:5001`.
 - `POST /api/lnd/channels/open` — open a channel (`node_pubkey`, `peer_host`, `local_funding_amount_sat`, …)
 - `POST /api/lnd/channels/close` — close a channel (`channel_point`, `force`, `sat_per_vbyte`)
 
-`dexMonitor` calls this API through its `/api/mm-controller/*` proxy endpoints.
+`dexMonitor` calls this API through its `/api/taker-controller/*` proxy endpoints.
 
 ## Wallet Logic
 
@@ -73,7 +73,7 @@ The controller stores reusable wallet addresses in the `wallet_addresses` table.
 - Label `Primary` is reserved for the main CEX withdrawal destination.
 - LND wallet password and aezeed live in Postgres (`accounts.password`, `seeds.seed_phrase`) — not in `.env`. The password can be entered via the dexMonitor Accounts panel, or is auto-generated on first bootstrap and stays revealable there.
 - A bootstrap supervisor runs on every startup: it provisions the wallet password when missing (generating a 256-bit secret if none is stored), then creates or restores the wallet. Transient failures retry with backoff; permanent misconfigurations stop the loop and surface through startup diagnostics.
-- On first startup with an empty `seeds` row, mm-controller asks LND to generate a new aezeed (`GenSeed` + `InitWallet`) and stores it in the database.
+- On first startup with an empty `seeds` row, taker-controller asks LND to generate a new aezeed (`GenSeed` + `InitWallet`) and stores it in the database.
 - To restore an existing wallet, set the aezeed in Seeds (or mount `LND_SEED_MNEMONIC_FILE` once) before first init.
 - The supported restore input is a 24-word aezeed mnemonic.
 - Once the wallet is available, a new address is generated and stored as `Primary` when missing.
@@ -81,8 +81,8 @@ The controller stores reusable wallet addresses in the `wallet_addresses` table.
 
 ### Lightning channel backups (SCB)
 
-- Table `lnd_channel_backups` is created by **unified-api** schema `14_lnd_channel_backups.sql` on startup (`EnsureUnifiedSchema`). Rebuild/restart unified-api before mm-controller or dexMonitor use this table.
-- mm-controller exports LND static channel backups to Postgres on startup and on `LND_BACKUP_INTERVAL` (defaults to account health interval).
+- Table `lnd_channel_backups` is created by **unified-api** schema `14_lnd_channel_backups.sql` on startup (`EnsureUnifiedSchema`). Rebuild/restart unified-api before taker-controller or dexMonitor use this table.
+- taker-controller exports LND static channel backups to Postgres on startup and on `LND_BACKUP_INTERVAL` (defaults to account health interval).
 - After a disaster recovery wallet re-init, the latest backup is restored into LND automatically.
 - Open Lightning channels manually; until channels exist there is nothing meaningful to back up.
 - dexMonitor shows backup metadata (not the raw blob) on the LND wallet account.
@@ -147,7 +147,7 @@ Important variables:
 - `LND_AEZEED_PASSPHRASE_FILE`
 - `LND_RECOVERY_WINDOW`
 
-The root Compose stack mounts LND data into the MM controller container and
+The root Compose stack mounts LND data into the taker controller container and
 reaches the LND and dashboard services over the Compose bridge network.
 
 Exchange API keys, API secrets, and passphrases are loaded exclusively from the

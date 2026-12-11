@@ -33,11 +33,11 @@ import (
 	"dexmonitor/internal/appsettings"
 	"dexmonitor/internal/auth"
 	"dexmonitor/internal/lifecycle"
-	"dexmonitor/internal/mmproxy"
 	"dexmonitor/internal/ohlc"
 	"dexmonitor/internal/pastorders"
 	"dexmonitor/internal/paymentmethods"
 	"dexmonitor/internal/snapshotlog"
+	"dexmonitor/internal/takerproxy"
 	"dexmonitor/internal/tradingaccounts"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -50,8 +50,8 @@ var (
 	databaseURL             string
 	snapshotIntervalMin     int
 	frontendDir             string
-	mmControllerAPIURL      string
-	mmInternalSecret        string
+	takerControllerAPIURL   string
+	takerInternalSecret     string
 	unifiedAPIURL           string
 	fiatControllerURL       string
 	pushpushNotifySecret    string
@@ -64,7 +64,7 @@ var (
 	lifecycleRepo           lifecycle.Repository
 	ohlcService             *ohlc.Service
 	snapshotLogRepo         snapshotlog.Repository
-	mmProxy                 *mmproxy.Proxy
+	takerProxy              *takerproxy.Proxy
 	tradingAccountRepo      tradingaccounts.Repository
 )
 
@@ -191,13 +191,13 @@ func init() {
 		frontendDir = dir
 	}
 
-	mmControllerAPIURL = os.Getenv("MM_CONTROLLER_API_URL")
-	if mmControllerAPIURL == "" {
-		mmControllerAPIURL = "http://localhost:5001"
+	takerControllerAPIURL = os.Getenv("TAKER_CONTROLLER_API_URL")
+	if takerControllerAPIURL == "" {
+		takerControllerAPIURL = "http://localhost:5001"
 	}
-	// Shared secret required by mm-controller on every proxied API/WS call.
-	// Must match INTERNAL_API_SECRET on the mm-controller service.
-	mmInternalSecret = strings.TrimSpace(os.Getenv("INTERNAL_API_SECRET"))
+	// Shared secret required by taker-controller on every proxied API/WS call.
+	// Must match INTERNAL_API_SECRET on the taker-controller service.
+	takerInternalSecret = strings.TrimSpace(os.Getenv("INTERNAL_API_SECRET"))
 	unifiedAPIURL = os.Getenv("UNIFIED_API_URL")
 	if unifiedAPIURL == "" {
 		unifiedAPIURL = "http://localhost:5010"
@@ -245,7 +245,7 @@ func main() {
 	lifecycleRepo = lifecycle.NewRepository(db)
 	ohlcService = ohlc.NewService()
 	snapshotLogRepo = snapshotlog.NewRepository(db)
-	mmProxy = mmproxy.New(mmControllerAPIURL).WithInternalSecret(mmInternalSecret)
+	takerProxy = takerproxy.New(takerControllerAPIURL).WithInternalSecret(takerInternalSecret)
 	tradingAccountRepo = tradingaccounts.NewRepository(db)
 	// The public instance runs as dex_monitor_public, which can only read
 	// market tables, and holds no encryption key: no secret maintenance.
@@ -2577,223 +2577,223 @@ func handleSnapshotLogDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, entry)
 }
 
-func handleMmControllerTransactions(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/transactions")
+func handleTakerControllerTransactions(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/transactions")
 }
 
-func handleMmControllerDexPendingLiquidity(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/transactions/dex-pending-liquidity")
+func handleTakerControllerDexPendingLiquidity(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/transactions/dex-pending-liquidity")
 }
 
-func handleMmControllerTransactionByID(w http.ResponseWriter, r *http.Request) {
+func handleTakerControllerTransactionByID(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if strings.TrimSpace(id) == "" {
 		http.Error(w, "missing transaction id", http.StatusBadRequest)
 		return
 	}
-	forwardMMControllerJSON(w, r, "/api/transactions/"+url.PathEscape(id))
+	forwardTakerControllerJSON(w, r, "/api/transactions/"+url.PathEscape(id))
 }
 
-func handleMmControllerLNDWallet(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/wallet")
+func handleTakerControllerLNDWallet(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/wallet")
 }
 
-func handleMmControllerLNDWalletState(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/wallet/state")
+func handleTakerControllerLNDWalletState(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/wallet/state")
 }
 
-func handleMmControllerServiceVersions(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/service-versions")
+func handleTakerControllerServiceVersions(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/service-versions")
 }
 
-func handleMmControllerLNDWalletInit(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/wallet/init")
+func handleTakerControllerLNDWalletInit(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/wallet/init")
 }
 
-func handleMmControllerLNDCreateAddress(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/addresses")
+func handleTakerControllerLNDCreateAddress(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/addresses")
 }
 
-func handleMmControllerLNDChannelPresets(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/channel-presets")
+func handleTakerControllerLNDChannelPresets(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/channel-presets")
 }
 
-func handleMmControllerLNDOpenChannel(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/channels/open")
+func handleTakerControllerLNDOpenChannel(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/channels/open")
 }
 
-func handleMmControllerLNDCloseChannel(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/channels/close")
+func handleTakerControllerLNDCloseChannel(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/channels/close")
 }
 
-func handleMmControllerLSPChannel(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/lsp-channel")
+func handleTakerControllerLSPChannel(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/lsp-channel")
 }
-func handleMmControllerLSPChannelStatus(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/lsp-channel/status")
+func handleTakerControllerLSPChannelStatus(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/lsp-channel/status")
 }
-func handleMmControllerLSPChannelCandidates(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/lsp-channel/candidates")
+func handleTakerControllerLSPChannelCandidates(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/lsp-channel/candidates")
 }
 
-func handleMmControllerMagmaLSPInfo(w http.ResponseWriter, r *http.Request) {
+func handleTakerControllerMagmaLSPInfo(w http.ResponseWriter, r *http.Request) {
 	path := "/api/lnd/lsp-channel/magma/info"
 	if r.URL.RawQuery != "" {
 		path += "?" + r.URL.RawQuery
 	}
-	forwardMMControllerJSON(w, r, path)
+	forwardTakerControllerJSON(w, r, path)
 }
 
-func handleMmControllerMagmaOffers(w http.ResponseWriter, r *http.Request) {
+func handleTakerControllerMagmaOffers(w http.ResponseWriter, r *http.Request) {
 	path := "/api/lnd/lsp-channel/magma/offers"
 	if r.URL.RawQuery != "" {
 		path += "?" + r.URL.RawQuery
 	}
-	forwardMMControllerJSON(w, r, path)
+	forwardTakerControllerJSON(w, r, path)
 }
 
-func handleMmControllerMagmaLSPOrders(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/lnd/lsp-channel/magma/orders")
+func handleTakerControllerMagmaLSPOrders(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/lnd/lsp-channel/magma/orders")
 }
 
-func handleMmControllerMagmaLSPOrderByID(w http.ResponseWriter, r *http.Request) {
+func handleTakerControllerMagmaLSPOrderByID(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		http.Error(w, "missing order id", http.StatusBadRequest)
 		return
 	}
-	forwardMMControllerJSON(w, r, "/api/lnd/lsp-channel/magma/orders/"+url.PathEscape(id))
+	forwardTakerControllerJSON(w, r, "/api/lnd/lsp-channel/magma/orders/"+url.PathEscape(id))
 }
 
-func handleMmControllerMagmaLSPOrderPay(w http.ResponseWriter, r *http.Request) {
+func handleTakerControllerMagmaLSPOrderPay(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		http.Error(w, "missing order id", http.StatusBadRequest)
 		return
 	}
-	forwardMMControllerJSON(w, r, "/api/lnd/lsp-channel/magma/orders/"+url.PathEscape(id)+"/pay")
+	forwardTakerControllerJSON(w, r, "/api/lnd/lsp-channel/magma/orders/"+url.PathEscape(id)+"/pay")
 }
 
-func handleMmControllerSubmarineSwaps(w http.ResponseWriter, r *http.Request) {
+func handleTakerControllerSubmarineSwaps(w http.ResponseWriter, r *http.Request) {
 	path := "/api/lnd/submarine-swaps"
 	if r.URL.RawQuery != "" {
 		path += "?" + r.URL.RawQuery
 	}
-	forwardMMControllerJSON(w, r, path)
+	forwardTakerControllerJSON(w, r, path)
 }
 
-func handleMmControllerCexPreTradeCheck(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/cex/pre-trade-check")
+func handleTakerControllerCexPreTradeCheck(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/cex/pre-trade-check")
 }
 
-// handleMmControllerBisqPaymentAccounts proxies GET (list) and POST (create) of the bisq1
+// handleTakerControllerBisqPaymentAccounts proxies GET (list) and POST (create) of the bisq1
 // daemon's own payment-account profile to dexTakerController, which owns the bisq gRPC client.
-func handleMmControllerBisqPaymentAccounts(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/payment-accounts")
+func handleTakerControllerBisqPaymentAccounts(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/payment-accounts")
 }
 
-// handleMmControllerBisqPaymentMethods proxies the daemon-backed supported fiat methods.
-func handleMmControllerBisqPaymentMethods(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/payment-methods")
+// handleTakerControllerBisqPaymentMethods proxies the daemon-backed supported fiat methods.
+func handleTakerControllerBisqPaymentMethods(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/payment-methods")
 }
 
-// handleMmControllerBisqPaymentMethodForm proxies one daemon-generated dynamic account form.
-func handleMmControllerBisqPaymentMethodForm(w http.ResponseWriter, r *http.Request) {
+// handleTakerControllerBisqPaymentMethodForm proxies one daemon-generated dynamic account form.
+func handleTakerControllerBisqPaymentMethodForm(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		http.Error(w, "missing payment method id", http.StatusBadRequest)
 		return
 	}
-	forwardMMControllerJSON(w, r, "/api/bisq/payment-methods/"+url.PathEscape(id)+"/form")
+	forwardTakerControllerJSON(w, r, "/api/bisq/payment-methods/"+url.PathEscape(id)+"/form")
 }
 
-// handleMmControllerBisqPaymentAccountByID proxies DELETE of a bisq payment account by id.
-func handleMmControllerBisqPaymentAccountByID(w http.ResponseWriter, r *http.Request) {
+// handleTakerControllerBisqPaymentAccountByID proxies DELETE of a bisq payment account by id.
+func handleTakerControllerBisqPaymentAccountByID(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if strings.TrimSpace(id) == "" {
 		http.Error(w, "missing payment account id", http.StatusBadRequest)
 		return
 	}
-	forwardMMControllerJSON(w, r, "/api/bisq/payment-accounts/"+url.PathEscape(id))
+	forwardTakerControllerJSON(w, r, "/api/bisq/payment-accounts/"+url.PathEscape(id))
 }
 
-func handleMmControllerBisqExecutionQuote(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/execution/quote")
+func handleTakerControllerBisqExecutionQuote(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/execution/quote")
 }
 
-func handleMmControllerBisqExecutionAccept(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/execution/accept")
+func handleTakerControllerBisqExecutionAccept(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/execution/accept")
 }
 
-func handleMmControllerBisqPaymentAccountMappings(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/payment-account-mappings")
+func handleTakerControllerBisqPaymentAccountMappings(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/payment-account-mappings")
 }
 
-func handleMmControllerBisqFundingDestination(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/funding-destination")
+func handleTakerControllerBisqFundingDestination(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/funding-destination")
 }
 
-func handleMmControllerDexConnections(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/payment-methods/dex-connections")
+func handleTakerControllerDexConnections(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/payment-methods/dex-connections")
 }
 
-func handleMmControllerHodlHodlInstructionMappings(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/hodlhodl/payment-instruction-mappings")
+func handleTakerControllerHodlHodlInstructionMappings(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/hodlhodl/payment-instruction-mappings")
 }
 
-func handleMmControllerHodlHodlInstructions(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/hodlhodl/payment-instructions")
+func handleTakerControllerHodlHodlInstructions(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/hodlhodl/payment-instructions")
 }
 
-// handleMmControllerBisqWalletBalances proxies the bisq1 wallet balance summary.
-func handleMmControllerBisqWalletBalances(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/wallet/balances")
+// handleTakerControllerBisqWalletBalances proxies the bisq1 wallet balance summary.
+func handleTakerControllerBisqWalletBalances(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/wallet/balances")
 }
 
-// handleMmControllerBisqWalletAddresses proxies the bisq1 wallet funding addresses.
-func handleMmControllerBisqWalletAddresses(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/wallet/addresses")
+// handleTakerControllerBisqWalletAddresses proxies the bisq1 wallet funding addresses.
+func handleTakerControllerBisqWalletAddresses(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/wallet/addresses")
 }
 
-// handleMmControllerBisqWalletTransactions proxies the bisq1 wallet transaction history.
-func handleMmControllerBisqWalletTransactions(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/wallet/transactions")
+// handleTakerControllerBisqWalletTransactions proxies the bisq1 wallet transaction history.
+func handleTakerControllerBisqWalletTransactions(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/wallet/transactions")
 }
 
-// handleMmControllerBisqWalletWithdraw proxies bisq1 wallet BTC withdrawals.
-func handleMmControllerBisqWalletWithdraw(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/wallet/withdraw")
+// handleTakerControllerBisqWalletWithdraw proxies bisq1 wallet BTC withdrawals.
+func handleTakerControllerBisqWalletWithdraw(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/wallet/withdraw")
 }
 
-// handleMmControllerBisqWalletUnlock proxies unlocking an encrypted bisq1 wallet.
-func handleMmControllerBisqWalletUnlock(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/bisq/wallet/unlock")
+// handleTakerControllerBisqWalletUnlock proxies unlocking an encrypted bisq1 wallet.
+func handleTakerControllerBisqWalletUnlock(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/bisq/wallet/unlock")
 }
 
-// handleMmControllerTelegramConfig proxies GET/PUT of the shared Telegram bot
+// handleTakerControllerTelegramConfig proxies GET/PUT of the shared Telegram bot
 // configuration (token, chat_id, per-service webhook URLs) to dexTakerController.
-func handleMmControllerTelegramConfig(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/telegram/config")
+func handleTakerControllerTelegramConfig(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/telegram/config")
 }
 
-func handleMmControllerTransactionalLiquidity(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/transactional-liquidity")
+func handleTakerControllerTransactionalLiquidity(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/transactional-liquidity")
 }
 
-// handleMmControllerTelegramSetWebhook proxies POST set-webhook?service=dexmm|pushpush.
-func handleMmControllerTelegramSetWebhook(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/telegram/set-webhook")
+// handleTakerControllerTelegramSetWebhook proxies POST set-webhook?service=dextaker|pushpush.
+func handleTakerControllerTelegramSetWebhook(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/telegram/set-webhook")
 }
 
-// handleMmControllerTelegramPair proxies creation of a short-lived Telegram QR pairing link.
-func handleMmControllerTelegramPair(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/telegram/pair")
+// handleTakerControllerTelegramPair proxies creation of a short-lived Telegram QR pairing link.
+func handleTakerControllerTelegramPair(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/telegram/pair")
 }
 
-// handleMmControllerTelegramTest proxies POST test?service=dexmm|pushpush to send a
+// handleTakerControllerTelegramTest proxies POST test?service=dextaker|pushpush to send a
 // one-way test message to the configured chat.
-func handleMmControllerTelegramTest(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/telegram/test")
+func handleTakerControllerTelegramTest(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/telegram/test")
 }
 
 // phonePushSetup is intentionally free of credentials so it can be refreshed
@@ -2936,12 +2936,12 @@ func handlePhonePushSetupReveal(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func handleMmControllerCexTradeflow(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/cex/tradeflow")
+func handleTakerControllerCexTradeflow(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/cex/tradeflow")
 }
 
-func handleMmControllerCexWithdrawalTrack(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerJSON(w, r, "/api/cex/withdrawal-track")
+func handleTakerControllerCexWithdrawalTrack(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerJSON(w, r, "/api/cex/withdrawal-track")
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -4225,24 +4225,24 @@ func offerBool(o map[string]any, key string) bool {
 	}
 }
 
-func forwardMMControllerJSON(w http.ResponseWriter, r *http.Request, path string) {
-	if mmProxy == nil {
-		mmProxy = mmproxy.New(mmControllerAPIURL).WithInternalSecret(mmInternalSecret)
+func forwardTakerControllerJSON(w http.ResponseWriter, r *http.Request, path string) {
+	if takerProxy == nil {
+		takerProxy = takerproxy.New(takerControllerAPIURL).WithInternalSecret(takerInternalSecret)
 	}
-	mmProxy.ForwardJSON(w, r, path)
+	takerProxy.ForwardJSON(w, r, path)
 }
 
-func forwardMMControllerWebSocket(w http.ResponseWriter, r *http.Request, path string) {
-	if mmProxy == nil {
-		mmProxy = mmproxy.New(mmControllerAPIURL).WithInternalSecret(mmInternalSecret)
+func forwardTakerControllerWebSocket(w http.ResponseWriter, r *http.Request, path string) {
+	if takerProxy == nil {
+		takerProxy = takerproxy.New(takerControllerAPIURL).WithInternalSecret(takerInternalSecret)
 	}
-	mmProxy.ForwardWebSocket(w, r, path)
+	takerProxy.ForwardWebSocket(w, r, path)
 }
 
-// handleMmControllerHedgeStreamWS relays the live hedge-position WebSocket stream from
-// mm-controller to the browser, carrying through the ?venue= query parameter.
-func handleMmControllerHedgeStreamWS(w http.ResponseWriter, r *http.Request) {
-	forwardMMControllerWebSocket(w, r, "/ws/cex/hedge-stream")
+// handleTakerControllerHedgeStreamWS relays the live hedge-position WebSocket stream from
+// taker-controller to the browser, carrying through the ?venue= query parameter.
+func handleTakerControllerHedgeStreamWS(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerWebSocket(w, r, "/ws/cex/hedge-stream")
 }
 
 func writeJSON(w http.ResponseWriter, data any) {

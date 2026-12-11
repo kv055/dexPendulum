@@ -10,7 +10,7 @@ import (
 )
 
 // TestSharedServiceSchemaContract protects the tables that are read directly
-// by Monitor, MM Controller, and Fiat Controller. Unified API remains the sole
+// by Monitor, Taker Controller, and Fiat Controller. Unified API remains the sole
 // schema owner; consumers may evolve independently as long as these columns
 // stay available or are changed through a coordinated migration.
 func TestSharedServiceSchemaContract(t *testing.T) {
@@ -71,7 +71,7 @@ func TestSharedServiceSchemaContract(t *testing.T) {
 			"id", "offer_db_id", "snapshot_time", "price", "ref_price", "premium_pct",
 		},
 		"telegram_settings": {
-			"id", "bot_token", "chat_id", "dexmm_webhook_url", "pushpush_webhook_url",
+			"id", "bot_token", "chat_id", "dextaker_webhook_url", "pushpush_webhook_url",
 			"config_version", "updated_at",
 		},
 		"transactional_liquidity_settings": {

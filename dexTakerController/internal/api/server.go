@@ -306,7 +306,7 @@ func (s *Server) Run(ctx context.Context) error {
 		return server.Shutdown(shutdownCtx)
 	case err := <-errCh:
 		if err != nil {
-			return fmt.Errorf("mm controller api server: %w", err)
+			return fmt.Errorf("taker controller api server: %w", err)
 		}
 		return nil
 	}

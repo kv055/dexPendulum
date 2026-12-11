@@ -58,18 +58,18 @@ export const test = base.extend<Fixtures>({
     });
 
     // Blanket guards (registered first — later, more specific routes win):
-    // secondary tabs fetch mm-controller/trading endpoints no test asserts on.
+    // secondary tabs fetch taker-controller/trading endpoints no test asserts on.
     // Left unmocked they fall through to a real local backend whose 401
     // triggers the app-wide auth:unauthorized logout and the login wall.
     await page.route('**/api/trading/**', route => route.fulfill({ json: [] }));
-    await page.route('**/api/mm-controller/**', route => route.fulfill({ json: {} }));
-    await page.route('**/api/mm-controller/transactions*', route =>
+    await page.route('**/api/taker-controller/**', route => route.fulfill({ json: {} }));
+    await page.route('**/api/taker-controller/transactions*', route =>
       route.fulfill({ json: { transactions: [], total: 0, limit: 20, offset: 0 } }),
     );
-    await page.route('**/api/mm-controller/lnd/submarine-swaps*', route =>
+    await page.route('**/api/taker-controller/lnd/submarine-swaps*', route =>
       route.fulfill({ json: [] }),
     );
-    await page.route('**/api/mm-controller/transactions/dex-pending-liquidity', route =>
+    await page.route('**/api/taker-controller/transactions/dex-pending-liquidity', route =>
       route.fulfill({ json: { btc_value: 0, transaction_count: 0, statuses: [] } }),
     );
 
@@ -255,7 +255,7 @@ export const test = base.extend<Fixtures>({
       route.fulfill({ json: [] }),
     );
     const bisqAccountsState = structuredClone(MOCK_BISQ_PAYMENT_ACCOUNTS);
-    await page.route('**/api/mm-controller/bisq/payment-accounts', async route => {
+    await page.route('**/api/taker-controller/bisq/payment-accounts', async route => {
       if (route.request().method() === 'POST') {
         const payload = await route.request().postDataJSON() as {
           payment_method_id: string;
@@ -273,10 +273,10 @@ export const test = base.extend<Fixtures>({
       }
       await route.fulfill({ json: bisqAccountsState });
     });
-    await page.route('**/api/mm-controller/bisq/payment-account-mappings', route =>
+    await page.route('**/api/taker-controller/bisq/payment-account-mappings', route =>
       route.fulfill({ json: { mappings: [] } }),
     );
-    await page.route('**/api/mm-controller/bisq/payment-methods', route =>
+    await page.route('**/api/taker-controller/bisq/payment-methods', route =>
       route.fulfill({
         json: {
           payment_methods: [
@@ -286,7 +286,7 @@ export const test = base.extend<Fixtures>({
         },
       }),
     );
-    await page.route('**/api/mm-controller/bisq/payment-methods/*/form', route => {
+    await page.route('**/api/taker-controller/bisq/payment-methods/*/form', route => {
       const id = new URL(route.request().url()).pathname.match(/payment-methods\/([^/]+)\/form$/)?.[1] ?? '';
       return route.fulfill({
         json: {
@@ -305,10 +305,10 @@ export const test = base.extend<Fixtures>({
         },
       });
     });
-    await page.route('**/api/mm-controller/lnd/wallet/state', route =>
+    await page.route('**/api/taker-controller/lnd/wallet/state', route =>
       route.fulfill({ json: { lnd_reachable: true, lnd_state: 'RUNNING', wallet_exists: true, password_set: true, client_ready: true, can_create: false } }),
     );
-    await page.route('**/api/mm-controller/lnd/wallet', route =>
+    await page.route('**/api/taker-controller/lnd/wallet', route =>
       route.fulfill({
         json: {
           node: {
@@ -328,7 +328,7 @@ export const test = base.extend<Fixtures>({
         },
       }),
     );
-    await page.route('**/api/mm-controller/telegram/config', route =>
+    await page.route('**/api/taker-controller/telegram/config', route =>
       route.fulfill({ json: MOCK_TELEGRAM_CONFIG }),
     );
     // Without this guard the phone-push setup request falls through to a real

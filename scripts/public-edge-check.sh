@@ -55,8 +55,8 @@ expect POST /api/dashboard/analytics 200 400
 expect POST /api/statistics 200 400
 
 echo "Execution panel gets the canned answer"
-for path in /api/execution-quotes /api/mm-controller/cex/tradeflow /api/mm-controller/cex/pre-trade-check \
-  /api/mm-controller/bisq/execution/quote /api/mm-controller/bisq/execution/accept; do
+for path in /api/execution-quotes /api/taker-controller/cex/tradeflow /api/taker-controller/cex/pre-trade-check \
+  /api/taker-controller/bisq/execution/quote /api/taker-controller/bisq/execution/accept; do
   expect POST "$path" 503
 done
 body="$(curl "${curl_opts[@]}" -X POST -H 'Content-Type: application/json' --data '{}' "$base/api/execution-quotes" || true)"
@@ -75,7 +75,7 @@ expect GET /api/statistics 403 404 405
 
 echo "Blocked: login, trading, settings and internal paths"
 for path in /api/auth/me /api/auth/registration_available /api/trading/accounts /api/trading/payment_methods \
-  /api/app-settings /api/mm-controller/lnd/wallet /api/mm-controller/transactional-liquidity \
+  /api/app-settings /api/taker-controller/lnd/wallet /api/taker-controller/transactional-liquidity \
   /api/phone-push/setup /api/payment_notifications /api/past_order_stats /api/general_stats/overview \
   /internal/live_offers /internal/cex_permissions /metrics /ws/cex/hedge-stream /grafana/; do
   expect GET "$path" 403 404

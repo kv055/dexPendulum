@@ -9,7 +9,7 @@ instead of handwritten item types.
 Run `make api-check` and `make api-contract-test` before shipping:
 
 - The first checks syntax, generation, registered routes, and successful response
-  contracts for dexMonitor's MM-controller and CEX proxy namespaces. This includes
+  contracts for dexMonitor's taker-controller and CEX proxy namespaces. This includes
   raw proxies. A missing upstream operation or differing documented response fails.
 - The second runs response tests across every service and stops on any module
   failure. Generated rejection tests prove validation is enabled; they do not
@@ -21,7 +21,7 @@ empty lists, required fields, and upstream failures. Calling a legacy handler
 directly bypasses response validation.
 
 The regression tests in dexMonitor exercise the actual analytics handlers and
-HTTP proxy through validation. The MM-controller test exercises LSP channel
+HTTP proxy through validation. The taker-controller test exercises LSP channel
 candidates through its registered handler. The JavaScript tests deliberately
 restore the original deposit-address schema error and assert that CI rejects it.
 

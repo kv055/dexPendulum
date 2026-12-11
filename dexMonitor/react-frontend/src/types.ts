@@ -1,4 +1,4 @@
-import type { ResolvedRoute } from './api/mmControllerContract';
+import type { ResolvedRoute } from './api/takerControllerContract';
 
 export interface BTCNetworkFeeDetail {
   tx_vbytes: number;
@@ -826,7 +826,7 @@ export interface PaymentMethodRow {
 }
 
 // BisqPaymentAccount is one payment account saved in the bisq1 daemon's own profile, as
-// served by GET /api/mm-controller/bisq/payment-accounts.
+// served by GET /api/taker-controller/bisq/payment-accounts.
 export interface BisqPaymentAccount {
   id: string;
   account_name: string;
@@ -860,7 +860,7 @@ export interface BisqCreatePaymentAccountPayload {
   country_code?: string;
 }
 
-// --- Bisq1 daemon wallet (proxied via GET /api/mm-controller/bisq/wallet/*) ---
+// --- Bisq1 daemon wallet (proxied via GET /api/taker-controller/bisq/wallet/*) ---
 
 export interface BisqBTCBalance {
   available_sats: number;
@@ -1100,7 +1100,7 @@ export type {
   PreTradeCheckResult,
   ResolvedRoute,
   WithdrawalTrackResult,
-} from './api/mmControllerContract';
+} from './api/takerControllerContract';
 
 // HedgePositionUpdate is one live snapshot of a perpetual hedge position, normalized
 // server-side from each futures venue's native feed. Prices/PnL/margin are in

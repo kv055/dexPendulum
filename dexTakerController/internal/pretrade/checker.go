@@ -676,7 +676,7 @@ func (c *BidChecker) resolvePaymentMethod(ctx context.Context, paymentMethod str
 		if err != nil {
 			log.Printf("pre-trade payment setup: load payment method %q: %v", method, err)
 			return "", fmt.Errorf(
-				"%s payment configuration could not be read; retry, then check the mm-controller logs if the problem persists",
+				"%s payment configuration could not be read; retry, then check the taker-controller logs if the problem persists",
 				method,
 			)
 		}
@@ -731,7 +731,7 @@ func (c *BidChecker) checkPaymentSetup(ctx context.Context, paymentMethod string
 	if err != nil {
 		log.Printf("pre-trade payment setup: load payment method %q: %v", method, err)
 		return fmt.Errorf(
-			"%s payment configuration could not be read; retry, then check the mm-controller logs if the problem persists",
+			"%s payment configuration could not be read; retry, then check the taker-controller logs if the problem persists",
 			method,
 		)
 	}

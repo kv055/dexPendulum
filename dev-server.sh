@@ -26,7 +26,7 @@ compose_services=(
 	lnd
 	unified-api
 	unified-snapshot
-	mm-controller
+	taker-controller
 	fiat-controller
 	dexmonitor
 )
