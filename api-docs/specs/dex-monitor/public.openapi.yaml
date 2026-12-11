@@ -444,12 +444,12 @@ paths:
       description: GET /api/general_stats/payment_methods
       security:
         - dashboardSession: []
-  /api/mm-controller/bisq/payment-accounts:
+  /api/taker-controller/bisq/payment-accounts:
     get:
-      operationId: getApiMmControllerBisqPaymentAccounts
+      operationId: getApiTakerControllerBisqPaymentAccounts
       tags:
         - raw
-      summary: GET /api/mm-controller/bisq/payment-accounts
+      summary: GET /api/taker-controller/bisq/payment-accounts
       responses:
         '200':
           description: Successful response
@@ -468,15 +468,15 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/bisq/payment-accounts
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/bisq/payment-accounts
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
     post:
-      operationId: postApiMmControllerBisqPaymentAccounts
+      operationId: postApiTakerControllerBisqPaymentAccounts
       tags:
         - raw
-      summary: POST /api/mm-controller/bisq/payment-accounts
+      summary: POST /api/taker-controller/bisq/payment-accounts
       responses:
         '200':
           description: Successful response
@@ -495,16 +495,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/bisq/payment-accounts
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/bisq/payment-accounts
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/bisq/payment-accounts/{id}:
+  /api/taker-controller/bisq/payment-accounts/{id}:
     delete:
-      operationId: deleteApiMmControllerBisqPaymentAccountsId
+      operationId: deleteApiTakerControllerBisqPaymentAccountsId
       tags:
         - raw
-      summary: DELETE /api/mm-controller/bisq/payment-accounts/{id}
+      summary: DELETE /api/taker-controller/bisq/payment-accounts/{id}
       parameters:
         - name: id
           in: path
@@ -529,16 +529,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: DELETE /api/mm-controller/bisq/payment-accounts/{id}
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: DELETE /api/taker-controller/bisq/payment-accounts/{id}
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/bisq/payment-methods:
+  /api/taker-controller/bisq/payment-methods:
     get:
-      operationId: getApiMmControllerBisqPaymentMethods
+      operationId: getApiTakerControllerBisqPaymentMethods
       tags:
         - raw
-      summary: GET /api/mm-controller/bisq/payment-methods
+      summary: GET /api/taker-controller/bisq/payment-methods
       responses:
         '200':
           description: Successful response
@@ -557,16 +557,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/bisq/payment-methods
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/bisq/payment-methods
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/bisq/payment-methods/{id}/form:
+  /api/taker-controller/bisq/payment-methods/{id}/form:
     get:
-      operationId: getApiMmControllerBisqPaymentMethodsIdForm
+      operationId: getApiTakerControllerBisqPaymentMethodsIdForm
       tags:
         - raw
-      summary: GET /api/mm-controller/bisq/payment-methods/{id}/form
+      summary: GET /api/taker-controller/bisq/payment-methods/{id}/form
       parameters:
         - name: id
           in: path
@@ -591,11 +591,11 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/bisq/payment-methods/{id}/form
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/bisq/payment-methods/{id}/form
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/bisq/execution/accept:
+  /api/taker-controller/bisq/execution/accept:
     post:
       operationId: proxyAcceptBisqExecution
       summary: Accept a stored Bisq quote or recover an earlier acceptance
@@ -623,8 +623,8 @@ paths:
           $ref: '#/components/responses/Unavailable'
       security:
         - dashboardSession: []
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-  /api/mm-controller/bisq/execution/quote:
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+  /api/taker-controller/bisq/execution/quote:
     post:
       operationId: proxyQuoteBisqExecution
       summary: Quote a Bisq v1 take-offer without reserving the offer
@@ -652,8 +652,8 @@ paths:
       description: Quote a Bisq v1 take-offer without reserving the offer
       security:
         - dashboardSession: []
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-  /api/mm-controller/bisq/payment-account-mappings:
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+  /api/taker-controller/bisq/payment-account-mappings:
     get:
       operationId: proxyListBisqPaymentAccountMappings
       summary: List local-to-Bisq payment account mappings
@@ -671,7 +671,7 @@ paths:
       description: List local-to-Bisq payment account mappings
       security:
         - dashboardSession: []
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
     put:
       operationId: proxyUpsertBisqPaymentAccountMapping
       summary: Bind a local receiving account to a Bisq daemon payment account
@@ -697,8 +697,8 @@ paths:
       description: Bind a local receiving account to a Bisq daemon payment account
       security:
         - dashboardSession: []
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-  /api/mm-controller/payment-methods/dex-connections:
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+  /api/taker-controller/payment-methods/dex-connections:
     get:
       operationId: proxyListDexPaymentConnections
       summary: Show which DEXes each linked payment method is connected to
@@ -718,8 +718,8 @@ paths:
       security:
         - dashboardSession: []
       description: Show which DEXes each linked payment method is connected to
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-  /api/mm-controller/hodlhodl/payment-instruction-mappings:
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+  /api/taker-controller/hodlhodl/payment-instruction-mappings:
     put:
       operationId: proxyUpsertHodlHodlInstructionMapping
       summary: Link a HodlHodl payment instruction to a linked payment method
@@ -745,8 +745,8 @@ paths:
       security:
         - dashboardSession: []
       description: Link a HodlHodl payment instruction to a linked payment method
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-  /api/mm-controller/hodlhodl/payment-instructions:
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+  /api/taker-controller/hodlhodl/payment-instructions:
     post:
       operationId: proxyCreateHodlHodlInstruction
       summary: Create a HodlHodl payment instruction and link it to a payment method
@@ -772,8 +772,8 @@ paths:
       security:
         - dashboardSession: []
       description: Create a HodlHodl payment instruction and link it to a payment method
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-  /api/mm-controller/bisq/funding-destination:
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+  /api/taker-controller/bisq/funding-destination:
     get:
       operationId: proxyGetBisqFundingDestination
       summary: Get the designated Bisq funding address
@@ -791,7 +791,7 @@ paths:
       description: Get the designated Bisq funding address
       security:
         - dashboardSession: []
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
     put:
       operationId: proxySetBisqFundingDestination
       summary: Set the designated Bisq funding address
@@ -817,13 +817,13 @@ paths:
       description: Set the designated Bisq funding address
       security:
         - dashboardSession: []
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-  /api/mm-controller/bisq/wallet/balances:
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+  /api/taker-controller/bisq/wallet/balances:
     get:
-      operationId: getApiMmControllerBisqWalletBalances
+      operationId: getApiTakerControllerBisqWalletBalances
       tags:
         - raw
-      summary: GET /api/mm-controller/bisq/wallet/balances
+      summary: GET /api/taker-controller/bisq/wallet/balances
       responses:
         '200':
           description: Successful response
@@ -842,16 +842,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/bisq/wallet/balances
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/bisq/wallet/balances
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/bisq/wallet/addresses:
+  /api/taker-controller/bisq/wallet/addresses:
     get:
-      operationId: getApiMmControllerBisqWalletAddresses
+      operationId: getApiTakerControllerBisqWalletAddresses
       tags:
         - raw
-      summary: GET /api/mm-controller/bisq/wallet/addresses
+      summary: GET /api/taker-controller/bisq/wallet/addresses
       responses:
         '200':
           description: Successful response
@@ -870,16 +870,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/bisq/wallet/addresses
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/bisq/wallet/addresses
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/bisq/wallet/transactions:
+  /api/taker-controller/bisq/wallet/transactions:
     get:
-      operationId: getApiMmControllerBisqWalletTransactions
+      operationId: getApiTakerControllerBisqWalletTransactions
       tags:
         - raw
-      summary: GET /api/mm-controller/bisq/wallet/transactions
+      summary: GET /api/taker-controller/bisq/wallet/transactions
       responses:
         '200':
           description: Successful response
@@ -898,16 +898,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/bisq/wallet/transactions
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/bisq/wallet/transactions
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/bisq/wallet/withdraw:
+  /api/taker-controller/bisq/wallet/withdraw:
     post:
-      operationId: postApiMmControllerBisqWalletWithdraw
+      operationId: postApiTakerControllerBisqWalletWithdraw
       tags:
         - raw
-      summary: POST /api/mm-controller/bisq/wallet/withdraw
+      summary: POST /api/taker-controller/bisq/wallet/withdraw
       requestBody:
         required: false
         content:
@@ -933,16 +933,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/bisq/wallet/withdraw
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/bisq/wallet/withdraw
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/bisq/wallet/unlock:
+  /api/taker-controller/bisq/wallet/unlock:
     post:
-      operationId: postApiMmControllerBisqWalletUnlock
+      operationId: postApiTakerControllerBisqWalletUnlock
       tags:
         - raw
-      summary: POST /api/mm-controller/bisq/wallet/unlock
+      summary: POST /api/taker-controller/bisq/wallet/unlock
       requestBody:
         required: false
         content:
@@ -968,11 +968,11 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/bisq/wallet/unlock
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/bisq/wallet/unlock
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/cex/pre-trade-check:
+  /api/taker-controller/cex/pre-trade-check:
     post:
       operationId: proxyRunCexPreTradeCheck
       summary: Run the read-only checks required before executing a trade
@@ -1002,8 +1002,8 @@ paths:
       description: Run the read-only checks required before executing a trade
       security:
         - dashboardSession: []
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-  /api/mm-controller/cex/tradeflow:
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+  /api/taker-controller/cex/tradeflow:
     post:
       operationId: proxyStartCexTradeflow
       summary: Start one CEX-to-DEX execution flow
@@ -1041,8 +1041,8 @@ paths:
       description: Start one CEX-to-DEX execution flow
       security:
         - dashboardSession: []
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-  /api/mm-controller/cex/withdrawal-track:
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+  /api/taker-controller/cex/withdrawal-track:
     get:
       operationId: proxyTrackCexWithdrawal
       summary: Combine a CEX withdrawal status with optional mempool data
@@ -1080,13 +1080,13 @@ paths:
       description: Combine a CEX withdrawal status with optional mempool data
       security:
         - dashboardSession: []
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-  /api/mm-controller/lnd/addresses:
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+  /api/taker-controller/lnd/addresses:
     post:
-      operationId: postApiMmControllerLndAddresses
+      operationId: postApiTakerControllerLndAddresses
       tags:
         - raw
-      summary: POST /api/mm-controller/lnd/addresses
+      summary: POST /api/taker-controller/lnd/addresses
       responses:
         '200':
           description: Successful response
@@ -1105,16 +1105,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/lnd/addresses
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/lnd/addresses
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/channel-presets:
+  /api/taker-controller/lnd/channel-presets:
     get:
-      operationId: getApiMmControllerLndChannelPresets
+      operationId: getApiTakerControllerLndChannelPresets
       tags:
         - raw
-      summary: GET /api/mm-controller/lnd/channel-presets
+      summary: GET /api/taker-controller/lnd/channel-presets
       responses:
         '200':
           description: Successful response
@@ -1133,16 +1133,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/lnd/channel-presets
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/lnd/channel-presets
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/channels/close:
+  /api/taker-controller/lnd/channels/close:
     post:
-      operationId: postApiMmControllerLndChannelsClose
+      operationId: postApiTakerControllerLndChannelsClose
       tags:
         - raw
-      summary: POST /api/mm-controller/lnd/channels/close
+      summary: POST /api/taker-controller/lnd/channels/close
       responses:
         '200':
           description: Successful response
@@ -1161,16 +1161,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/lnd/channels/close
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/lnd/channels/close
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/channels/open:
+  /api/taker-controller/lnd/channels/open:
     post:
-      operationId: postApiMmControllerLndChannelsOpen
+      operationId: postApiTakerControllerLndChannelsOpen
       tags:
         - raw
-      summary: POST /api/mm-controller/lnd/channels/open
+      summary: POST /api/taker-controller/lnd/channels/open
       responses:
         '200':
           description: Successful response
@@ -1189,16 +1189,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/lnd/channels/open
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/lnd/channels/open
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/lsp-channel:
+  /api/taker-controller/lnd/lsp-channel:
     get:
-      operationId: getApiMmControllerLndLspChannel
+      operationId: getApiTakerControllerLndLspChannel
       tags:
         - raw
-      summary: GET /api/mm-controller/lnd/lsp-channel
+      summary: GET /api/taker-controller/lnd/lsp-channel
       responses:
         '200':
           description: Successful response
@@ -1217,15 +1217,15 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/lnd/lsp-channel
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/lnd/lsp-channel
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
     put:
-      operationId: putApiMmControllerLndLspChannel
+      operationId: putApiTakerControllerLndLspChannel
       tags:
         - raw
-      summary: PUT /api/mm-controller/lnd/lsp-channel
+      summary: PUT /api/taker-controller/lnd/lsp-channel
       responses:
         '200':
           description: Successful response
@@ -1244,16 +1244,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: PUT /api/mm-controller/lnd/lsp-channel
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: PUT /api/taker-controller/lnd/lsp-channel
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/lsp-channel/candidates:
+  /api/taker-controller/lnd/lsp-channel/candidates:
     get:
-      operationId: getApiMmControllerLndLspChannelCandidates
+      operationId: getApiTakerControllerLndLspChannelCandidates
       tags:
         - raw
-      summary: GET /api/mm-controller/lnd/lsp-channel/candidates
+      summary: GET /api/taker-controller/lnd/lsp-channel/candidates
       responses:
         '200':
           description: Successful response
@@ -1274,16 +1274,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/lnd/lsp-channel/candidates
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/lnd/lsp-channel/candidates
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/lsp-channel/magma/info:
+  /api/taker-controller/lnd/lsp-channel/magma/info:
     get:
-      operationId: getApiMmControllerLndLspChannelMagmaInfo
+      operationId: getApiTakerControllerLndLspChannelMagmaInfo
       tags:
         - raw
-      summary: GET /api/mm-controller/lnd/lsp-channel/magma/info
+      summary: GET /api/taker-controller/lnd/lsp-channel/magma/info
       responses:
         '200':
           description: Successful response
@@ -1302,46 +1302,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/lnd/lsp-channel/magma/info
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/lnd/lsp-channel/magma/info
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/lsp-channel/magma/offers:
+  /api/taker-controller/lnd/lsp-channel/magma/offers:
     get:
-      operationId: getApiMmControllerLndLspChannelMagmaOffers
+      operationId: getApiTakerControllerLndLspChannelMagmaOffers
       tags:
         - raw
-      summary: GET /api/mm-controller/lnd/lsp-channel/magma/offers
-      responses:
-        '200':
-          description: Successful response
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  type: object
-                  additionalProperties: true
-        default:
-          description: Error response
-          content:
-            application/json:
-              schema:
-                type: object
-                additionalProperties: true
-            text/plain:
-              schema:
-                type: string
-      description: GET /api/mm-controller/lnd/lsp-channel/magma/offers
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
-      security:
-        - dashboardSession: []
-  /api/mm-controller/lnd/lsp-channel/magma/orders:
-    get:
-      operationId: getApiMmControllerLndLspChannelMagmaOrders
-      tags:
-        - raw
-      summary: GET /api/mm-controller/lnd/lsp-channel/magma/orders
+      summary: GET /api/taker-controller/lnd/lsp-channel/magma/offers
       responses:
         '200':
           description: Successful response
@@ -1362,15 +1332,45 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/lnd/lsp-channel/magma/orders
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/lnd/lsp-channel/magma/offers
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
+      security:
+        - dashboardSession: []
+  /api/taker-controller/lnd/lsp-channel/magma/orders:
+    get:
+      operationId: getApiTakerControllerLndLspChannelMagmaOrders
+      tags:
+        - raw
+      summary: GET /api/taker-controller/lnd/lsp-channel/magma/orders
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+        default:
+          description: Error response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+            text/plain:
+              schema:
+                type: string
+      description: GET /api/taker-controller/lnd/lsp-channel/magma/orders
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
     post:
-      operationId: postApiMmControllerLndLspChannelMagmaOrders
+      operationId: postApiTakerControllerLndLspChannelMagmaOrders
       tags:
         - raw
-      summary: POST /api/mm-controller/lnd/lsp-channel/magma/orders
+      summary: POST /api/taker-controller/lnd/lsp-channel/magma/orders
       responses:
         '200':
           description: Successful response
@@ -1389,16 +1389,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/lnd/lsp-channel/magma/orders
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/lnd/lsp-channel/magma/orders
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/lsp-channel/magma/orders/{id}:
+  /api/taker-controller/lnd/lsp-channel/magma/orders/{id}:
     get:
-      operationId: getApiMmControllerLndLspChannelMagmaOrdersId
+      operationId: getApiTakerControllerLndLspChannelMagmaOrdersId
       tags:
         - raw
-      summary: GET /api/mm-controller/lnd/lsp-channel/magma/orders/{id}
+      summary: GET /api/taker-controller/lnd/lsp-channel/magma/orders/{id}
       parameters:
         - name: id
           in: path
@@ -1423,16 +1423,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/lnd/lsp-channel/magma/orders/{id}
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/lnd/lsp-channel/magma/orders/{id}
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/lsp-channel/magma/orders/{id}/pay:
+  /api/taker-controller/lnd/lsp-channel/magma/orders/{id}/pay:
     post:
-      operationId: postApiMmControllerLndLspChannelMagmaOrdersIdPay
+      operationId: postApiTakerControllerLndLspChannelMagmaOrdersIdPay
       tags:
         - raw
-      summary: POST /api/mm-controller/lnd/lsp-channel/magma/orders/{id}/pay
+      summary: POST /api/taker-controller/lnd/lsp-channel/magma/orders/{id}/pay
       parameters:
         - name: id
           in: path
@@ -1457,16 +1457,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/lnd/lsp-channel/magma/orders/{id}/pay
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/lnd/lsp-channel/magma/orders/{id}/pay
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/lsp-channel/status:
+  /api/taker-controller/lnd/lsp-channel/status:
     get:
-      operationId: getApiMmControllerLndLspChannelStatus
+      operationId: getApiTakerControllerLndLspChannelStatus
       tags:
         - raw
-      summary: GET /api/mm-controller/lnd/lsp-channel/status
+      summary: GET /api/taker-controller/lnd/lsp-channel/status
       responses:
         '200':
           description: Successful response
@@ -1485,16 +1485,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/lnd/lsp-channel/status
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/lnd/lsp-channel/status
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/submarine-swaps:
+  /api/taker-controller/lnd/submarine-swaps:
     get:
-      operationId: getApiMmControllerLndSubmarineSwaps
+      operationId: getApiTakerControllerLndSubmarineSwaps
       tags:
         - raw
-      summary: GET /api/mm-controller/lnd/submarine-swaps
+      summary: GET /api/taker-controller/lnd/submarine-swaps
       responses:
         '200':
           description: Successful response
@@ -1515,16 +1515,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/lnd/submarine-swaps
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/lnd/submarine-swaps
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/wallet:
+  /api/taker-controller/lnd/wallet:
     get:
-      operationId: getApiMmControllerLndWallet
+      operationId: getApiTakerControllerLndWallet
       tags:
         - raw
-      summary: GET /api/mm-controller/lnd/wallet
+      summary: GET /api/taker-controller/lnd/wallet
       responses:
         '200':
           description: Successful response
@@ -1543,16 +1543,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/lnd/wallet
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/lnd/wallet
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/wallet/init:
+  /api/taker-controller/lnd/wallet/init:
     post:
-      operationId: postApiMmControllerLndWalletInit
+      operationId: postApiTakerControllerLndWalletInit
       tags:
         - raw
-      summary: POST /api/mm-controller/lnd/wallet/init
+      summary: POST /api/taker-controller/lnd/wallet/init
       responses:
         '200':
           description: Successful response
@@ -1571,16 +1571,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/lnd/wallet/init
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/lnd/wallet/init
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/lnd/wallet/state:
+  /api/taker-controller/lnd/wallet/state:
     get:
-      operationId: getApiMmControllerLndWalletState
+      operationId: getApiTakerControllerLndWalletState
       tags:
         - raw
-      summary: GET /api/mm-controller/lnd/wallet/state
+      summary: GET /api/taker-controller/lnd/wallet/state
       responses:
         '200':
           description: Successful response
@@ -1599,16 +1599,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/lnd/wallet/state
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/lnd/wallet/state
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/service-versions:
+  /api/taker-controller/service-versions:
     get:
-      operationId: getApiMmControllerServiceVersions
+      operationId: getApiTakerControllerServiceVersions
       tags:
         - raw
-      summary: GET /api/mm-controller/service-versions
+      summary: GET /api/taker-controller/service-versions
       responses:
         '200':
           description: Successful response
@@ -1627,16 +1627,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/service-versions
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/service-versions
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/telegram/config:
+  /api/taker-controller/telegram/config:
     get:
-      operationId: getApiMmControllerTelegramConfig
+      operationId: getApiTakerControllerTelegramConfig
       tags:
         - raw
-      summary: GET /api/mm-controller/telegram/config
+      summary: GET /api/taker-controller/telegram/config
       responses:
         '200':
           description: Successful response
@@ -1655,15 +1655,15 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/telegram/config
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/telegram/config
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
     put:
-      operationId: putApiMmControllerTelegramConfig
+      operationId: putApiTakerControllerTelegramConfig
       tags:
         - raw
-      summary: PUT /api/mm-controller/telegram/config
+      summary: PUT /api/taker-controller/telegram/config
       responses:
         '200':
           description: Successful response
@@ -1682,16 +1682,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: PUT /api/mm-controller/telegram/config
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: PUT /api/taker-controller/telegram/config
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/telegram/pair:
+  /api/taker-controller/telegram/pair:
     post:
-      operationId: postApiMmControllerTelegramPair
+      operationId: postApiTakerControllerTelegramPair
       tags:
         - raw
-      summary: POST /api/mm-controller/telegram/pair
+      summary: POST /api/taker-controller/telegram/pair
       responses:
         '200':
           description: Successful response
@@ -1710,16 +1710,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/telegram/pair
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/telegram/pair
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/telegram/set-webhook:
+  /api/taker-controller/telegram/set-webhook:
     post:
-      operationId: postApiMmControllerTelegramSetWebhook
+      operationId: postApiTakerControllerTelegramSetWebhook
       tags:
         - raw
-      summary: POST /api/mm-controller/telegram/set-webhook
+      summary: POST /api/taker-controller/telegram/set-webhook
       responses:
         '200':
           description: Successful response
@@ -1738,16 +1738,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/telegram/set-webhook
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/telegram/set-webhook
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/telegram/test:
+  /api/taker-controller/telegram/test:
     post:
-      operationId: postApiMmControllerTelegramTest
+      operationId: postApiTakerControllerTelegramTest
       tags:
         - raw
-      summary: POST /api/mm-controller/telegram/test
+      summary: POST /api/taker-controller/telegram/test
       responses:
         '200':
           description: Successful response
@@ -1766,16 +1766,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: POST /api/mm-controller/telegram/test
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: POST /api/taker-controller/telegram/test
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/transactional-liquidity:
+  /api/taker-controller/transactional-liquidity:
     get:
-      operationId: getApiMmControllerTransactionalLiquidity
+      operationId: getApiTakerControllerTransactionalLiquidity
       tags:
         - raw
-      summary: GET /api/mm-controller/transactional-liquidity
+      summary: GET /api/taker-controller/transactional-liquidity
       responses:
         '200':
           description: Successful response
@@ -1794,15 +1794,15 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/transactional-liquidity
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/transactional-liquidity
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
     put:
-      operationId: putApiMmControllerTransactionalLiquidity
+      operationId: putApiTakerControllerTransactionalLiquidity
       tags:
         - raw
-      summary: PUT /api/mm-controller/transactional-liquidity
+      summary: PUT /api/taker-controller/transactional-liquidity
       responses:
         '200':
           description: Successful response
@@ -1821,16 +1821,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: PUT /api/mm-controller/transactional-liquidity
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: PUT /api/taker-controller/transactional-liquidity
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/transactions:
+  /api/taker-controller/transactions:
     get:
-      operationId: getApiMmControllerTransactions
+      operationId: getApiTakerControllerTransactions
       tags:
         - raw
-      summary: GET /api/mm-controller/transactions
+      summary: GET /api/taker-controller/transactions
       responses:
         '200':
           description: Successful response
@@ -1849,16 +1849,16 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/transactions
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/transactions
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/transactions/dex-pending-liquidity:
+  /api/taker-controller/transactions/dex-pending-liquidity:
     get:
-      operationId: getApiMmControllerTransactionsDexPendingLiquidity
+      operationId: getApiTakerControllerTransactionsDexPendingLiquidity
       tags:
         - raw
-      summary: GET /api/mm-controller/transactions/dex-pending-liquidity
+      summary: GET /api/taker-controller/transactions/dex-pending-liquidity
       responses:
         '200':
           description: Successful response
@@ -1877,11 +1877,11 @@ paths:
             text/plain:
               schema:
                 type: string
-      description: GET /api/mm-controller/transactions/dex-pending-liquidity
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      description: GET /api/taker-controller/transactions/dex-pending-liquidity
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
       security:
         - dashboardSession: []
-  /api/mm-controller/transactions/{id}:
+  /api/taker-controller/transactions/{id}:
     get:
       operationId: proxyGetTransaction
       summary: Read the durable state of one MM transaction
@@ -1910,7 +1910,7 @@ paths:
       description: Read the durable state of one MM transaction
       security:
         - dashboardSession: []
-      x-raw-reason: The dashboard deliberately preserves the upstream MM controller status, headers, and body.
+      x-raw-reason: The dashboard deliberately preserves the upstream taker controller status, headers, and body.
   /api/ohlc:
     get:
       operationId: getApiOhlc

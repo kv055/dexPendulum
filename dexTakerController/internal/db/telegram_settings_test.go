@@ -7,12 +7,12 @@ import (
 )
 
 // TestTelegramSettingsUpdatePersistsAndBumpsVersion exercises the repository
-// against a real Postgres. Skipped unless DEXMM_TEST_DB is set to a DSN whose
+// against a real Postgres. Skipped unless DEXTAKER_TEST_DB is set to a DSN whose
 // role can create the telegram_settings table.
 func TestTelegramSettingsUpdatePersistsAndBumpsVersion(t *testing.T) {
-	dsn := os.Getenv("DEXMM_TEST_DB")
+	dsn := os.Getenv("DEXTAKER_TEST_DB")
 	if dsn == "" {
-		t.Skip("set DEXMM_TEST_DB to run the Postgres integration test")
+		t.Skip("set DEXTAKER_TEST_DB to run the Postgres integration test")
 	}
 	gormDB, err := InitDB(dsn)
 	if err != nil {
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS telegram_settings (
     id INT PRIMARY KEY DEFAULT 1,
     bot_token TEXT NOT NULL DEFAULT '',
     chat_id TEXT NOT NULL DEFAULT '',
-    dexmm_webhook_url TEXT NOT NULL DEFAULT '',
+    dextaker_webhook_url TEXT NOT NULL DEFAULT '',
     pushpush_webhook_url TEXT NOT NULL DEFAULT '',
     config_version BIGINT NOT NULL DEFAULT 1,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -44,11 +44,11 @@ CREATE TABLE IF NOT EXISTS telegram_settings (
 	}
 
 	chatID := "123"
-	dexmm := "https://h/wh"
+	dextaker := "https://h/wh"
 	updated, err := repo.Update(ctx, TelegramSettingsUpdate{
-		BotToken:        strPtr("tok"),
-		ChatID:          &chatID,
-		DexmmWebhookURL: &dexmm,
+		BotToken:           strPtr("tok"),
+		ChatID:             &chatID,
+		DextakerWebhookURL: &dextaker,
 	})
 	if err != nil {
 		t.Fatalf("Update: %v", err)
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS telegram_settings (
 		t.Errorf("pushpush url = %q", updated2.PushpushWebhookURL)
 	}
 	// Untouched fields preserved.
-	if updated2.BotToken != "tok" || updated2.ChatID != "123" || updated2.DexmmWebhookURL != "https://h/wh" {
+	if updated2.BotToken != "tok" || updated2.ChatID != "123" || updated2.DextakerWebhookURL != "https://h/wh" {
 		t.Errorf("untouched fields changed: %+v", updated2)
 	}
 

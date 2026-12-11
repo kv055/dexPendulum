@@ -36,7 +36,7 @@ import (
 	"dexTakerController/internal/lndhealth"
 	"dexTakerController/internal/lsp"
 	"dexTakerController/internal/magma"
-	mmmetrics "dexTakerController/internal/metrics"
+	takermetrics "dexTakerController/internal/metrics"
 	"dexTakerController/internal/pretrade"
 	"dexTakerController/internal/swap"
 	"dexTakerController/internal/tradeflow"
@@ -98,7 +98,7 @@ func main() {
 	boltzURL := strings.TrimRight(envOr("BOLTZ_URL", ""), "/")
 	bisq2RESTHost := envOr("BISQ2_REST_HOST", "")
 	bisq2APIPassword := envOr("BISQ2_API_PASSWORD", "")
-	telegramCfg := telegram.LoadConfig("DEXMM")
+	telegramCfg := telegram.LoadConfig("DEXTAKER")
 	torProxyURL := envOr("TOR_PROXY_URL", "")
 	// The same secret gates every inbound API/WS route (except health, metrics
 	// and the self-authenticating webhooks). Running without it leaves wallet
@@ -132,14 +132,14 @@ func main() {
 	// Structured JSON logs on stdout (Alloy → Loki). slog.SetDefault also routes
 	// the stdlib log package through the same handler, so existing log.Printf
 	// call sites come out as JSON too.
-	logging.Init("mmcontroller")
-	if shutdownTracing, err := tracing.Init(ctx, "mmcontroller"); err != nil {
+	logging.Init("takercontroller")
+	if shutdownTracing, err := tracing.Init(ctx, "takercontroller"); err != nil {
 		log.Printf("warning: tracing init: %v", err)
 	} else {
 		defer func() { _ = shutdownTracing(context.Background()) }()
 	}
-	metricsReg := metrics.NewServiceRegistry("mmcontroller")
-	mmmetrics.Register(metricsReg.Registry)
+	metricsReg := metrics.NewServiceRegistry("takercontroller")
+	takermetrics.Register(metricsReg.Registry)
 	telegram.RegisterMetrics(metricsReg.Registry)
 	startupState := api.NewStartupState()
 	startupState.RegisterMetrics(metricsReg.Registry)
@@ -175,7 +175,7 @@ func main() {
 	lspChannelConfigRepo := db.NewLSPChannelConfigRepository(database)
 	lspMagmaOrderRepo := db.NewLSPMagmaOrderRepository(database)
 	submarineSwapRepo := db.NewSubmarineSwapRepository(database)
-	mmmetrics.RegisterTradeStats(metricsReg.Registry, repo)
+	takermetrics.RegisterTradeStats(metricsReg.Registry, repo)
 	magmaCoordinator := &magma.Coordinator{
 		Client:             magma.NewClient(strings.TrimRight(envOr("MAGMA_LSP_BASE_URL", ""), "/")),
 		Offers:             magma.NewOffersClient(envOr("AMBOSS_GRAPHQL_URL", ""), envOr("AMBOSS_API_KEY", "")),
@@ -229,15 +229,15 @@ func main() {
 	})
 	b2 := bisq2.NewClient(bisq2RESTHost, bisq2APIPassword, nil)
 
-	// ── Telegram (shared bot: trade-chat relay + anomaly alerts, DEXMM webhook) ─
-	// Config is seeded from env (LoadConfig("DEXMM")) for backwards compatibility,
+	// ── Telegram (shared bot: trade-chat relay + anomaly alerts, DEXTAKER webhook) ─
+	// Config is seeded from env (LoadConfig("DEXTAKER")) for backwards compatibility,
 	// then overridden by the shared telegram_settings DB row when present. The
 	// store is the hot-reloadable runtime holder; the poller below keeps it in
 	// sync with the DB row so the UI can change credentials without a restart.
 	telegramSettingsRepo := db.NewTelegramSettingsRepository(database)
 	seedCfg := telegramCfg
 	if row, err := telegramSettingsRepo.Get(ctx); err == nil && strings.TrimSpace(row.BotToken) != "" {
-		webhookURL := strings.TrimSpace(row.DexmmWebhookURL)
+		webhookURL := strings.TrimSpace(row.DextakerWebhookURL)
 		if webhookURL == "" {
 			webhookURL = telegramCfg.WebhookURL
 		}
@@ -716,7 +716,7 @@ func main() {
 		apiServer.WithLNDWallet(lndClient)
 		magmaCoordinator.Wallet = func(context.Context) magma.LNDWallet { return lndClient }
 		lndHealthChecker.SetClient(lndClient)
-		mmmetrics.SetLNDStatsSource(lndStatsFetcher(lndClient))
+		takermetrics.SetLNDStatsSource(lndStatsFetcher(lndClient))
 		preTradeChecker.SetWallet(pretrade.WalletSourceFunc(func(ctx context.Context) ([]string, error) {
 			props, err := lndClient.ListWalletAddresses(ctx)
 			if err != nil {
@@ -810,7 +810,7 @@ func main() {
 		robosatsCoord.Wallet = lndClient
 		dexRelayWorker.SetLND(dexrelay.LNDAdapter{Client: lndClient})
 
-		// The coordinator is embedded in mm-controller. It can reserve sufficient
+		// The coordinator is embedded in taker-controller. It can reserve sufficient
 		// existing outbound balance even without Boltz configured, but it cannot
 		// initiate a swap until the URL and both operator fee ceilings are present.
 		walletRuntime := lndBoltzRuntime{client: lndClient}
@@ -944,7 +944,7 @@ func main() {
 // lndStatsFetcher adapts the live wallet client to the metrics LND collector. Wired
 // here (not in metrics) because metrics must not import wallethub — wallethub pulls in
 // the CEX connectors, which already record into metrics.
-func lndStatsFetcher(client *lnd.Client) mmmetrics.LNDStatsFunc {
+func lndStatsFetcher(client *lnd.Client) takermetrics.LNDStatsFunc {
 	parseSat := func(raw string) float64 {
 		v, err := strconv.ParseFloat(raw, 64)
 		if err != nil {
@@ -952,8 +952,8 @@ func lndStatsFetcher(client *lnd.Client) mmmetrics.LNDStatsFunc {
 		}
 		return v
 	}
-	return func(ctx context.Context) mmmetrics.LNDStats {
-		var s mmmetrics.LNDStats
+	return func(ctx context.Context) takermetrics.LNDStats {
+		var s takermetrics.LNDStats
 		if err := client.HealthCheck(ctx); err != nil {
 			return s
 		}
@@ -1255,7 +1255,7 @@ func readSecretFile(path string) (string, error) {
 // startTelegramSettingsPoller watches the shared telegram_settings row for
 // config_version changes and applies them at runtime: it rebuilds the store's
 // client, pushes the new client to the chat relay and anomaly notifier, and
-// re-registers the DEXMM webhook with Telegram when one is configured. This is
+// re-registers the DEXTAKER webhook with Telegram when one is configured. This is
 // the hot-reload path that lets the UI update bot credentials without a restart.
 func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsRepository, store *telegram.Store, relay *telegram.ChatRelay, anomaly *dexnotify.AnomalyNotifier) {
 	ticker := time.NewTicker(telegram.PollInterval)
@@ -1276,7 +1276,7 @@ func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsR
 			return
 		}
 		lastVersion = row.ConfigVersion
-		webhookURL := firstNonEmpty(row.DexmmWebhookURL, store.Get().WebhookURL)
+		webhookURL := firstNonEmpty(row.DextakerWebhookURL, store.Get().WebhookURL)
 		store.Set(telegram.Config{
 			Token:      row.BotToken,
 			ChatID:     row.ChatID,

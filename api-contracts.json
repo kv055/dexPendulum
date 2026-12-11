@@ -34,19 +34,19 @@
       "migrationState": "validated-legacy"
     },
     {
-      "id": "mm-public",
+      "id": "taker-public",
       "service": "dexTakerController",
       "audience": "public",
       "source": "dexTakerController/api/public.openapi.yaml",
-      "bundle": "api-docs/specs/dex-mm-controller/public.openapi.yaml",
+      "bundle": "api-docs/specs/dex-taker-controller/public.openapi.yaml",
       "migrationState": "validated-legacy"
     },
     {
-      "id": "mm-internal",
+      "id": "taker-internal",
       "service": "dexTakerController",
       "audience": "internal",
       "source": "dexTakerController/api/internal.openapi.yaml",
-      "bundle": "api-docs/specs/dex-mm-controller/internal.openapi.yaml",
+      "bundle": "api-docs/specs/dex-taker-controller/internal.openapi.yaml",
       "migrationState": "validated-legacy"
     },
     {

@@ -2,9 +2,9 @@
 
 ## Fresh wallet (default)
 
-For a **new** LND wallet you do not need to configure anything by hand. mm-controller's bootstrap supervisor runs on every startup and auto-provisions the wallet password: when `accounts.password` on the `LND wallet` account is empty, it generates a 256-bit secret, stores it encrypted in the database, and uses it for `InitWallet`. The password stays revealable via the dexMonitor Accounts panel (Account → Reveal). A password entered manually in the Accounts panel is always respected and never overwritten.
+For a **new** LND wallet you do not need to configure anything by hand. taker-controller's bootstrap supervisor runs on every startup and auto-provisions the wallet password: when `accounts.password` on the `LND wallet` account is empty, it generates a 256-bit secret, stores it encrypted in the database, and uses it for `InitWallet`. The password stays revealable via the dexMonitor Accounts panel (Account → Reveal). A password entered manually in the Accounts panel is always respected and never overwritten.
 
-On first startup, when LND reports `NON_EXISTING`, mm-controller calls LND's `GenSeed` API, commits that aezeed with `InitWallet`, and stores the 24-word phrase in `seeds.seed_phrase`. You do not generate or paste the seed yourself.
+On first startup, when LND reports `NON_EXISTING`, taker-controller calls LND's `GenSeed` API, commits that aezeed with `InitWallet`, and stores the 24-word phrase in `seeds.seed_phrase`. You do not generate or paste the seed yourself.
 
 The supervisor retries transient failures (database or LND still starting) forever. Permanent misconfigurations — missing `LND_HOST` / `LND_TLS_CERT_PATH` / `LND_MACAROON_PATH` or an invalid seed import file — stop the loop and surface through the startup diagnostics until fixed.
 
@@ -35,12 +35,12 @@ If your aezeed also uses a passphrase, create `./secrets/lnd_aezeed_passphrase` 
 
 ## How To Mount The Files
 
-The secret file only needs to be mounted into `mm-controller`, because `mm-controller` is the service that calls LND's `InitWallet` API.
+The secret file only needs to be mounted into `taker-controller`, because `taker-controller` is the service that calls LND's `InitWallet` API.
 
 Example bind mounts in `docker-compose.yml`:
 
 ```yaml
-# mm-controller:
+# taker-controller:
 #   env_file:
 #     - ./dexTakerController/.env
 #   environment:
@@ -63,20 +63,20 @@ The LND wallet password and aezeed are stored in Postgres and visible in the dex
 | Aezeed (24 words) | `seeds.seed_phrase` for that account |
 | Static channel backups | `lnd_channel_backups.multi_chan_backup` |
 
-`mm-controller` loads the wallet password and latest aezeed from the database before `InitWallet` / `UnlockWallet`. Do not put the wallet password in `.env` or compose env.
+`taker-controller` loads the wallet password and latest aezeed from the database before `InitWallet` / `UnlockWallet`. Do not put the wallet password in `.env` or compose env.
 
 Mounted `LND_SEED_MNEMONIC_FILE` may still be used once to import aezeed into `seeds` when restoring an existing wallet (Bisq-style). After import, the database is canonical. Leave seeds empty for a brand-new wallet so LND can generate the aezeed.
 
 ## Lightning static channel backups (SCB)
 
-SCB is **not** a file on disk in this stack. LND returns an encrypted backup blob via its REST API; mm-controller saves it in Postgres.
+SCB is **not** a file on disk in this stack. LND returns an encrypted backup blob via its REST API; taker-controller saves it in Postgres.
 
 | Step | What happens |
 |------|----------------|
 | Schema | **unified-api** applies `dexUnifiedApi/db/schema/14_lnd_channel_backups.sql` on startup. If the table is missing in Postgres, rebuild and restart unified-api first. |
-| Export | After LND wallet is ready, mm-controller exports SCB and inserts into `lnd_channel_backups`. Runs again on a periodic interval. |
+| Export | After LND wallet is ready, taker-controller exports SCB and inserts into `lnd_channel_backups`. Runs again on a periodic interval. |
 | UI | dexMonitor Accounts panel → LND wallet → **Channel backups** (metadata only). |
-| Recovery | After wiping `lnd-data`, keep aezeed + wallet password + SCB row in the DB. mm-controller re-inits the wallet and restores the SCB on that same startup. |
+| Recovery | After wiping `lnd-data`, keep aezeed + wallet password + SCB row in the DB. taker-controller re-inits the wallet and restores the SCB on that same startup. |
 
 Open Lightning channels **yourself** before expecting a backup row. With zero channels, export succeeds but stores nothing useful.
 

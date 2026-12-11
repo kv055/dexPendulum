@@ -12,7 +12,7 @@ The monitor no longer owns the Bisq node, Tor container, snapshot worker, or sha
 - Exposes REST and WebSocket endpoints for live offers, historical offers, stats, OHLC data, snapshot logs, payment method groups, and trading account administration.
 - Computes premium views using shared CEX price and trade-cost logic from `commons`.
 - Tracks offer lifecycle data and payment method grouping.
-- Proxies MM controller transaction endpoints under `/api/mm-controller/*`.
+- Proxies taker controller transaction endpoints under `/api/taker-controller/*`.
 - Provides an optional standalone `bisqstats` helper for reading closed-trade stats from a Bisq app data directory.
 
 ## Directory Layout
@@ -23,7 +23,7 @@ dexMonitor/
 +-- cmd/bisqstats/           # Optional closed-trades stats helper
 +-- internal/accounthealth/  # Account health models used by dashboard flows
 +-- internal/lifecycle/      # Offer lifecycle repository
-+-- internal/mmproxy/        # Proxy client for dexTakerController
++-- internal/takerproxy/        # Proxy client for dexTakerController
 +-- internal/ohlc/           # OHLC aggregation
 +-- internal/pastorders/     # Historical order aggregation
 +-- internal/paymentmethods/ # Payment method grouping service
@@ -83,10 +83,10 @@ Main endpoints:
 - `GET /api/payment_method_groups`
 - `GET /api/trade_cost_config`
 
-MM controller proxy endpoints:
+Taker controller proxy endpoints:
 
-- `GET /api/mm-controller/transactions`
-- `GET /api/mm-controller/transactions/{id}`
+- `GET /api/taker-controller/transactions`
+- `GET /api/taker-controller/transactions/{id}`
 
 Trading account administration:
 
@@ -120,7 +120,7 @@ Variables:
 | `DATABASE_URL` | `postgres://dex_monitor:dex_monitor@localhost:5432/dexarb?sslmode=disable` | Shared Postgres connection |
 | `SNAPSHOT_INTERVAL_MIN` | `1` | Interval size used by OHLC/snapshot-derived views |
 | `FRONTEND_DIR` | `./react-frontend/dist` | Built frontend directory |
-| `MM_CONTROLLER_API_URL` | `http://localhost:5001` | Upstream MM controller API |
+| `TAKER_CONTROLLER_API_URL` | `http://localhost:5001` | Upstream taker controller API |
 | `TOR_PROXY_ADDR` | `127.0.0.1:9050` | SOCKS5 proxy for network lookups that need Tor |
 | `DEXMONITOR_HEDGE_CONFIG` | unset | Optional hedge config override |
 | `STATS_API_ADDR` | `:9997` | Optional `bisqstats` helper listen address |

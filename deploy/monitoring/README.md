@@ -30,7 +30,7 @@ exporter            exporter    api     (dexMonitor)
 | `cadvisor` | ghcr.io/google/cadvisor:v0.60.6 | Per-container resource + Docker health metrics (≥ v0.54 needed on Docker's containerd image store) |
 | `postgres-exporter` | prometheuscommunity/postgres-exporter:v0.16.0 | PostgreSQL metrics |
 
-The application services (`unified-api`, `dexmonitor`, `mm-controller`, `fiat-controller`) expose their own `/metrics` endpoints and are scraped directly. The observability stack scrapes itself too (`loki`, `tempo`, `alloy`, `grafana` jobs), so a silently broken log/trace pipeline shows up on the *Observability health* dashboard instead of looking like "no errors". Grafana's `/grafana/metrics` is unauthenticated, so the nginx edge 404s it for outside callers.
+The application services (`unified-api`, `dexmonitor`, `taker-controller`, `fiat-controller`) expose their own `/metrics` endpoints and are scraped directly. The observability stack scrapes itself too (`loki`, `tempo`, `alloy`, `grafana` jobs), so a silently broken log/trace pipeline shows up on the *Observability health* dashboard instead of looking like "no errors". Grafana's `/grafana/metrics` is unauthenticated, so the nginx edge 404s it for outside callers.
 
 `unified-api` answers each scrape with live Postgres aggregates (`internal/dbmetrics`), so its job has a 25s `scrape_timeout`; with the 10s default ~2% of scrapes failed and blanked every unified-api series for that sample.
 
@@ -45,10 +45,10 @@ when a panel elsewhere says *No data*, check **Observability health** first.
 | Folder / file | What it answers |
 |---|---|
 | `system-overview.json` | Golden signals across metrics + logs (exchanges up, snapshot age, error rate, latency, recent errors) |
-| **Trading/** `trade-readiness.json` | Every precondition of the trade path on one screen: mm-controller / LND gates, account health by category, data freshness, and fail-closed conditions that only show in logs (CEX fee refresh, CEX policy, payment-email reader, phone heartbeat) |
+| **Trading/** `trade-readiness.json` | Every precondition of the trade path on one screen: taker-controller / LND gates, account health by category, data freshness, and fail-closed conditions that only show in logs (CEX fee refresh, CEX policy, payment-email reader, phone heartbeat) |
 | **Trading/** `opportunity-analytics.json` | **(Postgres)** Is there money on the table after costs? Best live offers by net premium; closed offers: profitable share, theoretical profit, execution window (how long profitable offers live), gross-vs-cost-vs-net by market, payment methods, best CEX route, hour of day, analyzer outcomes |
 | **Trading/** `trading-overview.json` | Live opportunity gauges: best net premium per direction (bid/ask), profitable offers, liquidity, premium distribution |
-| **Trading/** `trading-execution.json` | mm-controller trade engine: orders, hedge failures, tradeflow runs/recoveries, realized PnL, LND wallet/balances, Telegram API. Counters appear after their first event, so empty panels mean "no trades yet" |
+| **Trading/** `trading-execution.json` | taker-controller trade engine: orders, hedge failures, tradeflow runs/recoveries, realized PnL, LND wallet/balances, Telegram API. Counters appear after their first event, so empty panels mean "no trades yet" |
 | **Trading/** `business-pnl.json` | **(Postgres)** Realized PnL, per-trade PnL, transaction status funnel, fiat push pipeline |
 | **Trading/** `market-history.json` | **(Postgres)** Net-premium history from `order_lifecycle`, offer appearance/lifetime, reference price, snapshot cycle (defaults to 24h — `order_lifecycle` is 16M+ rows) |
 | **Trading/** `accounts-and-ws.json` | Trading-account health + live-feed WebSocket clients/broadcasts |
@@ -70,7 +70,9 @@ The logs/traces dashboards rely on the `loki` and `tempo` datasources (provision
 same label across metrics, logs and traces (`unified-api`, `unified-snapshot`,
 `dexmonitor`), so you can pivot between dashboards on one identity. Exceptions: Go
 runtime series (`go_*`, `process_*`) only carry the Prometheus `job` label, and
-mm-controller's HTTP/log `service` is `mmcontroller` while its job is `mm-controller`.
+taker-controller's HTTP/log `service` is `takercontroller` while its job is `taker-controller`.
+Before 2026-12 this service was `mm-controller` (log/HTTP `service` `mmcontroller`), so
+older series and logs carry those labels.
 
 ### Postgres datasource
 

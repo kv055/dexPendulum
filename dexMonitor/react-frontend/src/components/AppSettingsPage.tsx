@@ -21,7 +21,7 @@ const primaryButtonCls =
 // project's @theme; multi-word defaults need an explicit shade to be a valid
 // utility. Full class strings so Tailwind's JIT keeps them in the build.
 const serviceChipCls: Record<string, string> = {
-  'mm-controller': 'border-green/40 bg-green/10 text-green',
+  'taker-controller': 'border-green/40 bg-green/10 text-green',
   'fiat-controller': 'border-peach/40 bg-peach/10 text-peach',
   'unified-api': 'border-blue/40 bg-blue/10 text-blue',
   'unified-snapshot': 'border-indigo-400/40 bg-indigo-400/10 text-indigo-400',

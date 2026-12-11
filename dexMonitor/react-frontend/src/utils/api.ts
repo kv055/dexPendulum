@@ -41,7 +41,7 @@ import type {
 } from '../types';
 import { fetchResponse, request } from '../api/client';
 import type { ApiJson } from '../api/openapi';
-import type { DexConnectionReport, HodlHodlInstructionMapping } from '../api/mmControllerContract';
+import type { DexConnectionReport, HodlHodlInstructionMapping } from '../api/takerControllerContract';
 export { apiFetch, apiPost, apiPostWithHeaders } from '../api/client';
 export type { ApiResponseWithHeaders } from '../api/client';
 
@@ -195,15 +195,15 @@ export function deleteBankAccount(id: number) {
 }
 
 export function fetchLNDWalletStatus() {
-  return request<LNDWalletStatus>('/api/mm-controller/lnd/wallet');
+  return request<LNDWalletStatus>('/api/taker-controller/lnd/wallet');
 }
 
 export function fetchDexPendingLiquidity() {
-  return request<DexPendingLiquidity>('/api/mm-controller/transactions/dex-pending-liquidity');
+  return request<DexPendingLiquidity>('/api/taker-controller/transactions/dex-pending-liquidity');
 }
 
 export function fetchTransactionalLiquiditySettings() {
-  return request<TransactionalLiquiditySettings>('/api/mm-controller/transactional-liquidity');
+  return request<TransactionalLiquiditySettings>('/api/taker-controller/transactional-liquidity');
 }
 
 export function updateTransactionalLiquiditySettings(payload: {
@@ -217,32 +217,32 @@ export function updateTransactionalLiquiditySettings(payload: {
   fee_tier: 'economic';
   coupled_hedge: boolean;
 }) {
-  return request<TransactionalLiquiditySettings>('/api/mm-controller/transactional-liquidity', {
+  return request<TransactionalLiquiditySettings>('/api/taker-controller/transactional-liquidity', {
     method: 'PUT',
     body: JSON.stringify(payload),
   });
 }
 
 export function fetchLNDWalletState() {
-  return request<LNDWalletState>('/api/mm-controller/lnd/wallet/state');
+  return request<LNDWalletState>('/api/taker-controller/lnd/wallet/state');
 }
 
 export function fetchLNDChannelPresets() {
-  return request<LNDChannelPresetsResponse>('/api/mm-controller/lnd/channel-presets');
+  return request<LNDChannelPresetsResponse>('/api/taker-controller/lnd/channel-presets');
 }
 
 export function fetchServiceVersions() {
-  return request<ServiceVersions>('/api/mm-controller/service-versions');
+  return request<ServiceVersions>('/api/taker-controller/service-versions');
 }
 
 export function initLNDWallet() {
-  return request<LNDWalletInitResult>('/api/mm-controller/lnd/wallet/init', {
+  return request<LNDWalletInitResult>('/api/taker-controller/lnd/wallet/init', {
     method: 'POST',
   });
 }
 
 export function createLNDWalletAddress(label?: string) {
-  return request<LNDCreateAddressResult>('/api/mm-controller/lnd/addresses', {
+  return request<LNDCreateAddressResult>('/api/taker-controller/lnd/addresses', {
     method: 'POST',
     body: JSON.stringify({ label: label?.trim() ?? '' }),
   });
@@ -259,7 +259,7 @@ export function openLNDChannel(payload: {
   private?: boolean;
   allow_additional_channel?: boolean;
 }) {
-  return request<LNDOpenChannelResult>('/api/mm-controller/lnd/channels/open', {
+  return request<LNDOpenChannelResult>('/api/taker-controller/lnd/channels/open', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -270,29 +270,29 @@ export function closeLNDChannel(payload: {
   force?: boolean;
   sat_per_vbyte?: number;
 }) {
-  return request<LNDCloseChannelResult>('/api/mm-controller/lnd/channels/close', {
+  return request<LNDCloseChannelResult>('/api/taker-controller/lnd/channels/close', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 }
 
-export function fetchLSPChannel(){return request<LSPChannelConfig>('/api/mm-controller/lnd/lsp-channel')}
-export function updateLSPChannel(payload:LSPChannelConfig){return request<LSPChannelConfig>('/api/mm-controller/lnd/lsp-channel',{method:'PUT',body:JSON.stringify(payload)})}
-export function fetchLSPChannelStatus(){return request<LSPChannelStatus>('/api/mm-controller/lnd/lsp-channel/status')}
-export function fetchMagmaLSPInfo(pool = 'recommended'){return request<MagmaLSPInfo>(`/api/mm-controller/lnd/lsp-channel/magma/info?pool=${encodeURIComponent(pool)}`)}
-export function fetchMagmaOffers(){return request<MagmaOffer[]>('/api/mm-controller/lnd/lsp-channel/magma/offers')}
-export function fetchMagmaLSPOrders(limit = 10){return request<MagmaLSPOrder[]>(`/api/mm-controller/lnd/lsp-channel/magma/orders?limit=${limit}`)}
-export function fetchMagmaLSPOrder(id: string){return request<MagmaLSPOrder>(`/api/mm-controller/lnd/lsp-channel/magma/orders/${encodeURIComponent(id)}`)}
+export function fetchLSPChannel(){return request<LSPChannelConfig>('/api/taker-controller/lnd/lsp-channel')}
+export function updateLSPChannel(payload:LSPChannelConfig){return request<LSPChannelConfig>('/api/taker-controller/lnd/lsp-channel',{method:'PUT',body:JSON.stringify(payload)})}
+export function fetchLSPChannelStatus(){return request<LSPChannelStatus>('/api/taker-controller/lnd/lsp-channel/status')}
+export function fetchMagmaLSPInfo(pool = 'recommended'){return request<MagmaLSPInfo>(`/api/taker-controller/lnd/lsp-channel/magma/info?pool=${encodeURIComponent(pool)}`)}
+export function fetchMagmaOffers(){return request<MagmaOffer[]>('/api/taker-controller/lnd/lsp-channel/magma/offers')}
+export function fetchMagmaLSPOrders(limit = 10){return request<MagmaLSPOrder[]>(`/api/taker-controller/lnd/lsp-channel/magma/orders?limit=${limit}`)}
+export function fetchMagmaLSPOrder(id: string){return request<MagmaLSPOrder>(`/api/taker-controller/lnd/lsp-channel/magma/orders/${encodeURIComponent(id)}`)}
 export function createMagmaLSPOrder(payload: { pool: string; lsp_balance_sat: number; announce_channel: boolean; channel_expiry_blocks: number }) {
-  return request<MagmaLSPOrder>('/api/mm-controller/lnd/lsp-channel/magma/orders', { method: 'POST', body: JSON.stringify(payload) });
+  return request<MagmaLSPOrder>('/api/taker-controller/lnd/lsp-channel/magma/orders', { method: 'POST', body: JSON.stringify(payload) });
 }
 export function payMagmaLSPOrder(id: string, feeLimitSat?: number) {
-  return request<MagmaLSPOrder>(`/api/mm-controller/lnd/lsp-channel/magma/orders/${encodeURIComponent(id)}/pay`, {
+  return request<MagmaLSPOrder>(`/api/taker-controller/lnd/lsp-channel/magma/orders/${encodeURIComponent(id)}/pay`, {
     method: 'POST',
     body: JSON.stringify(feeLimitSat != null ? { fee_limit_sat: feeLimitSat } : {}),
   });
 }
-export function fetchSubmarineSwaps(){return request<SubmarineSwapRecord[]>('/api/mm-controller/lnd/submarine-swaps?limit=20')}
+export function fetchSubmarineSwaps(){return request<SubmarineSwapRecord[]>('/api/taker-controller/lnd/submarine-swaps?limit=20')}
 
 export function fetchCexDepositAddresses(accountId: number) {
   return request<ApiJson<'getApiTradingAccountsIdCexDepositAddresses'>>(`/api/trading/accounts/${accountId}/cex/deposit-addresses`);
@@ -375,28 +375,28 @@ export function fetchTradingWalletAddresses() {
 // --- Bisq1 payment-account profile (proxied to dexTakerController) ---
 
 export function fetchBisqPaymentAccounts() {
-  return request<{ payment_accounts: BisqPaymentAccount[] }>('/api/mm-controller/bisq/payment-accounts');
+  return request<{ payment_accounts: BisqPaymentAccount[] }>('/api/taker-controller/bisq/payment-accounts');
 }
 
 export function fetchBisqPaymentMethods() {
-  return request<{ payment_methods: BisqPaymentMethod[] }>('/api/mm-controller/bisq/payment-methods');
+  return request<{ payment_methods: BisqPaymentMethod[] }>('/api/taker-controller/bisq/payment-methods');
 }
 
 export function fetchBisqPaymentAccountForm(paymentMethodId: string) {
   return request<BisqPaymentAccountForm>(
-    `/api/mm-controller/bisq/payment-methods/${encodeURIComponent(paymentMethodId)}/form`,
+    `/api/taker-controller/bisq/payment-methods/${encodeURIComponent(paymentMethodId)}/form`,
   );
 }
 
 export function createBisqPaymentAccount(payload: BisqCreatePaymentAccountPayload) {
-  return request<BisqPaymentAccount>('/api/mm-controller/bisq/payment-accounts', {
+  return request<BisqPaymentAccount>('/api/taker-controller/bisq/payment-accounts', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 }
 
 export function deleteBisqPaymentAccount(id: string) {
-  return request<{ ok: boolean }>(`/api/mm-controller/bisq/payment-accounts/${encodeURIComponent(id)}`, {
+  return request<{ ok: boolean }>(`/api/taker-controller/bisq/payment-accounts/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   });
 }
@@ -408,7 +408,7 @@ export function fetchBisqPaymentAccountMappings() {
     payment_method_name: string;
     currency: string;
     bisq_payment_account_id: string;
-  }> }>('/api/mm-controller/bisq/payment-account-mappings');
+  }> }>('/api/taker-controller/bisq/payment-account-mappings');
 }
 
 export function upsertBisqPaymentAccountMapping(payload: {
@@ -417,7 +417,7 @@ export function upsertBisqPaymentAccountMapping(payload: {
   bisq_payment_account_id: string;
   local_account_id?: number;
 }) {
-  return request('/api/mm-controller/bisq/payment-account-mappings', {
+  return request('/api/taker-controller/bisq/payment-account-mappings', {
     method: 'PUT',
     body: JSON.stringify(payload),
   });
@@ -426,14 +426,14 @@ export function upsertBisqPaymentAccountMapping(payload: {
 // --- Per-payment-method DEX connections (proxied to dexTakerController) ---
 
 export function fetchDexConnections() {
-  return request<DexConnectionReport>('/api/mm-controller/payment-methods/dex-connections');
+  return request<DexConnectionReport>('/api/taker-controller/payment-methods/dex-connections');
 }
 
 export function upsertHodlHodlInstructionMapping(payload: {
   payment_method_name: string;
   hodlhodl_instruction_id: string;
 }) {
-  return request<HodlHodlInstructionMapping>('/api/mm-controller/hodlhodl/payment-instruction-mappings', {
+  return request<HodlHodlInstructionMapping>('/api/taker-controller/hodlhodl/payment-instruction-mappings', {
     method: 'PUT',
     body: JSON.stringify(payload),
   });
@@ -445,7 +445,7 @@ export function createHodlHodlInstruction(payload: {
   name: string;
   details: string;
 }) {
-  return request<HodlHodlInstructionMapping>('/api/mm-controller/hodlhodl/payment-instructions', {
+  return request<HodlHodlInstructionMapping>('/api/taker-controller/hodlhodl/payment-instructions', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
@@ -453,12 +453,12 @@ export function createHodlHodlInstruction(payload: {
 
 export function fetchBisqFundingDestination() {
   return request<{ destination: { id: number; address: string; is_active: boolean } | null }>(
-    '/api/mm-controller/bisq/funding-destination',
+    '/api/taker-controller/bisq/funding-destination',
   );
 }
 
 export function setBisqFundingDestination(address: string) {
-  return request('/api/mm-controller/bisq/funding-destination', {
+  return request('/api/taker-controller/bisq/funding-destination', {
     method: 'PUT',
     body: JSON.stringify({ address }),
   });
@@ -467,15 +467,15 @@ export function setBisqFundingDestination(address: string) {
 // --- Bisq1 daemon wallet management ---
 
 export function fetchBisqWalletBalances() {
-  return request<BisqWalletBalances>('/api/mm-controller/bisq/wallet/balances');
+  return request<BisqWalletBalances>('/api/taker-controller/bisq/wallet/balances');
 }
 
 export function fetchBisqWalletAddresses() {
-  return request<{ addresses: BisqWalletAddress[] }>('/api/mm-controller/bisq/wallet/addresses');
+  return request<{ addresses: BisqWalletAddress[] }>('/api/taker-controller/bisq/wallet/addresses');
 }
 
 export function fetchBisqWalletTransactions() {
-  return request<{ transactions: BisqWalletTransaction[] }>('/api/mm-controller/bisq/wallet/transactions');
+  return request<{ transactions: BisqWalletTransaction[] }>('/api/taker-controller/bisq/wallet/transactions');
 }
 
 export function withdrawBisqWallet(payload: {
@@ -485,14 +485,14 @@ export function withdrawBisqWallet(payload: {
   memo?: string;
   password?: string;
 }) {
-  return request<{ transaction: BisqWalletTransaction }>('/api/mm-controller/bisq/wallet/withdraw', {
+  return request<{ transaction: BisqWalletTransaction }>('/api/taker-controller/bisq/wallet/withdraw', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 }
 
 export function unlockBisqWallet(password: string, timeoutSeconds = 300) {
-  return request<{ ok: boolean }>('/api/mm-controller/bisq/wallet/unlock', {
+  return request<{ ok: boolean }>('/api/taker-controller/bisq/wallet/unlock', {
     method: 'POST',
     body: JSON.stringify({ password, timeout_seconds: timeoutSeconds }),
   });

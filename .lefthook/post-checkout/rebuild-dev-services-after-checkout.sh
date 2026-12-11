@@ -27,7 +27,7 @@ dev_services=(
 	tor
 	unified-api
 	unified-snapshot
-	mm-controller
+	taker-controller
 	fiat-controller
 	dexmonitor
 )
@@ -77,7 +77,7 @@ for path in "${changed_paths[@]}"; do
 		commons/*)
 			add_service unified-api
 			add_service unified-snapshot
-			add_service mm-controller
+			add_service taker-controller
 			add_service fiat-controller
 			add_service dexmonitor
 			;;
@@ -92,7 +92,7 @@ for path in "${changed_paths[@]}"; do
 			add_service dexmonitor
 			;;
 		dexTakerController|dexTakerController/*)
-			add_service mm-controller
+			add_service taker-controller
 			;;
 		dexFiatController|dexFiatController/*)
 			add_service fiat-controller

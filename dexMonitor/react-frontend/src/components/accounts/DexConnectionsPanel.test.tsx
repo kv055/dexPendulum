@@ -14,7 +14,7 @@ vi.mock('../../utils/api', async importOriginal => {
   return { ...actual, ...mocks };
 });
 
-import type { DexConnectionMethod } from '../../api/mmControllerContract';
+import type { DexConnectionMethod } from '../../api/takerControllerContract';
 import { DexConnectionsPanel } from './DexConnectionsPanel';
 import { connectionCounts } from './dexConnectionCounts';
 

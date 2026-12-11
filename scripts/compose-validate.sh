@@ -3,9 +3,9 @@
 # migration expects. Runs `docker compose config` (which fully resolves
 # interpolation and env_file merges) and checks:
 #   - no service uses network_mode: host
-#   - mm-controller reaches every upstream by docker DNS, not localhost
+#   - taker-controller reaches every upstream by docker DNS, not localhost
 #   - lnd's TLS cert carries the "lnd" SAN so https://lnd:8080 verifies
-#   - dexmonitor reaches mm-controller by docker DNS, not host.docker.internal
+#   - dexmonitor reaches taker-controller by docker DNS, not host.docker.internal
 #
 # Designed to run both locally (with real .env files) and in CI (without):
 # any env_file referenced by a service that doesn't exist on disk is
@@ -106,7 +106,7 @@ assert_absent() {
 # assert_in_service checks that needle appears within one service's resolved
 # config block. Used for env vars that aren't unique across services (e.g.
 # INTERNAL_API_SECRET is also set on unified-api/unified-snapshot, so a global
-# grep would pass even if mm-controller's were removed).
+# grep would pass even if taker-controller's were removed).
 assert_in_service() {
 	local label="$1" service="$2" needle="$3"
 	local block
@@ -162,18 +162,18 @@ echo "Checking compose topology from $COMPOSE_FILE"
 # No service may use host networking — everything must be on the bridge.
 assert_absent "no service uses network_mode: host" "network_mode: host"
 
-# mm-controller reaches every upstream by docker DNS.
-assert_contains "mm-controller BISQ_GRPC_HOST=bisq:9998"         "BISQ_GRPC_HOST: bisq:9998"
-assert_contains "mm-controller POSTGRES_HOST=postgres"           "POSTGRES_HOST: postgres"
-assert_contains "mm-controller LND_HOST=https://lnd:8080"        "LND_HOST: https://lnd:8080"
-assert_contains "mm-controller TOR_PROXY_URL=socks5h://tor:9050" "TOR_PROXY_URL: socks5h://tor:9050"
-assert_in_service "mm-controller INTERNAL_API_SECRET wired (protected API)" "mm-controller" "INTERNAL_API_SECRET:"
+# taker-controller reaches every upstream by docker DNS.
+assert_contains "taker-controller BISQ_GRPC_HOST=bisq:9998"         "BISQ_GRPC_HOST: bisq:9998"
+assert_contains "taker-controller POSTGRES_HOST=postgres"           "POSTGRES_HOST: postgres"
+assert_contains "taker-controller LND_HOST=https://lnd:8080"        "LND_HOST: https://lnd:8080"
+assert_contains "taker-controller TOR_PROXY_URL=socks5h://tor:9050" "TOR_PROXY_URL: socks5h://tor:9050"
+assert_in_service "taker-controller INTERNAL_API_SECRET wired (protected API)" "taker-controller" "INTERNAL_API_SECRET:"
 
 # lnd's cert must include the docker DNS name so https://lnd:8080 verifies.
 assert_contains "lnd TLS cert includes lnd SAN" "--tlsextradomain=lnd"
 
-# dexmonitor reaches mm-controller by docker DNS, not host.docker.internal.
-assert_contains "dexmonitor reaches mm-controller by DNS" "MM_CONTROLLER_API_URL: http://mm-controller:5001"
+# dexmonitor reaches taker-controller by docker DNS, not host.docker.internal.
+assert_contains "dexmonitor reaches taker-controller by DNS" "TAKER_CONTROLLER_API_URL: http://taker-controller:5001"
 assert_absent "no host.docker.internal in dexmonitor"     "host.docker.internal:5001"
 
 # Maddy is receive-only when enabled: SMTP 25 is public, IMAP stays on the
@@ -256,7 +256,7 @@ fi
 assert_absent_in_public_service "public instance has no internal API secret"  "dexmonitor-public" "INTERNAL_API_SECRET"
 assert_absent_in_public_service "public instance has no encryption key"       "dexmonitor-public" "APP_ENCRYPTION_KEY"
 assert_absent_in_public_service "public instance has no Bisq credentials"     "dexmonitor-public" "BISQ_API_PASSWORD"
-assert_absent_in_public_service "public instance has no mm-controller URL"    "dexmonitor-public" "MM_CONTROLLER_API_URL"
+assert_absent_in_public_service "public instance has no taker-controller URL"    "dexmonitor-public" "TAKER_CONTROLLER_API_URL"
 assert_absent_in_public_service "public instance has no fiat-controller URL"  "dexmonitor-public" "FIAT_CONTROLLER_URL"
 assert_absent_in_public_service "public instance has no push secrets"         "dexmonitor-public" "PUSHPUSH_NOTIFY_SECRET"
 # Loopback-only publish: nothing forwards to it publicly until a domain edge

@@ -376,7 +376,7 @@ Add each value to **Settings → Secrets and variables → Actions** in the GitH
 | `DOTENV_PRIVATE_KEY_ROOT` | root `.env.keys` |
 | `DOTENV_PRIVATE_KEY_UNIFIED_API` | `dexUnifiedApi/.env.keys` |
 | `DOTENV_PRIVATE_KEY_MONITOR` | `dexMonitor/.env.keys` |
-| `DOTENV_PRIVATE_KEY_MM_CONTROLLER` | `dexTakerController/.env.keys` |
+| `DOTENV_PRIVATE_KEY_TAKER_CONTROLLER` | `dexTakerController/.env.keys` |
 | `DOTENV_PRIVATE_KEY_FIAT_CONTROLLER` | `dexFiatController/.env.keys` |
 
 Keep `.env.keys` backed up securely (password manager, encrypted vault). If a key is lost the `.env.enc` cannot be decrypted and secrets must be rotated.

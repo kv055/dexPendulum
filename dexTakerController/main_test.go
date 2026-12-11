@@ -103,11 +103,11 @@ func TestResolveDatabaseURL(t *testing.T) {
 				"POSTGRES_HOST":     "postgres",
 				"POSTGRES_PORT":     "5432",
 				"POSTGRES_DB":       "dexarb",
-				"POSTGRES_USER":     "dex_mm_controller",
+				"POSTGRES_USER":     "dex_taker_controller",
 				"POSTGRES_PASSWORD": "s3cret",
 				"DATABASE_URL":      "postgres://ignored:ignored@localhost:5432/ignored?sslmode=disable",
 			},
-			want: "postgres://dex_mm_controller:s3cret@postgres:5432/dexarb?sslmode=disable",
+			want: "postgres://dex_taker_controller:s3cret@postgres:5432/dexarb?sslmode=disable",
 		},
 		{
 			name: "POSTGRES_HOST wins over DATABASE_URL",
@@ -116,7 +116,7 @@ func TestResolveDatabaseURL(t *testing.T) {
 				"POSTGRES_USER":     "u",
 				"POSTGRES_PASSWORD": "p",
 				"POSTGRES_DB":       "mydb",
-				"DATABASE_URL":      "postgres://dex_mm_controller:oldpw@localhost:5432/dexarb?sslmode=disable",
+				"DATABASE_URL":      "postgres://dex_taker_controller:oldpw@localhost:5432/dexarb?sslmode=disable",
 			},
 			want: "postgres://u:p@db.internal:5432/mydb?sslmode=disable",
 		},
@@ -132,9 +132,9 @@ func TestResolveDatabaseURL(t *testing.T) {
 			name: "POSTGRES_HOST empty falls back to DATABASE_URL",
 			env: map[string]string{
 				"POSTGRES_HOST": "",
-				"DATABASE_URL":  "postgres://dex_mm_controller:pw@localhost:5432/dexarb?sslmode=disable",
+				"DATABASE_URL":  "postgres://dex_taker_controller:pw@localhost:5432/dexarb?sslmode=disable",
 			},
-			want: "postgres://dex_mm_controller:pw@localhost:5432/dexarb?sslmode=disable",
+			want: "postgres://dex_taker_controller:pw@localhost:5432/dexarb?sslmode=disable",
 		},
 	}
 

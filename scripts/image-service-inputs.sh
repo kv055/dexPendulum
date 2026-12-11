@@ -13,7 +13,7 @@ image_input_services() {
   printf '%s\n' \
     tor bisq bisq2 bitcoind-rpc-proxy \
     unified-api unified-snapshot postgres-backup \
-    dexmonitor mm-controller fiat-controller
+    dexmonitor taker-controller fiat-controller
 }
 
 image_service_variable() {
@@ -29,7 +29,7 @@ image_service_build() {
     unified-snapshot) echo '. dexUnifiedApi/Dockerfile.snapshot' ;;
     postgres-backup) echo '. dexUnifiedApi/Dockerfile.backup' ;;
     dexmonitor) echo '. dexMonitor/Dockerfile' ;;
-    mm-controller) echo '. dexTakerController/Dockerfile' ;;
+    taker-controller) echo '. dexTakerController/Dockerfile' ;;
     fiat-controller) echo '. dexFiatController/Dockerfile' ;;
     *) return 1 ;;
   esac
@@ -146,7 +146,7 @@ image_service_inputs_changed() {
         ':!:**/*_test.go' ':!:**/testdata/**' \
         ':!:**/*_test.ts' ':!:**/*_test.tsx' ':!:**/e2e/**'
       ;;
-    mm-controller)
+    taker-controller)
       repo_tree_paths_changed dexTakerController "$from_sha" "$to_sha" \
         Dockerfile go.mod go.sum main.go main_lnd_backup.go main_lnd_provision.go \
         boltz_runtime.go internal ':!:**/*_test.go' ':!:**/testdata/**'

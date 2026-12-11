@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 // These namespaces are forwarded without response transformation by dexMonitor.
 export function upstreamPath(path) {
-  if (path.startsWith('/api/mm-controller/')) return path.replace('/api/mm-controller/', '/api/');
+  if (path.startsWith('/api/taker-controller/')) return path.replace('/api/taker-controller/', '/api/');
   return path.match(/^\/api\/trading\/accounts\/\{id\}\/cex\//)
     ? path.replace('/api/trading/accounts/{id}/cex/', '/api/cex/')
     : null;

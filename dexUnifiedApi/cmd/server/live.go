@@ -157,7 +157,7 @@ type liveOfferRoute struct {
 }
 
 // resolvedRoute is the executable route selected by Unified API. Consumers pass
-// it to MM controller unchanged, avoiding a second route calculation there.
+// it to taker controller unchanged, avoiding a second route calculation there.
 type resolvedRoute struct {
 	ConfigVersion          int64           `json:"config_version"`
 	SnapshotRevision       int64           `json:"snapshot_revision"`

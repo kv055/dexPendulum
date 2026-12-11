@@ -6,7 +6,7 @@ import { checkProxyContracts } from './proxy-contracts.mjs';
 
 const read = path => parse(fs.readFileSync(new URL(path, import.meta.url), 'utf8'));
 const monitor = read('../../api-docs/specs/dex-monitor/public.openapi.yaml');
-const mm = read('../../api-docs/specs/dex-mm-controller/internal.openapi.yaml');
+const mm = read('../../api-docs/specs/dex-taker-controller/internal.openapi.yaml');
 
 test('bundled proxy contracts agree, including raw routes', () => {
   assert.ok(checkProxyContracts(monitor, mm) > 40);
@@ -20,7 +20,7 @@ test('original deposit-address object mistake fails the CI guard', () => {
 
 test('raw proxy response drift also fails', () => {
   const broken = structuredClone(monitor);
-  broken.paths['/api/mm-controller/lnd/submarine-swaps'].get.responses['200'].content['application/json'].schema = { type: 'object' };
+  broken.paths['/api/taker-controller/lnd/submarine-swaps'].get.responses['200'].content['application/json'].schema = { type: 'object' };
   assert.throws(() => checkProxyContracts(broken, mm), /submarine-swaps.*differs/);
 });
 

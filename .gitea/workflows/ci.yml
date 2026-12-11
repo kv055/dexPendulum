@@ -539,7 +539,7 @@ jobs:
           - service: dexmonitor
             context: .
             dockerfile: dexMonitor/Dockerfile
-          - service: mm-controller
+          - service: taker-controller
             context: .
             dockerfile: dexTakerController/Dockerfile
           # totp-api disabled (see docker-compose.yml / services/totp-api/Dockerfile)
@@ -853,7 +853,7 @@ jobs:
           KEY_ROOT:            ${{ secrets.DOTENV_PRIVATE_KEY_ROOT }}
           KEY_UNIFIED_API:     ${{ secrets.DOTENV_PRIVATE_KEY_UNIFIED_API }}
           KEY_MONITOR:         ${{ secrets.DOTENV_PRIVATE_KEY_MONITOR }}
-          KEY_MM_CONTROLLER:   ${{ secrets.DOTENV_PRIVATE_KEY_MM_CONTROLLER }}
+          KEY_TAKER_CONTROLLER:   ${{ secrets.DOTENV_PRIVATE_KEY_TAKER_CONTROLLER }}
           KEY_FIAT_CONTROLLER: ${{ secrets.DOTENV_PRIVATE_KEY_FIAT_CONTROLLER }}
         run: |
           set -Eeuo pipefail

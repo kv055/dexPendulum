@@ -85,7 +85,7 @@ func init() {
 	config.RequireEnvSet(
 		"POSTGRES_UNIFIED_API_PASSWORD",
 		"POSTGRES_MONITOR_PASSWORD",
-		"POSTGRES_MM_CONTROLLER_PASSWORD",
+		"POSTGRES_TAKER_CONTROLLER_PASSWORD",
 		"POSTGRES_FIAT_CONTROLLER_PASSWORD",
 	)
 	adminDatabaseURL = config.PostgresAdminURLFromEnv()
@@ -2385,12 +2385,12 @@ func main() {
 		os.Exit(1)
 	}
 	if err := dbutil.EnsureAppRoles(adminDB, dbutil.RoleBootstrapConfig{
-		DatabaseName:           config.EnvOrDefault("POSTGRES_DB", "dexarb"),
-		UnifiedAPIPassword:     config.RequireEnv("POSTGRES_UNIFIED_API_PASSWORD"),
-		MonitorPassword:        config.RequireEnv("POSTGRES_MONITOR_PASSWORD"),
-		MMControllerPassword:   config.RequireEnv("POSTGRES_MM_CONTROLLER_PASSWORD"),
-		FiatControllerPassword: config.RequireEnv("POSTGRES_FIAT_CONTROLLER_PASSWORD"),
-		GrafanaROPassword:      config.EnvOrDefault("POSTGRES_GRAFANA_RO_PASSWORD", ""),
+		DatabaseName:            config.EnvOrDefault("POSTGRES_DB", "dexarb"),
+		UnifiedAPIPassword:      config.RequireEnv("POSTGRES_UNIFIED_API_PASSWORD"),
+		MonitorPassword:         config.RequireEnv("POSTGRES_MONITOR_PASSWORD"),
+		TakerControllerPassword: config.RequireEnv("POSTGRES_TAKER_CONTROLLER_PASSWORD"),
+		FiatControllerPassword:  config.RequireEnv("POSTGRES_FIAT_CONTROLLER_PASSWORD"),
+		GrafanaROPassword:       config.EnvOrDefault("POSTGRES_GRAFANA_RO_PASSWORD", ""),
 	}); err != nil {
 		slog.ErrorContext(ctx, "database admin setup error", "err", err)
 		os.Exit(1)

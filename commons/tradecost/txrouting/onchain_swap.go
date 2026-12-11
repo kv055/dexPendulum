@@ -241,7 +241,7 @@ func (c *boltzFeeCache) get() boltzFees {
 }
 
 // This read-only shared cost estimator consumes public fee metadata. Swap
-// creation, signing, claiming and refunding live exclusively in mm-controller
+// creation, signing, claiming and refunding live exclusively in taker-controller
 // and use the official Boltz client library there.
 func fetchBoltzSubmarineFees() (boltzFees, error) {
 	req, err := http.NewRequest(http.MethodGet, boltzSubmarineURL, nil)

@@ -4,7 +4,7 @@ import type { HedgePositionUpdate } from '../types';
 const RECONNECT_DELAY_MS = 5_000;
 
 // useHedgeStream subscribes to the live, normalized hedge-position WebSocket for a
-// venue, relayed through dexMonitor from mm-controller. It reconnects on close with a
+// venue, relayed through dexMonitor from taker-controller. It reconnects on close with a
 // fixed delay and only connects while a venue is known. Returns the latest position
 // snapshot (or null) and the live socket-connected flag. Note: `position.connected`
 // reflects the upstream exchange feed health, which is distinct from `connected`

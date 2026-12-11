@@ -21,9 +21,9 @@ func TestExecutionQuoteProductionProxy(t *testing.T) {
 		_, _ = w.Write([]byte(`{"quote_id":"q"}`))
 	}))
 	defer upstream.Close()
-	oldURL, oldSecret := unifiedAPIURL, mmInternalSecret
-	defer func() { unifiedAPIURL, mmInternalSecret = oldURL, oldSecret }()
-	unifiedAPIURL, mmInternalSecret = upstream.URL, "test-secret"
+	oldURL, oldSecret := unifiedAPIURL, takerInternalSecret
+	defer func() { unifiedAPIURL, takerInternalSecret = oldURL, oldSecret }()
+	unifiedAPIURL, takerInternalSecret = upstream.URL, "test-secret"
 	mux := http.NewServeMux()
 	registerRawBackendRoutes(mux)
 	w := httptest.NewRecorder()

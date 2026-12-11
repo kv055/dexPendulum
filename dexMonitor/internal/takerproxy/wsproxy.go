@@ -1,4 +1,4 @@
-package mmproxy
+package takerproxy
 
 import (
 	"context"
@@ -33,17 +33,17 @@ func sameOriginWS(r *http.Request) bool {
 }
 
 // ForwardWebSocket relays a WebSocket connection to the market-maker controller. It
-// upgrades the inbound browser request, dials mm-controller at the equivalent ws(s)
+// upgrades the inbound browser request, dials taker-controller at the equivalent ws(s)
 // URL (BaseURL's http scheme mapped to ws, with path + query carried through), and
 // pumps frames in both directions until either side closes.
 func (p *Proxy) ForwardWebSocket(w http.ResponseWriter, r *http.Request, path string) {
 	target, err := p.wsTargetURL(path, r.URL.RawQuery)
 	if err != nil {
-		http.Error(w, "mm controller websocket url is invalid", http.StatusInternalServerError)
+		http.Error(w, "taker controller websocket url is invalid", http.StatusInternalServerError)
 		return
 	}
 
-	// Dial mm-controller first so a failure can still return a clean HTTP error
+	// Dial taker-controller first so a failure can still return a clean HTTP error
 	// before we hijack the inbound connection.
 	dialCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
@@ -91,7 +91,7 @@ func (p *Proxy) wsTargetURL(path, rawQuery string) (string, error) {
 	return targetURL.String(), nil
 }
 
-// pumpBidirectional copies messages between the browser client and mm-controller
+// pumpBidirectional copies messages between the browser client and taker-controller
 // upstream until either connection errors, then unblocks the other direction by
 // closing both connections.
 func pumpBidirectional(client, upstream *websocket.Conn) {

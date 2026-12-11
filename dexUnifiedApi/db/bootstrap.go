@@ -6,12 +6,12 @@ import (
 )
 
 const (
-	roleUnifiedAPI     = "dex_unified_api"
-	roleMonitor        = "dex_monitor"
-	roleMMController   = "dex_mm_controller"
-	roleFiatController = "dex_fiat_controller"
-	roleGrafanaRO      = "dex_grafana_ro"
-	roleMonitorPublic  = "dex_monitor_public"
+	roleUnifiedAPI      = "dex_unified_api"
+	roleMonitor         = "dex_monitor"
+	roleTakerController = "dex_taker_controller"
+	roleFiatController  = "dex_fiat_controller"
+	roleGrafanaRO       = "dex_grafana_ro"
+	roleMonitorPublic   = "dex_monitor_public"
 )
 
 // monitorPublicTables are the market tables the public monitor
@@ -45,8 +45,8 @@ type RoleBootstrapConfig struct {
 	UnifiedAPIPassword string
 	// MonitorPassword is the monitor password value for the role bootstrap config.
 	MonitorPassword string
-	// MMControllerPassword is the mmcontroller password value for the role bootstrap config.
-	MMControllerPassword string
+	// TakerControllerPassword is the taker controller password value for the role bootstrap config.
+	TakerControllerPassword string
 	// FiatControllerPassword is a fiat-denominated fiat controller password value.
 	FiatControllerPassword string
 	// GrafanaROPassword is the password for the read-only Grafana datasource
@@ -70,7 +70,7 @@ func EnsureAppRoles(admin *DB, cfg RoleBootstrapConfig) error {
 	}{
 		{name: roleUnifiedAPI, password: cfg.UnifiedAPIPassword},
 		{name: roleMonitor, password: cfg.MonitorPassword},
-		{name: roleMMController, password: cfg.MMControllerPassword},
+		{name: roleTakerController, password: cfg.TakerControllerPassword},
 		{name: roleFiatController, password: cfg.FiatControllerPassword},
 	}
 

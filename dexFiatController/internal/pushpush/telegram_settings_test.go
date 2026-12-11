@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS telegram_settings (
     id INT PRIMARY KEY DEFAULT 1,
     bot_token TEXT NOT NULL DEFAULT '',
     chat_id TEXT NOT NULL DEFAULT '',
-    dexmm_webhook_url TEXT NOT NULL DEFAULT '',
+    dextaker_webhook_url TEXT NOT NULL DEFAULT '',
     pushpush_webhook_url TEXT NOT NULL DEFAULT '',
     config_version BIGINT NOT NULL DEFAULT 1,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,

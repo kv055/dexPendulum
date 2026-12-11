@@ -146,7 +146,7 @@ function groupPreTradeChecks(checks: PreTradeCheckResult[], isHedgeless: boolean
       name: 'liquidity_pool',
       label: 'BTC liquidity pool',
       passed: false,
-      message: 'BTC liquidity pool check was not returned by the server; rebuild mm-controller.',
+      message: 'BTC liquidity pool check was not returned by the server; rebuild taker-controller.',
     });
   }
   if (isLightningRoute && !byName.has('lightning_liquidity') && !byName.has('lsp_channel')) {
@@ -154,7 +154,7 @@ function groupPreTradeChecks(checks: PreTradeCheckResult[], isHedgeless: boolean
       name: 'lightning_liquidity',
       label: 'LND Lightning liquidity',
       passed: false,
-      message: 'Lightning liquidity check was not returned by the server; rebuild mm-controller.',
+      message: 'Lightning liquidity check was not returned by the server; rebuild taker-controller.',
     });
   }
   if (isHedgeless && byName.has('capital') && byName.get('capital')!.label === 'Sufficient capital') {

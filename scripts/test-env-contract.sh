@@ -28,7 +28,7 @@ write_fixture() {
 ROOT|.
 UNIFIED_API|dexUnifiedApi
 MONITOR|dexMonitor
-MM_CONTROLLER|dexTakerController
+TAKER_CONTROLLER|dexTakerController
 FIAT_CONTROLLER|dexFiatController
 EOF
 }

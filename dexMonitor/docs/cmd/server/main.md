@@ -597,17 +597,17 @@ This function is part of the `main` package implementation.
 
 Signature: `func compactSnapshotExchanges(exchanges map[string]any) map[string]any`
 
-### `handleMmControllerTransactions`
+### `handleTakerControllerTransactions`
 
 This function is part of the `main` package implementation.
 
-Signature: `func handleMmControllerTransactions(w http.ResponseWriter, r *http.Request)`
+Signature: `func handleTakerControllerTransactions(w http.ResponseWriter, r *http.Request)`
 
-### `handleMmControllerTransactionByID`
+### `handleTakerControllerTransactionByID`
 
 This function is part of the `main` package implementation.
 
-Signature: `func handleMmControllerTransactionByID(w http.ResponseWriter, r *http.Request)`
+Signature: `func handleTakerControllerTransactionByID(w http.ResponseWriter, r *http.Request)`
 
 ### `handleHealth`
 
@@ -893,11 +893,11 @@ This function is part of the `main` package implementation.
 
 Signature: `func offerBool(o map[string]any, key string) bool`
 
-### `forwardMMControllerJSON`
+### `forwardTakerControllerJSON`
 
 This function is part of the `main` package implementation.
 
-Signature: `func forwardMMControllerJSON(w http.ResponseWriter, r *http.Request, path string)`
+Signature: `func forwardTakerControllerJSON(w http.ResponseWriter, r *http.Request, path string)`
 
 ### `queryIntPtr`
 
@@ -931,14 +931,14 @@ Signature: `func writeError(w http.ResponseWriter, err error)`
 - `databaseURL`: No inline declaration comment is present.
 - `snapshotIntervalMin`: No inline declaration comment is present.
 - `frontendDir`: No inline declaration comment is present.
-- `mmControllerAPIURL`: No inline declaration comment is present.
+- `takerControllerAPIURL`: No inline declaration comment is present.
 - `db`: No inline declaration comment is present.
 - `pmService`: No inline declaration comment is present.
 - `priceManager`: No inline declaration comment is present.
 - `lifecycleRepo`: No inline declaration comment is present.
 - `ohlcService`: No inline declaration comment is present.
 - `snapshotLogRepo`: No inline declaration comment is present.
-- `mmProxy`: No inline declaration comment is present.
+- `takerProxy`: No inline declaration comment is present.
 - `tradingAccountRepo`: No inline declaration comment is present.
 - `cexPricesMu`: No inline declaration comment is present.
 - `cexPrices`: No inline declaration comment is present.
@@ -966,7 +966,7 @@ Signature: `func writeError(w http.ResponseWriter, err error)`
 - `commons/prices`
 - `commons/tradecost`
 - `dexmonitor/internal/lifecycle`
-- `dexmonitor/internal/mmproxy`
+- `dexmonitor/internal/takerproxy`
 - `dexmonitor/internal/ohlc`
 - `dexmonitor/internal/pastorders`
 - `dexmonitor/internal/paymentmethods`

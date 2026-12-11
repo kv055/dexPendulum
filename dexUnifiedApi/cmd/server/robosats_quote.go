@@ -57,7 +57,7 @@ func relayControllerError(response *http.Response) error {
 // MM owns robot credentials and Tor transport; Unified owns route calculation.
 // Only this fixed internal endpoint may supply executable RoboSats terms.
 func loadRoboNativeTerms(ctx context.Context, req executionQuoteRequest, offer *LiveOffer, method string) (*roboNativeTerms, error) {
-	base := strings.TrimRight(strings.TrimSpace(os.Getenv("MM_CONTROLLER_API_URL")), "/")
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv("TAKER_CONTROLLER_API_URL")), "/")
 	if base == "" {
 		base = "http://localhost:5001"
 	}

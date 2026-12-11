@@ -74,7 +74,7 @@ func TestMiddlewareRouteLabelThroughContextReplacingLayer(t *testing.T) {
 }
 
 // TestMiddlewareRouteLabelDirectMux keeps the plain wiring (mux directly below
-// the middleware, as in mm-controller) labelling routes without RouteNamer.
+// the middleware, as in taker-controller) labelling routes without RouteNamer.
 func TestMiddlewareRouteLabelDirectMux(t *testing.T) {
 	reg := NewServiceRegistry("test")
 

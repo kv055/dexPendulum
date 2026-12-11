@@ -43,7 +43,7 @@ func TestMigrateDatabaseLifecycle(t *testing.T) {
 	}
 	t.Setenv("POSTGRES_DB", "migrate_test")
 	t.Setenv("POSTGRES_MONITOR_PASSWORD", "test-monitor")
-	t.Setenv("POSTGRES_MM_CONTROLLER_PASSWORD", "test-mm")
+	t.Setenv("POSTGRES_TAKER_CONTROLLER_PASSWORD", "test-mm")
 	t.Setenv("POSTGRES_FIAT_CONTROLLER_PASSWORD", "test-fiat")
 	t.Setenv("POSTGRES_GRAFANA_RO_PASSWORD", "")
 	setPassword("test-unified")

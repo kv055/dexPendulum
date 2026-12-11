@@ -32,14 +32,14 @@
           "owner": "nginx"
         },
         {
-          "key": "DEXMM_TELEGRAM_WEBHOOK_URL",
+          "key": "DEXTAKER_TELEGRAM_WEBHOOK_URL",
           "label": "Telegram webhook URL",
           "description": "Public URL Telegram posts operator replies to.",
           "type": "url",
           "restartServices": [
-            "mm-controller"
+            "taker-controller"
           ],
-          "owner": "mm-controller"
+          "owner": "taker-controller"
         },
         {
           "key": "SESSION_COOKIE_SECURE",
@@ -63,14 +63,14 @@
         {
           "key": "TELEGRAM_BOT_TOKEN",
           "label": "Telegram bot token",
-          "description": "Operator bot token shared by mm-controller and fiat-controller.",
+          "description": "Operator bot token shared by taker-controller and fiat-controller.",
           "type": "secret",
           "store": "db",
           "restartServices": [
-            "mm-controller",
+            "taker-controller",
             "fiat-controller"
           ],
-          "owner": "mm-controller / fiat-controller"
+          "owner": "taker-controller / fiat-controller"
         },
         {
           "key": "TELEGRAM_CHAT_ID",
@@ -79,10 +79,10 @@
           "type": "string",
           "store": "db",
           "restartServices": [
-            "mm-controller",
+            "taker-controller",
             "fiat-controller"
           ],
-          "owner": "mm-controller / fiat-controller"
+          "owner": "taker-controller / fiat-controller"
         },
         {
           "key": "TELEGRAM_WEBHOOK_SECRET",
@@ -91,9 +91,9 @@
           "type": "secret",
           "store": "db",
           "restartServices": [
-            "mm-controller"
+            "taker-controller"
           ],
-          "owner": "mm-controller"
+          "owner": "taker-controller"
         },
         {
           "key": "PUSHPUSH_NOTIFY_SECRET",
@@ -123,10 +123,10 @@
         {
           "key": "PUSHPUSH_DEX_RELEASE_URL",
           "label": "DEX release webhook URL",
-          "description": "fiat-controller calls this mm-controller webhook to release BTC.",
+          "description": "fiat-controller calls this taker-controller webhook to release BTC.",
           "type": "url",
           "store": "db",
-          "default": "http://dexmmcontroller:8080/api/webhooks/dex-release",
+          "default": "http://taker-controller:5001/api/webhooks/dex-release",
           "restartServices": [
             "fiat-controller"
           ],
@@ -139,10 +139,10 @@
           "type": "secret",
           "store": "db",
           "restartServices": [
-            "mm-controller",
+            "taker-controller",
             "fiat-controller"
           ],
-          "owner": "fiat-controller / mm-controller"
+          "owner": "fiat-controller / taker-controller"
         },
         {
           "key": "PUSHPUSH_RELEASE_TIMEOUT",
@@ -301,7 +301,7 @@
             "bisq",
             "unified-api",
             "unified-snapshot",
-            "mm-controller",
+            "taker-controller",
             "dexmonitor"
           ],
           "owner": "bisq / unified-api"
@@ -335,7 +335,7 @@
             "bisq2",
             "unified-api",
             "unified-snapshot",
-            "mm-controller"
+            "taker-controller"
           ],
           "owner": "bisq2 / unified-api"
         },
@@ -469,10 +469,10 @@
           "store": "db",
           "default": "false",
           "restartServices": [
-            "mm-controller",
+            "taker-controller",
             "unified-api"
           ],
-          "owner": "mm-controller / unified-api"
+          "owner": "taker-controller / unified-api"
         },
         {
           "key": "SCRAPING_ENABLED",
@@ -494,9 +494,9 @@
           "store": "db",
           "default": "2h",
           "restartServices": [
-            "mm-controller"
+            "taker-controller"
           ],
-          "owner": "mm-controller"
+          "owner": "taker-controller"
         },
         {
           "key": "POLL_INTERVAL",
@@ -517,9 +517,9 @@
           "default": "http://fiat-controller:8080",
           "restartServices": [
             "dexmonitor",
-            "mm-controller"
+            "taker-controller"
           ],
-          "owner": "dexmonitor / mm-controller"
+          "owner": "dexmonitor / taker-controller"
         }
       ]
     },
@@ -549,10 +549,10 @@
           "default": "30m",
           "restartServices": [
             "unified-api",
-            "mm-controller",
+            "taker-controller",
             "dexmonitor"
           ],
-          "owner": "unified-api / mm-controller"
+          "owner": "unified-api / taker-controller"
         },
         {
           "key": "COINBASE_WITHDRAW_RESERVE_FLOOR_SAT",
@@ -605,9 +605,9 @@
           "type": "bool",
           "default": "false",
           "restartServices": [
-            "mm-controller"
+            "taker-controller"
           ],
-          "owner": "mm-controller"
+          "owner": "taker-controller"
         },
         {
           "key": "GRAFANA_ADMIN_PASSWORD",

@@ -1,4 +1,4 @@
-package mmproxy
+package takerproxy
 
 import (
 	"commons/apierror"
@@ -21,7 +21,7 @@ type Proxy struct {
 	// Client is the client value for the proxy.
 	Client *http.Client
 	// InternalSecret is sent as X-Internal-Secret on every forwarded request;
-	// mm-controller rejects API/WS calls without it.
+	// taker-controller rejects API/WS calls without it.
 	InternalSecret string
 }
 
@@ -32,7 +32,7 @@ func New(baseURL string) *Proxy {
 	return &Proxy{BaseURL: baseURL, Client: tracing.Client(10 * time.Second)}
 }
 
-// WithInternalSecret sets the shared secret forwarded to mm-controller.
+// WithInternalSecret sets the shared secret forwarded to taker-controller.
 func (p *Proxy) WithInternalSecret(secret string) *Proxy {
 	p.InternalSecret = secret
 	return p
@@ -42,7 +42,7 @@ func (p *Proxy) WithInternalSecret(secret string) *Proxy {
 func (p *Proxy) ForwardJSON(w http.ResponseWriter, r *http.Request, path string) {
 	baseURL, err := url.Parse(p.BaseURL)
 	if err != nil {
-		writeProxyError(w, http.StatusInternalServerError, "taker_controller_misconfigured", "The dashboard server's Taker Controller address (MM_CONTROLLER_API_URL) is invalid, so requests can't be forwarded. Fix it and restart dexMonitor.", err)
+		writeProxyError(w, http.StatusInternalServerError, "taker_controller_misconfigured", "The dashboard server's Taker Controller address (TAKER_CONTROLLER_API_URL) is invalid, so requests can't be forwarded. Fix it and restart dexMonitor.", err)
 		return
 	}
 	targetURL, err := baseURL.Parse(path)

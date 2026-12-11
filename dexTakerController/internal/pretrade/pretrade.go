@@ -1,5 +1,5 @@
 // Package pretrade contains the pre-trade validation contract, dependency
-// interfaces, and checker implementation used by the MM controller.
+// interfaces, and checker implementation used by the taker controller.
 package pretrade
 
 import (

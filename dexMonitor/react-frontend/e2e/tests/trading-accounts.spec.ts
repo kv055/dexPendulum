@@ -84,7 +84,7 @@ test.describe('TradingAccounts', () => {
     let createRequests = 0;
     let createdPayload: { payment_method_id?: string; fields?: Record<string, string> } | null = null;
     page.on('request', request => {
-      if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/mm-controller/bisq/payment-accounts') {
+      if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/taker-controller/bisq/payment-accounts') {
         createRequests += 1;
         createdPayload = request.postDataJSON() as typeof createdPayload;
       }
@@ -115,7 +115,7 @@ test.describe('TradingAccounts', () => {
   });
 
   test('keeps Bisq form values and review visible after a daemon validation error', async ({ page }) => {
-    await page.route('**/api/mm-controller/bisq/payment-accounts', async route => {
+    await page.route('**/api/taker-controller/bisq/payment-accounts', async route => {
       if (route.request().method() === 'POST') {
         await route.fulfill({ status: 502, json: { error: 'Bisq rejected the username' } });
         return;

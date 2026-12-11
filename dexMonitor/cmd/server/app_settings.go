@@ -234,7 +234,7 @@ func handleAppSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			// Dual-write db keys into the mounted file when available so
-			// services that still read the dotenv (mm-controller,
+			// services that still read the dotenv (taker-controller,
 			// fiat-controller, …) pick them up on recreate exactly as before.
 			if writableFile {
 				dbFileValues := make(map[string]string, len(dbKeys))

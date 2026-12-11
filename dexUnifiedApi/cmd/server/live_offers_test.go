@@ -895,7 +895,7 @@ func TestInternalLiveOffersRequiresSecret(t *testing.T) {
 
 // TestInternalLiveOffersWSGate covers the secret-gated service-to-service WS
 // route. The browser-facing /ws/live_offers stays session-gated; internal
-// callers (e.g. mm-controller's premium-offer watcher) authenticate with
+// callers (e.g. taker-controller's premium-offer watcher) authenticate with
 // X-Internal-Secret instead.
 func TestInternalLiveOffersWSGate(t *testing.T) {
 	oldSecret := internalAPISecret
