@@ -149,7 +149,6 @@ type legacyGetApiCexPermissionsResponse struct {
 func (response legacyGetApiCexPermissionsResponse) VisitGetApiCexPermissionsResponse(w http.ResponseWriter) error {
 	return response.server.serveLegacy(w, response.request)
 }
-
 type legacyPutApiCexPermissionsProviderResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
@@ -158,7 +157,6 @@ type legacyPutApiCexPermissionsProviderResponse struct {
 func (response legacyPutApiCexPermissionsProviderResponse) VisitPutApiCexPermissionsProviderResponse(w http.ResponseWriter) error {
 	return response.server.serveLegacy(w, response.request)
 }
-
 type legacyPostApiExecutionQuotesResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
@@ -167,7 +165,6 @@ type legacyPostApiExecutionQuotesResponse struct {
 func (response legacyPostApiExecutionQuotesResponse) VisitPostApiExecutionQuotesResponse(w http.ResponseWriter) error {
 	return response.server.serveLegacy(w, response.request)
 }
-
 type legacyGetApiLiveOffersResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
@@ -176,7 +173,6 @@ type legacyGetApiLiveOffersResponse struct {
 func (response legacyGetApiLiveOffersResponse) VisitGetApiLiveOffersResponse(w http.ResponseWriter) error {
 	return response.server.serveLegacy(w, response.request)
 }
-
 type legacyGetApiLiveOffersCountsResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
@@ -185,7 +181,6 @@ type legacyGetApiLiveOffersCountsResponse struct {
 func (response legacyGetApiLiveOffersCountsResponse) VisitGetApiLiveOffersCountsResponse(w http.ResponseWriter) error {
 	return response.server.serveLegacy(w, response.request)
 }
-
 type legacyGetApiLiveOffersIdLifecycleResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
@@ -194,7 +189,6 @@ type legacyGetApiLiveOffersIdLifecycleResponse struct {
 func (response legacyGetApiLiveOffersIdLifecycleResponse) VisitGetApiLiveOffersIdLifecycleResponse(w http.ResponseWriter) error {
 	return response.server.serveLegacy(w, response.request)
 }
-
 type legacyGetApiPaymentNotificationsResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
@@ -203,7 +197,6 @@ type legacyGetApiPaymentNotificationsResponse struct {
 func (response legacyGetApiPaymentNotificationsResponse) VisitGetApiPaymentNotificationsResponse(w http.ResponseWriter) error {
 	return response.server.serveLegacy(w, response.request)
 }
-
 type legacyGetApiTradeCostConfigResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
