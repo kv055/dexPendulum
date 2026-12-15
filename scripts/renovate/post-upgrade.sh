@@ -59,3 +59,15 @@ if changed tools/openapi/go.mod tools/openapi/package.json tools/openapi/package
 else
   echo "post-upgrade: OpenAPI toolchain unchanged, skipping API regeneration"
 fi
+
+# Renovate writes its `npmrc` setting (legacy-peer-deps, allow-remote) into
+# each npm package directory for its own lock step, and the "**/*" fileFilters
+# would commit those files. A committed legacy-peer-deps makes CI's `npm ci`
+# skip peer dependencies (PR #114 lost @testing-library/dom that way), so drop
+# every .npmrc the base branch does not track.
+while IFS= read -r npmrc; do
+  if ! git cat-file -e "$ref:$npmrc" 2>/dev/null; then
+    echo "post-upgrade: dropping Renovate-written $npmrc"
+    rm -f -- "$npmrc"
+  fi
+done < <(git ls-files --cached --others --exclude-standard -- '.npmrc' '*/.npmrc')
