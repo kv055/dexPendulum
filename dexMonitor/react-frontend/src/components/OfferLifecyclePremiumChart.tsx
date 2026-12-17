@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent, type WheelEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react';
 import {
   BubbleController,
   Chart as ChartJS,
@@ -7,6 +7,7 @@ import {
   PointElement,
   Tooltip,
   type BubbleDataPoint,
+  type ChartArea,
   type ChartData,
   type ChartOptions,
 } from 'chart.js';
@@ -40,6 +41,7 @@ interface AxisZoomDrag {
   startCoordinate: number;
   startMin: number;
   startMax: number;
+  focalRatio: number;
 }
 
 interface AxisPanDrag {
@@ -57,6 +59,15 @@ interface PlotPanDrag {
 }
 
 type ChartDrag = AxisZoomDrag | AxisPanDrag | PlotPanDrag;
+
+// Where a pointer sits along an axis, 0 at its min and 1 at its max, so zoom
+// keeps the value under the pointer in place instead of the axis center.
+function focalRatioAt(area: ChartArea, axis: AxisKey, x: number, y: number): number {
+  const ratio = axis === 'x'
+    ? (x - area.left) / area.width
+    : (area.bottom - y) / area.height;
+  return Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0.5;
+}
 
 interface DimensionConfig {
   title: string;
@@ -388,8 +399,9 @@ export function OfferPremiumScatterChart({
   };
 
   // Wheel over an axis zooms that axis; wheel over the plot zooms both toward
-  // the cursor. Dragging an axis at the default view scales it; once the view
-  // has moved, dragging that axis or the plot pans, including past zero.
+  // the cursor. Dragging an axis at the default view scales it around the
+  // grabbed point; once the view has moved, dragging that axis or the plot
+  // pans, including past zero.
 
   const axisAtPosition = (x: number, y: number): AxisKey | null => {
     const chartArea = chartRef.current?.chartArea;
@@ -407,7 +419,7 @@ export function OfferPremiumScatterChart({
     return x >= chartArea.left && x <= chartArea.right && y >= chartArea.top && y <= chartArea.bottom;
   };
 
-  const handleWheelZoom = (event: WheelEvent<HTMLDivElement>) => {
+  const handleWheelZoom = (event: WheelEvent) => {
     const chart = chartRef.current;
     if (!chart || chartPoints.length === 0) return;
     const canvasRect = chart.canvas.getBoundingClientRect();
@@ -427,18 +439,26 @@ export function OfferPremiumScatterChart({
     }
 
     const factor = event.deltaY < 0 ? 0.8 : 1.25;
-    const clampRatio = (value: number) => Math.min(1, Math.max(0, value));
-    if (pointedAxis) {
-      const focalRatio = pointedAxis === 'x'
-        ? (cursorX - chart.chartArea.left) / chart.chartArea.width
-        : (chart.chartArea.bottom - cursorY) / chart.chartArea.height;
-      zoomAxis(pointedAxis, factor, clampRatio(focalRatio));
-      return;
+    for (const axis of pointedAxis ? [pointedAxis] : (['x', 'y'] as const)) {
+      zoomAxis(axis, factor, focalRatioAt(chart.chartArea, axis, cursorX, cursorY));
     }
-
-    zoomAxis('x', factor, clampRatio((cursorX - chart.chartArea.left) / chart.chartArea.width));
-    zoomAxis('y', factor, clampRatio((chart.chartArea.bottom - cursorY) / chart.chartArea.height));
   };
+
+  // React registers wheel listeners as passive, so preventDefault there is
+  // ignored and the page scrolls (or the browser zooms on pinch) while the
+  // chart zooms. A native non-passive listener can claim the gesture.
+  const wheelHandlerRef = useRef(handleWheelZoom);
+  useEffect(() => {
+    wheelHandlerRef.current = handleWheelZoom;
+  });
+  const hasPoints = chartPoints.length > 0;
+  useEffect(() => {
+    const node = viewRef.current;
+    if (!node) return;
+    const onWheel = (event: WheelEvent) => wheelHandlerRef.current(event);
+    node.addEventListener('wheel', onWheel, { passive: false });
+    return () => node.removeEventListener('wheel', onWheel);
+  }, [hasPoints]);
 
   const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     const chart = chartRef.current;
@@ -467,6 +487,7 @@ export function OfferPremiumScatterChart({
           startCoordinate: axis === 'x' ? event.clientX : event.clientY,
           startMin: scale.min,
           startMax: scale.max,
+          focalRatio: focalRatioAt(chart.chartArea, axis, x, y),
         };
         chart.canvas.style.cursor = axis === 'x' ? 'ew-resize' : 'ns-resize';
       }
@@ -498,7 +519,13 @@ export function OfferPremiumScatterChart({
     const drag = dragRef.current;
     if (drag?.kind === 'zoom') {
       const coordinate = drag.axis === 'x' ? event.clientX : event.clientY;
-      applyAxisZoom(drag.axis, drag.startMin, drag.startMax, Math.exp((coordinate - drag.startCoordinate) / 150));
+      applyAxisZoom(
+        drag.axis,
+        drag.startMin,
+        drag.startMax,
+        Math.exp((coordinate - drag.startCoordinate) / 150),
+        drag.focalRatio,
+      );
       return;
     }
     if (drag?.kind === 'pan-axis') {
@@ -657,12 +684,11 @@ export function OfferPremiumScatterChart({
           {chartPoints.length} {chartPoints.length === 1 ? 'offer' : 'offers'}
         </span>
       </div>
-      {chartPoints.length > 0 ? (
+      {hasPoints ? (
         <div
           ref={viewRef}
           data-testid={`offer-premium-chart-${dimensionKey}`}
           className="relative flex-1 min-h-[16rem] touch-none"
-          onWheel={handleWheelZoom}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
