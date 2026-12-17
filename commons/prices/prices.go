@@ -3,8 +3,10 @@ package prices
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strconv"
 	"sync"
 	"time"
@@ -14,12 +16,59 @@ import (
 
 const defaultPair = "BTC/EUR"
 
+const (
+	// defaultReadTimeout is how long a feed connection may go without any
+	// frame from the server (data, pong or server ping) before it is treated
+	// as dead and redialled. Without it, a socket that dies silently (no
+	// FIN/RST) blocks ReadMessage forever while dex_price_feed_up stays 1.
+	defaultReadTimeout = 90 * time.Second
+	// defaultPingInterval keeps quiet-but-healthy connections producing
+	// frames: Bitstamp's trade channel can go 5+ minutes without a message
+	// overnight, but answers pings. All four venues answer protocol pings.
+	defaultPingInterval = 30 * time.Second
+	writeWait           = 10 * time.Second
+)
+
+// feedSpec describes one venue's websocket ticker: where to connect, what to
+// send after connecting, and how to pull a price out of a message.
+type feedSpec struct {
+	url       string
+	subscribe string
+	// parse returns the price carried by msg, or ok=false for messages that
+	// carry none (heartbeats, subscription acks, other events).
+	parse func(msg []byte) (price float64, ok bool)
+}
+
+var feedSpecs = map[string]feedSpec{
+	"kraken": {
+		url:       "wss://ws.kraken.com/v2",
+		subscribe: fmt.Sprintf(`{"method":"subscribe","params":{"channel":"ticker","symbol":["%s"]}}`, defaultPair),
+		parse:     parseKraken,
+	},
+	"binance": {
+		url:   "wss://stream.binance.com:9443/ws/btceur@miniTicker",
+		parse: parseBinance,
+	},
+	"bitstamp": {
+		url:       "wss://ws.bitstamp.net",
+		subscribe: `{"event":"bts:subscribe","data":{"channel":"live_trades_btceur"}}`,
+		parse:     parseBitstamp,
+	},
+	"coinbase": {
+		url:       "wss://advanced-trade-ws.coinbase.com",
+		subscribe: `{"type":"subscribe","product_ids":["BTC-EUR"],"channel":"ticker"}`,
+		parse:     parseCoinbase,
+	},
+}
+
 type Manager struct {
-	mu       sync.RWMutex
-	prices   map[string]float64
-	feeds    []string
-	onUpdate func(string)
-	metrics  *Metrics
+	mu           sync.RWMutex
+	prices       map[string]float64
+	feeds        []string
+	onUpdate     func(string)
+	metrics      *Metrics
+	readTimeout  time.Duration
+	pingInterval time.Duration
 }
 
 func NewManager(feeds []string) *Manager {
@@ -28,7 +77,12 @@ func NewManager(feeds []string) *Manager {
 	}
 	cp := make([]string, len(feeds))
 	copy(cp, feeds)
-	return &Manager{prices: map[string]float64{}, feeds: cp}
+	return &Manager{
+		prices:       map[string]float64{},
+		feeds:        cp,
+		readTimeout:  defaultReadTimeout,
+		pingInterval: defaultPingInterval,
+	}
 }
 
 func (m *Manager) SetUpdateCallback(fn func(string)) {
@@ -59,11 +113,16 @@ func (m *Manager) Set(cex string, price float64) {
 
 func (m *Manager) Start(ctx context.Context) {
 	for _, cex := range m.feeds {
-		go m.runFeed(ctx, cex)
+		spec, ok := feedSpecs[cex]
+		if !ok {
+			slog.WarnContext(ctx, "no price feed for cex, skipping", "cex", cex)
+			continue
+		}
+		go m.runFeed(ctx, cex, spec)
 	}
 }
 
-func (m *Manager) runFeed(ctx context.Context, cex string) {
+func (m *Manager) runFeed(ctx context.Context, cex string, spec feedSpec) {
 	backoff := time.Second
 	first := true
 	for {
@@ -80,21 +139,9 @@ func (m *Manager) runFeed(ctx context.Context, cex string) {
 		}
 		first = false
 
-		var err error
-		switch cex {
-		case "kraken":
-			err = m.runKrakenFeed(ctx, cex)
-		case "binance":
-			err = m.runBinanceFeed(ctx, cex)
-		case "bitstamp":
-			err = m.runBitstampFeed(ctx, cex)
-		case "coinbase":
-			err = m.runCoinbaseFeed(ctx, cex)
-		default:
-			return
-		}
+		err := m.consume(ctx, cex, spec)
 
-		// The feed function only returns once the connection is gone.
+		// consume only returns once the connection is gone.
 		m.metrics.setFeedUp(cex, false)
 		if err != nil {
 			slog.WarnContext(ctx, "price feed error, retrying", "cex", cex, "err", err, "backoff", backoff.String())
@@ -112,147 +159,163 @@ func (m *Manager) runFeed(ctx context.Context, cex string) {
 	}
 }
 
-func (m *Manager) runKrakenFeed(ctx context.Context, cex string) error {
-	ws, _, err := gorillaws.DefaultDialer.DialContext(ctx, "wss://ws.kraken.com/v2", nil)
+// consume runs one connection: dial, subscribe, then read until the
+// connection fails, goes silent for longer than readTimeout, or ctx ends
+// (returns nil).
+func (m *Manager) consume(ctx context.Context, cex string, spec feedSpec) error {
+	ws, _, err := gorillaws.DefaultDialer.DialContext(ctx, spec.url, nil)
 	if err != nil {
 		return err
 	}
 	defer ws.Close()
+
+	// Any frame from the server proves the connection is alive, so data,
+	// pongs and server pings all push the read deadline out.
+	extend := func() error { return ws.SetReadDeadline(time.Now().Add(m.readTimeout)) }
+	if err := extend(); err != nil {
+		return err
+	}
+	ws.SetPongHandler(func(string) error { return extend() })
+	ws.SetPingHandler(func(data string) error {
+		if err := extend(); err != nil {
+			return err
+		}
+		// Same reply as gorilla's default ping handler, which this replaces.
+		err := ws.WriteControl(gorillaws.PongMessage, []byte(data), time.Now().Add(writeWait))
+		var netErr net.Error
+		if errors.Is(err, gorillaws.ErrCloseSent) || errors.As(err, &netErr) {
+			return nil
+		}
+		return err
+	})
+
 	slog.InfoContext(ctx, "price feed connected", "cex", cex)
 	m.metrics.setFeedUp(cex, true)
 
-	sub := fmt.Sprintf(`{"method":"subscribe","params":{"channel":"ticker","symbol":["%s"]}}`, defaultPair)
-	if err := ws.WriteMessage(gorillaws.TextMessage, []byte(sub)); err != nil {
-		return err
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		default:
-		}
-		_, msgBytes, err := ws.ReadMessage()
-		if err != nil {
+	if spec.subscribe != "" {
+		if err := ws.WriteMessage(gorillaws.TextMessage, []byte(spec.subscribe)); err != nil {
 			return err
 		}
-		var envelope struct {
-			Channel string `json:"channel"`
-			Data    []struct {
-				Last float64 `json:"last"`
-			} `json:"data"`
+	}
+
+	done := make(chan struct{})
+	defer close(done)
+	go m.keepalive(ctx, ws, done)
+
+	for {
+		_, msg, err := ws.ReadMessage()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				return fmt.Errorf("no frames for %s, reconnecting: %w", m.readTimeout, err)
+			}
+			return err
 		}
-		if json.Unmarshal(msgBytes, &envelope) == nil &&
-			envelope.Channel == "ticker" && len(envelope.Data) > 0 && envelope.Data[0].Last > 0 {
-			m.Set(cex, envelope.Data[0].Last)
+		if err := extend(); err != nil {
+			return err
+		}
+		if price, ok := spec.parse(msg); ok {
+			m.Set(cex, price)
 		}
 	}
 }
 
-func (m *Manager) runBinanceFeed(ctx context.Context, cex string) error {
-	ws, _, err := gorillaws.DefaultDialer.DialContext(ctx, "wss://stream.binance.com:9443/ws/btceur@miniTicker", nil)
-	if err != nil {
-		return err
-	}
-	defer ws.Close()
-	slog.InfoContext(ctx, "price feed connected", "cex", cex)
-	m.metrics.setFeedUp(cex, true)
-
+// keepalive pings the server every pingInterval so a quiet-but-healthy
+// connection still produces pongs within readTimeout, and closes the socket
+// when ctx ends so the blocked ReadMessage in consume returns. WriteControl
+// and Close may be called concurrently with the reader.
+func (m *Manager) keepalive(ctx context.Context, ws *gorillaws.Conn, done <-chan struct{}) {
+	t := time.NewTicker(m.pingInterval)
+	defer t.Stop()
 	for {
 		select {
+		case <-done:
+			return
 		case <-ctx.Done():
-			return nil
-		default:
-		}
-		_, msgBytes, err := ws.ReadMessage()
-		if err != nil {
-			return err
-		}
-		var msg struct {
-			EventType string `json:"e"`
-			Close     string `json:"c"`
-		}
-		if json.Unmarshal(msgBytes, &msg) == nil && msg.EventType == "24hrMiniTicker" {
-			if p, err := strconv.ParseFloat(msg.Close, 64); err == nil && p > 0 {
-				m.Set(cex, p)
+			_ = ws.Close()
+			return
+		case <-t.C:
+			if err := ws.WriteControl(gorillaws.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
+				// The connection is broken; closing makes the reader fail now
+				// instead of waiting out the read deadline.
+				_ = ws.Close()
+				return
 			}
 		}
 	}
 }
 
-func (m *Manager) runBitstampFeed(ctx context.Context, cex string) error {
-	ws, _, err := gorillaws.DefaultDialer.DialContext(ctx, "wss://ws.bitstamp.net", nil)
-	if err != nil {
-		return err
+func parseKraken(b []byte) (float64, bool) {
+	var envelope struct {
+		Channel string `json:"channel"`
+		Data    []struct {
+			Last float64 `json:"last"`
+		} `json:"data"`
 	}
-	defer ws.Close()
-	slog.InfoContext(ctx, "price feed connected", "cex", cex)
-	m.metrics.setFeedUp(cex, true)
-
-	sub := `{"event":"bts:subscribe","data":{"channel":"live_trades_btceur"}}`
-	if err := ws.WriteMessage(gorillaws.TextMessage, []byte(sub)); err != nil {
-		return err
+	if json.Unmarshal(b, &envelope) != nil || envelope.Channel != "ticker" ||
+		len(envelope.Data) == 0 || envelope.Data[0].Last <= 0 {
+		return 0, false
 	}
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		default:
-		}
-		_, msgBytes, err := ws.ReadMessage()
-		if err != nil {
-			return err
-		}
-		var msg struct {
-			Event string `json:"event"`
-			Data  struct {
-				Price float64 `json:"price"`
-			} `json:"data"`
-		}
-		if json.Unmarshal(msgBytes, &msg) == nil && msg.Event == "trade" && msg.Data.Price > 0 {
-			m.Set(cex, msg.Data.Price)
-		}
-	}
+	return envelope.Data[0].Last, true
 }
 
-func (m *Manager) runCoinbaseFeed(ctx context.Context, cex string) error {
-	ws, _, err := gorillaws.DefaultDialer.DialContext(ctx, "wss://advanced-trade-ws.coinbase.com", nil)
-	if err != nil {
-		return err
+func parseBinance(b []byte) (float64, bool) {
+	// encoding/json matches keys case-insensitively when there is no exact
+	// match, so without EventTime the numeric "E" (event time) would be
+	// decoded into the string EventType field ("e"). Unmarshal then returns
+	// a type error for every miniTicker message. Naming "E" gives it an
+	// exact match.
+	var msg struct {
+		EventType string `json:"e"`
+		EventTime int64  `json:"E"`
+		Close     string `json:"c"`
 	}
-	defer ws.Close()
-	slog.InfoContext(ctx, "price feed connected", "cex", cex)
-	m.metrics.setFeedUp(cex, true)
+	if json.Unmarshal(b, &msg) != nil || msg.EventType != "24hrMiniTicker" {
+		return 0, false
+	}
+	p, err := strconv.ParseFloat(msg.Close, 64)
+	if err != nil || p <= 0 {
+		return 0, false
+	}
+	return p, true
+}
 
-	sub := `{"type":"subscribe","product_ids":["BTC-EUR"],"channel":"ticker"}`
-	if err := ws.WriteMessage(gorillaws.TextMessage, []byte(sub)); err != nil {
-		return err
+func parseBitstamp(b []byte) (float64, bool) {
+	var msg struct {
+		Event string `json:"event"`
+		Data  struct {
+			Price float64 `json:"price"`
+		} `json:"data"`
 	}
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		default:
-		}
-		_, msgBytes, err := ws.ReadMessage()
-		if err != nil {
-			return err
-		}
-		var msg struct {
-			Channel string `json:"channel"`
-			Events  []struct {
-				Tickers []struct {
-					Price string `json:"price"`
-				} `json:"tickers"`
-			} `json:"events"`
-		}
-		if json.Unmarshal(msgBytes, &msg) == nil && msg.Channel == "ticker" {
-			for _, ev := range msg.Events {
-				for _, t := range ev.Tickers {
-					if p, err := strconv.ParseFloat(t.Price, 64); err == nil && p > 0 {
-						m.Set(cex, p)
-					}
-				}
+	if json.Unmarshal(b, &msg) != nil || msg.Event != "trade" || msg.Data.Price <= 0 {
+		return 0, false
+	}
+	return msg.Data.Price, true
+}
+
+// parseCoinbase returns the last valid ticker price in the message.
+func parseCoinbase(b []byte) (float64, bool) {
+	var msg struct {
+		Channel string `json:"channel"`
+		Events  []struct {
+			Tickers []struct {
+				Price string `json:"price"`
+			} `json:"tickers"`
+		} `json:"events"`
+	}
+	if json.Unmarshal(b, &msg) != nil || msg.Channel != "ticker" {
+		return 0, false
+	}
+	var last float64
+	for _, ev := range msg.Events {
+		for _, t := range ev.Tickers {
+			if p, err := strconv.ParseFloat(t.Price, 64); err == nil && p > 0 {
+				last = p
 			}
 		}
 	}
+	return last, last > 0
 }

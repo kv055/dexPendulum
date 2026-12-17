@@ -533,19 +533,44 @@ func writeLifecycleEntries(ctx context.Context, offers []liveOutOffer) {
 	}
 	records := make([]lifecycle.Record, 0, len(offers))
 	for _, o := range offers {
+		full, minimum := lifecycleBreakdowns(o)
 		records = append(records, lifecycle.Record{
 			ID:               o.ID,
 			Price:            o.Price,
 			RefPrice:         o.RefPrice,
 			PriceDiffPct:     o.PriceDiffPct,
 			NetPremiumPct:    o.NetPremiumPct,
-			CostBreakdown:    o.CostBreakdown,
-			MinCostBreakdown: o.CostBreakdownMin,
+			CostBreakdown:    full,
+			MinCostBreakdown: minimum,
 		})
 	}
 	if err := lifecycleRepo.PersistSnapshot(ctx, records); err != nil {
 		fmt.Printf("[Lifecycle] persist error: %v\n", err)
 	}
+}
+
+// lifecycleBreakdowns picks the cost breakdowns persisted for a live offer.
+// The hedgefull route is preferred. When no hedge venue can price it, a bid
+// falls back to its hedgeless double-collateral route, just as an ask's
+// spot-only route already replaces its empty hedgefull one in buildOutOffers.
+// Without the fallback, bids record no costs while no hedge venue is enabled,
+// and the closed-offer analysis marks every one of them non_premium.
+//
+// A minimum-size breakdown without a route is dropped rather than persisted:
+// its zero cost would store the raw premium as the minimum-size net premium.
+func lifecycleBreakdowns(o liveOutOffer) (tradecost.CostBreakdown, *tradecost.CostBreakdown) {
+	full := o.CostBreakdown
+	if full.RouteCEX == "" && o.HedgelessOnlyBreakdown != nil && o.HedgelessOnlyBreakdown.RouteCEX != "" {
+		full = *o.HedgelessOnlyBreakdown
+	}
+	minimum := o.CostBreakdownMin
+	if minimum != nil && minimum.RouteCEX == "" {
+		minimum = o.HedgelessOnlyMin
+	}
+	if minimum != nil && minimum.RouteCEX == "" {
+		minimum = nil
+	}
+	return full, minimum
 }
 
 // maxInternalBodyBytes bounds the internal ingest request bodies so a caller
