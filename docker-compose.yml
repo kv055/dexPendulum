@@ -592,7 +592,7 @@ services:
   # Run on demand for certificate issuance and from the host renewal timer.
   # nginx serves the shared webroot while Certbot writes ACME challenges to it.
   certbot:
-    image: certbot/certbot:v5.10.0
+    image: certbot/certbot:v5.11.0
     profiles: ["certbot"]
     volumes:
       - ./deploy/nginx/acme-webroot:/var/www/certbot
@@ -964,7 +964,7 @@ services:
 
   prometheus:
     logging: *default-logging
-    image: prom/prometheus:v3.16.0
+    image: prom/prometheus:v3.17.0
     volumes:
       - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
@@ -1118,7 +1118,7 @@ services:
 
   alloy:
     logging: *default-logging
-    image: grafana/alloy:v1.22.0
+    image: grafana/alloy:v1.23.0
     command:
       - run
       - /etc/alloy/config.alloy
