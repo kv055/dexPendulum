@@ -72,9 +72,13 @@ export function sellerRatingScoreClass(score: number, confidence: SellerRatingCo
   }
 }
 
-/** Formats a counterparty-stake fraction (0.03) or percent (3) as "3% stake". */
+/**
+ * Formats a counterparty-stake fraction (0.03) as "3% stake". The API always
+ * sends a fraction, and it can exceed 1: Bisq's absolute deposit floor makes
+ * the deposit on a 0.01 BTC trade 0.015 BTC, i.e. 1.5 = 150%.
+ */
 export function formatBondChip(fraction: number): string {
-  const pct = fraction <= 1 ? fraction * 100 : fraction;
+  const pct = fraction * 100;
   const rounded = pct >= 10 ? Math.round(pct) : Math.round(pct * 10) / 10;
   return `${rounded}% stake`;
 }

@@ -52,10 +52,17 @@ export function depositBtcValue(point: OfferLifecyclePremiumPoint): number {
   return typeof stake === 'number' && Number.isFinite(stake) && stake > 0 ? stake : Number.NaN;
 }
 
+// counterparty_stake_pct is always a fraction and may exceed 1 (Bisq's
+// absolute deposit floor on small trades), so never guess percent-vs-fraction.
 export function depositPctValue(point: OfferLifecyclePremiumPoint): number {
   const stake = point.counterparty_stake_pct;
   if (typeof stake !== 'number' || !Number.isFinite(stake) || stake <= 0) return Number.NaN;
-  return stake <= 1 ? stake * 100 : stake;
+  return stake * 100;
+}
+
+export function formatPercentAxis(pct: number): string {
+  if (pct >= 10) return `${pct.toFixed(0)}%`;
+  return `${pct.toFixed(1).replace(/\.0$/, '')}%`;
 }
 
 export function scatterXValue(

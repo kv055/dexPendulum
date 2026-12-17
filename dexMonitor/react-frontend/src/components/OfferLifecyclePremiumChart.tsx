@@ -16,6 +16,7 @@ import {
   depositBtcValue,
   depositPctValue,
   expandPanBounds,
+  formatPercentAxis,
   isDefaultWindow,
   selectPremiumScatterPoints,
   translateWindow,
@@ -79,13 +80,8 @@ function formatLifecycle(hours: number): string {
   return `${sign}${(abs / 24).toFixed(abs < 240 ? 1 : 0)}d`;
 }
 
-function formatPercentAxis(pct: number): string {
-  const formatted = pct >= 10 ? pct.toFixed(0) : pct.toFixed(1);
-  return `${formatted.replace(/0+$/, '').replace(/\.$/, '')}%`;
-}
-
 function formatStoredDepositPct(fraction: number): string {
-  return formatPercentAxis(fraction <= 1 ? fraction * 100 : fraction);
+  return formatPercentAxis(fraction * 100);
 }
 
 function formatVolume(btc: number): string {

@@ -30,6 +30,13 @@ describe('formatBondChip', () => {
   it('formats a 3% fraction as counterparty stake', () => {
     expect(formatBondChip(0.03)).toBe('3% stake');
   });
+
+  it('treats values above 1 as fractions, not percents', () => {
+    // Bisq's deposit floor: 0.015 BTC on a 0.01 BTC trade.
+    expect(formatBondChip(1.5)).toBe('150% stake');
+    expect(formatBondChip(1)).toBe('100% stake');
+    expect(formatBondChip(0.3)).toBe('30% stake');
+  });
 });
 
 describe('shouldShowBondChip', () => {
