@@ -719,6 +719,9 @@ type CreateInvoiceRequest struct {
 	Memo string `json:"memo"`
 	// Expiry is the expiry value for the create invoice request.
 	Expiry int64 `json:"expiry"`
+	// Private asks LND to embed route hints for unannounced channels, so a
+	// payer can reach a node whose inbound liquidity sits in a private channel.
+	Private bool `json:"private,omitempty"`
 }
 
 // CreateInvoiceResponse represents a create invoice response.
@@ -794,6 +797,56 @@ func (c *Client) CreateInvoice(
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// CreateRoutableInvoice is CreateInvoice with route hints for private
+// channels. Use it when an external payer (e.g. a swap service) must reach
+// this node through an unannounced LSP channel.
+func (c *Client) CreateRoutableInvoice(
+	ctx context.Context,
+	amountMsat int64,
+	memo string,
+	expirySeconds int64,
+) (*CreateInvoiceResponse, error) {
+	if expirySeconds == 0 {
+		expirySeconds = 3600
+	}
+	req := CreateInvoiceRequest{
+		ValueMsat: amountMsat,
+		Memo:      memo,
+		Expiry:    expirySeconds,
+		Private:   true,
+	}
+	var resp CreateInvoiceResponse
+	if err := c.post(ctx, "/v1/invoices", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// EstimateFeeRate returns LND's on-chain fee estimate for confirmation within
+// confTarget blocks, rounded up to whole sat/vB (walletrpc EstimateFee).
+func (c *Client) EstimateFeeRate(ctx context.Context, confTarget int) (int64, error) {
+	if confTarget < 1 {
+		confTarget = 2
+	}
+	var resp struct {
+		SatPerKw string `json:"sat_per_kw"`
+	}
+	if err := c.get(ctx, fmt.Sprintf("/v2/wallet/estimatefee/%d", confTarget), &resp); err != nil {
+		return 0, err
+	}
+	perKw, err := strconv.ParseInt(strings.TrimSpace(resp.SatPerKw), 10, 64)
+	if err != nil || perKw <= 0 {
+		return 0, fmt.Errorf("LND returned an invalid fee estimate %q", resp.SatPerKw)
+	}
+	return satPerKwToSatPerVByte(perKw), nil
+}
+
+// satPerKwToSatPerVByte converts weight-unit fee rates to whole sat/vB,
+// rounding up so the resulting rate never falls below the estimate.
+func satPerKwToSatPerVByte(perKw int64) int64 {
+	return (perKw*4 + 999) / 1000
 }
 
 // PayInvoice pays a BOLT11 Lightning invoice.

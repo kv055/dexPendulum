@@ -895,14 +895,24 @@ func main() {
 				return nil
 			},
 			SatPerVByte: 2,
+			OnStuck: func(alertCtx context.Context, rec swap.Record, age time.Duration) {
+				detail := fmt.Sprintf("Swap %s is %s after %s (lockup %d sats, tx %s). Check it on Boltz and in submarine_swaps.", rec.ID, rec.State, age.Round(time.Minute), rec.LockupAmountSat, rec.LockupTxID)
+				if notifyErr := anomalyNotifier.NotifyAnomaly(alertCtx, "boltz", fmt.Sprint(rec.TradeID), "Submarine swap stuck", detail); notifyErr != nil {
+					log.Printf("Boltz stuck-swap alert: %v", notifyErr)
+				}
+				log.Printf("Boltz stuck swap: %s", detail)
+			},
 		}
 		if boltzAPI != nil {
-			refunder := swap.LibraryRefunder{API: boltzAPI, Recovery: submarineSwapRepo, Destination: walletRuntime, SatPerVByte: 2}
+			refunder := swap.LibraryRefunder{API: boltzAPI, Recovery: submarineSwapRepo, Destination: walletRuntime, SatPerVByte: 2, FeeRate: walletRuntime.SwapFeeRate, Addresses: &sync.Map{}}
+			quotes := swap.BoltzQuoteSource{API: boltzAPI, FeeRate: walletRuntime.SwapFeeRate}
 			coordinator.Provider = swap.OfficialBoltzProvider{
-				Quotes:   swap.BoltzQuoteSource{API: boltzAPI},
+				Quotes:   quotes,
 				Invoices: walletRuntime,
 				Refunder: refunder,
 			}
+			// Pre-trade previews now price the lockup at the live fee rate too.
+			preTradeChecker.SetSwapQuoteSource(quotes)
 		}
 		liquidityExecutor := tradeflow.SwapExecutor{Coordinator: coordinator, Balance: walletRuntime, Status: lspStatusSource}
 		tradeFlow.WithLiquidityExecutor(liquidityExecutor)
@@ -922,11 +932,9 @@ func main() {
 			go lndHealthChecker.RunPeriodic(ctx, accountHealthInterval)
 			go magmaCoordinator.RunPoller(ctx)
 			if boltzAPI != nil {
-				go func() {
-					if recoverErr := coordinator.Recover(ctx); recoverErr != nil && ctx.Err() == nil {
-						log.Printf("Boltz funded-swap recovery: %v", recoverErr)
-					}
-				}()
+				// Re-checks unfinished swaps every 2 minutes: settles, retries
+				// refunds and alerts on swaps stuck for over an hour.
+				go coordinator.RunRecovery(ctx, 2*time.Minute)
 			}
 		})
 

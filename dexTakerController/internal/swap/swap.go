@@ -22,11 +22,14 @@ func (e *ExecutionError) Error() string { return e.Err.Error() }
 func (e *ExecutionError) Unwrap() error { return e.Err }
 
 type Quote struct {
-	LightningOutputSat int64     `json:"lightning_output_sat"`
-	LockupAmountSat    int64     `json:"lockup_amount_sat"`
-	ServiceFeeSat      int64     `json:"service_fee_sat"`
-	MinerFeeSat        int64     `json:"miner_fee_sat"`
-	FundingTxFeeSat    int64     `json:"funding_tx_fee_sat"`
+	LightningOutputSat int64 `json:"lightning_output_sat"`
+	LockupAmountSat    int64 `json:"lockup_amount_sat"`
+	ServiceFeeSat      int64 `json:"service_fee_sat"`
+	MinerFeeSat        int64 `json:"miner_fee_sat"`
+	FundingTxFeeSat    int64 `json:"funding_tx_fee_sat"`
+	// FundingSatPerVByte is the rate the lockup transaction is broadcast at;
+	// FundingTxFeeSat is derived from it, so the fee ceilings cover what is paid.
+	FundingSatPerVByte int64     `json:"funding_sat_per_vbyte,omitempty"`
 	ExpiresAt          time.Time `json:"expires_at"`
 }
 

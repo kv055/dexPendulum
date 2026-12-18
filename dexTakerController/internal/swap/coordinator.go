@@ -2,7 +2,10 @@ package swap
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
+	"sync"
 	"time"
 )
 
@@ -39,6 +42,10 @@ type Wallet interface {
 }
 type Sealer interface{ Seal(string) ([]byte, error) }
 type Revalidator func(context.Context, Quote) error
+
+// StuckNotifier is told once per process about a swap that has not reached a
+// terminal state within StuckAfter, so an operator can step in.
+type StuckNotifier func(ctx context.Context, rec Record, age time.Duration)
 type FeeLimitSource func(context.Context) (maxFeeSat, maxFeePPM int64, err error)
 
 // Store persists before every irreversible transition. Implementations must
@@ -63,7 +70,22 @@ type Coordinator struct {
 	FeeLimits                         FeeLimitSource
 	Revalidate                        Revalidator
 	PollInterval, timeOut             time.Duration
+	// StuckAfter is the age after which an unfinished swap is reported via
+	// OnStuck (default 1h).
+	StuckAfter time.Duration
+	OnStuck    StuckNotifier
+
+	// active holds swap IDs currently driven by Execute or a recovery pass,
+	// so the background loop never polls or refunds the same swap twice.
+	active  sync.Map
+	alerted sync.Map
 }
+
+func (c *Coordinator) claim(id string) bool {
+	_, busy := c.active.LoadOrStore(id, struct{}{})
+	return !busy
+}
+func (c *Coordinator) unclaim(id string) { c.active.Delete(id) }
 
 func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID uint, outputSat, requiredOutboundSat, availableOutboundSat, inboundSat, onchainSat int64) (Record, error) {
 	if c.Provider == nil || c.Wallet == nil || c.Store == nil || c.Sealer == nil {
@@ -123,6 +145,8 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	}
 	now := time.Now().UTC()
 	rec := Record{ID: prepared.ID, ReservationID: reservationID, TradeID: tradeID, Strategy: StrategySubmarineSwap, State: StatePrepared, LightningOutputSat: quote.LightningOutputSat, LockupAmountSat: quote.LockupAmountSat, InvoiceHash: prepared.InvoiceHash, ServiceFeeSat: quote.ServiceFeeSat, MinerFeeSat: quote.MinerFeeSat + quote.FundingTxFeeSat, QuoteExpiresAt: quote.ExpiresAt, CreatedAt: now, UpdatedAt: now}
+	c.claim(prepared.ID)
+	defer c.unclaim(prepared.ID)
 	if err = c.Store.Create(ctx, rec, sealed); err != nil {
 		return Record{}, err
 	}
@@ -134,9 +158,12 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	if err = c.Store.MarkFundingPending(ctx, prepared.ID); err != nil {
 		return rec, err
 	}
-	rate := c.SatPerVByte
+	rate := quote.FundingSatPerVByte
 	if rate <= 0 {
-		rate = 2
+		rate = c.SatPerVByte
+	}
+	if rate <= 0 {
+		rate = DefaultSatPerVByte
 	}
 	txid, err := c.Wallet.SendOnChain(ctx, prepared.LockupAddress, quote.LockupAmountSat, rate)
 	if err != nil {
@@ -184,6 +211,38 @@ func (c *Coordinator) ReserveOutbound(ctx context.Context, reservationID string,
 	return c.Store.Reserve(ctx, reservationID, tradeID, requiredSat, 0, 0, availableSat, 0, 0, expiresAt)
 }
 
+// step polls Boltz once and applies any terminal transition. done reports
+// that the swap reached settled or refunded.
+func (c *Coordinator) step(ctx context.Context, rec *Record) (done bool, err error) {
+	status, err := c.Provider.Status(ctx, rec.ID)
+	if err != nil {
+		return false, nil // transient; the caller polls again
+	}
+	if status.Settled {
+		rec.State = StateSettled
+		return true, c.Store.SetState(ctx, rec.ID, StateSettled)
+	}
+	if !status.Failed {
+		return false, nil
+	}
+	if rec.State != StateRefundPending {
+		if setErr := c.Store.SetState(ctx, rec.ID, StateRefundPending); setErr != nil {
+			return false, setErr
+		}
+		rec.State = StateRefundPending
+	}
+	if !status.Refundable {
+		// Boltz says the lockup was already refunded, but that does not prove
+		// the coins reached this wallet; leave it pending for the operator.
+		return false, fmt.Errorf("boltz swap %s reports %s; verify the refund manually", rec.ID, status.State)
+	}
+	if refundErr := c.Provider.Refund(ctx, rec.ID); refundErr != nil {
+		return false, fmt.Errorf("boltz swap %s failed; refund pending: %w", rec.ID, refundErr)
+	}
+	rec.State = StateRefunded
+	return true, c.Store.SetState(ctx, rec.ID, StateRefunded)
+}
+
 func (c *Coordinator) wait(ctx context.Context, rec *Record) error {
 	interval := c.PollInterval
 	if interval <= 0 {
@@ -198,58 +257,98 @@ func (c *Coordinator) wait(ctx context.Context, rec *Record) error {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		status, err := c.Provider.Status(ctx, rec.ID)
-		if err == nil {
-			if status.Settled {
-				rec.State = StateSettled
-				return c.Store.SetState(ctx, rec.ID, StateSettled)
-			}
-			if status.Failed {
-				if setErr := c.Store.SetState(ctx, rec.ID, StateRefundPending); setErr != nil {
-					return setErr
-				}
-				if status.Refundable {
-					if refundErr := c.Provider.Refund(ctx, rec.ID); refundErr == nil {
-						rec.State = StateRefunded
-						return c.Store.SetState(ctx, rec.ID, StateRefunded)
-					}
-				}
-				return fmt.Errorf("boltz swap %s failed; refund pending", rec.ID)
-			}
+		done, err := c.step(ctx, rec)
+		if done || err != nil {
+			// A refund error ends this wait; the periodic recovery pass
+			// retries it, so a failed refund is never abandoned.
+			return err
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-deadline.C:
-			return fmt.Errorf("boltz swap %s settlement timed out", rec.ID)
+			return fmt.Errorf("boltz swap %s settlement timed out; background recovery continues", rec.ID)
 		case <-ticker.C:
 		}
 	}
 }
 
-// Recover resumes only swaps which were already persisted; it never quotes or creates.
+// Recover makes one pass over persisted unfinished swaps: it checks each once,
+// settles or refunds what it can, and reports swaps stuck for too long. It
+// never quotes, creates or funds a swap, and one failing swap does not stop
+// the others.
 func (c *Coordinator) Recover(ctx context.Context) error {
+	if c.Store == nil || c.Provider == nil {
+		return nil
+	}
 	rows, err := c.Store.Incomplete(ctx)
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for i := range rows {
-		if rows[i].State == StateFunded || rows[i].State == StateRefundPending {
-			if waitErr := c.wait(ctx, &rows[i]); waitErr != nil {
-				return waitErr
-			}
-			if rows[i].ReservationID != "" {
-				if rows[i].State == StateSettled {
-					if finalizeErr := c.Store.FinalizeReservation(ctx, rows[i].ReservationID, time.Now().Add(15*time.Minute)); finalizeErr != nil {
-						return finalizeErr
-					}
-				} else if rows[i].State == StateRefunded {
-					if releaseErr := c.Store.ReleaseReservation(ctx, rows[i].ReservationID); releaseErr != nil {
-						return releaseErr
-					}
-				}
+		rec := &rows[i]
+		c.reportIfStuck(ctx, *rec)
+		if rec.State != StateFunded && rec.State != StateRefundPending {
+			continue // needs_review: funds state unknown, operator only
+		}
+		if !c.claim(rec.ID) {
+			continue // Execute is already driving it
+		}
+		done, stepErr := c.step(ctx, rec)
+		if stepErr == nil && done && rec.ReservationID != "" {
+			if rec.State == StateSettled {
+				stepErr = c.Store.FinalizeReservation(ctx, rec.ReservationID, time.Now().Add(15*time.Minute))
+			} else if rec.State == StateRefunded {
+				stepErr = c.Store.ReleaseReservation(ctx, rec.ReservationID)
 			}
 		}
+		c.unclaim(rec.ID)
+		if stepErr != nil {
+			errs = append(errs, stepErr)
+		}
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+func (c *Coordinator) reportIfStuck(ctx context.Context, rec Record) {
+	if c.OnStuck == nil {
+		return
+	}
+	after := c.StuckAfter
+	if after <= 0 {
+		after = time.Hour
+	}
+	since := rec.CreatedAt
+	if since.IsZero() {
+		return
+	}
+	age := time.Since(since)
+	if age < after {
+		return
+	}
+	if _, already := c.alerted.LoadOrStore(rec.ID, struct{}{}); already {
+		return
+	}
+	c.OnStuck(ctx, rec, age)
+}
+
+// RunRecovery repeats Recover until ctx ends, so swaps that timed out in
+// Execute or whose refund failed are retried without a restart.
+func (c *Coordinator) RunRecovery(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 2 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if err := c.Recover(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("Boltz swap recovery: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
