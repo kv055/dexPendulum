@@ -97,15 +97,16 @@ func (s *Server) updateTelegramSettings(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	managedWebhookURL := strings.TrimSpace(s.telegramStore.Get().WebhookURL)
-	if managedWebhookURL == "" {
-		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("DEXTAKER webhook URL is not configured by this deployment"))
-		return
+	// The DEXTAKER webhook URL is deployment-managed (env). Without one the
+	// taker consumes updates via getUpdates instead, so saving is still valid.
+	var managedWebhookURL *string
+	if u := strings.TrimSpace(s.telegramStore.Get().WebhookURL); u != "" {
+		managedWebhookURL = &u
 	}
 	updated, err := s.telegramSettingsRepo.Update(r.Context(), db.TelegramSettingsUpdate{
 		BotToken:           req.BotToken,
 		ChatID:             req.ChatID,
-		DextakerWebhookURL: &managedWebhookURL,
+		DextakerWebhookURL: managedWebhookURL,
 		PushpushWebhookURL: req.PushpushWebhookURL,
 	})
 	if err != nil {
@@ -145,6 +146,18 @@ func (s *Server) applyTelegramConfig(row db.TelegramSettings) {
 			setter.SetClient(client)
 		}
 	}
+	if s.telegramOnConfigChange != nil {
+		s.telegramOnConfigChange(row)
+	}
+}
+
+// OnTelegramConfigChange registers a callback run after the API applied a new
+// Telegram settings row in-process (UI save, pairing), e.g. to switch the
+// update poller between webhook and getUpdates mode without waiting for the
+// settings poller.
+func (s *Server) OnTelegramConfigChange(fn func(db.TelegramSettings)) *Server {
+	s.telegramOnConfigChange = fn
+	return s
 }
 
 // handleTelegramSetWebhook re-registers one service's webhook URL with Telegram.

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -273,4 +274,114 @@ func (c *Client) SetWebhook(ctx context.Context, url string) error {
 		return fmt.Errorf("telegram setWebhook error: %s", raw)
 	}
 	return nil
+}
+
+// APIError is a Telegram Bot API error response ({"ok":false,...}).
+type APIError struct {
+	Method      string
+	Code        int
+	Description string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("telegram %s error %d: %s", e.Method, e.Code, e.Description)
+}
+
+// IsConflict reports whether err is Telegram's 409 Conflict, returned by
+// getUpdates while a webhook is registered or another poller is active.
+func IsConflict(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.Code == http.StatusConflict
+}
+
+func decodeAPIResult(method string, raw []byte, status int, result any) error {
+	var response struct {
+		OK          bool            `json:"ok"`
+		ErrorCode   int             `json:"error_code"`
+		Description string          `json:"description"`
+		Result      json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return fmt.Errorf("decode Telegram %s response (status %d): %w", method, status, err)
+	}
+	if status != http.StatusOK || !response.OK {
+		code := response.ErrorCode
+		if code == 0 {
+			code = status
+		}
+		return &APIError{Method: method, Code: code, Description: response.Description}
+	}
+	if result == nil {
+		return nil
+	}
+	if err := json.Unmarshal(response.Result, result); err != nil {
+		return fmt.Errorf("decode Telegram %s result: %w", method, err)
+	}
+	return nil
+}
+
+// ReceivedUpdate is one getUpdates entry: the decoded fields plus the raw JSON,
+// so it can be forwarded to another service's webhook handler unchanged.
+type ReceivedUpdate struct {
+	Update
+	Raw json.RawMessage
+}
+
+// GetUpdatesWithToken long-polls Telegram's getUpdates. offset confirms every
+// update below it; timeoutSeconds is the long-poll window (0 = short poll).
+// httpClient's timeout must exceed timeoutSeconds. A negative offset returns
+// the most recent updates (offset -1 = only the last one).
+func GetUpdatesWithToken(ctx context.Context, token string, offset int64, timeoutSeconds int, httpClient *http.Client) ([]ReceivedUpdate, error) {
+	body := map[string]any{
+		"offset":          offset,
+		"timeout":         timeoutSeconds,
+		"allowed_updates": []string{"message", "callback_query"},
+	}
+	raw, status, err := postWithToken(ctx, token, "getUpdates", body, httpClient)
+	if ctx.Err() == nil { // a cancelled long poll (reload/shutdown) is not an API failure
+		recordAPICall("getUpdates", status, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var items []json.RawMessage
+	if err := decodeAPIResult("getUpdates", raw, status, &items); err != nil {
+		return nil, err
+	}
+	updates := make([]ReceivedUpdate, 0, len(items))
+	for _, item := range items {
+		var u Update
+		if err := json.Unmarshal(item, &u); err != nil {
+			return nil, fmt.Errorf("decode Telegram update: %w", err)
+		}
+		updates = append(updates, ReceivedUpdate{Update: u, Raw: item})
+	}
+	return updates, nil
+}
+
+// DeleteWebhookWithToken removes the bot's webhook so getUpdates can be used.
+// Pending updates are kept; the poller decides what to replay.
+func DeleteWebhookWithToken(ctx context.Context, token string, httpClient *http.Client) error {
+	raw, status, err := postWithToken(ctx, token, "deleteWebhook", map[string]any{"drop_pending_updates": false}, httpClient)
+	recordAPICall("deleteWebhook", status, err)
+	if err != nil {
+		return err
+	}
+	return decodeAPIResult("deleteWebhook", raw, status, nil)
+}
+
+// GetUpdates long-polls getUpdates with this client's token. See GetUpdatesWithToken.
+func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSeconds int) ([]ReceivedUpdate, error) {
+	if c == nil {
+		return nil, fmt.Errorf("telegram: client not configured")
+	}
+	return GetUpdatesWithToken(ctx, c.token, offset, timeoutSeconds, c.client)
+}
+
+// DeleteWebhook removes the bot's webhook with this client's token.
+func (c *Client) DeleteWebhook(ctx context.Context) error {
+	if c == nil {
+		return fmt.Errorf("telegram: client not configured")
+	}
+	return DeleteWebhookWithToken(ctx, c.token, c.client)
 }
