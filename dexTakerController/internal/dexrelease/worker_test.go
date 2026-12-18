@@ -73,6 +73,7 @@ func (f *fakeStore) updateCount() int {
 
 // fakeReleaser records calls and returns a canned result/error.
 type fakeReleaser struct {
+	mu           sync.Mutex
 	calls        int
 	last         dexaccount.ReleaseInput
 	result       *dexaccount.ReleaseResult
@@ -84,6 +85,8 @@ type fakeReleaser struct {
 }
 
 func (f *fakeReleaser) ReturnSecurityDeposit(_ context.Context, in dexaccount.SecurityDepositReturnInput) (*dexaccount.SecurityDepositReturnResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.returnCalls++
 	f.lastReturn = in
 	if f.returnErr != nil {
@@ -93,6 +96,8 @@ func (f *fakeReleaser) ReturnSecurityDeposit(_ context.Context, in dexaccount.Se
 }
 
 func (f *fakeReleaser) Release(_ context.Context, in dexaccount.ReleaseInput) (*dexaccount.ReleaseResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls++
 	f.last = in
 	if f.err != nil {
@@ -275,5 +280,226 @@ func TestEnqueueAndRunReleases(t *testing.T) {
 		case <-timeout:
 			t.Fatal("worker did not release the enqueued transaction in time")
 		}
+	}
+}
+
+func (f *fakeReleaser) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// sweepStore adds the release-pending listing the sweep needs.
+type sweepStore struct {
+	*fakeStore
+	listed chan struct{}
+}
+
+func (s *sweepStore) ListReleasePendingTransactionIDs(context.Context) ([]uint, error) {
+	defer func() {
+		select {
+		case s.listed <- struct{}{}:
+		default:
+		}
+	}()
+	tx := s.snapshot()
+	if tx == nil || tx.TransactionComplete || tx.Status != db.StatusDexFiatHasArrived {
+		return nil, nil
+	}
+	return []uint{tx.ID}, nil
+}
+
+type recordingNotifier struct {
+	mu      sync.Mutex
+	alerts  []string
+	tradeID string
+}
+
+func (n *recordingNotifier) NotifyAnomaly(_ context.Context, exchange, tradeID, reason, detail string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.alerts = append(n.alerts, exchange+": "+reason+": "+detail)
+	n.tradeID = tradeID
+	return nil
+}
+
+func (n *recordingNotifier) count() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.alerts)
+}
+
+func runWorker(t *testing.T, w *Worker) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("worker did not exit after cancel")
+		}
+	})
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A DexFiatHasArrived row that existed before the worker started (lost webhook or taker
+// restart) is released by the start-up sweep without any Enqueue call.
+func TestStartupSweepReleasesPreExistingFiatArrivedRow(t *testing.T) {
+	store := &sweepStore{fakeStore: newFakeStore(fiatArrivedTx()), listed: make(chan struct{}, 16)}
+	rel := &fakeReleaser{result: &dexaccount.ReleaseResult{ReleaseTxID: "tx-sweep"}}
+	w := NewWorker(store, rel).WithSweepInterval(time.Hour)
+	if w.lister == nil {
+		t.Fatal("worker did not detect the pending lister")
+	}
+	runWorker(t, w)
+
+	waitFor(t, "sweep release", func() bool { return store.snapshot().Status == db.StatusDexPositionReleased })
+	if got := rel.callCount(); got != 1 {
+		t.Fatalf("releaser calls = %d, want 1", got)
+	}
+}
+
+// The ticker re-sweeps, so a row that turns DexFiatHasArrived after start-up is
+// picked up without a webhook.
+func TestPeriodicSweepPicksUpLaterRow(t *testing.T) {
+	tx := fiatArrivedTx()
+	tx.Status = db.StatusDexPositionTaken
+	store := &sweepStore{fakeStore: newFakeStore(tx), listed: make(chan struct{}, 16)}
+	rel := &fakeReleaser{result: &dexaccount.ReleaseResult{}}
+	w := NewWorker(store, rel)
+	w.sweepInterval = 20 * time.Millisecond
+	runWorker(t, w)
+
+	<-store.listed // start-up sweep found nothing
+	store.mu.Lock()
+	store.tx.Status = db.StatusDexFiatHasArrived
+	store.mu.Unlock()
+
+	waitFor(t, "periodic sweep release", func() bool { return store.snapshot().Status == db.StatusDexPositionReleased })
+	if got := rel.callCount(); got != 1 {
+		t.Fatalf("releaser calls = %d, want 1", got)
+	}
+}
+
+// Enqueue dedupes ids that are already queued, and a second job for an already-released
+// row is a no-op, so a double enqueue (webhook + sweep, or a repeated webhook) never
+// releases twice.
+func TestDuplicateEnqueueReleasesOnce(t *testing.T) {
+	store := newFakeStore(fiatArrivedTx())
+	rel := &fakeReleaser{result: &dexaccount.ReleaseResult{ReleaseTxID: "tx1"}}
+	w := NewWorker(store, rel)
+
+	if !w.Enqueue(42) || !w.Enqueue(42) {
+		t.Fatal("enqueue returned false")
+	}
+	if got := len(w.jobs); got != 1 {
+		t.Fatalf("queued jobs = %d, want 1 (deduped)", got)
+	}
+	runWorker(t, w)
+	waitFor(t, "release", func() bool { return store.snapshot().Status == db.StatusDexPositionReleased })
+	waitFor(t, "in-flight cleared", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.pending) == 0
+	})
+
+	// Enqueue again after completion (e.g. a late webhook): the job runs but must not
+	// release a second time.
+	updates := store.updateCount()
+	if !w.Enqueue(42) {
+		t.Fatal("re-enqueue returned false")
+	}
+	waitFor(t, "second job drained", func() bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.pending) == 0 && len(w.jobs) == 0
+	})
+	if got := rel.callCount(); got != 1 {
+		t.Fatalf("releaser calls = %d, want 1", got)
+	}
+	if store.updateCount() != updates {
+		t.Fatal("second job rewrote the released row")
+	}
+}
+
+// After maxFailures consecutive failed jobs the worker parks the trade for review, alerts
+// once, and later sweeps no longer pick it up.
+func TestGiveUpAfterMaxFailures(t *testing.T) {
+	store := &sweepStore{fakeStore: newFakeStore(fiatArrivedTx()), listed: make(chan struct{}, 64)}
+	rel := &fakeReleaser{err: fmt.Errorf("venue down")}
+	notifier := &recordingNotifier{}
+	w := NewWorker(store, rel).WithAnomalyNotifier(notifier).WithMaxFailures(3)
+	w.maxRetries = 1
+	w.sweepInterval = 10 * time.Millisecond
+	runWorker(t, w)
+
+	waitFor(t, "needs review", func() bool { return store.snapshot().Status == db.StatusTransactionNeedsReview })
+	waitFor(t, "alert", func() bool { return notifier.count() == 1 })
+	got := store.snapshot()
+	if got.StatusReason == nil || !got.DexBtcRelease.IsZero() {
+		t.Fatalf("parked row = %+v", got)
+	}
+	if calls := rel.callCount(); calls != 3 {
+		t.Fatalf("releaser calls = %d, want 3", calls)
+	}
+	if notifier.tradeID != "C123" {
+		t.Fatalf("alert trade id = %q", notifier.tradeID)
+	}
+
+	// Further sweeps skip the parked row.
+	for drained := false; !drained; {
+		select {
+		case <-store.listed:
+		default:
+			drained = true
+		}
+	}
+	for i := 0; i < 3; i++ {
+		<-store.listed
+	}
+	if calls := rel.callCount(); calls != 3 {
+		t.Fatalf("releaser called after give-up: %d", calls)
+	}
+	if notifier.count() != 1 {
+		t.Fatalf("alerts = %d, want 1", notifier.count())
+	}
+}
+
+// A success resets the failure streak, so only consecutive failures count.
+func TestSuccessResetsFailureCount(t *testing.T) {
+	store := newFakeStore(fiatArrivedTx())
+	rel := &fakeReleaser{err: fmt.Errorf("transient")}
+	w := NewWorker(store, rel).WithMaxFailures(2)
+	w.maxRetries = 1
+
+	w.process(context.Background(), 42)
+	if w.failures[42] != 1 {
+		t.Fatalf("failures = %d, want 1", w.failures[42])
+	}
+	rel.mu.Lock()
+	rel.err = nil
+	rel.mu.Unlock()
+	w.process(context.Background(), 42)
+	if _, ok := w.failures[42]; ok {
+		t.Fatal("success did not reset the failure count")
+	}
+	if store.snapshot().Status != db.StatusDexPositionReleased {
+		t.Fatal("row not released")
 	}
 }

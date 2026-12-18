@@ -618,6 +618,21 @@ func (r *TransactionRepository) GetIncompleteTransactions() ([]Transaction, erro
 	return transactions, nil
 }
 
+// ListReleasePendingTransactionIDs returns the ids of rows whose fiat has
+// arrived but whose BTC release has not been recorded yet, oldest first. Rows
+// parked for review carry a *NeedsReview status and are therefore excluded by
+// the status filter.
+func (r *TransactionRepository) ListReleasePendingTransactionIDs(ctx context.Context) ([]uint, error) {
+	var ids []uint
+	if err := r.db.WithContext(ctx).Model(&Transaction{}).
+		Where("status = ? AND transaction_complete = ?", StatusDexFiatHasArrived, false).
+		Order("created_at ASC").
+		Pluck("id", &ids).Error; err != nil {
+		return nil, fmt.Errorf("failed to list release-pending transactions: %w", err)
+	}
+	return ids, nil
+}
+
 // GetTransactionsForHealthcheck returns every row that still requires automated
 // or operator lifecycle work, including released-but-unverified rows.
 func (r *TransactionRepository) GetTransactionsForHealthcheck() ([]Transaction, error) {
@@ -792,4 +807,22 @@ func (r *TransactionRepository) assignPrimaryWalletAddress(tx *Transaction) erro
 
 	tx.HubAddress = primary.Address
 	return nil
+}
+
+// FlagTransactionForReview records an operator-facing review reason on a row
+// without changing its lifecycle status, so the workers that own the row
+// (fiat matching, release, release verification) keep running. It applies only
+// while the row is still in expected status and leaves updated_at untouched, so
+// age-based checks are not reset. Reports whether a row was updated.
+func (r *TransactionRepository) FlagTransactionForReview(ctx context.Context, id uint, expected TransactionStatus, reason string) (bool, error) {
+	if id == 0 {
+		return false, errors.New("transaction ID is required for review flag")
+	}
+	res := r.db.WithContext(ctx).Model(&Transaction{}).
+		Where("id = ? AND status = ?", id, expected).
+		UpdateColumn("status_reason", reason)
+	if res.Error != nil {
+		return false, fmt.Errorf("flag transaction %d for review: %w", id, res.Error)
+	}
+	return res.RowsAffected == 1, nil
 }

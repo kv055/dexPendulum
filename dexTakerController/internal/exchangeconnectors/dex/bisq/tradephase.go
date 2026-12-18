@@ -83,3 +83,24 @@ func (t *Trade) PayoutPublished() bool {
 	}
 	return false
 }
+
+// InDispute reports whether the daemon says the trade went to mediation,
+// arbitration or the refund agent (open or closed). NO_DISPUTE and an empty
+// value (a daemon without bisq-patches/trade-dispute-state.patch) report false.
+func (t *Trade) InDispute() bool {
+	if t == nil {
+		return false
+	}
+	switch t.DisputeState {
+	case "", "NO_DISPUTE":
+		return false
+	default:
+		return true
+	}
+}
+
+// TradePeriodOver reports whether the trade's protocol time limit has elapsed,
+// after which either peer may open mediation. Works on stock daemons.
+func (t *Trade) TradePeriodOver() bool {
+	return t != nil && t.TradePeriodState == "TRADE_PERIOD_OVER"
+}

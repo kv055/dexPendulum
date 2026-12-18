@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -121,6 +123,7 @@ func main() {
 	accountHealthInterval := parseAccountHealthInterval(envOr("ACCOUNT_HEALTH_INTERVAL", ""))
 	healthcheckInterval := parseAccountHealthInterval(envOr("HEALTHCHECK_INTERVAL", "30s"))
 	bisqFiatEscalationDelay := parseDurationOr(envOr("BISQ_FIAT_ESCALATION_AFTER", "2h"), 2*time.Hour)
+	fiatArrivedAlertAfter := parseDurationOr(envOr("DEX_FIAT_ARRIVED_ALERT_AFTER", "30m"), 30*time.Minute)
 	automatedTradeflowWorkers := strings.EqualFold(strings.TrimSpace(envOr("ENABLE_AUTOMATED_TRADEFLOW_WORKERS", "false")), "true")
 	lndBackupInterval := parseLNDBackupInterval(envOr("LND_BACKUP_INTERVAL", ""), accountHealthInterval)
 
@@ -172,6 +175,7 @@ func main() {
 
 	repo := db.NewTransactionRepository(database)
 	transactionalLiquiditySettingsRepo := db.NewTransactionalLiquiditySettingsRepository(database)
+	preTradeSettingsRepo := db.NewPreTradeSettingsRepository(database)
 	lspChannelConfigRepo := db.NewLSPChannelConfigRepository(database)
 	lspMagmaOrderRepo := db.NewLSPMagmaOrderRepository(database)
 	submarineSwapRepo := db.NewSubmarineSwapRepository(database)
@@ -236,7 +240,10 @@ func main() {
 	// sync with the DB row so the UI can change credentials without a restart.
 	telegramSettingsRepo := db.NewTelegramSettingsRepository(database)
 	seedCfg := telegramCfg
+	var pushpushWebhookURL atomic.Value // string; a set PUSHPUSH webhook owns the bot's updates
+	pushpushWebhookURL.Store("")
 	if row, err := telegramSettingsRepo.Get(ctx); err == nil && strings.TrimSpace(row.BotToken) != "" {
+		pushpushWebhookURL.Store(strings.TrimSpace(row.PushpushWebhookURL))
 		webhookURL := strings.TrimSpace(row.DextakerWebhookURL)
 		if webhookURL == "" {
 			webhookURL = telegramCfg.WebhookURL
@@ -260,8 +267,21 @@ func main() {
 			log.Printf("warning: telegram setWebhook: %v", err)
 		}
 	}
+	// Without any webhook URL nothing would ever receive button presses, so the
+	// taker becomes the bot's single getUpdates consumer and forwards the
+	// fiat-controller's callbacks to it (telegram.OwnerOf). The poller starts
+	// once the API server has its relay and settings wired (below).
+	telegramUpdatePoller := telegram.NewUpdatePoller(func() (string, bool) {
+		cfg := telegramStore.Get()
+		pushpushURL, _ := pushpushWebhookURL.Load().(string)
+		return cfg.Token, cfg.Token != "" && cfg.WebhookURL == "" && pushpushURL == ""
+	}, db.NewTelegramUpdateOffsetRepository(database), apiServer.HandleTelegramUpdate, nil, nil)
+	onTelegramSettingsChange := func(row db.TelegramSettings) {
+		pushpushWebhookURL.Store(strings.TrimSpace(row.PushpushWebhookURL))
+		telegramUpdatePoller.Reload()
+	}
 	go chatRelay.Run(ctx)
-	go startTelegramSettingsPoller(ctx, telegramSettingsRepo, telegramStore, chatRelay, anomalyNotifier)
+	go startTelegramSettingsPoller(ctx, telegramSettingsRepo, telegramStore, chatRelay, anomalyNotifier, onTelegramSettingsChange)
 
 	// The bisq wallet must stay unencrypted: encryption only adds failure modes for
 	// automated trading (locked-wallet errors on balance/withdrawal calls), and the
@@ -380,7 +400,14 @@ func main() {
 	if mostroManager != nil {
 		dexPaymentResolver.WithMostro(mostroManager)
 	}
-	dexReleaseWorker := dexrelease.NewWorker(repo, dexReleaser)
+	// The worker also sweeps DexFiatHasArrived rows (start-up + every
+	// DEX_RELEASE_SWEEP_INTERVAL) so a lost webhook or a restart cannot strand a
+	// paid trade; after DEX_RELEASE_MAX_FAILURES failed jobs it parks the row for
+	// review and alerts via Telegram.
+	dexReleaseWorker := dexrelease.NewWorker(repo, dexReleaser).
+		WithAnomalyNotifier(anomalyNotifier).
+		WithSweepInterval(parseDexReleaseSweepInterval(envOr("DEX_RELEASE_SWEEP_INTERVAL", ""))).
+		WithMaxFailures(int(envInt64Or("DEX_RELEASE_MAX_FAILURES", dexrelease.DefaultMaxFailures)))
 	exchangeAccountHealth := accounthealth.NewChecker(repo, cexaccount.Config{
 		HodlHodlBaseURL:      hhBaseURL,
 		BinanceBaseURL:       binanceBaseURL,
@@ -516,6 +543,10 @@ func main() {
 		fiatControllerHeartbeatSecret,
 		&http.Client{Timeout: 5 * time.Second},
 	))
+	preTradeChecker.SetReleaseWebhookToken(dexReleaseToken)
+	if strings.TrimSpace(dexReleaseToken) == "" {
+		slog.Error("DEX_RELEASE_WEBHOOK_TOKEN is not set: the dex-release webhook answers 503 and pre-trade checks will refuse to trade")
+	}
 	dexConnections := dexconnections.New(repo, bq, func(ctx context.Context) (dexconnections.HodlHodlInstructions, error) {
 		// Read the current credentials each time so a key added in the
 		// dashboard shows up here without a restart.
@@ -526,6 +557,7 @@ func main() {
 		return client, nil
 	})
 	preTradeChecker.SetDexConnections(dexConnections)
+	preTradeChecker.SetPaymentNotificationPolicy(preTradeSettingsRepo)
 	cexAccountService.WithPreTradeChecker(preTradeChecker)
 	dexRelayWorker := dexrelay.NewWorker(repo, cexAccountService, btc, dexTaker, dexPaymentResolver)
 	lndHealthChecker := lndhealth.NewChecker(repo, nil).
@@ -573,6 +605,7 @@ func main() {
 	hc := healthcheck.NewHealthChecker(repo, btc, hh, tradeFlow).
 		WithRecoveryGracePeriod(parseAccountHealthInterval(envOr("TRADEFLOW_RECOVERY_GRACE", "3m"))).
 		WithBisqFiatEscalationDelay(bisqFiatEscalationDelay).
+		WithFiatArrivedAlertAfter(fiatArrivedAlertAfter).
 		WithPaymentResolver(dexPaymentResolver).
 		WithMostro(mostroManager).
 		WithTelegramRelay(telegramSvc, anomalyNotifier).
@@ -628,10 +661,15 @@ func main() {
 		}).
 		WithTelegramRelay(chatRelay).
 		WithTelegramSettings(telegramSettingsRepo, telegramStore, anomalyNotifier).
+		WithTelegramFiatForward(strings.TrimRight(fiatControllerURL, "/")+"/telegram-webhook", nil).
+		OnTelegramConfigChange(onTelegramSettingsChange).
 		WithTransactionalLiquiditySettings(transactionalLiquiditySettingsRepo).
+		WithPreTradeSettings(preTradeSettingsRepo).
+		WithManualFiatConfirmation(repo).
 		WithLSPChannelConfig(lspChannelConfigRepo).
 		WithSubmarineSwapHistory(submarineSwapRepo).
 		WithMagmaLSP(magmaCoordinator)
+	go telegramUpdatePoller.Run(ctx)
 
 	// lndInit creates (or restores) the LND wallet, auto-generating and storing an
 	// encrypted password when the operator has not configured one. It persists the
@@ -857,14 +895,24 @@ func main() {
 				return nil
 			},
 			SatPerVByte: 2,
+			OnStuck: func(alertCtx context.Context, rec swap.Record, age time.Duration) {
+				detail := fmt.Sprintf("Swap %s is %s after %s (lockup %d sats, tx %s). Check it on Boltz and in submarine_swaps.", rec.ID, rec.State, age.Round(time.Minute), rec.LockupAmountSat, rec.LockupTxID)
+				if notifyErr := anomalyNotifier.NotifyAnomaly(alertCtx, "boltz", fmt.Sprint(rec.TradeID), "Submarine swap stuck", detail); notifyErr != nil {
+					log.Printf("Boltz stuck-swap alert: %v", notifyErr)
+				}
+				log.Printf("Boltz stuck swap: %s", detail)
+			},
 		}
 		if boltzAPI != nil {
-			refunder := swap.LibraryRefunder{API: boltzAPI, Recovery: submarineSwapRepo, Destination: walletRuntime, SatPerVByte: 2}
+			refunder := swap.LibraryRefunder{API: boltzAPI, Recovery: submarineSwapRepo, Destination: walletRuntime, SatPerVByte: 2, FeeRate: walletRuntime.SwapFeeRate, Addresses: &sync.Map{}}
+			quotes := swap.BoltzQuoteSource{API: boltzAPI, FeeRate: walletRuntime.SwapFeeRate}
 			coordinator.Provider = swap.OfficialBoltzProvider{
-				Quotes:   swap.BoltzQuoteSource{API: boltzAPI},
+				Quotes:   quotes,
 				Invoices: walletRuntime,
 				Refunder: refunder,
 			}
+			// Pre-trade previews now price the lockup at the live fee rate too.
+			preTradeChecker.SetSwapQuoteSource(quotes)
 		}
 		liquidityExecutor := tradeflow.SwapExecutor{Coordinator: coordinator, Balance: walletRuntime, Status: lspStatusSource}
 		tradeFlow.WithLiquidityExecutor(liquidityExecutor)
@@ -884,11 +932,9 @@ func main() {
 			go lndHealthChecker.RunPeriodic(ctx, accountHealthInterval)
 			go magmaCoordinator.RunPoller(ctx)
 			if boltzAPI != nil {
-				go func() {
-					if recoverErr := coordinator.Recover(ctx); recoverErr != nil && ctx.Err() == nil {
-						log.Printf("Boltz funded-swap recovery: %v", recoverErr)
-					}
-				}()
+				// Re-checks unfinished swaps every 2 minutes: settles, retries
+				// refunds and alerts on swaps stuck for over an hour.
+				go coordinator.RunRecovery(ctx, 2*time.Minute)
 			}
 		})
 
@@ -1002,6 +1048,19 @@ func envInt64Or(key string, fallback int64) int64 {
 		return fallback
 	}
 	return n
+}
+
+// parseDexReleaseSweepInterval reads DEX_RELEASE_SWEEP_INTERVAL; empty, invalid
+// or sub-10s values fall back to dexrelease.DefaultSweepInterval.
+func parseDexReleaseSweepInterval(raw string) time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d < 10*time.Second {
+		if strings.TrimSpace(raw) != "" {
+			log.Printf("DEX_RELEASE_SWEEP_INTERVAL %q invalid or below 10s; using %s", raw, dexrelease.DefaultSweepInterval)
+		}
+		return dexrelease.DefaultSweepInterval
+	}
+	return d
 }
 
 func firstNonEmpty(values ...string) string {
@@ -1257,7 +1316,7 @@ func readSecretFile(path string) (string, error) {
 // client, pushes the new client to the chat relay and anomaly notifier, and
 // re-registers the DEXTAKER webhook with Telegram when one is configured. This is
 // the hot-reload path that lets the UI update bot credentials without a restart.
-func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsRepository, store *telegram.Store, relay *telegram.ChatRelay, anomaly *dexnotify.AnomalyNotifier) {
+func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsRepository, store *telegram.Store, relay *telegram.ChatRelay, anomaly *dexnotify.AnomalyNotifier, onChange func(db.TelegramSettings)) {
 	ticker := time.NewTicker(telegram.PollInterval)
 	defer ticker.Stop()
 	var lastVersion int64
@@ -1293,6 +1352,9 @@ func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsR
 			if err := client.SetWebhook(ctx, webhookURL); err != nil {
 				log.Printf("telegram poller: setWebhook: %v", err)
 			}
+		}
+		if onChange != nil {
+			onChange(row)
 		}
 		log.Printf("telegram settings reloaded (version=%d)", row.ConfigVersion)
 	}

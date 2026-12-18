@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sync"
 
 	boltz "github.com/BoltzExchange/boltz-client/v2/pkg/boltz"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -25,6 +26,29 @@ type LibraryRefunder struct {
 	Recovery    RecoverySource
 	Destination RefundDestination
 	SatPerVByte float64
+	// FeeRate, when set, prices the refund at the live network rate so it
+	// confirms under congestion. A failure leaves the swap refund_pending and
+	// the periodic recovery pass retries it.
+	FeeRate FeeRateSource
+	// Addresses, when set, remembers the refund address per swap so retried
+	// refunds do not derive a fresh wallet address on every attempt.
+	Addresses *sync.Map
+}
+
+func (r LibraryRefunder) refundAddress(ctx context.Context, id string) (string, error) {
+	if r.Addresses != nil {
+		if cached, ok := r.Addresses.Load(id); ok {
+			return cached.(string), nil
+		}
+	}
+	address, err := r.refundAddress(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if r.Addresses != nil {
+		r.Addresses.Store(id, address)
+	}
+	return address, nil
 }
 
 func (r LibraryRefunder) Refund(ctx context.Context, id string) error {
@@ -82,8 +106,18 @@ func (r LibraryRefunder) Refund(ctx context.Context, id string) error {
 		return err
 	}
 	rate := r.SatPerVByte
+	if r.FeeRate != nil {
+		live, rateErr := r.FeeRate(ctx)
+		if rateErr != nil {
+			return fmt.Errorf("estimate refund fee rate: %w", rateErr)
+		}
+		if live <= 0 || live > MaxSatPerVByte {
+			return fmt.Errorf("refund fee rate %d sat/vB is outside 1..%d", live, MaxSatPerVByte)
+		}
+		rate = float64(live)
+	}
 	if rate <= 0 {
-		rate = 2
+		rate = float64(DefaultSatPerVByte)
 	}
 	transaction, results, err := boltz.ConstructTransaction(boltz.MainNet, boltz.CurrencyBtc, []boltz.OutputDetails{{LockupTransaction: lockup, Vout: vout, Address: address, PrivateKey: key, Preimage: []byte{}, TimeoutBlockHeight: rescue.Timeout, SwapTree: tree, Cooperative: true, SwapId: id, SwapType: boltz.NormalSwap}}, boltz.Fee{SatsPerVbyte: &rate}, r.API)
 	if err != nil {

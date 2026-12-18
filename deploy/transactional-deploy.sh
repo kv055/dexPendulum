@@ -349,11 +349,6 @@ normalize_image_manifest() {
     }
     variable="${BASH_REMATCH[1]}"
     value="${BASH_REMATCH[2]}"
-    # mm-controller was renamed to taker-controller; carry its tag over.
-    if [[ "$variable" == MM_CONTROLLER_IMAGE_TAG ]]; then
-      variable=TAKER_CONTROLLER_IMAGE_TAG
-      changed=true
-    fi
     expected=false
     for variable_name in "${image_vars[@]}"; do
       if [[ "$variable_name" == "$variable" ]]; then

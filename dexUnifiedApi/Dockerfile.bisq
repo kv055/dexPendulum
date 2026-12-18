@@ -87,6 +87,13 @@ RUN git update-index -q --refresh && git apply --3way /tmp/payment-accounts-sepa
 COPY bisq-patches/quote-guarded-take.patch /tmp/quote-guarded-take.patch
 RUN git update-index -q --refresh && git apply --3way /tmp/quote-guarded-take.patch
 
+# Expose Trade.DisputeState on TradeInfo (dispute_state = 34). The stock API
+# has no dispute/mediation/arbitration field, so the taker healthcheck could not
+# alert on a Bisq trade the peer escalated. If a future BISQ_COMMIT refactors
+# TradeInfo, rebase bisq-patches/trade-dispute-state.patch.
+COPY bisq-patches/trade-dispute-state.patch /tmp/trade-dispute-state.patch
+RUN git update-index -q --refresh && git apply --3way /tmp/trade-dispute-state.patch
+
 # Add Wallets.GetNetworkStatus: P2P peer count, bootstrap state, age of the
 # last non-keep-alive message from a peer, Bitcoin peer count, chain sync and
 # DAO sync. The stock API cannot tell "the daemon answers" apart from "the
