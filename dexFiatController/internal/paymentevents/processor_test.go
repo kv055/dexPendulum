@@ -154,3 +154,55 @@ func (r *recordingReleaser) Release(_ context.Context, transactionID uint) error
 	r.transactionIDs = append(r.transactionIDs, transactionID)
 	return nil
 }
+
+type flakyReleaser struct {
+	failures int
+	calls    int
+}
+
+func (r *flakyReleaser) Release(context.Context, uint) error {
+	r.calls++
+	if r.calls <= r.failures {
+		return fmt.Errorf("send release request: connection refused")
+	}
+	return nil
+}
+
+func TestReleaseRetriesTransientFailures(t *testing.T) {
+	releaser := &flakyReleaser{failures: 2}
+	processor := NewProcessor(nil, releaser)
+	processor.releaseBackoff = time.Millisecond
+	if err := processor.releaseWithRetry(context.Background(), 7); err != nil {
+		t.Fatalf("release after two failures: %v", err)
+	}
+	if releaser.calls != 3 {
+		t.Fatalf("release calls = %d, want 3", releaser.calls)
+	}
+}
+
+func TestReleaseGivesUpAfterThreeAttempts(t *testing.T) {
+	releaser := &flakyReleaser{failures: 10}
+	processor := NewProcessor(nil, releaser)
+	processor.releaseBackoff = time.Millisecond
+	err := processor.releaseWithRetry(context.Background(), 7)
+	if err == nil {
+		t.Fatal("expected an error after every attempt failed")
+	}
+	if releaser.calls != 3 {
+		t.Fatalf("release calls = %d, want 3", releaser.calls)
+	}
+}
+
+func TestReleaseRetryStopsOnCancel(t *testing.T) {
+	releaser := &flakyReleaser{failures: 10}
+	processor := NewProcessor(nil, releaser)
+	processor.releaseBackoff = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := processor.releaseWithRetry(ctx, 7); err == nil {
+		t.Fatal("expected an error on cancelled context")
+	}
+	if releaser.calls != 1 {
+		t.Fatalf("release calls = %d, want 1", releaser.calls)
+	}
+}

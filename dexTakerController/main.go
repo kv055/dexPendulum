@@ -380,7 +380,14 @@ func main() {
 	if mostroManager != nil {
 		dexPaymentResolver.WithMostro(mostroManager)
 	}
-	dexReleaseWorker := dexrelease.NewWorker(repo, dexReleaser)
+	// The worker also sweeps DexFiatHasArrived rows (start-up + every
+	// DEX_RELEASE_SWEEP_INTERVAL) so a lost webhook or a restart cannot strand a
+	// paid trade; after DEX_RELEASE_MAX_FAILURES failed jobs it parks the row for
+	// review and alerts via Telegram.
+	dexReleaseWorker := dexrelease.NewWorker(repo, dexReleaser).
+		WithAnomalyNotifier(anomalyNotifier).
+		WithSweepInterval(parseDexReleaseSweepInterval(envOr("DEX_RELEASE_SWEEP_INTERVAL", ""))).
+		WithMaxFailures(int(envInt64Or("DEX_RELEASE_MAX_FAILURES", dexrelease.DefaultMaxFailures)))
 	exchangeAccountHealth := accounthealth.NewChecker(repo, cexaccount.Config{
 		HodlHodlBaseURL:      hhBaseURL,
 		BinanceBaseURL:       binanceBaseURL,
@@ -1002,6 +1009,19 @@ func envInt64Or(key string, fallback int64) int64 {
 		return fallback
 	}
 	return n
+}
+
+// parseDexReleaseSweepInterval reads DEX_RELEASE_SWEEP_INTERVAL; empty, invalid
+// or sub-10s values fall back to dexrelease.DefaultSweepInterval.
+func parseDexReleaseSweepInterval(raw string) time.Duration {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d < 10*time.Second {
+		if strings.TrimSpace(raw) != "" {
+			log.Printf("DEX_RELEASE_SWEEP_INTERVAL %q invalid or below 10s; using %s", raw, dexrelease.DefaultSweepInterval)
+		}
+		return dexrelease.DefaultSweepInterval
+	}
+	return d
 }
 
 func firstNonEmpty(values ...string) string {
