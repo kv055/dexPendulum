@@ -223,6 +223,38 @@ export function updateTransactionalLiquiditySettings(payload: {
   });
 }
 
+export interface PreTradeSettings {
+  require_payment_notifications: boolean;
+}
+
+export function fetchPreTradeSettings() {
+  return request<PreTradeSettings>('/api/taker-controller/pre-trade-settings');
+}
+
+export function updatePreTradeSettings(payload: PreTradeSettings) {
+  return request<PreTradeSettings>('/api/taker-controller/pre-trade-settings', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface ManualFiatConfirmResult {
+  status: 'accepted';
+  transaction_id: number;
+  release_enqueued: boolean;
+  operator: string;
+  confirmed_at: string;
+  message: string;
+  previous_status: string;
+}
+
+export function confirmFiatReceived(transactionId: number, note?: string) {
+  return request<ManualFiatConfirmResult>(`/api/taker-controller/transactions/${transactionId}/confirm-fiat-received`, {
+    method: 'POST',
+    body: JSON.stringify(note ? { note } : {}),
+  });
+}
+
 export function fetchLNDWalletState() {
   return request<LNDWalletState>('/api/taker-controller/lnd/wallet/state');
 }

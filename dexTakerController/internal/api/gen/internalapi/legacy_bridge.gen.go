@@ -555,6 +555,24 @@ func (response legacyListDexPaymentConnectionsResponse) VisitListDexPaymentConne
 	return response.server.serveLegacy(w, response.request)
 }
 
+type legacyGetPreTradeSettingsResponse struct {
+	server  *LegacyStrictServer
+	request *legacyRequest
+}
+
+func (response legacyGetPreTradeSettingsResponse) VisitGetPreTradeSettingsResponse(w http.ResponseWriter) error {
+	return response.server.serveLegacy(w, response.request)
+}
+
+type legacyUpdatePreTradeSettingsResponse struct {
+	server  *LegacyStrictServer
+	request *legacyRequest
+}
+
+func (response legacyUpdatePreTradeSettingsResponse) VisitUpdatePreTradeSettingsResponse(w http.ResponseWriter) error {
+	return response.server.serveLegacy(w, response.request)
+}
+
 type legacyGetApiServiceVersionsResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
@@ -660,6 +678,15 @@ type legacyGetTransactionResponse struct {
 }
 
 func (response legacyGetTransactionResponse) VisitGetTransactionResponse(w http.ResponseWriter) error {
+	return response.server.serveLegacy(w, response.request)
+}
+
+type legacyConfirmTransactionFiatReceivedResponse struct {
+	server  *LegacyStrictServer
+	request *legacyRequest
+}
+
+func (response legacyConfirmTransactionFiatReceivedResponse) VisitConfirmTransactionFiatReceivedResponse(w http.ResponseWriter) error {
 	return response.server.serveLegacy(w, response.request)
 }
 
@@ -1030,6 +1057,20 @@ func (server *LegacyStrictServer) ListDexPaymentConnections(ctx context.Context,
 	}
 	return legacyListDexPaymentConnectionsResponse{server: server, request: request}, nil
 }
+func (server *LegacyStrictServer) GetPreTradeSettings(ctx context.Context, _ GetPreTradeSettingsRequestObject) (GetPreTradeSettingsResponseObject, error) {
+	request, err := legacyRequestFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return legacyGetPreTradeSettingsResponse{server: server, request: request}, nil
+}
+func (server *LegacyStrictServer) UpdatePreTradeSettings(ctx context.Context, _ UpdatePreTradeSettingsRequestObject) (UpdatePreTradeSettingsResponseObject, error) {
+	request, err := legacyRequestFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return legacyUpdatePreTradeSettingsResponse{server: server, request: request}, nil
+}
 func (server *LegacyStrictServer) GetApiServiceVersions(ctx context.Context, _ GetApiServiceVersionsRequestObject) (GetApiServiceVersionsResponseObject, error) {
 	request, err := legacyRequestFromContext(ctx)
 	if err != nil {
@@ -1113,6 +1154,13 @@ func (server *LegacyStrictServer) GetTransaction(ctx context.Context, _ GetTrans
 		return nil, err
 	}
 	return legacyGetTransactionResponse{server: server, request: request}, nil
+}
+func (server *LegacyStrictServer) ConfirmTransactionFiatReceived(ctx context.Context, _ ConfirmTransactionFiatReceivedRequestObject) (ConfirmTransactionFiatReceivedResponseObject, error) {
+	request, err := legacyRequestFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return legacyConfirmTransactionFiatReceivedResponse{server: server, request: request}, nil
 }
 func (server *LegacyStrictServer) GetApiTransactionsIdPaymentDetails(ctx context.Context, _ GetApiTransactionsIdPaymentDetailsRequestObject) (GetApiTransactionsIdPaymentDetailsResponseObject, error) {
 	request, err := legacyRequestFromContext(ctx)

@@ -153,6 +153,21 @@ func (e DexVenueConnectionStatus) Valid() bool {
 	}
 }
 
+// Defines values for ManualFiatConfirmResultStatus.
+const (
+	Accepted ManualFiatConfirmResultStatus = "accepted"
+)
+
+// Valid indicates whether the value is a known member of the ManualFiatConfirmResultStatus enum.
+func (e ManualFiatConfirmResultStatus) Valid() bool {
+	switch e {
+	case Accepted:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PreTradeCheckReportLightningLiquiditySource.
 const (
 	LspChannel  PreTradeCheckReportLightningLiquiditySource = "lsp_channel"
@@ -165,6 +180,27 @@ func (e PreTradeCheckReportLightningLiquiditySource) Valid() bool {
 	case LspChannel:
 		return true
 	case OwnChannels:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PreTradeCheckResultStatus.
+const (
+	Failed  PreTradeCheckResultStatus = "failed"
+	Passed  PreTradeCheckResultStatus = "passed"
+	Skipped PreTradeCheckResultStatus = "skipped"
+)
+
+// Valid indicates whether the value is a known member of the PreTradeCheckResultStatus enum.
+func (e PreTradeCheckResultStatus) Valid() bool {
+	switch e {
+	case Failed:
+		return true
+	case Passed:
+		return true
+	case Skipped:
 		return true
 	default:
 		return false
@@ -659,6 +695,25 @@ type MMTransactionStatus struct {
 	AdditionalProperties map[string]any `json:"-"`
 }
 
+// ManualFiatConfirmRequest defines model for ManualFiatConfirmRequest.
+type ManualFiatConfirmRequest struct {
+	Note *string `json:"note,omitempty"`
+}
+
+// ManualFiatConfirmResult defines model for ManualFiatConfirmResult.
+type ManualFiatConfirmResult struct {
+	ConfirmedAt     time.Time                     `json:"confirmed_at"`
+	Message         string                        `json:"message"`
+	Operator        string                        `json:"operator"`
+	PreviousStatus  string                        `json:"previous_status"`
+	ReleaseEnqueued bool                          `json:"release_enqueued"`
+	Status          ManualFiatConfirmResultStatus `json:"status"`
+	TransactionId   int                           `json:"transaction_id"`
+}
+
+// ManualFiatConfirmResultStatus defines model for ManualFiatConfirmResult.Status.
+type ManualFiatConfirmResultStatus string
+
 // MempoolTxStatus defines model for MempoolTxStatus.
 type MempoolTxStatus struct {
 	BlockHeight   *int   `json:"block_height,omitempty"`
@@ -707,6 +762,18 @@ type PreTradeCheckResult struct {
 	Message *string `json:"message,omitempty"`
 	Name    string  `json:"name"`
 	Passed  bool    `json:"passed"`
+
+	// Status passed, failed, or skipped. A skipped check did not pass but does not block the trade because an operator setting made it optional.
+	Status *PreTradeCheckResultStatus `json:"status,omitempty"`
+}
+
+// PreTradeCheckResultStatus passed, failed, or skipped. A skipped check did not pass but does not block the trade because an operator setting made it optional.
+type PreTradeCheckResultStatus string
+
+// PreTradeSettings defines model for PreTradeSettings.
+type PreTradeSettings struct {
+	// RequirePaymentNotifications When true (default) the payment-notification check blocks trading on failure.
+	RequirePaymentNotifications bool `json:"require_payment_notifications"`
 }
 
 // Readiness defines model for Readiness.
@@ -860,6 +927,12 @@ type PostApiLndLspChannelMagmaOrdersIdPayJSONBody map[string]any
 // PostApiLndWalletInitJSONBody defines body for PostApiLndWalletInit for application/json ContentType.
 type PostApiLndWalletInitJSONBody map[string]any
 
+// UpdatePreTradeSettingsParams defines parameters for UpdatePreTradeSettings.
+type UpdatePreTradeSettingsParams struct {
+	// XDashboardOperator Dashboard login name of the operator, set by dexMonitor.
+	XDashboardOperator *string `json:"X-Dashboard-Operator,omitempty"`
+}
+
 // PutApiTelegramConfigJSONBody defines body for PutApiTelegramConfig for application/json ContentType.
 type PutApiTelegramConfigJSONBody map[string]any
 
@@ -874,6 +947,12 @@ type PostApiTelegramTestJSONBody map[string]any
 
 // PutApiTransactionalLiquidityJSONBody defines body for PutApiTransactionalLiquidity for application/json ContentType.
 type PutApiTransactionalLiquidityJSONBody map[string]any
+
+// ConfirmTransactionFiatReceivedParams defines parameters for ConfirmTransactionFiatReceived.
+type ConfirmTransactionFiatReceivedParams struct {
+	// XDashboardOperator Dashboard login name of the operator, set by dexMonitor.
+	XDashboardOperator string `json:"X-Dashboard-Operator"`
+}
 
 // PostApiTransactionsIdPoolRefillReconcileJSONBody defines body for PostApiTransactionsIdPoolRefillReconcile for application/json ContentType.
 type PostApiTransactionsIdPoolRefillReconcileJSONBody map[string]any
@@ -935,6 +1014,9 @@ type PostApiLndLspChannelMagmaOrdersIdPayJSONRequestBody PostApiLndLspChannelMag
 // PostApiLndWalletInitJSONRequestBody defines body for PostApiLndWalletInit for application/json ContentType.
 type PostApiLndWalletInitJSONRequestBody PostApiLndWalletInitJSONBody
 
+// UpdatePreTradeSettingsJSONRequestBody defines body for UpdatePreTradeSettings for application/json ContentType.
+type UpdatePreTradeSettingsJSONRequestBody = PreTradeSettings
+
 // PutApiTelegramConfigJSONRequestBody defines body for PutApiTelegramConfig for application/json ContentType.
 type PutApiTelegramConfigJSONRequestBody PutApiTelegramConfigJSONBody
 
@@ -949,6 +1031,9 @@ type PostApiTelegramTestJSONRequestBody PostApiTelegramTestJSONBody
 
 // PutApiTransactionalLiquidityJSONRequestBody defines body for PutApiTransactionalLiquidity for application/json ContentType.
 type PutApiTransactionalLiquidityJSONRequestBody PutApiTransactionalLiquidityJSONBody
+
+// ConfirmTransactionFiatReceivedJSONRequestBody defines body for ConfirmTransactionFiatReceived for application/json ContentType.
+type ConfirmTransactionFiatReceivedJSONRequestBody = ManualFiatConfirmRequest
 
 // PostApiTransactionsIdPoolRefillReconcileJSONRequestBody defines body for PostApiTransactionsIdPoolRefillReconcile for application/json ContentType.
 type PostApiTransactionsIdPoolRefillReconcileJSONRequestBody PostApiTransactionsIdPoolRefillReconcileJSONBody
@@ -2132,6 +2217,29 @@ type ClientInterface interface {
 	// Corresponds with GET /api/payment-methods/dex-connections (the `ListDexPaymentConnections` operationId).
 	ListDexPaymentConnections(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetPreTradeSettings Read the pre-trade operator switches
+	//
+	// Corresponds with GET /api/pre-trade-settings (the `GetPreTradeSettings` operationId).
+	GetPreTradeSettings(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// UpdatePreTradeSettingsWithBody Update the pre-trade operator switches
+	//
+	// Turning require_payment_notifications off makes the payment-notification check a non-blocking "skipped" warning; fiat arrival is then confirmed manually.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with PUT /api/pre-trade-settings (the `UpdatePreTradeSettings` operationId).
+	UpdatePreTradeSettingsWithBody(ctx context.Context, params *UpdatePreTradeSettingsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// UpdatePreTradeSettings Update the pre-trade operator switches
+	//
+	// Turning require_payment_notifications off makes the payment-notification check a non-blocking "skipped" warning; fiat arrival is then confirmed manually.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with PUT /api/pre-trade-settings (the `UpdatePreTradeSettings` operationId).
+	UpdatePreTradeSettings(ctx context.Context, params *UpdatePreTradeSettingsParams, body UpdatePreTradeSettingsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetApiServiceVersions GET /api/service-versions
 	//
 	// Corresponds with GET /api/service-versions (the `GetApiServiceVersions` operationId).
@@ -2236,6 +2344,24 @@ type ClientInterface interface {
 	//
 	// Corresponds with GET /api/transactions/{id} (the `GetTransaction` operationId).
 	GetTransaction(ctx context.Context, id int, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ConfirmTransactionFiatReceivedWithBody Confirm manually that the fiat for a taken bid arrived
+	//
+	// Operator substitute for a matched payment notification. Moves an open bid from DexPositionTaken to DexFiatHasArrived with operator_manual evidence (conditional update, race-safe against the fiat-controller) and enqueues the BTC release on the release worker.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /api/transactions/{id}/confirm-fiat-received (the `ConfirmTransactionFiatReceived` operationId).
+	ConfirmTransactionFiatReceivedWithBody(ctx context.Context, id int, params *ConfirmTransactionFiatReceivedParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ConfirmTransactionFiatReceived Confirm manually that the fiat for a taken bid arrived
+	//
+	// Operator substitute for a matched payment notification. Moves an open bid from DexPositionTaken to DexFiatHasArrived with operator_manual evidence (conditional update, race-safe against the fiat-controller) and enqueues the BTC release on the release worker.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /api/transactions/{id}/confirm-fiat-received (the `ConfirmTransactionFiatReceived` operationId).
+	ConfirmTransactionFiatReceived(ctx context.Context, id int, params *ConfirmTransactionFiatReceivedParams, body ConfirmTransactionFiatReceivedJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetApiTransactionsIdPaymentDetails GET /api/transactions/{id}/payment-details
 	//
@@ -3327,6 +3453,59 @@ func (c *Client) ListDexPaymentConnections(ctx context.Context, reqEditors ...Re
 	return c.Client.Do(req)
 }
 
+// GetPreTradeSettings Read the pre-trade operator switches
+//
+// Corresponds with GET /api/pre-trade-settings (the `GetPreTradeSettings` operationId).
+func (c *Client) GetPreTradeSettings(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetPreTradeSettingsRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// UpdatePreTradeSettingsWithBody Update the pre-trade operator switches
+//
+// Turning require_payment_notifications off makes the payment-notification check a non-blocking "skipped" warning; fiat arrival is then confirmed manually.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with PUT /api/pre-trade-settings (the `UpdatePreTradeSettings` operationId).
+func (c *Client) UpdatePreTradeSettingsWithBody(ctx context.Context, params *UpdatePreTradeSettingsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewUpdatePreTradeSettingsRequestWithBody(c.Server, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// UpdatePreTradeSettings Update the pre-trade operator switches
+//
+// Turning require_payment_notifications off makes the payment-notification check a non-blocking "skipped" warning; fiat arrival is then confirmed manually.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with PUT /api/pre-trade-settings (the `UpdatePreTradeSettings` operationId).
+func (c *Client) UpdatePreTradeSettings(ctx context.Context, params *UpdatePreTradeSettingsParams, body UpdatePreTradeSettingsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewUpdatePreTradeSettingsRequest(c.Server, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 // GetApiServiceVersions GET /api/service-versions
 //
 // Corresponds with GET /api/service-versions (the `GetApiServiceVersions` operationId).
@@ -3592,6 +3771,44 @@ func (c *Client) GetApiTransactionsDexPendingLiquidity(ctx context.Context, reqE
 // Corresponds with GET /api/transactions/{id} (the `GetTransaction` operationId).
 func (c *Client) GetTransaction(ctx context.Context, id int, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetTransactionRequest(c.Server, id)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ConfirmTransactionFiatReceivedWithBody Confirm manually that the fiat for a taken bid arrived
+//
+// Operator substitute for a matched payment notification. Moves an open bid from DexPositionTaken to DexFiatHasArrived with operator_manual evidence (conditional update, race-safe against the fiat-controller) and enqueues the BTC release on the release worker.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /api/transactions/{id}/confirm-fiat-received (the `ConfirmTransactionFiatReceived` operationId).
+func (c *Client) ConfirmTransactionFiatReceivedWithBody(ctx context.Context, id int, params *ConfirmTransactionFiatReceivedParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewConfirmTransactionFiatReceivedRequestWithBody(c.Server, id, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ConfirmTransactionFiatReceived Confirm manually that the fiat for a taken bid arrived
+//
+// Operator substitute for a matched payment notification. Moves an open bid from DexPositionTaken to DexFiatHasArrived with operator_manual evidence (conditional update, race-safe against the fiat-controller) and enqueues the BTC release on the release worker.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /api/transactions/{id}/confirm-fiat-received (the `ConfirmTransactionFiatReceived` operationId).
+func (c *Client) ConfirmTransactionFiatReceived(ctx context.Context, id int, params *ConfirmTransactionFiatReceivedParams, body ConfirmTransactionFiatReceivedJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewConfirmTransactionFiatReceivedRequest(c.Server, id, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -5256,6 +5473,88 @@ func NewListDexPaymentConnectionsRequest(server string) (*http.Request, error) {
 	return req, nil
 }
 
+// NewGetPreTradeSettingsRequest constructs an http.Request for the GetPreTradeSettings method
+func NewGetPreTradeSettingsRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/pre-trade-settings"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewUpdatePreTradeSettingsRequest calls the generic UpdatePreTradeSettings builder with application/json body
+func NewUpdatePreTradeSettingsRequest(server string, params *UpdatePreTradeSettingsParams, body UpdatePreTradeSettingsJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewUpdatePreTradeSettingsRequestWithBody(server, params, "application/json", bodyReader)
+}
+
+// NewUpdatePreTradeSettingsRequestWithBody constructs an http.Request for the UpdatePreTradeSettings method, with any body, and a specified content type
+func NewUpdatePreTradeSettingsRequestWithBody(server string, params *UpdatePreTradeSettingsParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/pre-trade-settings"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPut, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		if params.XDashboardOperator != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithOptions("simple", false, "X-Dashboard-Operator", *params.XDashboardOperator, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("X-Dashboard-Operator", headerParam0)
+		}
+
+	}
+
+	return req, nil
+}
+
 // NewGetApiServiceVersionsRequest constructs an http.Request for the GetApiServiceVersions method
 func NewGetApiServiceVersionsRequest(server string) (*http.Request, error) {
 	var err error
@@ -5647,6 +5946,66 @@ func NewGetTransactionRequest(server string, id int) (*http.Request, error) {
 	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
 	if err != nil {
 		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewConfirmTransactionFiatReceivedRequest calls the generic ConfirmTransactionFiatReceived builder with application/json body
+func NewConfirmTransactionFiatReceivedRequest(server string, id int, params *ConfirmTransactionFiatReceivedParams, body ConfirmTransactionFiatReceivedJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewConfirmTransactionFiatReceivedRequestWithBody(server, id, params, "application/json", bodyReader)
+}
+
+// NewConfirmTransactionFiatReceivedRequestWithBody constructs an http.Request for the ConfirmTransactionFiatReceived method, with any body, and a specified content type
+func NewConfirmTransactionFiatReceivedRequestWithBody(server string, id int, params *ConfirmTransactionFiatReceivedParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "integer", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/transactions/" + pathParam0 + "/confirm-fiat-received"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "X-Dashboard-Operator", params.XDashboardOperator, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("X-Dashboard-Operator", headerParam0)
+
 	}
 
 	return req, nil
@@ -6317,6 +6676,31 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with GET /api/payment-methods/dex-connections (the `ListDexPaymentConnections` operationId).
 	ListDexPaymentConnectionsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListDexPaymentConnectionsResponse, error)
 
+	// GetPreTradeSettingsWithResponse Read the pre-trade operator switches
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /api/pre-trade-settings (the `GetPreTradeSettings` operationId).
+	GetPreTradeSettingsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetPreTradeSettingsResponse, error)
+
+	// UpdatePreTradeSettingsWithBodyWithResponse Update the pre-trade operator switches
+	//
+	// Turning require_payment_notifications off makes the payment-notification check a non-blocking "skipped" warning; fiat arrival is then confirmed manually.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /api/pre-trade-settings (the `UpdatePreTradeSettings` operationId).
+	UpdatePreTradeSettingsWithBodyWithResponse(ctx context.Context, params *UpdatePreTradeSettingsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpdatePreTradeSettingsResponse, error)
+
+	// UpdatePreTradeSettingsWithResponse Update the pre-trade operator switches
+	//
+	// Turning require_payment_notifications off makes the payment-notification check a non-blocking "skipped" warning; fiat arrival is then confirmed manually.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /api/pre-trade-settings (the `UpdatePreTradeSettings` operationId).
+	UpdatePreTradeSettingsWithResponse(ctx context.Context, params *UpdatePreTradeSettingsParams, body UpdatePreTradeSettingsJSONRequestBody, reqEditors ...RequestEditorFn) (*UpdatePreTradeSettingsResponse, error)
+
 	// GetApiServiceVersionsWithResponse GET /api/service-versions
 	//
 	// Returns a wrapper object for the known response body format(s).
@@ -6435,6 +6819,24 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with GET /api/transactions/{id} (the `GetTransaction` operationId).
 	GetTransactionWithResponse(ctx context.Context, id int, reqEditors ...RequestEditorFn) (*GetTransactionResponse, error)
+
+	// ConfirmTransactionFiatReceivedWithBodyWithResponse Confirm manually that the fiat for a taken bid arrived
+	//
+	// Operator substitute for a matched payment notification. Moves an open bid from DexPositionTaken to DexFiatHasArrived with operator_manual evidence (conditional update, race-safe against the fiat-controller) and enqueues the BTC release on the release worker.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/transactions/{id}/confirm-fiat-received (the `ConfirmTransactionFiatReceived` operationId).
+	ConfirmTransactionFiatReceivedWithBodyWithResponse(ctx context.Context, id int, params *ConfirmTransactionFiatReceivedParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ConfirmTransactionFiatReceivedResponse, error)
+
+	// ConfirmTransactionFiatReceivedWithResponse Confirm manually that the fiat for a taken bid arrived
+	//
+	// Operator substitute for a matched payment notification. Moves an open bid from DexPositionTaken to DexFiatHasArrived with operator_manual evidence (conditional update, race-safe against the fiat-controller) and enqueues the BTC release on the release worker.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/transactions/{id}/confirm-fiat-received (the `ConfirmTransactionFiatReceived` operationId).
+	ConfirmTransactionFiatReceivedWithResponse(ctx context.Context, id int, params *ConfirmTransactionFiatReceivedParams, body ConfirmTransactionFiatReceivedJSONRequestBody, reqEditors ...RequestEditorFn) (*ConfirmTransactionFiatReceivedResponse, error)
 
 	// GetApiTransactionsIdPaymentDetailsWithResponse GET /api/transactions/{id}/payment-details
 	//
@@ -8834,6 +9236,109 @@ func (r ListDexPaymentConnectionsResponse) ContentType() string {
 	return ""
 }
 
+type GetPreTradeSettingsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *PreTradeSettings
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Unavailable
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetPreTradeSettingsResponse) GetJSON200() *PreTradeSettings {
+	return r.JSON200
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r GetPreTradeSettingsResponse) GetJSON503() *Unavailable {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r GetPreTradeSettingsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetPreTradeSettingsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetPreTradeSettingsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetPreTradeSettingsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type UpdatePreTradeSettingsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *PreTradeSettings
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Unavailable
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r UpdatePreTradeSettingsResponse) GetJSON200() *PreTradeSettings {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r UpdatePreTradeSettingsResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r UpdatePreTradeSettingsResponse) GetJSON503() *Unavailable {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r UpdatePreTradeSettingsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r UpdatePreTradeSettingsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r UpdatePreTradeSettingsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r UpdatePreTradeSettingsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type GetApiServiceVersionsResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -9418,6 +9923,75 @@ func (r GetTransactionResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r GetTransactionResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type ConfirmTransactionFiatReceivedResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON202 the response for an HTTP 202 `application/json` response
+	JSON202 *ManualFiatConfirmResult
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Unavailable
+}
+
+// GetJSON202 returns the response for an HTTP 202 `application/json` response
+func (r ConfirmTransactionFiatReceivedResponse) GetJSON202() *ManualFiatConfirmResult {
+	return r.JSON202
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ConfirmTransactionFiatReceivedResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ConfirmTransactionFiatReceivedResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ConfirmTransactionFiatReceivedResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r ConfirmTransactionFiatReceivedResponse) GetJSON503() *Unavailable {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r ConfirmTransactionFiatReceivedResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ConfirmTransactionFiatReceivedResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ConfirmTransactionFiatReceivedResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ConfirmTransactionFiatReceivedResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -10520,6 +11094,49 @@ func (c *ClientWithResponses) ListDexPaymentConnectionsWithResponse(ctx context.
 	return ParseListDexPaymentConnectionsResponse(rsp)
 }
 
+// GetPreTradeSettingsWithResponse Read the pre-trade operator switches
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /api/pre-trade-settings (the `GetPreTradeSettings` operationId).
+func (c *ClientWithResponses) GetPreTradeSettingsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetPreTradeSettingsResponse, error) {
+	rsp, err := c.GetPreTradeSettings(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetPreTradeSettingsResponse(rsp)
+}
+
+// UpdatePreTradeSettingsWithBodyWithResponse Update the pre-trade operator switches
+//
+// Turning require_payment_notifications off makes the payment-notification check a non-blocking "skipped" warning; fiat arrival is then confirmed manually.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /api/pre-trade-settings (the `UpdatePreTradeSettings` operationId).
+func (c *ClientWithResponses) UpdatePreTradeSettingsWithBodyWithResponse(ctx context.Context, params *UpdatePreTradeSettingsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpdatePreTradeSettingsResponse, error) {
+	rsp, err := c.UpdatePreTradeSettingsWithBody(ctx, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseUpdatePreTradeSettingsResponse(rsp)
+}
+
+// UpdatePreTradeSettingsWithResponse Update the pre-trade operator switches
+//
+// Turning require_payment_notifications off makes the payment-notification check a non-blocking "skipped" warning; fiat arrival is then confirmed manually.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /api/pre-trade-settings (the `UpdatePreTradeSettings` operationId).
+func (c *ClientWithResponses) UpdatePreTradeSettingsWithResponse(ctx context.Context, params *UpdatePreTradeSettingsParams, body UpdatePreTradeSettingsJSONRequestBody, reqEditors ...RequestEditorFn) (*UpdatePreTradeSettingsResponse, error) {
+	rsp, err := c.UpdatePreTradeSettings(ctx, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseUpdatePreTradeSettingsResponse(rsp)
+}
+
 // GetApiServiceVersionsWithResponse GET /api/service-versions
 //
 // Returns a wrapper object for the known response body format(s).
@@ -10739,6 +11356,36 @@ func (c *ClientWithResponses) GetTransactionWithResponse(ctx context.Context, id
 		return nil, err
 	}
 	return ParseGetTransactionResponse(rsp)
+}
+
+// ConfirmTransactionFiatReceivedWithBodyWithResponse Confirm manually that the fiat for a taken bid arrived
+//
+// Operator substitute for a matched payment notification. Moves an open bid from DexPositionTaken to DexFiatHasArrived with operator_manual evidence (conditional update, race-safe against the fiat-controller) and enqueues the BTC release on the release worker.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/transactions/{id}/confirm-fiat-received (the `ConfirmTransactionFiatReceived` operationId).
+func (c *ClientWithResponses) ConfirmTransactionFiatReceivedWithBodyWithResponse(ctx context.Context, id int, params *ConfirmTransactionFiatReceivedParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ConfirmTransactionFiatReceivedResponse, error) {
+	rsp, err := c.ConfirmTransactionFiatReceivedWithBody(ctx, id, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseConfirmTransactionFiatReceivedResponse(rsp)
+}
+
+// ConfirmTransactionFiatReceivedWithResponse Confirm manually that the fiat for a taken bid arrived
+//
+// Operator substitute for a matched payment notification. Moves an open bid from DexPositionTaken to DexFiatHasArrived with operator_manual evidence (conditional update, race-safe against the fiat-controller) and enqueues the BTC release on the release worker.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/transactions/{id}/confirm-fiat-received (the `ConfirmTransactionFiatReceived` operationId).
+func (c *ClientWithResponses) ConfirmTransactionFiatReceivedWithResponse(ctx context.Context, id int, params *ConfirmTransactionFiatReceivedParams, body ConfirmTransactionFiatReceivedJSONRequestBody, reqEditors ...RequestEditorFn) (*ConfirmTransactionFiatReceivedResponse, error) {
+	rsp, err := c.ConfirmTransactionFiatReceived(ctx, id, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseConfirmTransactionFiatReceivedResponse(rsp)
 }
 
 // GetApiTransactionsIdPaymentDetailsWithResponse GET /api/transactions/{id}/payment-details
@@ -12586,6 +13233,79 @@ func ParseListDexPaymentConnectionsResponse(rsp *http.Response) (*ListDexPayment
 	return response, nil
 }
 
+// ParseGetPreTradeSettingsResponse parses an HTTP response from a GetPreTradeSettingsWithResponse call
+func ParseGetPreTradeSettingsResponse(rsp *http.Response) (*GetPreTradeSettingsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetPreTradeSettingsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PreTradeSettings
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Unavailable
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseUpdatePreTradeSettingsResponse parses an HTTP response from a UpdatePreTradeSettingsWithResponse call
+func ParseUpdatePreTradeSettingsResponse(rsp *http.Response) (*UpdatePreTradeSettingsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &UpdatePreTradeSettingsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PreTradeSettings
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Unavailable
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
 // ParseGetApiServiceVersionsResponse parses an HTTP response from a GetApiServiceVersionsWithResponse call
 func ParseGetApiServiceVersionsResponse(rsp *http.Response) (*GetApiServiceVersionsResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -13016,6 +13736,60 @@ func ParseGetTransactionResponse(rsp *http.Response) (*GetTransactionResponse, e
 			return nil, err
 		}
 		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Unavailable
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseConfirmTransactionFiatReceivedResponse parses an HTTP response from a ConfirmTransactionFiatReceivedWithResponse call
+func ParseConfirmTransactionFiatReceivedResponse(rsp *http.Response) (*ConfirmTransactionFiatReceivedResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ConfirmTransactionFiatReceivedResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 202:
+		var dest ManualFiatConfirmResult
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON202 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
 		var dest Unavailable

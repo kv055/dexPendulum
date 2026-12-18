@@ -160,6 +160,21 @@ func (e DexVenueConnectionStatus) Valid() bool {
 	}
 }
 
+// Defines values for ManualFiatConfirmResultStatus.
+const (
+	Accepted ManualFiatConfirmResultStatus = "accepted"
+)
+
+// Valid indicates whether the value is a known member of the ManualFiatConfirmResultStatus enum.
+func (e ManualFiatConfirmResultStatus) Valid() bool {
+	switch e {
+	case Accepted:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PreTradeCheckReportLightningLiquiditySource.
 const (
 	LspChannel  PreTradeCheckReportLightningLiquiditySource = "lsp_channel"
@@ -172,6 +187,27 @@ func (e PreTradeCheckReportLightningLiquiditySource) Valid() bool {
 	case LspChannel:
 		return true
 	case OwnChannels:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PreTradeCheckResultStatus.
+const (
+	Failed  PreTradeCheckResultStatus = "failed"
+	Passed  PreTradeCheckResultStatus = "passed"
+	Skipped PreTradeCheckResultStatus = "skipped"
+)
+
+// Valid indicates whether the value is a known member of the PreTradeCheckResultStatus enum.
+func (e PreTradeCheckResultStatus) Valid() bool {
+	switch e {
+	case Failed:
+		return true
+	case Passed:
+		return true
+	case Skipped:
 		return true
 	default:
 		return false
@@ -666,6 +702,25 @@ type MMTransactionStatus struct {
 	AdditionalProperties map[string]any `json:"-"`
 }
 
+// ManualFiatConfirmRequest defines model for ManualFiatConfirmRequest.
+type ManualFiatConfirmRequest struct {
+	Note *string `json:"note,omitempty"`
+}
+
+// ManualFiatConfirmResult defines model for ManualFiatConfirmResult.
+type ManualFiatConfirmResult struct {
+	ConfirmedAt     time.Time                     `json:"confirmed_at"`
+	Message         string                        `json:"message"`
+	Operator        string                        `json:"operator"`
+	PreviousStatus  string                        `json:"previous_status"`
+	ReleaseEnqueued bool                          `json:"release_enqueued"`
+	Status          ManualFiatConfirmResultStatus `json:"status"`
+	TransactionId   int                           `json:"transaction_id"`
+}
+
+// ManualFiatConfirmResultStatus defines model for ManualFiatConfirmResult.Status.
+type ManualFiatConfirmResultStatus string
+
 // MempoolTxStatus defines model for MempoolTxStatus.
 type MempoolTxStatus struct {
 	BlockHeight   *int   `json:"block_height,omitempty"`
@@ -714,6 +769,18 @@ type PreTradeCheckResult struct {
 	Message *string `json:"message,omitempty"`
 	Name    string  `json:"name"`
 	Passed  bool    `json:"passed"`
+
+	// Status passed, failed, or skipped. A skipped check did not pass but does not block the trade because an operator setting made it optional.
+	Status *PreTradeCheckResultStatus `json:"status,omitempty"`
+}
+
+// PreTradeCheckResultStatus passed, failed, or skipped. A skipped check did not pass but does not block the trade because an operator setting made it optional.
+type PreTradeCheckResultStatus string
+
+// PreTradeSettings defines model for PreTradeSettings.
+type PreTradeSettings struct {
+	// RequirePaymentNotifications When true (default) the payment-notification check blocks trading on failure.
+	RequirePaymentNotifications bool `json:"require_payment_notifications"`
 }
 
 // Readiness defines model for Readiness.
@@ -867,6 +934,12 @@ type PostApiLndLspChannelMagmaOrdersIdPayJSONBody map[string]any
 // PostApiLndWalletInitJSONBody defines body for PostApiLndWalletInit for application/json ContentType.
 type PostApiLndWalletInitJSONBody map[string]any
 
+// UpdatePreTradeSettingsParams defines parameters for UpdatePreTradeSettings.
+type UpdatePreTradeSettingsParams struct {
+	// XDashboardOperator Dashboard login name of the operator, set by dexMonitor.
+	XDashboardOperator *string `json:"X-Dashboard-Operator,omitempty"`
+}
+
 // PutApiTelegramConfigJSONBody defines body for PutApiTelegramConfig for application/json ContentType.
 type PutApiTelegramConfigJSONBody map[string]any
 
@@ -881,6 +954,12 @@ type PostApiTelegramTestJSONBody map[string]any
 
 // PutApiTransactionalLiquidityJSONBody defines body for PutApiTransactionalLiquidity for application/json ContentType.
 type PutApiTransactionalLiquidityJSONBody map[string]any
+
+// ConfirmTransactionFiatReceivedParams defines parameters for ConfirmTransactionFiatReceived.
+type ConfirmTransactionFiatReceivedParams struct {
+	// XDashboardOperator Dashboard login name of the operator, set by dexMonitor.
+	XDashboardOperator string `json:"X-Dashboard-Operator"`
+}
 
 // PostApiTransactionsIdPoolRefillReconcileJSONBody defines body for PostApiTransactionsIdPoolRefillReconcile for application/json ContentType.
 type PostApiTransactionsIdPoolRefillReconcileJSONBody map[string]any
@@ -942,6 +1021,9 @@ type PostApiLndLspChannelMagmaOrdersIdPayJSONRequestBody PostApiLndLspChannelMag
 // PostApiLndWalletInitJSONRequestBody defines body for PostApiLndWalletInit for application/json ContentType.
 type PostApiLndWalletInitJSONRequestBody PostApiLndWalletInitJSONBody
 
+// UpdatePreTradeSettingsJSONRequestBody defines body for UpdatePreTradeSettings for application/json ContentType.
+type UpdatePreTradeSettingsJSONRequestBody = PreTradeSettings
+
 // PutApiTelegramConfigJSONRequestBody defines body for PutApiTelegramConfig for application/json ContentType.
 type PutApiTelegramConfigJSONRequestBody PutApiTelegramConfigJSONBody
 
@@ -956,6 +1038,9 @@ type PostApiTelegramTestJSONRequestBody PostApiTelegramTestJSONBody
 
 // PutApiTransactionalLiquidityJSONRequestBody defines body for PutApiTransactionalLiquidity for application/json ContentType.
 type PutApiTransactionalLiquidityJSONRequestBody PutApiTransactionalLiquidityJSONBody
+
+// ConfirmTransactionFiatReceivedJSONRequestBody defines body for ConfirmTransactionFiatReceived for application/json ContentType.
+type ConfirmTransactionFiatReceivedJSONRequestBody = ManualFiatConfirmRequest
 
 // PostApiTransactionsIdPoolRefillReconcileJSONRequestBody defines body for PostApiTransactionsIdPoolRefillReconcile for application/json ContentType.
 type PostApiTransactionsIdPoolRefillReconcileJSONRequestBody PostApiTransactionsIdPoolRefillReconcileJSONBody
@@ -1800,6 +1885,12 @@ type ServerInterface interface {
 	// ListDexPaymentConnections Show which DEXes each linked payment method is connected to
 	// (GET /api/payment-methods/dex-connections)
 	ListDexPaymentConnections(w http.ResponseWriter, r *http.Request)
+	// GetPreTradeSettings Read the pre-trade operator switches
+	// (GET /api/pre-trade-settings)
+	GetPreTradeSettings(w http.ResponseWriter, r *http.Request)
+	// UpdatePreTradeSettings Update the pre-trade operator switches
+	// (PUT /api/pre-trade-settings)
+	UpdatePreTradeSettings(w http.ResponseWriter, r *http.Request, params UpdatePreTradeSettingsParams)
 	// GetApiServiceVersions GET /api/service-versions
 	// (GET /api/service-versions)
 	GetApiServiceVersions(w http.ResponseWriter, r *http.Request)
@@ -1836,6 +1927,9 @@ type ServerInterface interface {
 	// GetTransaction Read the durable state of one MM transaction
 	// (GET /api/transactions/{id})
 	GetTransaction(w http.ResponseWriter, r *http.Request, id int)
+	// ConfirmTransactionFiatReceived Confirm manually that the fiat for a taken bid arrived
+	// (POST /api/transactions/{id}/confirm-fiat-received)
+	ConfirmTransactionFiatReceived(w http.ResponseWriter, r *http.Request, id int, params ConfirmTransactionFiatReceivedParams)
 	// GetApiTransactionsIdPaymentDetails GET /api/transactions/{id}/payment-details
 	// (GET /api/transactions/{id}/payment-details)
 	GetApiTransactionsIdPaymentDetails(w http.ResponseWriter, r *http.Request, id string)
@@ -2599,6 +2693,61 @@ func (siw *ServerInterfaceWrapper) ListDexPaymentConnections(w http.ResponseWrit
 	handler.ServeHTTP(w, r)
 }
 
+// GetPreTradeSettings operation middleware
+func (siw *ServerInterfaceWrapper) GetPreTradeSettings(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetPreTradeSettings(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// UpdatePreTradeSettings operation middleware
+func (siw *ServerInterfaceWrapper) UpdatePreTradeSettings(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params UpdatePreTradeSettingsParams
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "X-Dashboard-Operator" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Dashboard-Operator")]; found {
+		var XDashboardOperator string
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Dashboard-Operator", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Dashboard-Operator", valueList[0], &XDashboardOperator, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Dashboard-Operator", Err: err})
+			return
+		}
+
+		params.XDashboardOperator = &XDashboardOperator
+
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.UpdatePreTradeSettings(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetApiServiceVersions operation middleware
 func (siw *ServerInterfaceWrapper) GetApiServiceVersions(w http.ResponseWriter, r *http.Request) {
 
@@ -2770,6 +2919,60 @@ func (siw *ServerInterfaceWrapper) GetTransaction(w http.ResponseWriter, r *http
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetTransaction(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ConfirmTransactionFiatReceived operation middleware
+func (siw *ServerInterfaceWrapper) ConfirmTransactionFiatReceived(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id int
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "integer", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ConfirmTransactionFiatReceivedParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "X-Dashboard-Operator" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Dashboard-Operator")]; found {
+		var XDashboardOperator string
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Dashboard-Operator", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Dashboard-Operator", valueList[0], &XDashboardOperator, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Dashboard-Operator", Err: err})
+			return
+		}
+
+		params.XDashboardOperator = XDashboardOperator
+
+	} else {
+		err := fmt.Errorf("Header parameter X-Dashboard-Operator is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "X-Dashboard-Operator", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ConfirmTransactionFiatReceived(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -3039,6 +3242,8 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/lnd/wallet", wrapper.GetApiLndWallet)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/lnd/wallet/init", wrapper.PostApiLndWalletInit)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/lnd/wallet/state", wrapper.GetApiLndWalletState)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/pre-trade-settings", wrapper.GetPreTradeSettings)
+	m.HandleFunc(http.MethodPut+" "+options.BaseURL+"/api/pre-trade-settings", wrapper.UpdatePreTradeSettings)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/service-versions", wrapper.GetApiServiceVersions)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/stats", wrapper.GetApiStats)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/telegram/config", wrapper.GetApiTelegramConfig)
@@ -3053,6 +3258,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/transactions/{id}", wrapper.GetTransaction)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/api/transactions/{id}/payment-details", wrapper.GetApiTransactionsIdPaymentDetails)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/transactions/{id}/pool-refill/reconcile", wrapper.PostApiTransactionsIdPoolRefillReconcile)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/api/transactions/{id}/confirm-fiat-received", wrapper.ConfirmTransactionFiatReceived)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/health", wrapper.GetHealth)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/livez", wrapper.GetLivez)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/readyz", wrapper.GetReadyz)
@@ -5576,6 +5782,92 @@ func (response ListDexPaymentConnections503JSONResponse) VisitListDexPaymentConn
 	return err
 }
 
+type GetPreTradeSettingsRequestObject struct {
+}
+
+type GetPreTradeSettingsResponseObject interface {
+	VisitGetPreTradeSettingsResponse(w http.ResponseWriter) error
+}
+
+type GetPreTradeSettings200JSONResponse PreTradeSettings
+
+func (response GetPreTradeSettings200JSONResponse) VisitGetPreTradeSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPreTradeSettings503JSONResponse struct{ UnavailableJSONResponse }
+
+func (response GetPreTradeSettings503JSONResponse) VisitGetPreTradeSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnavailableJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdatePreTradeSettingsRequestObject struct {
+	Params UpdatePreTradeSettingsParams
+	Body   *UpdatePreTradeSettingsJSONRequestBody
+}
+
+type UpdatePreTradeSettingsResponseObject interface {
+	VisitUpdatePreTradeSettingsResponse(w http.ResponseWriter) error
+}
+
+type UpdatePreTradeSettings200JSONResponse PreTradeSettings
+
+func (response UpdatePreTradeSettings200JSONResponse) VisitUpdatePreTradeSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdatePreTradeSettings400JSONResponse struct{ BadRequestJSONResponse }
+
+func (response UpdatePreTradeSettings400JSONResponse) VisitUpdatePreTradeSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type UpdatePreTradeSettings503JSONResponse struct{ UnavailableJSONResponse }
+
+func (response UpdatePreTradeSettings503JSONResponse) VisitUpdatePreTradeSettingsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnavailableJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetApiServiceVersionsRequestObject struct {
 }
 
@@ -6225,6 +6517,86 @@ func (response GetTransaction503JSONResponse) VisitGetTransactionResponse(w http
 	return err
 }
 
+type ConfirmTransactionFiatReceivedRequestObject struct {
+	Id     int `json:"id"`
+	Params ConfirmTransactionFiatReceivedParams
+	Body   *ConfirmTransactionFiatReceivedJSONRequestBody
+}
+
+type ConfirmTransactionFiatReceivedResponseObject interface {
+	VisitConfirmTransactionFiatReceivedResponse(w http.ResponseWriter) error
+}
+
+type ConfirmTransactionFiatReceived202JSONResponse ManualFiatConfirmResult
+
+func (response ConfirmTransactionFiatReceived202JSONResponse) VisitConfirmTransactionFiatReceivedResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(202)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ConfirmTransactionFiatReceived400JSONResponse struct{ BadRequestJSONResponse }
+
+func (response ConfirmTransactionFiatReceived400JSONResponse) VisitConfirmTransactionFiatReceivedResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.BadRequestJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ConfirmTransactionFiatReceived404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response ConfirmTransactionFiatReceived404JSONResponse) VisitConfirmTransactionFiatReceivedResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.NotFoundJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ConfirmTransactionFiatReceived409JSONResponse struct{ ConflictJSONResponse }
+
+func (response ConfirmTransactionFiatReceived409JSONResponse) VisitConfirmTransactionFiatReceivedResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.ConflictJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type ConfirmTransactionFiatReceived503JSONResponse struct{ UnavailableJSONResponse }
+
+func (response ConfirmTransactionFiatReceived503JSONResponse) VisitConfirmTransactionFiatReceivedResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := runtime.JSONMarshalWrite(&buf, response.UnavailableJSONResponse); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetApiTransactionsIdPaymentDetailsRequestObject struct {
 	Id string `json:"id"`
 }
@@ -6658,6 +7030,12 @@ type StrictServerInterface interface {
 	// ListDexPaymentConnections Show which DEXes each linked payment method is connected to
 	// (GET /api/payment-methods/dex-connections)
 	ListDexPaymentConnections(ctx context.Context, request ListDexPaymentConnectionsRequestObject) (ListDexPaymentConnectionsResponseObject, error)
+	// GetPreTradeSettings Read the pre-trade operator switches
+	// (GET /api/pre-trade-settings)
+	GetPreTradeSettings(ctx context.Context, request GetPreTradeSettingsRequestObject) (GetPreTradeSettingsResponseObject, error)
+	// UpdatePreTradeSettings Update the pre-trade operator switches
+	// (PUT /api/pre-trade-settings)
+	UpdatePreTradeSettings(ctx context.Context, request UpdatePreTradeSettingsRequestObject) (UpdatePreTradeSettingsResponseObject, error)
 	// GetApiServiceVersions GET /api/service-versions
 	// (GET /api/service-versions)
 	GetApiServiceVersions(ctx context.Context, request GetApiServiceVersionsRequestObject) (GetApiServiceVersionsResponseObject, error)
@@ -6694,6 +7072,9 @@ type StrictServerInterface interface {
 	// GetTransaction Read the durable state of one MM transaction
 	// (GET /api/transactions/{id})
 	GetTransaction(ctx context.Context, request GetTransactionRequestObject) (GetTransactionResponseObject, error)
+	// ConfirmTransactionFiatReceived Confirm manually that the fiat for a taken bid arrived
+	// (POST /api/transactions/{id}/confirm-fiat-received)
+	ConfirmTransactionFiatReceived(ctx context.Context, request ConfirmTransactionFiatReceivedRequestObject) (ConfirmTransactionFiatReceivedResponseObject, error)
 	// GetApiTransactionsIdPaymentDetails GET /api/transactions/{id}/payment-details
 	// (GET /api/transactions/{id}/payment-details)
 	GetApiTransactionsIdPaymentDetails(ctx context.Context, request GetApiTransactionsIdPaymentDetailsRequestObject) (GetApiTransactionsIdPaymentDetailsResponseObject, error)
@@ -8033,6 +8414,63 @@ func (sh *strictHandler) ListDexPaymentConnections(w http.ResponseWriter, r *htt
 	}
 }
 
+// GetPreTradeSettings operation middleware
+func (sh *strictHandler) GetPreTradeSettings(w http.ResponseWriter, r *http.Request) {
+	var request GetPreTradeSettingsRequestObject
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error) {
+		return sh.ssi.GetPreTradeSettings(ctx, request.(GetPreTradeSettingsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetPreTradeSettings")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(GetPreTradeSettingsResponseObject); ok {
+		if err := validResponse.VisitGetPreTradeSettingsResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// UpdatePreTradeSettings operation middleware
+func (sh *strictHandler) UpdatePreTradeSettings(w http.ResponseWriter, r *http.Request, params UpdatePreTradeSettingsParams) {
+	var request UpdatePreTradeSettingsRequestObject
+
+	request.Params = params
+
+	var body UpdatePreTradeSettingsJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+		return
+	}
+	request.Body = &body
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error) {
+		return sh.ssi.UpdatePreTradeSettings(ctx, request.(UpdatePreTradeSettingsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "UpdatePreTradeSettings")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(UpdatePreTradeSettingsResponseObject); ok {
+		if err := validResponse.VisitUpdatePreTradeSettingsResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // GetApiServiceVersions operation middleware
 func (sh *strictHandler) GetApiServiceVersions(w http.ResponseWriter, r *http.Request) {
 	var request GetApiServiceVersionsRequestObject
@@ -8373,6 +8811,43 @@ func (sh *strictHandler) GetTransaction(w http.ResponseWriter, r *http.Request, 
 	}
 }
 
+// ConfirmTransactionFiatReceived operation middleware
+func (sh *strictHandler) ConfirmTransactionFiatReceived(w http.ResponseWriter, r *http.Request, id int, params ConfirmTransactionFiatReceivedParams) {
+	var request ConfirmTransactionFiatReceivedRequestObject
+
+	request.Id = id
+	request.Params = params
+
+	var body ConfirmTransactionFiatReceivedJSONRequestBody
+	if err := runtime.BindJSONBody(r, &body); err != nil {
+		if !errors.Is(err, io.EOF) {
+			sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
+			return
+		}
+	} else {
+		request.Body = &body
+	}
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error) {
+		return sh.ssi.ConfirmTransactionFiatReceived(ctx, request.(ConfirmTransactionFiatReceivedRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "ConfirmTransactionFiatReceived")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(ConfirmTransactionFiatReceivedResponseObject); ok {
+		if err := validResponse.VisitConfirmTransactionFiatReceivedResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
 // GetApiTransactionsIdPaymentDetails operation middleware
 func (sh *strictHandler) GetApiTransactionsIdPaymentDetails(w http.ResponseWriter, r *http.Request, id string) {
 	var request GetApiTransactionsIdPaymentDetailsRequestObject
@@ -8512,117 +8987,129 @@ func (sh *strictHandler) GetReadyz(w http.ResponseWriter, r *http.Request) {
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
+	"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",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

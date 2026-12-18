@@ -1419,6 +1419,57 @@ paths:
       description: GET /api/lnd/wallet/state
       security:
         - internalSecret: []
+  /api/pre-trade-settings:
+    get:
+      operationId: getPreTradeSettings
+      tags:
+        - Execution
+      summary: Read the pre-trade operator switches
+      description: Read the pre-trade operator switches
+      responses:
+        '200':
+          description: Current pre-trade settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreTradeSettings'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+        - internalSecret: []
+    put:
+      operationId: updatePreTradeSettings
+      tags:
+        - Execution
+      summary: Update the pre-trade operator switches
+      description: |
+        Turning require_payment_notifications off makes the payment-notification check a non-blocking "skipped" warning; fiat arrival is then confirmed manually.
+      parameters:
+        - name: X-Dashboard-Operator
+          in: header
+          required: false
+          description: Dashboard login name of the operator, set by dexMonitor.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PreTradeSettings'
+      responses:
+        '200':
+          description: Saved pre-trade settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreTradeSettings'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+        - internalSecret: []
   /api/service-versions:
     get:
       operationId: getApiServiceVersions
@@ -1851,6 +1902,50 @@ paths:
             schema:
               type: object
               additionalProperties: true
+  /api/transactions/{id}/confirm-fiat-received:
+    post:
+      operationId: confirmTransactionFiatReceived
+      tags:
+        - Transactions
+      summary: Confirm manually that the fiat for a taken bid arrived
+      description: |
+        Operator substitute for a matched payment notification. Moves an open bid from DexPositionTaken to DexFiatHasArrived with operator_manual evidence (conditional update, race-safe against the fiat-controller) and enqueues the BTC release on the release worker.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: X-Dashboard-Operator
+          in: header
+          required: true
+          description: Dashboard login name of the operator, set by dexMonitor.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ManualFiatConfirmRequest'
+      responses:
+        '202':
+          description: Fiat marked as received; release handed to the release worker
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManualFiatConfirmResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+        - internalSecret: []
   /health:
     get:
       operationId: getHealth
@@ -2076,7 +2171,60 @@ components:
           type: string
         passed:
           type: boolean
+        status:
+          type: string
+          enum:
+            - passed
+            - failed
+            - skipped
+          description: |
+            passed, failed, or skipped. A skipped check did not pass but does not block the trade because an operator setting made it optional.
         message:
+          type: string
+    PreTradeSettings:
+      type: object
+      additionalProperties: false
+      required:
+        - require_payment_notifications
+      properties:
+        require_payment_notifications:
+          type: boolean
+          description: When true (default) the payment-notification check blocks trading on failure.
+    ManualFiatConfirmRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        note:
+          type: string
+          maxLength: 500
+    ManualFiatConfirmResult:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - transaction_id
+        - release_enqueued
+        - operator
+        - confirmed_at
+        - message
+        - previous_status
+      properties:
+        status:
+          type: string
+          enum:
+            - accepted
+        transaction_id:
+          type: integer
+        release_enqueued:
+          type: boolean
+        operator:
+          type: string
+        confirmed_at:
+          type: string
+          format: date-time
+        message:
+          type: string
+        previous_status:
           type: string
     PreTradeCheckReport:
       type: object

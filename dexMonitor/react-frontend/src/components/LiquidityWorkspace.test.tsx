@@ -3,6 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../utils/api', () => ({
+  fetchPreTradeSettings: vi.fn().mockResolvedValue({ require_payment_notifications: true }),
+  updatePreTradeSettings: vi.fn().mockResolvedValue({ require_payment_notifications: true }),
   fetchPaymentMethods: vi.fn().mockResolvedValue({ payment_methods: [] }),
   fetchTradingAccounts: vi.fn().mockResolvedValue([
     {

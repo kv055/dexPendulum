@@ -642,7 +642,7 @@ func normalizeMarketSide(raw string) string {
 func preTradePassed(report *pretrade.Report, settlement string) (bool, []string) {
 	var failed []string
 	for _, chk := range report.Checks {
-		if chk.Passed {
+		if !chk.Blocking() {
 			continue
 		}
 		if settlement == "onchain_direct" && chk.Name == "whitelist" {

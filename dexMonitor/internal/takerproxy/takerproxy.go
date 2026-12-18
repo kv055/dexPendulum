@@ -40,6 +40,14 @@ func (p *Proxy) WithInternalSecret(secret string) *Proxy {
 
 // ForwardJSON proxies a JSON request to the market-maker controller.
 func (p *Proxy) ForwardJSON(w http.ResponseWriter, r *http.Request, path string) {
+	p.ForwardJSONWithHeaders(w, r, path, nil)
+}
+
+// ForwardJSONWithHeaders proxies like ForwardJSON and also sets the given
+// server-side headers on the upstream request (e.g. the operator identity
+// taken from the dashboard session). Browser-supplied headers are never
+// passed through, so a client cannot spoof them.
+func (p *Proxy) ForwardJSONWithHeaders(w http.ResponseWriter, r *http.Request, path string, extra http.Header) {
 	baseURL, err := url.Parse(p.BaseURL)
 	if err != nil {
 		writeProxyError(w, http.StatusInternalServerError, "taker_controller_misconfigured", "The dashboard server's Taker Controller address (TAKER_CONTROLLER_API_URL) is invalid, so requests can't be forwarded. Fix it and restart dexMonitor.", err)
@@ -78,6 +86,11 @@ func (p *Proxy) ForwardJSON(w http.ResponseWriter, r *http.Request, path string)
 	req.Header.Set("Accept", "application/json")
 	if contentType := r.Header.Get("Content-Type"); contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	for key, values := range extra {
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
 	}
 	if p.InternalSecret != "" {
 		req.Header.Set("X-Internal-Secret", p.InternalSecret)

@@ -2780,6 +2780,34 @@ func handleTakerControllerTransactionalLiquidity(w http.ResponseWriter, r *http.
 	forwardTakerControllerJSON(w, r, "/api/transactional-liquidity")
 }
 
+// takerOperatorHeader carries the dashboard login name to the Taker Controller
+// so operator actions are attributed in its evidence and audit log.
+const takerOperatorHeader = "X-Dashboard-Operator"
+
+func forwardTakerControllerAsOperator(w http.ResponseWriter, r *http.Request, path string) {
+	if takerProxy == nil {
+		takerProxy = takerproxy.New(takerControllerAPIURL).WithInternalSecret(takerInternalSecret)
+	}
+	takerProxy.ForwardJSONWithHeaders(w, r, path, http.Header{takerOperatorHeader: []string{settingsActor(r)}})
+}
+
+// handleTakerControllerPreTradeSettings proxies GET/PUT of the pre-trade
+// operator switches ("require payment notifications").
+func handleTakerControllerPreTradeSettings(w http.ResponseWriter, r *http.Request) {
+	forwardTakerControllerAsOperator(w, r, "/api/pre-trade-settings")
+}
+
+// handleTakerControllerConfirmFiatReceived proxies the operator's manual
+// "fiat received → release" action for one transaction.
+func handleTakerControllerConfirmFiatReceived(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	if err != nil || id == 0 {
+		writeAPIError(w, http.StatusBadRequest, apierror.New("invalid_request", "invalid transaction id"))
+		return
+	}
+	forwardTakerControllerAsOperator(w, r, fmt.Sprintf("/api/transactions/%d/confirm-fiat-received", id))
+}
+
 // handleTakerControllerTelegramSetWebhook proxies POST set-webhook?service=dextaker|pushpush.
 func handleTakerControllerTelegramSetWebhook(w http.ResponseWriter, r *http.Request) {
 	forwardTakerControllerJSON(w, r, "/api/telegram/set-webhook")

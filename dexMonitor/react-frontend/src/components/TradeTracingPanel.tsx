@@ -182,6 +182,17 @@ function groupPreTradeChecks(checks: PreTradeCheckResult[], isHedgeless: boolean
   return grouped;
 }
 
+/** A skipped check did not pass but does not block the trade (operator setting). */
+function isSkippedCheck(c: PreTradeCheckResult) {
+  return !c.passed && c.status === 'skipped';
+}
+
+function checkTone(c: PreTradeCheckResult) {
+  if (c.passed) return { text: 'text-green', badge: 'bg-green/15 text-green', icon: '✓', label: 'Pass' };
+  if (isSkippedCheck(c)) return { text: 'text-amber-500', badge: 'bg-amber-500/15 text-amber-500', icon: '!', label: 'Skipped' };
+  return { text: 'text-red', badge: 'bg-red/15 text-red', icon: '✗', label: 'Fail' };
+}
+
 function PreTradeChecksPanel({
   phase,
   report,
@@ -198,8 +209,9 @@ function PreTradeChecksPanel({
   const groups = report ? groupPreTradeChecks(report.checks, isHedgeless, isLightningRoute) : [];
   const flatChecks = groups.flatMap(g => g.checks);
   const passedCount = flatChecks.filter(c => c.passed).length;
+  const skippedCount = flatChecks.filter(isSkippedCheck).length;
   const totalCount = flatChecks.length;
-  const allPassed = totalCount > 0 && passedCount === totalCount && !!report?.ok
+  const allPassed = totalCount > 0 && passedCount + skippedCount === totalCount && !!report?.ok
     && !(isHedgeless && !report.checks.some(c => c.name === 'liquidity_pool'))
     && !(isLightningRoute && !report.checks.some(c => c.name === 'lightning_liquidity' || c.name === 'lsp_channel'));
 
@@ -211,8 +223,8 @@ function PreTradeChecksPanel({
           <span className="text-[0.62rem] text-accent animate-pulse">Running…</span>
         )}
         {phase === 'done' && report && (
-          <span className={`text-[0.62rem] font-medium mono-nums ${allPassed ? 'text-green' : 'text-red'}`}>
-            {passedCount}/{totalCount} passed
+          <span className={`text-[0.62rem] font-medium mono-nums ${!allPassed ? 'text-red' : skippedCount > 0 ? 'text-amber-500' : 'text-green'}`}>
+            {passedCount}/{totalCount} passed{skippedCount > 0 && <span className="text-amber-500">, {skippedCount} skipped</span>}
           </span>
         )}
       </div>
@@ -230,11 +242,12 @@ function PreTradeChecksPanel({
         {phase === 'done' && (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {groups.map(group => {
-              const groupOk = group.checks.every(c => c.passed);
+              const groupOk = group.checks.every(c => c.passed || isSkippedCheck(c));
+              const groupWarn = group.checks.some(isSkippedCheck);
               return (
                 <div key={group.id} className="flex flex-col gap-1 min-w-0">
                   <div className="flex items-center gap-1.5 px-0.5">
-                    <span className={`size-1.5 rounded-full shrink-0 ${groupOk ? 'bg-green/70' : 'bg-red/70'}`} />
+                    <span className={`size-1.5 rounded-full shrink-0 ${!groupOk ? 'bg-red/70' : groupWarn ? 'bg-amber-500/70' : 'bg-green/70'}`} />
                     <span className="text-[0.58rem] uppercase tracking-widest font-semibold text-muted/90">
                       {group.title}
                     </span>
@@ -246,22 +259,22 @@ function PreTradeChecksPanel({
                           <span className="text-text/90 min-w-0 truncate" title={c.label}>{c.label}</span>
                           <span
                             className={`shrink-0 inline-flex items-center gap-1 text-[0.64rem] font-semibold uppercase tracking-wide ${
-                              c.passed ? 'text-green' : 'text-red'
+                              checkTone(c).text
                             }`}
                           >
                             <span
                               className={`inline-flex items-center justify-center size-3.5 rounded-full text-[0.55rem] leading-none ${
-                                c.passed ? 'bg-green/15 text-green' : 'bg-red/15 text-red'
+                                checkTone(c).badge
                               }`}
                               aria-hidden
                             >
-                              {c.passed ? '✓' : '✗'}
+                              {checkTone(c).icon}
                             </span>
-                            {c.passed ? 'Pass' : 'Fail'}
+                            {checkTone(c).label}
                           </span>
                         </div>
                         {!c.passed && c.message && (
-                          <span className="text-red/90 text-[0.66rem] leading-snug wrap-break-word pl-0.5">
+                          <span className={`${isSkippedCheck(c) ? 'text-amber-500/90' : 'text-red/90'} text-[0.66rem] leading-snug wrap-break-word pl-0.5`}>
                             {c.message}
                           </span>
                         )}

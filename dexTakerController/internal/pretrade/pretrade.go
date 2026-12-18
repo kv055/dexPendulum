@@ -44,9 +44,12 @@ type Params struct {
 
 // CheckResult is the outcome of one named check.
 type CheckResult struct {
-	Name    string `json:"name"`
-	Label   string `json:"label"`
-	Passed  bool   `json:"passed"`
+	Name   string `json:"name"`
+	Label  string `json:"label"`
+	Passed bool   `json:"passed"`
+	// Status is "passed", "failed" or "skipped". Skipped checks did not pass
+	// but do not block the trade (see CheckResult.Blocking).
+	Status  string `json:"status,omitempty"`
 	Message string `json:"message,omitempty"`
 }
 
