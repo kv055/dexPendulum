@@ -167,4 +167,58 @@ test.describe('Statistics', () => {
     await expect(page.getByRole('img', { name: /counterparty deposit percent by premium rate/i })).toBeVisible();
     await expect(page.getByText('2 offers', { exact: true })).toHaveCount(1);
   });
+
+  // Regression: dragging an axis used to zoom around the axis center, so a
+  // long-lifecycle outlier forced every zoom to land mid-range and the user
+  // had to pan back to the start of the axis.
+  test('axis drag zoom anchors on the grabbed point', async ({ page }) => {
+    await gotoAndWaitForData(page);
+    await page.getByRole('button', { name: 'Statistics', exact: true }).click();
+    const lifecycleChart = page.getByRole('img', { name: /offer lifecycle length by premium rate/i });
+    await expect(lifecycleChart).toBeVisible();
+    const chartBounds = await lifecycleChart.boundingBox();
+    if (!chartBounds) throw new Error('lifecycle chart has no bounds');
+    const axisY = chartBounds.y + chartBounds.height - 8;
+
+    const dragZoomFrom = async (widthRatio: number) => {
+      const startX = chartBounds.x + chartBounds.width * widthRatio;
+      await page.mouse.move(startX, axisY);
+      await page.mouse.down();
+      await page.mouse.move(startX - 120, axisY, { steps: 6 });
+      await page.mouse.up();
+      return readLifecycleChartView(page);
+    };
+
+    const nearStart = await dragZoomFrom(0.2);
+    await page.getByRole('button', { name: '⟲ Reset view' }).click();
+    const nearEnd = await dragZoomFrom(0.9);
+
+    const startSpan = nearStart.x.max - nearStart.x.min;
+    expect(nearEnd.x.max - nearEnd.x.min).toBeCloseTo(startSpan, 3);
+    // Zooming near the start keeps the start of the axis in view; a
+    // center-anchored zoom would give both drags the same window.
+    expect(nearStart.x.min).toBeLessThan(startSpan * 0.25);
+    expect(nearEnd.x.min).toBeGreaterThan(nearStart.x.min + startSpan * 0.5);
+  });
+
+  test('wheel zoom over the chart does not scroll the page', async ({ page }) => {
+    await gotoAndWaitForData(page);
+    await page.getByRole('button', { name: 'Statistics', exact: true }).click();
+    const lifecycleChart = page.getByRole('img', { name: /offer lifecycle length by premium rate/i });
+    await expect(lifecycleChart).toBeVisible();
+    const chartBounds = await lifecycleChart.boundingBox();
+    if (!chartBounds) throw new Error('lifecycle chart has no bounds');
+
+    await page.evaluate(() => {
+      const seen: boolean[] = [];
+      (window as unknown as { __wheelPrevented: boolean[] }).__wheelPrevented = seen;
+      window.addEventListener('wheel', event => seen.push(event.defaultPrevented));
+    });
+    await page.mouse.move(chartBounds.x + chartBounds.width * 0.3, chartBounds.y + chartBounds.height - 8);
+    await page.mouse.wheel(0, -120);
+    await expect(page.getByRole('button', { name: '⟲ Reset view' })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => (
+      (window as unknown as { __wheelPrevented: boolean[] }).__wheelPrevented
+    ))).toEqual([true]);
+  });
 });
