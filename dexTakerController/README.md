@@ -130,6 +130,7 @@ Important variables:
 - `OFFER_PREMIUM_WSS_URL`
 - `HEALTHCHECK_INTERVAL`
 - `BISQ_FIAT_ESCALATION_AFTER` (default `2h`; `0` disables the manual-verification alert)
+- `DEX_FIAT_ARRIVED_ALERT_AFTER` (default `30m`; `0` disables the stuck-release alert)
 - `ENABLE_AUTOMATED_TRADEFLOW_WORKERS` (must be `true` for DEX relay,
   recovery, and hedgeless execution/refill; leave disabled until staging validation)
 - `ACCOUNT_HEALTH_INTERVAL`
