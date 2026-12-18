@@ -45,6 +45,7 @@ dexTakerController/
 +-- internal/wallethub/             # LND, Binance, and Kraken wallet bridges
 +-- internal/hummingbot/            # Hummingbot backend client
 +-- internal/openclaw/              # OpenClaw client/protocol
++-- internal/opsmcp/                # Read-only diagnostics MCP server (cmd/takermcp)
 +-- scripts/                        # LND key helper scripts
 +-- LND_WALLET_SECRETS.md           # LND restore-secret workflow
 +-- Dockerfile
@@ -65,6 +66,16 @@ Default listen address: `:5001`.
 - `POST /api/lnd/channels/close` — close a channel (`channel_point`, `force`, `sat_per_vbyte`)
 
 `dexMonitor` calls this API through its `/api/taker-controller/*` proxy endpoints.
+
+### Read-only ops MCP server
+
+The image also ships `/taker-mcp`, a read-only MCP server (stdio) so an agent can diagnose
+stuck or disputed trades through the GET endpoints above. It has no write tools, and
+counterparty payment details are masked. See [docs/ops-mcp.md](docs/ops-mcp.md).
+
+```bash
+claude mcp add taker-ops -- ssh prod docker exec -i dexarbtrading-taker-controller-1 /taker-mcp
+```
 
 ## Wallet Logic
 

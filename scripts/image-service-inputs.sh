@@ -149,7 +149,7 @@ image_service_inputs_changed() {
     taker-controller)
       repo_tree_paths_changed dexTakerController "$from_sha" "$to_sha" \
         Dockerfile go.mod go.sum main.go main_lnd_backup.go main_lnd_provision.go \
-        boltz_runtime.go internal ':!:**/*_test.go' ':!:**/testdata/**'
+        boltz_runtime.go internal cmd ':!:**/*_test.go' ':!:**/testdata/**'
       ;;
     fiat-controller)
       repo_tree_paths_changed dexFiatController "$from_sha" "$to_sha" \
