@@ -87,6 +87,7 @@ func Register(reg prometheus.Registerer) {
 		TradeflowRuns,
 		TradeflowRecoveries,
 		WSReconnects,
+		LNDWalletState,
 		lndCollector,
 	)
 }
