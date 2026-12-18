@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -523,6 +524,10 @@ func main() {
 		fiatControllerHeartbeatSecret,
 		&http.Client{Timeout: 5 * time.Second},
 	))
+	preTradeChecker.SetReleaseWebhookToken(dexReleaseToken)
+	if strings.TrimSpace(dexReleaseToken) == "" {
+		slog.Error("DEX_RELEASE_WEBHOOK_TOKEN is not set: the dex-release webhook answers 503 and pre-trade checks will refuse to trade")
+	}
 	dexConnections := dexconnections.New(repo, bq, func(ctx context.Context) (dexconnections.HodlHodlInstructions, error) {
 		// Read the current credentials each time so a key added in the
 		// dashboard shows up here without a restart.

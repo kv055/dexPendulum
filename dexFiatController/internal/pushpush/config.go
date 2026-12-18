@@ -85,6 +85,26 @@ func LoadConfig() Config {
 	}
 }
 
+// ReleaseWebhookProblem returns why the dex-release webhook to
+// taker-controller cannot work, or "" when both URL and token are set. Without
+// them a matched fiat payment never triggers the BTC release.
+// PUSHPUSH_DEX_RELEASE_TOKEN must equal DEX_RELEASE_WEBHOOK_TOKEN on
+// taker-controller.
+func (c Config) ReleaseWebhookProblem() string {
+	var missing []string
+	if strings.TrimSpace(c.ReleaseURL) == "" {
+		missing = append(missing, "PUSHPUSH_DEX_RELEASE_URL")
+	}
+	if strings.TrimSpace(c.ReleaseToken) == "" {
+		missing = append(missing, "PUSHPUSH_DEX_RELEASE_TOKEN")
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return "release webhook not configured: " + strings.Join(missing, " and ") +
+		" not set on fiat-controller; BTC cannot be released after fiat arrives"
+}
+
 // EscalationEnabled reports whether Telegram escalation is configured.
 func (c Config) EscalationEnabled() bool {
 	return c.TelegramCfg.Enabled()

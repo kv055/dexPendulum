@@ -48,3 +48,44 @@ func TestHTTPFiatControllerCheckerRejectsUnhealthySelectedChannel(t *testing.T) 
 		t.Fatalf("Check error = %v, want unhealthy email failure", err)
 	}
 }
+
+func TestHTTPFiatControllerCheckServiceReportsReleaseWebhook(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{"configured", `{"status":"ok","checks":{"release_webhook":{"configured":true}}}`, ""},
+		{"older controller without check", `{"status":"ok"}`, ""},
+		{"empty body", ``, ""},
+		{
+			"not configured",
+			`{"status":"degraded","checks":{"release_webhook":{"configured":false,"error":"release webhook not configured: PUSHPUSH_DEX_RELEASE_TOKEN not set on fiat-controller"}}}`,
+			"release webhook not configured: PUSHPUSH_DEX_RELEASE_TOKEN",
+		},
+		{"not configured without detail", `{"checks":{"release_webhook":{"configured":false}}}`, "release webhook not configured"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/health" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			err := NewHTTPFiatControllerChecker(server.URL, "", server.Client()).CheckService(context.Background())
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("CheckService: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("CheckService error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}

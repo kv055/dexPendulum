@@ -39,6 +39,10 @@ type BidChecker struct {
 	lspStatus         LSPStatusSource
 	swapQuotes        SwapQuoteSource
 	lndOnline         LNDOnlineSource
+
+	// releaseTokenMissing is true when taker-controller has no
+	// DEX_RELEASE_WEBHOOK_TOKEN, so the dex-release webhook answers 503.
+	releaseTokenMissing bool
 }
 
 // ProviderForHedgeVenue maps a futures venue id to its spot/account provider slug.
@@ -135,6 +139,14 @@ func (c *BidChecker) SetCommunicationGateway(gateway CommunicationGateway) {
 // SetFiatControllerChecker injects the fiat-arrival safety check.
 func (c *BidChecker) SetFiatControllerChecker(checker FiatControllerChecker) {
 	c.fiatController = checker
+}
+
+// SetReleaseWebhookToken records whether taker-controller's dex-release webhook
+// token (DEX_RELEASE_WEBHOOK_TOKEN) is set. Without it the webhook answers 503,
+// fiat-controller can never trigger the BTC release, and the
+// fiat_controller_service check fails.
+func (c *BidChecker) SetReleaseWebhookToken(token string) {
+	c.releaseTokenMissing = strings.TrimSpace(token) == ""
 }
 
 // SetChatTemplates injects the venue message-template source.
@@ -600,6 +612,9 @@ func (c *BidChecker) checkCommunicationGateway(ctx context.Context) error {
 func (c *BidChecker) checkFiatControllerService(ctx context.Context) error {
 	if c.fiatController == nil {
 		return fmt.Errorf("fiat Controller checker is not configured")
+	}
+	if c.releaseTokenMissing {
+		return fmt.Errorf("release webhook not configured: DEX_RELEASE_WEBHOOK_TOKEN is not set on taker-controller, so BTC cannot be released after fiat arrives; set it to the same value as PUSHPUSH_DEX_RELEASE_TOKEN on fiat-controller")
 	}
 	if checker, ok := c.fiatController.(FiatControllerHealthChecker); ok {
 		return checker.CheckService(ctx)
