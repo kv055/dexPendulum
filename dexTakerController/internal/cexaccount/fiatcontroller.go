@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -32,13 +33,40 @@ func (c *HTTPFiatControllerChecker) Check(ctx context.Context, paymentMethod str
 	return c.CheckNotificationHealth(ctx, paymentMethod)
 }
 
-// CheckService verifies that the Fiat Controller HTTP service is reachable.
+// CheckService verifies that the Fiat Controller HTTP service is reachable and
+// that its dex-release webhook to taker-controller is configured.
 func (c *HTTPFiatControllerChecker) CheckService(ctx context.Context) error {
 	if c.baseURL == "" {
 		return fmt.Errorf("fiat Controller URL is not configured; set it in the Fiat Controller integration settings")
 	}
-	if err := c.get(ctx, "/health", nil); err != nil {
+	var health json.RawMessage
+	if err := c.get(ctx, "/health", &health); err != nil {
 		return fmt.Errorf("the Fiat Controller service is unreachable: %w; verify the service is running and its URL is configured correctly", err)
+	}
+	return releaseWebhookHealthError(health)
+}
+
+// releaseWebhookHealthError fails when Fiat Controller's /health reports
+// checks.release_webhook.configured=false. A body without that check (older
+// Fiat Controller) is accepted: the service is up and nothing says otherwise.
+func releaseWebhookHealthError(body json.RawMessage) error {
+	var health struct {
+		Checks struct {
+			ReleaseWebhook *struct {
+				Configured bool   `json:"configured"`
+				Error      string `json:"error"`
+			} `json:"release_webhook"`
+		} `json:"checks"`
+	}
+	if len(body) == 0 || json.Unmarshal(body, &health) != nil || health.Checks.ReleaseWebhook == nil {
+		return nil
+	}
+	if release := health.Checks.ReleaseWebhook; !release.Configured {
+		detail := strings.TrimSpace(release.Error)
+		if detail == "" {
+			detail = "release webhook not configured on Fiat Controller"
+		}
+		return fmt.Errorf("%s; set PUSHPUSH_DEX_RELEASE_URL and PUSHPUSH_DEX_RELEASE_TOKEN (same value as DEX_RELEASE_WEBHOOK_TOKEN) and restart fiat-controller", detail)
 	}
 	return nil
 }
@@ -94,6 +122,14 @@ func (c *HTTPFiatControllerChecker) get(ctx context.Context, path string, output
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return apierror.FromResponse(resp, "the Fiat Controller")
+	}
+	if raw, ok := output.(*json.RawMessage); ok {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return fmt.Errorf("read response: %w", err)
+		}
+		*raw = body
+		return nil
 	}
 	if output != nil {
 		if err := json.NewDecoder(resp.Body).Decode(output); err != nil {
