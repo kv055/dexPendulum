@@ -618,6 +618,21 @@ func (r *TransactionRepository) GetIncompleteTransactions() ([]Transaction, erro
 	return transactions, nil
 }
 
+// ListReleasePendingTransactionIDs returns the ids of rows whose fiat has
+// arrived but whose BTC release has not been recorded yet, oldest first. Rows
+// parked for review carry a *NeedsReview status and are therefore excluded by
+// the status filter.
+func (r *TransactionRepository) ListReleasePendingTransactionIDs(ctx context.Context) ([]uint, error) {
+	var ids []uint
+	if err := r.db.WithContext(ctx).Model(&Transaction{}).
+		Where("status = ? AND transaction_complete = ?", StatusDexFiatHasArrived, false).
+		Order("created_at ASC").
+		Pluck("id", &ids).Error; err != nil {
+		return nil, fmt.Errorf("failed to list release-pending transactions: %w", err)
+	}
+	return ids, nil
+}
+
 // GetTransactionsForHealthcheck returns every row that still requires automated
 // or operator lifecycle work, including released-but-unverified rows.
 func (r *TransactionRepository) GetTransactionsForHealthcheck() ([]Transaction, error) {

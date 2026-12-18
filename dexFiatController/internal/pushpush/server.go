@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -84,6 +85,9 @@ func (s *Server) WithMetrics(reg *metrics.ServiceRegistry) *Server {
 // mode (no DATABASE_URL or PUSHPUSH_CAPTURE_ONLY=true) it skips all DB-dependent stores
 // and records every raw request instead.
 func New(cfg Config) (*Server, error) {
+	if problem := cfg.ReleaseWebhookProblem(); problem != "" {
+		slog.Error("pushpush: " + problem)
+	}
 	heartbeat, err := NewHeartbeatStore(filepath.Join(cfg.DataDir, "phone-heartbeat.json"))
 	if err != nil {
 		return nil, fmt.Errorf("pushpush: open heartbeat store: %w", err)
@@ -255,9 +259,20 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// handleHealth is a liveness probe.
+// handleHealth is a liveness probe. It always answers 200 so a missing release
+// configuration never marks the container unhealthy; instead checks.release_webhook
+// reports it and taker-controller's pre-trade check refuses to trade.
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	release := map[string]any{"configured": true}
+	status := "ok"
+	if problem := s.cfg.ReleaseWebhookProblem(); problem != "" {
+		release = map[string]any{"configured": false, "error": problem}
+		status = "degraded"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": status,
+		"checks": map[string]any{"release_webhook": release},
+	})
 }
 
 // handlePhoneHeartbeat records a check-in from the phone running MacroDroid.

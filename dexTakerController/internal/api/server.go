@@ -100,6 +100,9 @@ type Server struct {
 	telegramExtraSetters               []telegramClientSetter
 	telegramPairingMu                  sync.Mutex
 	telegramPairing                    *telegramPairing
+	telegramFiatWebhookURL             string
+	telegramForwardClient              *http.Client
+	telegramOnConfigChange             func(db.TelegramSettings)
 
 	// metrics is the commons service registry; when set, Run serves /metrics and
 	// wraps the mux with the RED request middleware.
