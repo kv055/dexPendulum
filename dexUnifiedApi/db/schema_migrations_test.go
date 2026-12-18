@@ -788,3 +788,33 @@ func TestEnsureUnifiedSchemaBackfillsOfferVolumeDenomination(t *testing.T) {
 		t.Fatalf("reapply schema after denomination migration: %v", err)
 	}
 }
+
+// TestEnsureUnifiedSchemaDropsLegacyDexmmWebhookURL checks the contract step of
+// the taker-controller rename: the baseline schema still creates
+// dexmm_webhook_url, and the migrations leave only dextaker_webhook_url.
+func TestEnsureUnifiedSchemaDropsLegacyDexmmWebhookURL(t *testing.T) {
+	db := testdb.Open(t)
+	columns := map[string]bool{}
+	rows, err := db.Query(`SELECT column_name FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'telegram_settings'`)
+	if err != nil {
+		t.Fatalf("list telegram_settings columns: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan column: %v", err)
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate columns: %v", err)
+	}
+	if columns["dexmm_webhook_url"] {
+		t.Error("telegram_settings.dexmm_webhook_url still exists")
+	}
+	if !columns["dextaker_webhook_url"] {
+		t.Error("telegram_settings.dextaker_webhook_url is missing")
+	}
+}
