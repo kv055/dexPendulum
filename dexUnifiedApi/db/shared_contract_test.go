@@ -78,6 +78,7 @@ func TestSharedServiceSchemaContract(t *testing.T) {
 			"id", "fiat_currency", "amount_source", "amount_fiat", "trade_mode",
 			"target_direction", "lightning_liquidity_source", "supported_routing_profiles",
 			"fee_tier", "coupled_hedge", "config_version", "updated_at",
+			"require_payment_notifications",
 		},
 		"fiat_payment_events": {
 			"id", "source", "provider", "account_id", "source_event_id", "amount_minor",

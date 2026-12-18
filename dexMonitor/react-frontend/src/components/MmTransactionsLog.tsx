@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { apiFetch } from '../api/client';
+import { apiFetch, errorMessage } from '../api/client';
+import { confirmFiatReceived } from '../utils/api';
 import { useTimezone } from '../hooks/useTimezone';
 import { formatDateTimeParts } from '../utils/formatters';
 import { LoadingSpinner } from './LoadingSpinner';
@@ -18,6 +19,7 @@ interface MmTransaction {
   created_at: string;
   updated_at: string;
   transaction_complete?: boolean;
+  payment_method?: string;
   [key: string]: unknown;
 }
 
@@ -55,6 +57,19 @@ function statusTone(status: string) {
   return 'text-muted border-border bg-bg/30';
 }
 
+/** Rows waiting for fiat: the operator may confirm arrival manually. */
+function canConfirmFiat(entry: Pick<MmTransaction, 'status' | 'direction' | 'transaction_complete'>) {
+  return entry.status === 'DexPositionTaken'
+    && !entry.transaction_complete
+    && (entry.direction || 'bid').toLowerCase() === 'bid';
+}
+
+function formatFiatAmount(entry: MmTransaction) {
+  return Number.isFinite(entry.fiat_amount)
+    ? `${entry.fiat_amount.toLocaleString('de-DE', { maximumFractionDigits: 2 })} ${entry.fiat_currency}`
+    : `n/a ${entry.fiat_currency}`;
+}
+
 function formatSignedPct(value: number) {
   if (!Number.isFinite(value)) return 'n/a';
   const sign = value > 0 ? '+' : '';
@@ -79,6 +94,32 @@ export function MmTransactionsLog() {
   const [error, setError] = useState<string | null>(null);
   const [details, setDetails] = useState<Record<number, MmTransaction>>({});
   const [detailLoading, setDetailLoading] = useState<number | null>(null);
+  const [confirming, setConfirming] = useState<MmTransaction | null>(null);
+  const [confirmNote, setConfirmNote] = useState('');
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [confirmResult, setConfirmResult] = useState<Record<number, { ok: boolean; message: string }>>({});
+
+  function openConfirm(entry: MmTransaction) {
+    setConfirming(details[entry.id] ?? entry);
+    setConfirmNote('');
+  }
+
+  async function submitConfirm() {
+    if (!confirming || confirmBusy) return;
+    const target = confirming;
+    setConfirmBusy(true);
+    try {
+      const result = await confirmFiatReceived(target.id, confirmNote.trim() || undefined);
+      setConfirmResult(current => ({ ...current, [target.id]: { ok: result.release_enqueued, message: result.message } }));
+      setEntries(current => current.map(e => e.id === target.id ? { ...e, status: 'DexFiatHasArrived' } : e));
+      setConfirming(null);
+    } catch (err) {
+      setConfirmResult(current => ({ ...current, [target.id]: { ok: false, message: errorMessage(err, 'Could not confirm the fiat arrival.') } }));
+      setConfirming(null);
+    } finally {
+      setConfirmBusy(false);
+    }
+  }
 
   async function toggleEntry(entry: MmTransaction) {
     if (expanded === entry.id) {
@@ -164,6 +205,23 @@ export function MmTransactionsLog() {
               <span className="ml-auto text-muted">{isOpen ? '▲' : '▼'}</span>
             </button>
 
+            {canConfirmFiat(entry) && (
+              <div className="flex items-center gap-2 px-1 pb-1.5">
+                <button
+                  type="button"
+                  onClick={() => openConfirm(entry)}
+                  className="rounded border border-accent/50 bg-transparent px-2 py-0.5 text-[0.68rem] text-accent cursor-pointer hover:bg-accent/10"
+                >
+                  Fiat received → release
+                </button>
+              </div>
+            )}
+            {confirmResult[entry.id] && (
+              <div role="status" className={`px-1 pb-1.5 text-[0.68rem] ${confirmResult[entry.id].ok ? 'text-green' : 'text-red'}`}>
+                {confirmResult[entry.id].message}
+              </div>
+            )}
+
             {isOpen && (
               <TransactionDetail
                 entry={details[entry.id] ?? entry}
@@ -176,6 +234,40 @@ export function MmTransactionsLog() {
           </div>
         );
       })}
+
+      {confirming && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-labelledby="confirm-fiat-title">
+          <div className="w-full max-w-md rounded-lg border border-border bg-surface p-4 text-[0.78rem] flex flex-col gap-3">
+            <h4 id="confirm-fiat-title" className="text-[0.85rem] font-semibold text-text">Confirm fiat received for #{confirming.id}?</h4>
+            <p className="text-muted">
+              Only confirm after you have checked your payment account yourself. This marks the fiat as arrived
+              and releases the BTC on the DEX; a release cannot be undone.
+            </p>
+            <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-3 gap-y-1">
+              <dt className="text-muted">Amount</dt><dd className="text-text font-medium">{formatFiatAmount(confirming)}</dd>
+              <dt className="text-muted">Currency</dt><dd className="text-text">{confirming.fiat_currency || 'n/a'}</dd>
+              <dt className="text-muted">Payment account</dt><dd className="text-text">{confirming.payment_method || 'n/a'}</dd>
+              <dt className="text-muted">DEX</dt><dd className="text-text">{confirming.dex || 'n/a'}</dd>
+            </dl>
+            <label className="flex flex-col gap-1">
+              <span className="text-muted">Note (optional)</span>
+              <input
+                type="text"
+                maxLength={500}
+                value={confirmNote}
+                onChange={event => setConfirmNote(event.target.value)}
+                className="rounded border border-border bg-bg px-2 py-1 text-text"
+              />
+            </label>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="lt-button" onClick={() => setConfirming(null)} disabled={confirmBusy}>Cancel</button>
+              <button type="button" className="lt-button lt-button--primary" onClick={() => void submitConfirm()} disabled={confirmBusy}>
+                {confirmBusy ? 'Confirming…' : 'Fiat received → release'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

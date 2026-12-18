@@ -443,6 +443,25 @@ describe('TradeTracingPanel custom quotes', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', true));
   });
 
+  it('renders a skipped notification check amber without blocking', async () => {
+    vi.mocked(createExecutionQuote).mockResolvedValue(quoteFor(0.01));
+    vi.mocked(cexPreTradeCheck).mockResolvedValue({
+      ok: true,
+      checks: [
+        { name: 'capital', label: 'Capital', passed: true, status: 'passed' },
+        { name: 'fiat_controller', label: 'Payment notification channels', passed: false, status: 'skipped', message: 'Skipped: payment notifications are not required' },
+      ],
+    });
+    const user = userEvent.setup();
+    renderPanel(offer(snapshotRoute));
+    await user.click(screen.getByRole('button', { name: 'Start trade' }));
+    const label = await screen.findByText('Skipped');
+    expect(label.className).toContain('text-amber-500');
+    expect(screen.getByText(/1 skipped/)).toBeTruthy();
+    expect(screen.getByText(/payment notifications are not required/).className).toContain('text-amber-500');
+    expect(screen.queryByText('Fail')).toBeNull();
+  });
+
   it('allows confirmation when LSP channel checks pass', async () => {
     vi.mocked(createExecutionQuote).mockResolvedValue(quoteFor(0.01, {
       resolved_route: { ...snapshotRoute, settlement: 'onchain_swap', needs_lightning: true, required_btc_liquidity: 0.01 },

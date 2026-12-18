@@ -179,6 +179,32 @@ func TestEnsureUnifiedSchemaAppliesSupportedRoutingProfilesMigration(t *testing.
 	}
 }
 
+func TestEnsureUnifiedSchemaRequiresPaymentNotificationsByDefault(t *testing.T) {
+	db := testdb.Open(t)
+
+	var required bool
+	if err := db.QueryRow(`SELECT require_payment_notifications FROM transactional_liquidity_settings WHERE id = 1`).Scan(&required); err != nil {
+		t.Fatalf("read require_payment_notifications: %v", err)
+	}
+	if !required {
+		t.Fatal("require_payment_notifications must default to true")
+	}
+	var before int64
+	if err := db.QueryRow(`SELECT config_version FROM transactional_liquidity_settings WHERE id = 1`).Scan(&before); err != nil {
+		t.Fatalf("read routing version: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE transactional_liquidity_settings SET require_payment_notifications = FALSE WHERE id = 1`); err != nil {
+		t.Fatalf("toggle require_payment_notifications: %v", err)
+	}
+	var after int64
+	if err := db.QueryRow(`SELECT config_version FROM transactional_liquidity_settings WHERE id = 1`).Scan(&after); err != nil {
+		t.Fatalf("read routing version after toggle: %v", err)
+	}
+	if after != before {
+		t.Fatalf("toggling the notification requirement bumped config_version %d -> %d", before, after)
+	}
+}
+
 // The app_settings table is deploy-managed through the privileged schema
 // runner because the dex_monitor role holds no CREATE privilege: the monitor
 // must never depend on creating it at runtime (SQLSTATE 42501 took down a

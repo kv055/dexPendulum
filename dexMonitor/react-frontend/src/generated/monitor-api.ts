@@ -985,6 +985,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/taker-controller/pre-trade-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the pre-trade operator switches
+         * @description Read the pre-trade operator switches
+         */
+        get: operations["proxyGetPreTradeSettings"];
+        /**
+         * Update the pre-trade operator switches
+         * @description Update the pre-trade operator switches
+         */
+        put: operations["proxyUpdatePreTradeSettings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/taker-controller/service-versions": {
         parameters: {
             query?: never;
@@ -1167,6 +1191,26 @@ export interface paths {
         get: operations["proxyGetTransaction"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/taker-controller/transactions/{id}/confirm-fiat-received": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm manually that the fiat for a taken bid arrived
+         * @description Operator substitute for a matched payment notification. The dashboard forwards the logged-in operator's name so the evidence and audit log are attributed.
+         */
+        post: operations["proxyConfirmTransactionFiatReceived"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2124,7 +2168,30 @@ export interface components {
             name: string;
             label: string;
             passed: boolean;
+            /**
+             * @description passed, failed, or skipped. A skipped check did not pass but does not block the trade because an operator setting made it optional.
+             * @enum {string}
+             */
+            status?: "passed" | "failed" | "skipped";
             message?: string;
+        };
+        PreTradeSettings: {
+            /** @description When true (default) the payment-notification check blocks trading on failure. */
+            require_payment_notifications: boolean;
+        };
+        ManualFiatConfirmRequest: {
+            note?: string;
+        };
+        ManualFiatConfirmResult: {
+            /** @enum {string} */
+            status: "accepted";
+            transaction_id: number;
+            release_enqueued: boolean;
+            operator: string;
+            /** Format: date-time */
+            confirmed_at: string;
+            message: string;
+            previous_status: string;
         };
         PreTradeCheckReport: {
             ok: boolean;
@@ -4403,6 +4470,53 @@ export interface operations {
             };
         };
     };
+    proxyGetPreTradeSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current pre-trade settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreTradeSettings"];
+                };
+            };
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    proxyUpdatePreTradeSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreTradeSettings"];
+            };
+        };
+        responses: {
+            /** @description Saved pre-trade settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreTradeSettings"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
     getApiTakerControllerServiceVersions: {
         parameters: {
             query?: never;
@@ -4765,6 +4879,36 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    proxyConfirmTransactionFiatReceived: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ManualFiatConfirmRequest"];
+            };
+        };
+        responses: {
+            /** @description Fiat marked as received; release handed to the release worker */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManualFiatConfirmResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             503: components["responses"]["Unavailable"];
         };
     };

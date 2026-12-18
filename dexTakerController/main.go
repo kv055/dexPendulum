@@ -172,6 +172,7 @@ func main() {
 
 	repo := db.NewTransactionRepository(database)
 	transactionalLiquiditySettingsRepo := db.NewTransactionalLiquiditySettingsRepository(database)
+	preTradeSettingsRepo := db.NewPreTradeSettingsRepository(database)
 	lspChannelConfigRepo := db.NewLSPChannelConfigRepository(database)
 	lspMagmaOrderRepo := db.NewLSPMagmaOrderRepository(database)
 	submarineSwapRepo := db.NewSubmarineSwapRepository(database)
@@ -526,6 +527,7 @@ func main() {
 		return client, nil
 	})
 	preTradeChecker.SetDexConnections(dexConnections)
+	preTradeChecker.SetPaymentNotificationPolicy(preTradeSettingsRepo)
 	cexAccountService.WithPreTradeChecker(preTradeChecker)
 	dexRelayWorker := dexrelay.NewWorker(repo, cexAccountService, btc, dexTaker, dexPaymentResolver)
 	lndHealthChecker := lndhealth.NewChecker(repo, nil).
@@ -629,6 +631,8 @@ func main() {
 		WithTelegramRelay(chatRelay).
 		WithTelegramSettings(telegramSettingsRepo, telegramStore, anomalyNotifier).
 		WithTransactionalLiquiditySettings(transactionalLiquiditySettingsRepo).
+		WithPreTradeSettings(preTradeSettingsRepo).
+		WithManualFiatConfirmation(repo).
 		WithLSPChannelConfig(lspChannelConfigRepo).
 		WithSubmarineSwapHistory(submarineSwapRepo).
 		WithMagmaLSP(magmaCoordinator)

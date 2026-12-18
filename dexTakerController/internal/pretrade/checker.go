@@ -39,6 +39,9 @@ type BidChecker struct {
 	lspStatus         LSPStatusSource
 	swapQuotes        SwapQuoteSource
 	lndOnline         LNDOnlineSource
+	// notificationPolicy is the operator's "require payment notifications"
+	// switch; nil keeps the requirement on.
+	notificationPolicy PaymentNotificationPolicy
 }
 
 // ProviderForHedgeVenue maps a futures venue id to its spot/account provider slug.
@@ -295,14 +298,13 @@ func (c *BidChecker) Run(ctx context.Context, p Params) Report {
 	}
 	report.Checks = append(report.Checks, serviceRes)
 
-	notificationRes := CheckResult{Name: "fiat_controller", Label: "Payment notification channels", Passed: true}
-	if err := c.checkFiatControllerNotifications(ctx, resolved); err != nil {
-		notificationRes.Passed = false
-		notificationRes.Message = err.Error()
+	notificationRes := c.paymentNotificationResult(ctx, resolved)
+	if notificationRes.Blocking() {
 		report.OK = false
 	}
 	report.Checks = append(report.Checks, notificationRes)
 
+	fillCheckStatuses(&report)
 	return report
 }
 
@@ -394,7 +396,7 @@ func (c *BidChecker) RunAll(ctx context.Context, p Params) error {
 	}
 	msgs := make([]string, 0, len(report.Checks))
 	for _, chk := range report.Checks {
-		if !chk.Passed {
+		if chk.Blocking() {
 			msgs = append(msgs, chk.Message)
 		}
 	}
