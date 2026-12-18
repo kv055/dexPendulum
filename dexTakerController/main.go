@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -237,7 +238,10 @@ func main() {
 	// sync with the DB row so the UI can change credentials without a restart.
 	telegramSettingsRepo := db.NewTelegramSettingsRepository(database)
 	seedCfg := telegramCfg
+	var pushpushWebhookURL atomic.Value // string; a set PUSHPUSH webhook owns the bot's updates
+	pushpushWebhookURL.Store("")
 	if row, err := telegramSettingsRepo.Get(ctx); err == nil && strings.TrimSpace(row.BotToken) != "" {
+		pushpushWebhookURL.Store(strings.TrimSpace(row.PushpushWebhookURL))
 		webhookURL := strings.TrimSpace(row.DextakerWebhookURL)
 		if webhookURL == "" {
 			webhookURL = telegramCfg.WebhookURL
@@ -261,8 +265,21 @@ func main() {
 			log.Printf("warning: telegram setWebhook: %v", err)
 		}
 	}
+	// Without any webhook URL nothing would ever receive button presses, so the
+	// taker becomes the bot's single getUpdates consumer and forwards the
+	// fiat-controller's callbacks to it (telegram.OwnerOf). The poller starts
+	// once the API server has its relay and settings wired (below).
+	telegramUpdatePoller := telegram.NewUpdatePoller(func() (string, bool) {
+		cfg := telegramStore.Get()
+		pushpushURL, _ := pushpushWebhookURL.Load().(string)
+		return cfg.Token, cfg.Token != "" && cfg.WebhookURL == "" && pushpushURL == ""
+	}, db.NewTelegramUpdateOffsetRepository(database), apiServer.HandleTelegramUpdate, nil, nil)
+	onTelegramSettingsChange := func(row db.TelegramSettings) {
+		pushpushWebhookURL.Store(strings.TrimSpace(row.PushpushWebhookURL))
+		telegramUpdatePoller.Reload()
+	}
 	go chatRelay.Run(ctx)
-	go startTelegramSettingsPoller(ctx, telegramSettingsRepo, telegramStore, chatRelay, anomalyNotifier)
+	go startTelegramSettingsPoller(ctx, telegramSettingsRepo, telegramStore, chatRelay, anomalyNotifier, onTelegramSettingsChange)
 
 	// The bisq wallet must stay unencrypted: encryption only adds failure modes for
 	// automated trading (locked-wallet errors on balance/withdrawal calls), and the
@@ -640,10 +657,13 @@ func main() {
 		}).
 		WithTelegramRelay(chatRelay).
 		WithTelegramSettings(telegramSettingsRepo, telegramStore, anomalyNotifier).
+		WithTelegramFiatForward(strings.TrimRight(fiatControllerURL, "/")+"/telegram-webhook", nil).
+		OnTelegramConfigChange(onTelegramSettingsChange).
 		WithTransactionalLiquiditySettings(transactionalLiquiditySettingsRepo).
 		WithLSPChannelConfig(lspChannelConfigRepo).
 		WithSubmarineSwapHistory(submarineSwapRepo).
 		WithMagmaLSP(magmaCoordinator)
+	go telegramUpdatePoller.Run(ctx)
 
 	// lndInit creates (or restores) the LND wallet, auto-generating and storing an
 	// encrypted password when the operator has not configured one. It persists the
@@ -1282,7 +1302,7 @@ func readSecretFile(path string) (string, error) {
 // client, pushes the new client to the chat relay and anomaly notifier, and
 // re-registers the DEXTAKER webhook with Telegram when one is configured. This is
 // the hot-reload path that lets the UI update bot credentials without a restart.
-func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsRepository, store *telegram.Store, relay *telegram.ChatRelay, anomaly *dexnotify.AnomalyNotifier) {
+func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsRepository, store *telegram.Store, relay *telegram.ChatRelay, anomaly *dexnotify.AnomalyNotifier, onChange func(db.TelegramSettings)) {
 	ticker := time.NewTicker(telegram.PollInterval)
 	defer ticker.Stop()
 	var lastVersion int64
@@ -1318,6 +1338,9 @@ func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsR
 			if err := client.SetWebhook(ctx, webhookURL); err != nil {
 				log.Printf("telegram poller: setWebhook: %v", err)
 			}
+		}
+		if onChange != nil {
+			onChange(row)
 		}
 		log.Printf("telegram settings reloaded (version=%d)", row.ConfigVersion)
 	}

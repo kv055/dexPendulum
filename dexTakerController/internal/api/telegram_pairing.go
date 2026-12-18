@@ -26,7 +26,8 @@ type telegramPairingResponse struct {
 }
 
 // handleTelegramPair creates a one-time private-chat Telegram deep link. The
-// caller must have already saved a bot token and public DEXTAKER webhook URL.
+// caller must have already saved a bot token. With a public DEXTAKER webhook URL
+// the webhook is (re)registered; without one the update poller delivers /start.
 func (s *Server) handleTelegramPair(w http.ResponseWriter, r *http.Request) {
 	if s.telegramSettingsRepo == nil || s.telegramStore == nil {
 		writeError(w, http.StatusServiceUnavailable, fmt.Errorf("telegram settings not configured"))
@@ -42,8 +43,9 @@ func (s *Server) handleTelegramPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	webhookURL := firstNonEmpty(row.DextakerWebhookURL, s.telegramStore.Get().WebhookURL)
-	if webhookURL == "" {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("configure a public DEXTAKER webhook URL before pairing"))
+	if webhookURL == "" && strings.TrimSpace(row.PushpushWebhookURL) != "" {
+		// The fiat-controller webhook would receive the /start message and drop it.
+		writeError(w, http.StatusBadRequest, fmt.Errorf("pairing needs the DEXTAKER webhook or no webhook at all; clear the PUSHPUSH webhook URL"))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -53,9 +55,12 @@ func (s *Server) handleTelegramPair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("validate Telegram bot token: %w", err))
 		return
 	}
-	if err := telegram.SetWebhookWithToken(ctx, row.BotToken, webhookURL, nil); err != nil {
-		writeError(w, http.StatusBadGateway, fmt.Errorf("register Telegram webhook: %w", err))
-		return
+	// Without a webhook the update poller delivers the /start message.
+	if webhookURL != "" {
+		if err := telegram.SetWebhookWithToken(ctx, row.BotToken, webhookURL, nil); err != nil {
+			writeError(w, http.StatusBadGateway, fmt.Errorf("register Telegram webhook: %w", err))
+			return
+		}
 	}
 	nonce, err := newTelegramPairingNonce()
 	if err != nil {
