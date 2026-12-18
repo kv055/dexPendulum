@@ -129,6 +129,16 @@ type Trade struct {
 	ContractAsJSON string
 	// CreatedAt records the relevant time for the trade.
 	CreatedAt time.Time
+	// TradePeriodState is the daemon's Trade.TradePeriodState name (FIRST_HALF,
+	// SECOND_HALF, TRADE_PERIOD_OVER). Once over, either peer may open mediation.
+	TradePeriodState string
+	// ClosingStatus is "Pending" for open trades and the closed-trade label otherwise.
+	ClosingStatus string
+	// DisputeState is the daemon's Trade.DisputeState name (NO_DISPUTE,
+	// MEDIATION_REQUESTED, REFUND_REQUESTED, ...). Stock Bisq does not expose it;
+	// dexUnifiedApi/bisq-patches/trade-dispute-state.patch adds field 34. Empty
+	// when the daemon predates that patch.
+	DisputeState string
 }
 
 // AddressBalance is a normalized funding address from the bisq wallet.
@@ -1115,6 +1125,9 @@ func tradeFromMessage(msg protoreflect.Message) Trade {
 		DepositTxID:                  stringField(msg, "deposit_tx_id"),
 		PayoutTxID:                   stringField(msg, "payout_tx_id"),
 		ContractAsJSON:               stringField(msg, "contract_as_json"),
+		TradePeriodState:             stringField(msg, "trade_period_state"),
+		ClosingStatus:                stringField(msg, "closing_status"),
+		DisputeState:                 stringField(msg, "dispute_state"),
 	}
 	if ms := uint64Field(msg, "date"); ms > 0 {
 		out.CreatedAt = time.UnixMilli(int64(ms)).UTC()
@@ -1282,6 +1295,7 @@ func buildFileDescriptor() *descriptorpb.FileDescriptorProto {
 				field("trade_price", 13, descriptorpb.FieldDescriptorProto_TYPE_STRING),
 				field("state", 15, descriptorpb.FieldDescriptorProto_TYPE_STRING),
 				field("phase", 16, descriptorpb.FieldDescriptorProto_TYPE_STRING),
+				field("trade_period_state", 17, descriptorpb.FieldDescriptorProto_TYPE_STRING),
 				field("is_payment_started_message_sent", 20, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
 				field("is_payment_received_message_sent", 21, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
 				field("is_payout_published", 22, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
@@ -1291,8 +1305,11 @@ func buildFileDescriptor() *descriptorpb.FileDescriptorProto {
 				// is_completed=23 / trade_volume=26 / has_failed=30 numbering already used here).
 				field("contract_as_json", 24, descriptorpb.FieldDescriptorProto_TYPE_STRING),
 				field("trade_volume", 26, descriptorpb.FieldDescriptorProto_TYPE_STRING),
+				field("closing_status", 29, descriptorpb.FieldDescriptorProto_TYPE_STRING),
 				field("has_failed", 30, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
 				field("error_message", 31, descriptorpb.FieldDescriptorProto_TYPE_STRING),
+				// dispute_state (34) is added by bisq-patches/trade-dispute-state.patch.
+				field("dispute_state", 34, descriptorpb.FieldDescriptorProto_TYPE_STRING),
 			}),
 			message("TakeOfferReply", []*descriptorpb.FieldDescriptorProto{
 				messageField("trade", 1, ".io.bisq.protobuffer.TradeInfo"),

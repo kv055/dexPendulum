@@ -670,6 +670,9 @@ services:
       # Alert after a Bisq buyer's fiat-sent signal remains unmatched this long.
       # 0 disables; never auto-confirms fiat receipt or releases BTC.
       - BISQ_FIAT_ESCALATION_AFTER=${BISQ_FIAT_ESCALATION_AFTER:-2h}
+      # Alert when a trade sits in DexFiatHasArrived (fiat matched, BTC release
+      # not recorded) this long. 0 disables.
+      - DEX_FIAT_ARRIVED_ALERT_AFTER=${DEX_FIAT_ARRIVED_ALERT_AFTER:-30m}
       # RoboSats coordinators are Tor onion services; reach them through the
       # tor sidecar's SOCKS port on the bridge network (tor:9050).
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}

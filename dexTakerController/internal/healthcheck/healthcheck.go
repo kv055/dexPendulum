@@ -3,6 +3,7 @@ package healthcheck
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"dexTakerController/internal/dexnotify"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
+	"dexTakerController/internal/exchangeconnectors/dex/robosats"
 )
 
 // defaultRecoveryGracePeriod is how long a row must sit in an intermediate tradeflow
@@ -24,6 +26,7 @@ import (
 const (
 	defaultRecoveryGracePeriod     = 3 * time.Minute
 	defaultBisqFiatEscalationDelay = 2 * time.Hour
+	defaultFiatArrivedAlertAfter   = 30 * time.Minute
 )
 
 // TradeflowRecoverer drives stuck/failed tradeflow rows forward. Implemented by
@@ -52,6 +55,17 @@ type hodlPositionSource interface {
 	IsContractCompleted(ctx context.Context, contractID string) (bool, error)
 }
 
+// reviewFlagger records an operator-facing review reason without changing the
+// row's status, so the workers that own it keep running.
+type reviewFlagger interface {
+	FlagTransactionForReview(ctx context.Context, id uint, expected db.TransactionStatus, reason string) (bool, error)
+}
+
+// roboSatsOrderSource reads a RoboSats order through the trade's pinned client.
+type roboSatsOrderSource interface {
+	RoboSatsOrder(ctx context.Context, ref string) (*robosats.Position, error)
+}
+
 type anomalyNotifier interface {
 	Enabled() bool
 	NotifyAnomaly(ctx context.Context, exchange, tradeID, reason, detail string) error
@@ -74,6 +88,12 @@ type anomalyDeliveryState struct {
 	notified  bool
 }
 
+type fiatArrivedState struct {
+	since     time.Time
+	notifying bool
+	notified  bool
+}
+
 // mostroReconciler has no command or payment methods: health checks only observe.
 type mostroReconciler interface {
 	Reconcile(context.Context, uint64, string) (bool, error)
@@ -92,6 +112,8 @@ type HealthChecker struct {
 	hodlhodl                hodlPositionSource
 	bisq                    bisqPositionSource
 	resolver                paymentResolver
+	robosats                roboSatsOrderSource
+	reviews                 reviewFlagger
 	telegram                tradeChatRegistrar
 	anomaly                 anomalyNotifier
 	recoverer               TradeflowRecoverer
@@ -101,6 +123,9 @@ type HealthChecker struct {
 	bisqFiatEscalations     map[string]bisqFiatEscalationState
 	bisqReleaseAnomalyMu    sync.Mutex
 	bisqReleaseAnomalies    map[string]anomalyDeliveryState
+	fiatArrivedAlertAfter   time.Duration
+	fiatArrivedMu           sync.Mutex
+	fiatArrived             map[uint]fiatArrivedState
 	now                     func() time.Time
 }
 
@@ -115,10 +140,13 @@ func NewHealthChecker(repo *db.TransactionRepository, btc *bitcoin.NetworkDataFe
 		bisqFiatEscalationDelay: defaultBisqFiatEscalationDelay,
 		bisqFiatEscalations:     make(map[string]bisqFiatEscalationState),
 		bisqReleaseAnomalies:    make(map[string]anomalyDeliveryState),
+		fiatArrivedAlertAfter:   defaultFiatArrivedAlertAfter,
+		fiatArrived:             make(map[uint]fiatArrivedState),
 		now:                     time.Now,
 	}
 	if repo != nil {
 		h.repo = repo
+		h.reviews = repo
 	}
 	if btc != nil {
 		h.btc = btc
@@ -141,11 +169,22 @@ func (h *HealthChecker) WithBisqFiatEscalationDelay(d time.Duration) *HealthChec
 	return h
 }
 
+// WithFiatArrivedAlertAfter configures how long a row may sit in
+// DexFiatHasArrived (fiat matched, BTC release not yet recorded) before an
+// operator alert. Zero or negative disables it.
+func (h *HealthChecker) WithFiatArrivedAlertAfter(d time.Duration) *HealthChecker {
+	h.fiatArrivedAlertAfter = d
+	return h
+}
+
 // WithPaymentResolver wires the resolver used to drive the Robosats trade-chat conversation
 // (send the payment-details request, capture the counterparty's reply). Without it, chat-venue
 // rows simply no-op in the post-take checks.
 func (h *HealthChecker) WithPaymentResolver(r *dexaccount.PaymentResolver) *HealthChecker {
 	h.resolver = r
+	if r != nil {
+		h.robosats = r
+	}
 	return h
 }
 
@@ -208,13 +247,18 @@ func (h *HealthChecker) Run(ctx context.Context) error {
 		return fmt.Errorf("healthcheck: failed to fetch transactions for verification: %w", err)
 	}
 
+	fiatArrived := make(map[uint]bool)
 	for i := range transactions {
 		tx := &transactions[i]
+		if tx.Status == db.StatusDexFiatHasArrived {
+			fiatArrived[tx.ID] = true
+		}
 		if err := h.verify(ctx, tx); err != nil {
 			// Log and continue — one failing transaction should not block the others.
 			fmt.Printf("healthcheck: tx %d (%s): %v\n", tx.ID, tx.Status, err)
 		}
 	}
+	h.forgetFiatArrived(fiatArrived)
 	return nil
 }
 
@@ -250,7 +294,7 @@ func (h *HealthChecker) verify(ctx context.Context, tx *db.Transaction) error {
 	case db.StatusDexPositionTaken:
 		return h.verifyDexPositionTaken(ctx, tx)
 	case db.StatusDexFiatHasArrived:
-		return nil // BTC release is handled by dexrelease after external confirmation.
+		return h.verifyDexFiatHasArrived(ctx, tx) // release itself is owned by dexrelease; observe only.
 	case db.StatusDexPositionReleased:
 		return h.verifyDexPositionReleased(ctx, tx)
 	default:
@@ -396,7 +440,10 @@ func (h *HealthChecker) verifyBisqPositionTaken(ctx context.Context, tx *db.Tran
 	if err != nil || failed {
 		return err
 	}
-	return h.maybeEscalateBisqFiatSent(ctx, tx, tradeID, trade)
+	return errors.Join(
+		h.checkBisqDispute(ctx, tx, tradeID, trade),
+		h.maybeEscalateBisqFiatSent(ctx, tx, tradeID, trade),
+	)
 }
 
 func (h *HealthChecker) captureStructuredPayment(ctx context.Context, tx *db.Transaction) error {
@@ -470,6 +517,12 @@ func (h *HealthChecker) maybeEscalateBisqFiatSent(ctx context.Context, tx *db.Tr
 }
 
 func (h *HealthChecker) notifyBisqReleaseAnomalyOnce(ctx context.Context, tx *db.Transaction, tradeID, kind, reason, detail string) error {
+	return h.notifyAnomalyOnce(ctx, tx, tradeID, kind, reason, detail)
+}
+
+// notifyAnomalyOnce sends one alert per (trade, kind) per process. A failed or
+// disabled delivery is not recorded, so the next tick retries it.
+func (h *HealthChecker) notifyAnomalyOnce(ctx context.Context, tx *db.Transaction, tradeID, kind, reason, detail string) error {
 	if h.anomaly == nil {
 		return nil
 	}
@@ -576,7 +629,7 @@ func (h *HealthChecker) verifyDexPositionReleased(ctx context.Context, tx *db.Tr
 			return h.repo.UpdateTransaction(tx)
 		}
 	case db.DexRoboSats:
-		// TODO: implement RoboSats release confirmation
+		return h.verifyRoboSatsPositionReleased(ctx, tx)
 	default:
 		return fmt.Errorf("verifyDexPositionReleased: unknown DEX %q", tx.Dex)
 	}
@@ -682,4 +735,193 @@ func (h *HealthChecker) verifyBisqPositionReleased(ctx context.Context, tx *db.T
 		return fmt.Errorf("verifyBisqPositionReleased: persist verification: %w", err)
 	}
 	return nil
+}
+
+// flagForReview puts an operator-facing reason on the row (shown in the
+// transactions log) without changing its status, so fiat matching, release and
+// release verification keep running. Skipped when the reason is already set.
+func (h *HealthChecker) flagForReview(ctx context.Context, tx *db.Transaction, reason string) error {
+	if h.reviews == nil || tx.ID == 0 {
+		return nil
+	}
+	if tx.StatusReason != nil && *tx.StatusReason == reason {
+		return nil
+	}
+	updated, err := h.reviews.FlagTransactionForReview(ctx, tx.ID, tx.Status, reason)
+	if err != nil {
+		return err
+	}
+	if updated {
+		tx.StatusReason = &reason
+	}
+	return nil
+}
+
+// checkBisqDispute alerts once per (trade, dispute state) when the daemon
+// reports mediation, arbitration or refund handling, and once when the trade
+// period is over (the point where the peer may open mediation; this signal also
+// works on daemons without the dispute_state patch). The row is flagged for
+// review but keeps its status.
+func (h *HealthChecker) checkBisqDispute(ctx context.Context, tx *db.Transaction, tradeID string, trade *bisq.Trade) error {
+	var kind, reason, review string
+	switch {
+	case trade.InDispute():
+		kind = "dispute:" + trade.DisputeState
+		reason = "bisq trade in dispute (" + trade.DisputeState + "); handle mediation/arbitration in Bisq"
+		review = "Bisq dispute: " + trade.DisputeState
+	case trade.TradePeriodOver():
+		kind = "trade_period_over"
+		reason = "bisq trade period is over; peer may open mediation"
+		review = "Bisq trade period over"
+	default:
+		return nil
+	}
+	detail := fmt.Sprintf("tx=%d status=%s dispute_state=%s trade_period_state=%s phase=%s state=%s fiat=%.2f %s",
+		tx.ID, tx.Status, valueOr(trade.DisputeState, "unknown"), valueOr(trade.TradePeriodState, "unknown"),
+		trade.Phase, trade.State, tx.FiatAmount, tx.FiatCurrency)
+	return errors.Join(
+		h.flagForReview(ctx, tx, review),
+		h.notifyAnomalyOnce(ctx, tx, tradeID, kind, reason, detail),
+	)
+}
+
+func valueOr(v, fallback string) string {
+	if strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	return v
+}
+
+// verifyDexFiatHasArrived only observes: dexrelease owns the release. It alerts
+// when the release has not been recorded within fiatArrivedAlertAfter and, for
+// Bisq, when the trade enters a dispute while the release is pending.
+func (h *HealthChecker) verifyDexFiatHasArrived(ctx context.Context, tx *db.Transaction) error {
+	errs := []error{h.checkFiatArrivedStale(ctx, tx)}
+	if tx.Dex == db.DexBisq && h.bisq != nil && h.anomaly != nil {
+		if tradeID, err := dexContractID(tx); err == nil {
+			trade, err := h.bisq.GetPosition(ctx, tradeID)
+			switch {
+			case err != nil:
+				errs = append(errs, fmt.Errorf("verifyDexFiatHasArrived: %w", err))
+			case trade != nil:
+				errs = append(errs, h.checkBisqDispute(ctx, tx, tradeID, trade))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// checkFiatArrivedStale alerts once when a row has been in DexFiatHasArrived for
+// longer than fiatArrivedAlertAfter. The clock starts at the row's updated_at
+// (restart-safe) and is not moved by later updates while the row stays there.
+func (h *HealthChecker) checkFiatArrivedStale(ctx context.Context, tx *db.Transaction) error {
+	if h.fiatArrivedAlertAfter <= 0 || h.anomaly == nil {
+		return nil
+	}
+	now := time.Now()
+	if h.now != nil {
+		now = h.now()
+	}
+
+	h.fiatArrivedMu.Lock()
+	if h.fiatArrived == nil {
+		h.fiatArrived = make(map[uint]fiatArrivedState)
+	}
+	state, observed := h.fiatArrived[tx.ID]
+	if !observed {
+		state.since = tx.UpdatedAt
+		if state.since.IsZero() || state.since.After(now) {
+			state.since = now
+		}
+		h.fiatArrived[tx.ID] = state
+	}
+	if state.notified || state.notifying || now.Sub(state.since) < h.fiatArrivedAlertAfter || !h.anomaly.Enabled() {
+		h.fiatArrivedMu.Unlock()
+		return nil
+	}
+	state.notifying = true
+	h.fiatArrived[tx.ID] = state
+	h.fiatArrivedMu.Unlock()
+
+	tradeID, err := dexContractID(tx)
+	if err != nil {
+		tradeID = fmt.Sprintf("tx-%d", tx.ID)
+	}
+	detail := fmt.Sprintf("tx=%d fiat=%.2f %s waiting=%s", tx.ID, tx.FiatAmount, tx.FiatCurrency, now.Sub(state.since).Round(time.Minute))
+	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil {
+		if releaseErr := dexaccount.StringField(meta.Execution, "release_error"); releaseErr != "" {
+			detail += " release_error=" + releaseErr
+		}
+	}
+	err = h.notifyAnomaly(ctx, string(tx.Dex), tradeID,
+		"fiat arrived but BTC release not recorded; check the release and the venue", detail)
+
+	h.fiatArrivedMu.Lock()
+	state = h.fiatArrived[tx.ID]
+	state.notifying = false
+	if err == nil {
+		state.notified = true
+	}
+	h.fiatArrived[tx.ID] = state
+	h.fiatArrivedMu.Unlock()
+	return err
+}
+
+// forgetFiatArrived drops timers for rows that left DexFiatHasArrived, so a row
+// that re-enters the status starts a fresh timer.
+func (h *HealthChecker) forgetFiatArrived(current map[uint]bool) {
+	h.fiatArrivedMu.Lock()
+	defer h.fiatArrivedMu.Unlock()
+	for id, state := range h.fiatArrived {
+		if !current[id] && !state.notifying {
+			delete(h.fiatArrived, id)
+		}
+	}
+}
+
+// verifyRoboSatsPositionReleased completes the row once the coordinator reports
+// the trade finished (escrow settled to the buyer). A dispute, expiry or
+// cancellation after our release alerts once per order status and flags the row.
+func (h *HealthChecker) verifyRoboSatsPositionReleased(ctx context.Context, tx *db.Transaction) error {
+	if tx.TransactionComplete {
+		return nil
+	}
+	if h.robosats == nil {
+		return fmt.Errorf("verifyRoboSatsPositionReleased: robosats order source is not configured")
+	}
+	ref, err := dexContractID(tx)
+	if err != nil {
+		return fmt.Errorf("verifyRoboSatsPositionReleased: %w", err)
+	}
+	pos, err := h.robosats.RoboSatsOrder(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("verifyRoboSatsPositionReleased: get order: %w", err)
+	}
+	if pos == nil {
+		return nil
+	}
+	var reason, review string
+	switch pos.Status {
+	case robosats.StatusSuccessfulTrade:
+		tx.TransactionComplete = true
+		if err := h.repo.UpdateTransaction(tx); err != nil {
+			tx.TransactionComplete = false
+			return fmt.Errorf("verifyRoboSatsPositionReleased: persist completion: %w", err)
+		}
+		return nil
+	case robosats.StatusInDispute, robosats.StatusWaitDisputeResolution,
+		robosats.StatusMakerLostDispute, robosats.StatusTakerLostDispute:
+		reason = "robosats order in dispute after release"
+		review = fmt.Sprintf("RoboSats dispute: order status %d", pos.Status)
+	case robosats.StatusExpired, robosats.StatusCancelled, robosats.StatusCollaborativeCancel:
+		reason = "robosats order expired or cancelled after release"
+		review = fmt.Sprintf("RoboSats order ended without payout: status %d", pos.Status)
+	default:
+		return nil // still settling (e.g. sending sats, failed buyer invoice); retry next tick
+	}
+	detail := fmt.Sprintf("tx=%d order_status=%d %s", tx.ID, pos.Status, strings.TrimSpace(pos.StatusMessage))
+	return errors.Join(
+		h.flagForReview(ctx, tx, review),
+		h.notifyAnomalyOnce(ctx, tx, ref, fmt.Sprintf("robosats_status:%d", pos.Status), reason, detail),
+	)
 }

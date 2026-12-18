@@ -123,6 +123,7 @@ func main() {
 	accountHealthInterval := parseAccountHealthInterval(envOr("ACCOUNT_HEALTH_INTERVAL", ""))
 	healthcheckInterval := parseAccountHealthInterval(envOr("HEALTHCHECK_INTERVAL", "30s"))
 	bisqFiatEscalationDelay := parseDurationOr(envOr("BISQ_FIAT_ESCALATION_AFTER", "2h"), 2*time.Hour)
+	fiatArrivedAlertAfter := parseDurationOr(envOr("DEX_FIAT_ARRIVED_ALERT_AFTER", "30m"), 30*time.Minute)
 	automatedTradeflowWorkers := strings.EqualFold(strings.TrimSpace(envOr("ENABLE_AUTOMATED_TRADEFLOW_WORKERS", "false")), "true")
 	lndBackupInterval := parseLNDBackupInterval(envOr("LND_BACKUP_INTERVAL", ""), accountHealthInterval)
 
@@ -604,6 +605,7 @@ func main() {
 	hc := healthcheck.NewHealthChecker(repo, btc, hh, tradeFlow).
 		WithRecoveryGracePeriod(parseAccountHealthInterval(envOr("TRADEFLOW_RECOVERY_GRACE", "3m"))).
 		WithBisqFiatEscalationDelay(bisqFiatEscalationDelay).
+		WithFiatArrivedAlertAfter(fiatArrivedAlertAfter).
 		WithPaymentResolver(dexPaymentResolver).
 		WithMostro(mostroManager).
 		WithTelegramRelay(telegramSvc, anomalyNotifier).

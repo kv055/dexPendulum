@@ -808,3 +808,21 @@ func (r *TransactionRepository) assignPrimaryWalletAddress(tx *Transaction) erro
 	tx.HubAddress = primary.Address
 	return nil
 }
+
+// FlagTransactionForReview records an operator-facing review reason on a row
+// without changing its lifecycle status, so the workers that own the row
+// (fiat matching, release, release verification) keep running. It applies only
+// while the row is still in expected status and leaves updated_at untouched, so
+// age-based checks are not reset. Reports whether a row was updated.
+func (r *TransactionRepository) FlagTransactionForReview(ctx context.Context, id uint, expected TransactionStatus, reason string) (bool, error) {
+	if id == 0 {
+		return false, errors.New("transaction ID is required for review flag")
+	}
+	res := r.db.WithContext(ctx).Model(&Transaction{}).
+		Where("id = ? AND status = ?", id, expected).
+		UpdateColumn("status_reason", reason)
+	if res.Error != nil {
+		return false, fmt.Errorf("flag transaction %d for review: %w", id, res.Error)
+	}
+	return res.RowsAffected == 1, nil
+}
