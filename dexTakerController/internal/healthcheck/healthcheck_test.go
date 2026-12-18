@@ -729,11 +729,11 @@ func TestVerifyDexPositionReleasedNoOpsForCompleteAndRoboSats(t *testing.T) {
 	}
 
 	robo := &db.Transaction{Dex: db.DexRoboSats, Status: db.StatusDexPositionReleased}
-	if err := h.verifyDexPositionReleased(context.Background(), robo); err != nil {
-		t.Fatal(err)
+	if err := h.verifyDexPositionReleased(context.Background(), robo); err == nil {
+		t.Fatal("RoboSats verification without an order source must report an error")
 	}
 	if robo.TransactionComplete {
-		t.Fatal("RoboSats TODO path must not mark complete")
+		t.Fatal("unconfigured RoboSats verification must not mark complete")
 	}
 }
 

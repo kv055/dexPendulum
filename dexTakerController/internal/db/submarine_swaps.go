@@ -138,14 +138,17 @@ func (r *SubmarineSwapRepository) SetState(ctx context.Context, id, state string
 func (r *SubmarineSwapRepository) setState(ctx context.Context, id, state string) error {
 	return r.db.WithContext(ctx).Model(&SubmarineSwap{}).Where("id = ?", id).Updates(map[string]any{"state": state, "updated_at": time.Now().UTC()}).Error
 }
+
+// Incomplete returns swaps that are not terminal: funded and refund_pending
+// are resumed automatically; needs_review is returned only for alerting.
 func (r *SubmarineSwapRepository) Incomplete(ctx context.Context) ([]swap.Record, error) {
 	var rows []SubmarineSwap
-	if err := r.db.WithContext(ctx).Where("state IN ?", []string{swap.StateFunded, swap.StateRefundPending}).Find(&rows).Error; err != nil {
+	if err := r.db.WithContext(ctx).Where("state IN ?", []string{swap.StateFunded, swap.StateRefundPending, swap.StateNeedsReview}).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	out := make([]swap.Record, 0, len(rows))
 	for _, v := range rows {
-		out = append(out, swap.Record{ID: v.ID, ReservationID: v.ReservationID, TradeID: v.TradeID, State: v.State, LockupTxID: v.LockupTxID, LightningOutputSat: v.LightningOutputSat, LockupAmountSat: v.LockupAmountSat})
+		out = append(out, swap.Record{ID: v.ID, ReservationID: v.ReservationID, TradeID: v.TradeID, State: v.State, LockupTxID: v.LockupTxID, LightningOutputSat: v.LightningOutputSat, LockupAmountSat: v.LockupAmountSat, CreatedAt: v.CreatedAt, UpdatedAt: v.UpdatedAt})
 	}
 	return out, nil
 }

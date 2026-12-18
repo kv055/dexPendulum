@@ -1,7 +1,9 @@
 // Package dexrelease implements Stage 6 of the bid journey: releasing the escrowed BTC to
-// the counterparty buyer. It is a standalone worker fed solely by the fiat-controller
-// webhook (no periodic poll, no healthcheck involvement) — the fiat controller owns
-// stages 4–5 and tells us when the fiat has landed.
+// the counterparty buyer. The fiat controller owns stages 4–5 and tells us through the
+// webhook when the fiat has landed. Because that call can be lost (network error, taker
+// restart dropping the in-memory queue), the worker also sweeps the database for
+// DexFiatHasArrived rows at start-up and on a ticker, and parks a row for operator
+// review after repeated failed releases.
 package dexrelease
 
 import (
@@ -11,6 +13,7 @@ import (
 	"log"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"dexTakerController/internal/db"
@@ -21,7 +24,24 @@ const (
 	defaultQueueSize  = 256
 	defaultMaxRetries = 3
 	retryBackoff      = 3 * time.Second
+
+	// DefaultSweepInterval is how often the worker re-enqueues release-pending rows.
+	DefaultSweepInterval = 2 * time.Minute
+	// DefaultMaxFailures is how many consecutive failed release jobs a trade may
+	// accumulate before the worker stops retrying it and parks it for review.
+	DefaultMaxFailures = 5
 )
+
+// pendingLister finds rows that still await a BTC release (satisfied by
+// *db.TransactionRepository).
+type pendingLister interface {
+	ListReleasePendingTransactionIDs(ctx context.Context) ([]uint, error)
+}
+
+// anomalyNotifier sends an operator alert (satisfied by *dexnotify.AnomalyNotifier).
+type anomalyNotifier interface {
+	NotifyAnomaly(ctx context.Context, exchange, tradeID, reason, detail string) error
+}
 
 // txStore is the transaction-row access the worker needs (satisfied by
 // *db.TransactionRepository).
@@ -40,52 +60,184 @@ type securityDepositReturner interface {
 }
 
 // Worker drains a queue of transaction ids and releases each one's escrowed BTC. Jobs are
-// produced only by Enqueue (called by the webhook handler); a single goroutine consumes
-// them serially so concurrent signing can't race.
+// produced by Enqueue (webhook handler, other callers) and by the periodic sweep; a single
+// goroutine consumes them serially so concurrent signing can't race.
 type Worker struct {
 	repo       txStore
 	releaser   releaser
 	returner   securityDepositReturner
+	lister     pendingLister
+	notifier   anomalyNotifier
 	jobs       chan uint
 	maxRetries int
+
+	sweepInterval time.Duration
+	maxFailures   int
+
+	mu       sync.Mutex
+	pending  map[uint]struct{} // queued or in flight
+	failures map[uint]int      // consecutive failed jobs per transaction
 }
 
-// NewWorker creates a release worker.
+// NewWorker creates a release worker. When repo can list release-pending rows (the
+// real repository can), the worker sweeps for them on Run start and every sweep interval.
 func NewWorker(repo txStore, rel releaser) *Worker {
 	w := &Worker{
-		repo:       repo,
-		releaser:   rel,
-		jobs:       make(chan uint, defaultQueueSize),
-		maxRetries: defaultMaxRetries,
+		repo:          repo,
+		releaser:      rel,
+		jobs:          make(chan uint, defaultQueueSize),
+		maxRetries:    defaultMaxRetries,
+		sweepInterval: DefaultSweepInterval,
+		maxFailures:   DefaultMaxFailures,
+		pending:       make(map[uint]struct{}),
+		failures:      make(map[uint]int),
 	}
 	if returner, ok := rel.(securityDepositReturner); ok {
 		w.returner = returner
 	}
+	if lister, ok := repo.(pendingLister); ok {
+		w.lister = lister
+	}
 	return w
 }
 
-// Enqueue submits a transaction id for release. It is non-blocking; it returns false if the
-// queue is full (the fiat controller should retry — release is idempotent).
+// WithAnomalyNotifier sets the operator alert sink used when a trade is given up on.
+func (w *Worker) WithAnomalyNotifier(n anomalyNotifier) *Worker {
+	w.notifier = n
+	return w
+}
+
+// WithSweepInterval overrides how often release-pending rows are re-enqueued
+// (non-positive keeps the default).
+func (w *Worker) WithSweepInterval(d time.Duration) *Worker {
+	if d > 0 {
+		w.sweepInterval = d
+	}
+	return w
+}
+
+// WithMaxFailures overrides how many consecutive failed jobs a trade may have before it
+// is parked for review (non-positive keeps the default).
+func (w *Worker) WithMaxFailures(n int) *Worker {
+	if n > 0 {
+		w.maxFailures = n
+	}
+	return w
+}
+
+// Enqueue submits a transaction id for release. It is non-blocking and dedupe-safe: an id
+// that is already queued or in flight is accepted without queueing it again. It returns
+// false only if the queue is full (the caller should retry — release is idempotent).
 func (w *Worker) Enqueue(txID uint) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.pending[txID]; ok {
+		return true
+	}
 	select {
 	case w.jobs <- txID:
+		w.pending[txID] = struct{}{}
 		return true
 	default:
 		return false
 	}
 }
 
-// Run consumes release jobs until ctx is cancelled.
+// Run sweeps once, then consumes release jobs and re-sweeps every sweep interval until
+// ctx is cancelled.
 func (w *Worker) Run(ctx context.Context) {
+	w.sweep(ctx)
+	ticker := time.NewTicker(w.sweepInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-ticker.C:
+			w.sweep(ctx)
 		case txID := <-w.jobs:
-			if err := w.releaseWithRetry(ctx, txID); err != nil {
-				log.Printf("dexrelease: tx %d release failed after retries: %v", txID, err)
-			}
+			w.process(ctx, txID)
 		}
+	}
+}
+
+// sweep enqueues every DexFiatHasArrived row that is not complete. Enqueue skips ids that
+// are already queued or in flight.
+func (w *Worker) sweep(ctx context.Context) {
+	if w.lister == nil {
+		return
+	}
+	ids, err := w.lister.ListReleasePendingTransactionIDs(ctx)
+	if err != nil {
+		log.Printf("dexrelease: sweep: %v", err)
+		return
+	}
+	for _, id := range ids {
+		if !w.Enqueue(id) {
+			log.Printf("dexrelease: sweep: queue full, tx %d waits for the next sweep", id)
+			return
+		}
+	}
+}
+
+// process runs one release job and tracks consecutive failures for the trade.
+func (w *Worker) process(ctx context.Context, txID uint) {
+	err := w.releaseWithRetry(ctx, txID)
+
+	w.mu.Lock()
+	delete(w.pending, txID)
+	failures := 0
+	if err == nil {
+		delete(w.failures, txID)
+	} else if ctx.Err() == nil {
+		w.failures[txID]++
+		failures = w.failures[txID]
+	}
+	w.mu.Unlock()
+
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	log.Printf("dexrelease: tx %d release failed after retries (%d/%d): %v", txID, failures, w.maxFailures, err)
+	if failures >= w.maxFailures {
+		w.giveUp(ctx, txID, failures, err)
+		w.mu.Lock()
+		delete(w.failures, txID)
+		w.mu.Unlock()
+	}
+}
+
+// giveUp parks a still-unreleased fiat-arrived trade for operator review so the sweep stops
+// retrying it, and alerts the operator. The buyer has paid, so the BTC must be released
+// by hand on the venue.
+func (w *Worker) giveUp(ctx context.Context, txID uint, failures int, cause error) {
+	tx, err := w.repo.GetTransaction(txID)
+	if err != nil {
+		log.Printf("dexrelease: tx %d give up: load transaction: %v", txID, err)
+		return
+	}
+	if tx.TransactionComplete || tx.Status != db.StatusDexFiatHasArrived {
+		return // released or moved on meanwhile; nothing to park
+	}
+	meta, _ := db.ParseDexOfferCreation(tx.DexOfferCreation)
+	exchange := deriveExchange(tx, meta)
+	reason := fmt.Sprintf("BTC release failed %d times after the fiat arrived: %v", failures, cause)
+	tx.SetStatus(db.StatusTransactionNeedsReview, reason)
+	if err := w.repo.UpdateTransaction(tx); err != nil {
+		log.Printf("dexrelease: tx %d give up: mark needs review: %v", txID, err)
+		return
+	}
+	log.Printf("dexrelease: tx %d parked for review after %d failed releases on %s", txID, failures, exchange)
+	if w.notifier == nil {
+		return
+	}
+	tradeID := meta.ContractID()
+	if tradeID == "" {
+		tradeID = fmt.Sprintf("tx %d", txID)
+	}
+	detail := fmt.Sprintf("Transaction %d: fiat received but BTC release failed %d times; retries stopped and the trade is marked TransactionNeedsReview. Release on %s by hand.\nLast error: %v", txID, failures, exchange, cause)
+	if err := w.notifier.NotifyAnomaly(ctx, exchange, tradeID, "BTC release stuck", detail); err != nil {
+		log.Printf("dexrelease: tx %d give up: telegram alert: %v", txID, err)
 	}
 }
 

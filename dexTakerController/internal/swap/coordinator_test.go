@@ -9,9 +9,17 @@ import (
 type fakeProvider struct {
 	statuses         []RemoteStatus
 	creates, refunds int
+	refundErr        error
+	statusCalls      int
+	quote            *Quote
 }
 
 func (f *fakeProvider) Quote(context.Context, int64) (Quote, error) {
+	if f.quote != nil {
+		q := *f.quote
+		q.ExpiresAt = time.Now().Add(time.Minute)
+		return q, nil
+	}
 	return Quote{LightningOutputSat: 1000, LockupAmountSat: 1030, ServiceFeeSat: 20, MinerFeeSat: 10, ExpiresAt: time.Now().Add(time.Minute)}, nil
 }
 func (f *fakeProvider) Create(context.Context, Quote) (Prepared, error) {
@@ -19,6 +27,7 @@ func (f *fakeProvider) Create(context.Context, Quote) (Prepared, error) {
 	return Prepared{ID: "swap-1", LockupAddress: "bc1qlock", InvoiceHash: "hash", RescueMaterial: "secret"}, nil
 }
 func (f *fakeProvider) Status(context.Context, string) (RemoteStatus, error) {
+	f.statusCalls++
 	if len(f.statuses) == 0 {
 		return RemoteStatus{Settled: true}, nil
 	}
@@ -26,14 +35,19 @@ func (f *fakeProvider) Status(context.Context, string) (RemoteStatus, error) {
 	f.statuses = f.statuses[1:]
 	return s, nil
 }
-func (f *fakeProvider) Refund(context.Context, string) error { f.refunds++; return nil }
-
-type fakeWallet struct {
-	calls int
+func (f *fakeProvider) Refund(context.Context, string) error {
+	f.refunds++
+	return f.refundErr
 }
 
-func (w *fakeWallet) SendOnChain(context.Context, string, int64, int64) (string, error) {
+type fakeWallet struct {
+	calls    int
+	lastRate int64
+}
+
+func (w *fakeWallet) SendOnChain(_ context.Context, _ string, _ int64, rate int64) (string, error) {
 	w.calls++
+	w.lastRate = rate
 	return "tx-1", nil
 }
 
@@ -46,14 +60,23 @@ type fakeStore struct {
 	incomplete []Record
 	funded     int
 	reserved   bool
+	finalized  int
+	released   int
 }
 
 func (s *fakeStore) Reserve(context.Context, string, uint, int64, int64, int64, int64, int64, int64, time.Time) error {
 	s.reserved = true
 	return nil
 }
-func (s *fakeStore) ReleaseReservation(context.Context, string) error             { s.reserved = false; return nil }
-func (s *fakeStore) FinalizeReservation(context.Context, string, time.Time) error { return nil }
+func (s *fakeStore) ReleaseReservation(context.Context, string) error {
+	s.reserved = false
+	s.released++
+	return nil
+}
+func (s *fakeStore) FinalizeReservation(context.Context, string, time.Time) error {
+	s.finalized++
+	return nil
+}
 func (s *fakeStore) Create(_ context.Context, r Record, _ []byte) error {
 	if s.rows == nil {
 		s.rows = map[string]Record{}
@@ -70,6 +93,9 @@ func (s *fakeStore) MarkFunded(_ context.Context, id, tx string) error {
 	return nil
 }
 func (s *fakeStore) SetState(_ context.Context, id, state string) error {
+	if s.rows == nil {
+		s.rows = map[string]Record{}
+	}
 	r := s.rows[id]
 	r.State = state
 	s.rows[id] = r

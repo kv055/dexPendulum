@@ -64,6 +64,11 @@ type Server struct {
 	dexRelease      dexReleaseEnqueuer
 	dexReleaseToken string
 
+	// manualFiat is the operator "fiat received" action; preTradeSettings
+	// persists the "require payment notifications" switch.
+	manualFiat       manualFiatConfirmer
+	preTradeSettings preTradeSettingsBackend
+
 	// bisqPayments is the bisq1 gRPC client used to list/form/create/delete payment accounts in
 	// the bisq daemon's own profile, set via WithBisqPayments. Nil when the DEX stack is
 	// disabled, in which case the payment-account routes answer 503.
@@ -95,6 +100,9 @@ type Server struct {
 	telegramExtraSetters               []telegramClientSetter
 	telegramPairingMu                  sync.Mutex
 	telegramPairing                    *telegramPairing
+	telegramFiatWebhookURL             string
+	telegramForwardClient              *http.Client
+	telegramOnConfigChange             func(db.TelegramSettings)
 
 	// metrics is the commons service registry; when set, Run serves /metrics and
 	// wraps the mux with the RED request middleware.
@@ -335,6 +343,7 @@ func (s *Server) registerLegacyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/transactions/{id}", s.handleTransactionByID)
 	mux.HandleFunc("GET /api/transactions/{id}/payment-details", s.handleTransactionPaymentDetails)
 	mux.HandleFunc("POST /api/transactions/{id}/pool-refill/reconcile", s.handlePoolRefillReconcile)
+	mux.HandleFunc("POST /api/transactions/{id}/confirm-fiat-received", s.handleConfirmFiatReceived)
 	mux.HandleFunc("GET /api/stats", s.handleStats)
 	mux.HandleFunc("POST /api/accounts/health_check", s.handleAccountHealthCheck)
 	mux.HandleFunc("GET /api/lnd/wallet", s.handleLNDWalletStatus)
@@ -371,6 +380,8 @@ func (s *Server) registerLegacyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/telegram/config", s.handleTelegramSettingsConfig)
 	mux.HandleFunc("GET /api/transactional-liquidity", s.handleTransactionalLiquiditySettings)
 	mux.HandleFunc("PUT /api/transactional-liquidity", s.handleTransactionalLiquiditySettings)
+	mux.HandleFunc("GET /api/pre-trade-settings", s.handlePreTradeSettings)
+	mux.HandleFunc("PUT /api/pre-trade-settings", s.handlePreTradeSettings)
 	mux.HandleFunc("POST /api/telegram/pair", s.handleTelegramPair)
 	mux.HandleFunc("POST /api/telegram/set-webhook", s.handleTelegramSetWebhook)
 	mux.HandleFunc("POST /api/telegram/test", s.handleTelegramTest)

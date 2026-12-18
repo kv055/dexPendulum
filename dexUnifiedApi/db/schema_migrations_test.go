@@ -179,6 +179,32 @@ func TestEnsureUnifiedSchemaAppliesSupportedRoutingProfilesMigration(t *testing.
 	}
 }
 
+func TestEnsureUnifiedSchemaRequiresPaymentNotificationsByDefault(t *testing.T) {
+	db := testdb.Open(t)
+
+	var required bool
+	if err := db.QueryRow(`SELECT require_payment_notifications FROM transactional_liquidity_settings WHERE id = 1`).Scan(&required); err != nil {
+		t.Fatalf("read require_payment_notifications: %v", err)
+	}
+	if !required {
+		t.Fatal("require_payment_notifications must default to true")
+	}
+	var before int64
+	if err := db.QueryRow(`SELECT config_version FROM transactional_liquidity_settings WHERE id = 1`).Scan(&before); err != nil {
+		t.Fatalf("read routing version: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE transactional_liquidity_settings SET require_payment_notifications = FALSE WHERE id = 1`); err != nil {
+		t.Fatalf("toggle require_payment_notifications: %v", err)
+	}
+	var after int64
+	if err := db.QueryRow(`SELECT config_version FROM transactional_liquidity_settings WHERE id = 1`).Scan(&after); err != nil {
+		t.Fatalf("read routing version after toggle: %v", err)
+	}
+	if after != before {
+		t.Fatalf("toggling the notification requirement bumped config_version %d -> %d", before, after)
+	}
+}
+
 // The app_settings table is deploy-managed through the privileged schema
 // runner because the dex_monitor role holds no CREATE privilege: the monitor
 // must never depend on creating it at runtime (SQLSTATE 42501 took down a
@@ -786,5 +812,35 @@ func TestEnsureUnifiedSchemaBackfillsOfferVolumeDenomination(t *testing.T) {
 
 	if err := dbutil.EnsureUnifiedSchema(db); err != nil {
 		t.Fatalf("reapply schema after denomination migration: %v", err)
+	}
+}
+
+// TestEnsureUnifiedSchemaDropsLegacyDexmmWebhookURL checks the contract step of
+// the taker-controller rename: the baseline schema still creates
+// dexmm_webhook_url, and the migrations leave only dextaker_webhook_url.
+func TestEnsureUnifiedSchemaDropsLegacyDexmmWebhookURL(t *testing.T) {
+	db := testdb.Open(t)
+	columns := map[string]bool{}
+	rows, err := db.Query(`SELECT column_name FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'telegram_settings'`)
+	if err != nil {
+		t.Fatalf("list telegram_settings columns: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan column: %v", err)
+		}
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate columns: %v", err)
+	}
+	if columns["dexmm_webhook_url"] {
+		t.Error("telegram_settings.dexmm_webhook_url still exists")
+	}
+	if !columns["dextaker_webhook_url"] {
+		t.Error("telegram_settings.dextaker_webhook_url is missing")
 	}
 }

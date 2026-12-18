@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"dexTakerController/internal/metrics"
 )
 
 // Client is the LND REST client.
@@ -96,8 +98,10 @@ func New(
 	// 3. Wait until RPC is available. SERVER_ACTIVE requires full chain
 	// backend sync, which can lag when neutrino peers are slow, but wallet RPCs
 	// are already available in RPC_ACTIVE.
+	// LND can restart while we wait (it then comes back LOCKED), so this wait
+	// re-unlocks instead of only polling; see waitReadyReunlocking.
 	fmt.Println("lnd: waiting for RPC_ACTIVE or SERVER_ACTIVE...")
-	if err := c.waitState(ctx, "RPC_ACTIVE", "SERVER_ACTIVE"); err != nil {
+	if err := c.waitReadyReunlocking(ctx, password); err != nil {
 		return nil, fmt.Errorf("waiting for LND RPC readiness: %w", err)
 	}
 	if err := c.waitMacaroon(ctx, macaroonPath); err != nil {
@@ -427,11 +431,112 @@ func (c *Client) waitState(ctx context.Context, targets ...string) error {
 	}
 }
 
+// Startup readiness tuning. Package vars so tests can shrink them.
+var (
+	// readyPollInterval is how often waitReadyReunlocking polls /v1/state.
+	readyPollInterval = 3 * time.Second
+	// reunlockBaseBackoff / reunlockMaxBackoff bound the delay between
+	// consecutive re-unlock attempts (doubling).
+	reunlockBaseBackoff = 5 * time.Second
+	reunlockMaxBackoff  = 60 * time.Second
+	// reunlockMaxPerWindow caps re-unlock attempts within reunlockWindow.
+	reunlockMaxPerWindow = 3
+	reunlockWindow       = time.Minute
+	// readyWaitLogEvery throttles the "still waiting" log line while the
+	// state does not change.
+	readyWaitLogEvery = time.Minute
+)
+
+// ErrLNDWalletMissing is returned when LND reports NON_EXISTING after the
+// wallet was expected to exist (e.g. its data directory was wiped).
+var ErrLNDWalletMissing = errors.New("LND reports no wallet (NON_EXISTING)")
+
+// waitReadyReunlocking waits until LND serves wallet RPCs (RPC_ACTIVE or
+// SERVER_ACTIVE). Unlike waitState it recovers from an LND restart during
+// bootstrap: when LND comes back LOCKED it unlocks again, with exponential
+// backoff and at most reunlockMaxPerWindow attempts per reunlockWindow. A
+// rejected password is returned immediately (retrying cannot fix it), and
+// NON_EXISTING returns ErrLNDWalletMissing so the caller re-runs bootstrap
+// instead of waiting forever. The password is never logged.
+func (c *Client) waitReadyReunlocking(ctx context.Context, password string) error {
+	var attempts []time.Time
+	backoff := reunlockBaseBackoff
+	// The caller may have just unlocked; give LND one backoff before the first
+	// re-unlock so a slow LOCKED→UNLOCKED transition is not mistaken for a restart.
+	nextUnlockAt := time.Now().Add(reunlockBaseBackoff)
+	lastState := ""
+	var lastLog time.Time
+
+	for {
+		state, err := c.getState(ctx)
+		if err != nil {
+			return err
+		}
+		switch state {
+		case "RPC_ACTIVE", "SERVER_ACTIVE":
+			return nil
+		case "NON_EXISTING":
+			return ErrLNDWalletMissing
+		case "LOCKED":
+			now := time.Now()
+			attempts = pruneBefore(attempts, now.Add(-reunlockWindow))
+			if strings.TrimSpace(password) != "" && !now.Before(nextUnlockAt) && len(attempts) < reunlockMaxPerWindow {
+				attempts = append(attempts, now)
+				fmt.Printf("lnd: wallet LOCKED again while waiting for RPC (LND restarted?), re-unlocking (attempt %d/%d per %s)\n",
+					len(attempts), reunlockMaxPerWindow, reunlockWindow)
+				if err := c.unlockWallet(ctx, password); err != nil {
+					if isInvalidPasswordError(err) {
+						return fmt.Errorf("re-unlocking wallet: %w", err)
+					}
+					fmt.Printf("lnd: re-unlock failed: %v; next attempt in >= %s\n", err, backoff)
+				}
+				nextUnlockAt = now.Add(backoff)
+				backoff *= 2
+				if backoff > reunlockMaxBackoff {
+					backoff = reunlockMaxBackoff
+				}
+				lastState = ""
+			}
+		}
+		if state != lastState || time.Since(lastLog) >= readyWaitLogEvery {
+			fmt.Printf("lnd: state=%s, waiting for one of RPC_ACTIVE, SERVER_ACTIVE...\n", state)
+			lastState = state
+			lastLog = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(readyPollInterval):
+		}
+	}
+}
+
+func pruneBefore(ts []time.Time, cutoff time.Time) []time.Time {
+	kept := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
+
+// isInvalidPasswordError reports whether LND rejected the wallet password.
+func isInvalidPasswordError(err error) bool {
+	var apiErr *LNDAPIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	detail := strings.ToLower(apiErr.Detail)
+	return strings.Contains(detail, "invalid passphrase") || strings.Contains(detail, "invalid password")
+}
+
 func (c *Client) getState(ctx context.Context) (string, error) {
 	var resp stateResponse
 	if err := c.get(ctx, "/v1/state", &resp); err != nil {
 		return "", err
 	}
+	metrics.SetLNDWalletState(resp.State)
 	return resp.State, nil
 }
 
@@ -614,6 +719,9 @@ type CreateInvoiceRequest struct {
 	Memo string `json:"memo"`
 	// Expiry is the expiry value for the create invoice request.
 	Expiry int64 `json:"expiry"`
+	// Private asks LND to embed route hints for unannounced channels, so a
+	// payer can reach a node whose inbound liquidity sits in a private channel.
+	Private bool `json:"private,omitempty"`
 }
 
 // CreateInvoiceResponse represents a create invoice response.
@@ -689,6 +797,56 @@ func (c *Client) CreateInvoice(
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// CreateRoutableInvoice is CreateInvoice with route hints for private
+// channels. Use it when an external payer (e.g. a swap service) must reach
+// this node through an unannounced LSP channel.
+func (c *Client) CreateRoutableInvoice(
+	ctx context.Context,
+	amountMsat int64,
+	memo string,
+	expirySeconds int64,
+) (*CreateInvoiceResponse, error) {
+	if expirySeconds == 0 {
+		expirySeconds = 3600
+	}
+	req := CreateInvoiceRequest{
+		ValueMsat: amountMsat,
+		Memo:      memo,
+		Expiry:    expirySeconds,
+		Private:   true,
+	}
+	var resp CreateInvoiceResponse
+	if err := c.post(ctx, "/v1/invoices", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// EstimateFeeRate returns LND's on-chain fee estimate for confirmation within
+// confTarget blocks, rounded up to whole sat/vB (walletrpc EstimateFee).
+func (c *Client) EstimateFeeRate(ctx context.Context, confTarget int) (int64, error) {
+	if confTarget < 1 {
+		confTarget = 2
+	}
+	var resp struct {
+		SatPerKw string `json:"sat_per_kw"`
+	}
+	if err := c.get(ctx, fmt.Sprintf("/v2/wallet/estimatefee/%d", confTarget), &resp); err != nil {
+		return 0, err
+	}
+	perKw, err := strconv.ParseInt(strings.TrimSpace(resp.SatPerKw), 10, 64)
+	if err != nil || perKw <= 0 {
+		return 0, fmt.Errorf("LND returned an invalid fee estimate %q", resp.SatPerKw)
+	}
+	return satPerKwToSatPerVByte(perKw), nil
+}
+
+// satPerKwToSatPerVByte converts weight-unit fee rates to whole sat/vB,
+// rounding up so the resulting rate never falls below the estimate.
+func satPerKwToSatPerVByte(perKw int64) int64 {
+	return (perKw*4 + 999) / 1000
 }
 
 // PayInvoice pays a BOLT11 Lightning invoice.

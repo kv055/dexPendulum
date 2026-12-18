@@ -1,6 +1,7 @@
 package dbutil
 
 import (
+	"io/fs"
 	"regexp"
 	"strings"
 	"testing"
@@ -49,6 +50,7 @@ var grandfatheredMigrations = map[string]bool{
 var (
 	compatTrailer  = regexp.MustCompile(`(?im)^--\s*compat:\s*backward-compatible\s*$`)
 	rollbackNote   = regexp.MustCompile(`(?im)^--\s*rollback:\s*\S.*$`)
+	contractNote   = regexp.MustCompile(`(?im)^--\s*contract:\s*(\S+\.sql)\s*$`)
 	dropTable      = regexp.MustCompile(`(?i)\bdrop\s+table\b`)
 	dropColumn     = regexp.MustCompile(`(?i)\bdrop\s+column\b`)
 	renameWarn     = regexp.MustCompile(`(?i)\brename\b`)
@@ -92,7 +94,12 @@ func TestNewMigrationsDeclareRollbackCompatibility(t *testing.T) {
 			t.Errorf("migrations/%s: DROP TABLE breaks rollback; remove it in a later expand/contract deploy", name)
 		}
 		if dropColumn.MatchString(code) {
-			t.Errorf("migrations/%s: DROP COLUMN breaks rollback; remove it in a later expand/contract deploy", name)
+			if expand, ok := contractExpandMigration(sql, name, entries); !ok {
+				t.Errorf("migrations/%s: DROP COLUMN breaks rollback; remove it in a later expand/contract deploy "+
+					"and name the earlier expand migration with '-- contract: <file>.sql'", name)
+			} else {
+				t.Logf("migrations/%s: contract step of %s", name, expand)
+			}
 		}
 		if renameWarn.MatchString(code) {
 			t.Logf("migrations/%s: RENAME needs a two-deploy expand/contract cycle to stay rollback-safe", name)
@@ -109,6 +116,27 @@ func TestNewMigrationsDeclareRollbackCompatibility(t *testing.T) {
 			t.Errorf("grandfathered migration %s no longer exists; remove it from the list", name)
 		}
 	}
+}
+
+// contractExpandMigration accepts a DROP COLUMN only as the contract half of
+// an expand/contract cycle: the file must name, via '-- contract: <file>.sql',
+// an earlier migration that shipped the replacement in a previous release.
+// That release no longer reads the dropped column, so rolling back to it is safe.
+func contractExpandMigration(sql, name string, entries []fs.DirEntry) (string, bool) {
+	match := contractNote.FindStringSubmatch(sql)
+	if match == nil {
+		return "", false
+	}
+	expand := match[1]
+	if expand >= name {
+		return "", false
+	}
+	for _, entry := range entries {
+		if entry.Name() == expand {
+			return expand, true
+		}
+	}
+	return "", false
 }
 
 // stripLineComments removes -- comments so the DDL patterns only match real

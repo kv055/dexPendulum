@@ -412,3 +412,22 @@ func (p *PaymentResolver) roboSatsClient(ctx context.Context) *robosats.Client {
 	}
 	return p.robosats
 }
+
+// RoboSatsOrder fetches the coordinator's current view of a RoboSats order
+// through the same session-pinned client the trade chat uses. ref is the
+// stored trade reference ("<coordinator>:<order id>" or a bare order id).
+func (p *PaymentResolver) RoboSatsOrder(ctx context.Context, ref string) (*robosats.Position, error) {
+	if p == nil || (p.robosats == nil && p.robosatsDial == nil) {
+		return nil, fmt.Errorf("robosats client is not configured")
+	}
+	var fallback *robosats.Client
+	if p.robosats != nil {
+		fallback = p.roboSatsClient(ctx)
+	}
+	chat := robosatsChat{fallback: fallback, dial: p.robosatsDial, repo: p.repo, coordinator: p.roboCoordinator}
+	client, orderID, err := chat.clientFor(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return client.GetPosition(ctx, orderID)
+}

@@ -14,12 +14,14 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 COPY dexTakerController/main.go dexTakerController/main_lnd_backup.go dexTakerController/main_lnd_provision.go dexTakerController/boltz_runtime.go ./
 COPY dexTakerController/internal/ ./internal/
+COPY dexTakerController/cmd/ ./cmd/
 
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build \
 	-ldflags="-linkmode external -extldflags -static -w -s" \
-    -o controller .
+    -o controller . && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-w -s" -o taker-mcp ./cmd/takermcp
 
 # Stage 2: Runtime
 FROM alpine:3.25
@@ -27,5 +29,7 @@ FROM alpine:3.25
 RUN apk add --no-cache ca-certificates wget
 
 COPY --from=builder /build/dexTakerController/controller /controller
+# Read-only diagnostics MCP server (stdio); run via `docker exec -i ... /taker-mcp`.
+COPY --from=builder /build/dexTakerController/taker-mcp /taker-mcp
 
 ENTRYPOINT ["/controller"]

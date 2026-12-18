@@ -2,6 +2,7 @@ package dbutil
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 )
 
@@ -13,6 +14,11 @@ const (
 	roleGrafanaRO       = "dex_grafana_ro"
 	roleMonitorPublic   = "dex_monitor_public"
 )
+
+// retiredRoles are login roles no release uses any more. Each reconciliation
+// drops them (contract step of a rename) once the replacing role is live:
+// dex_mm_controller was replaced by dex_taker_controller in PR #112.
+var retiredRoles = []string{"dex_mm_controller"}
 
 // monitorPublicTables are the market tables the public monitor
 // (dexmonitor-public) reads in full. Nothing else is readable for that role.
@@ -134,7 +140,55 @@ func EnsureAppRoles(admin *DB, cfg RoleBootstrapConfig) error {
 	if err := ensureGrafanaRORole(admin, cfg); err != nil {
 		return err
 	}
-	return ensureMonitorPublicRole(admin, cfg)
+	if err := ensureMonitorPublicRole(admin, cfg); err != nil {
+		return err
+	}
+	dropRetiredRoles(admin)
+	return nil
+}
+
+// dropRetiredRoles removes the roles in retiredRoles. Anything a retired role
+// still owns goes to dex_unified_api first, so DROP OWNED only revokes its
+// grants and default privileges and never deletes data. Failure is logged,
+// not returned: a leftover unused role must not block startup (for example
+// when it still holds grants in another database of the cluster, which
+// DROP OWNED cannot reach from this connection).
+func dropRetiredRoles(admin *DB) {
+	for _, role := range retiredRoles {
+		if err := dropRole(admin, role); err != nil {
+			slog.Warn("could not drop retired database role; drop it manually", "role", role, "err", err)
+		}
+	}
+}
+
+func dropRole(admin *DB, roleName string) error {
+	var exists bool
+	if err := admin.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname = $1)`, roleName).Scan(&exists); err != nil {
+		return fmt.Errorf("check role %s: %w", roleName, err)
+	}
+	if !exists {
+		return nil
+	}
+	tx, err := admin.DB.Begin()
+	if err != nil {
+		return fmt.Errorf("begin drop role %s: %w", roleName, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	statements := []string{
+		fmt.Sprintf(`REASSIGN OWNED BY %s TO %s`, roleName, roleUnifiedAPI),
+		fmt.Sprintf(`DROP OWNED BY %s`, roleName),
+		fmt.Sprintf(`DROP ROLE IF EXISTS %s`, roleName),
+	}
+	for _, stmt := range statements {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("%q: %w", stmt, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit drop role %s: %w", roleName, err)
+	}
+	slog.Info("dropped retired database role", "role", roleName)
+	return nil
 }
 
 // ensureMonitorPublicRole creates/updates the public monitor's read role. It
