@@ -42,6 +42,28 @@ func (tf *TradeFlow) QuoteRoboSats(ctx context.Context, input robosats.QuoteInpu
 	return p.QuoteRoboSats(ctx, input)
 }
 
+// A numeric order ID alone cannot identify the transaction to prepare.
+func matchesRoboSatsAdmission(existing *db.Transaction, order Order) bool {
+	if existing == nil || !isRoboOrder(order) || existing.Status != db.StatusTransactionNeedsReview ||
+		existing.Dex != db.DexRoboSats || existing.DexOfferID != order.OfferID {
+		return false
+	}
+	if existing.TransactionComplete || existing.CexBitcoinAmount != 0 || len(existing.CexTransactionDetails) != 0 ||
+		len(existing.CexToDexWithdrawalTxDetails) != 0 || len(existing.CexCounterPositionOpenDetails) != 0 {
+		return false
+	}
+	meta, err := db.ParseDexOfferCreation(existing.DexOfferCreation)
+	if err != nil {
+		return false
+	}
+	if meta.TradeflowAt != nil || len(meta.HedgeAttempts) != 0 || len(meta.Execution) != 0 {
+		return false
+	}
+	coordinator := stringFromOfferJSON(meta.SelectedOffer, "venue_coordinator_id")
+	return coordinator != "" && coordinator == stringFromOfferJSON(order.SelectedOffer, "venue_coordinator_id") &&
+		stringFromOfferJSON(meta.SelectedOffer, "quote_id") == order.QuoteID
+}
+
 func (tf *TradeFlow) AdmitRoboSats(ctx context.Context, order Order) (uint, error) {
 	repo, ok := tf.store.(roboJobStore)
 	if !ok {
@@ -58,6 +80,9 @@ func (tf *TradeFlow) AdmitRoboSats(ctx context.Context, order Order) (uint, erro
 	}
 	if !tf.roboWorkerEnabled || tf.robo == nil || !tf.robo.Enabled {
 		return 0, robosats.ErrDisabled()
+	}
+	if q.CoordinatorID == "" || q.CoordinatorID != stringFromOfferJSON(order.SelectedOffer, "venue_coordinator_id") {
+		return 0, RouteProblem("RoboSats coordinator does not match the confirmed quote")
 	}
 	if order.Dex != "robosats" || order.MarketSide != "bid" || order.TransactionID != 0 || q.Exchange != "robosats" || q.OfferID != order.OfferID || q.Route == nil {
 		return 0, RouteProblem("RoboSats admission requires an unbound bid quote (dex=%q side=%q tx=%d quote_exchange=%q quote_offer=%q offer=%q has_route=%t)",
@@ -183,7 +208,7 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				return park("liquidity preparation was interrupted; reconcile its outcome before resuming")
 			}
 			_, err = tf.resumeRoboSatsHedgeless(ctx, tx.ID, order)
-		case db.StatusCexTradeflowStarted, db.StatusHedgeFailedNeedsReview, db.StatusCexTradeSuccessful:
+		case db.StatusCexTradeflowStarted, db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview, db.StatusCexTradeSuccessful:
 			// A CEX call may have succeeded without a local receipt. Existing
 			// cross-venue recovery cannot prove absence of a delayed fill. Do not
 			// re-buy, re-hedge or re-withdraw automatically in this ambiguity.

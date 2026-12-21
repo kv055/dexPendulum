@@ -5,6 +5,7 @@ import (
 	"commons/fiat"
 	"commons/logging"
 	"commons/paymentmethods"
+	"commons/robosats"
 	"commons/tracing"
 	"context"
 	dbutil "dexunifiedapi/db"
@@ -55,21 +56,14 @@ var (
 	torProxy         string
 	// robosatsCoordinators is the last-known federated order-book source list,
 	// refreshed from the upstream registry on each run (see
-	// loadRobosatsCoordinators). The legacy defaults carry no alias, so their
-	// orders keep bare numeric ids until the registry resolves.
-	robosatsCoordinators = []robosatsCoordinator{
-		{Onion: "http://ngdk7ocdzmz5kzsysa3om6du7ycj2evxp2f2olfkyq37htx3gllwp2yd.onion"},
-		{Onion: "http://mmhaqzuirth5rx7gl24d4773lknltjhik57k7ahec5iefktezv4b3uid.onion"},
-		{Onion: "http://4t4jxmivv6uqej6xzx2jx3fxh75gtt65v3szjoqmc4ugdlhipzdat6yd.onion"},
-		{Onion: "http://otmoonrndnrddqdlhu6b36heunmbyw3cgvadqo2oqeau3656wfv7fwad.onion"},
-	}
-	robosatsCoordinatorIDs = map[string]string{}
+	// loadRobosatsCoordinators). Fallback orders use the onion hostname until an alias is known.
+	robosatsCoordinators = fallbackRobosatsCoordinators()
 )
 
 const (
 	// defaultRobosatsFederationURL is the upstream registry used by the
 	// RoboSats client to discover the current federated coordinators.
-	defaultRobosatsFederationURL             = "https://raw.githubusercontent.com/RoboSats/robosats/main/frontend/static/federation.json"
+	defaultRobosatsFederationURL             = robosats.DefaultFederationURL
 	defaultRobosatsFederationRefreshInterval = 6 * time.Hour
 	defaultRobosatsFederationCachePath       = "/tmp/robosats-federation.json"
 )
@@ -170,6 +164,7 @@ type offer struct {
 	// MakerID is the exchange's seller identity, sent to the unified-api server
 	// so it can look up per-maker data the listing omits: the Peach rating and
 	// rating history, and the Hodl Hodl review history (minimum account age).
+	fallbackCoordinator  string    // onion identity for matching pre-discovery listings
 	MakerID              string    `json:"maker_id,omitempty"`
 	VenueNodePubKey      string    `json:"venue_node_pubkey,omitempty"`
 	VenueNodeName        string    `json:"venue_node_name,omitempty"`
@@ -1038,19 +1033,14 @@ func fetchRobosatsCurrency(ctx context.Context, direction, currency string, btcP
 // endpoint plus the registry alias. The alias scopes order ids (each
 // coordinator numbers its own orders) and builds per-order frontend links;
 // it is empty for the legacy fallback endpoints, whose alias is unknown.
-type robosatsCoordinator struct {
-	Alias string `json:"alias"`
-	Onion string `json:"onion"`
-}
+type robosatsCoordinator = robosats.Coordinator
 
-// robosatsFederationEntry is the subset of the upstream federation registry
-// needed to discover mainnet coordinator order books.
-type robosatsFederationEntry struct {
-	Federated  bool   `json:"federated"`
-	ShortAlias string `json:"shortAlias"`
-	Mainnet    struct {
-		Onion string `json:"onion"`
-	} `json:"mainnet"`
+func fallbackRobosatsCoordinators() []robosatsCoordinator {
+	var sources []robosatsCoordinator
+	for _, endpoint := range robosats.DefaultCoordinatorURLs() {
+		sources = append(sources, robosatsCoordinator{Onion: endpoint})
+	}
+	return sources
 }
 
 type robosatsFederationCache struct {
@@ -1090,7 +1080,7 @@ func fetchRobosatsFederationFrom(ctx context.Context, client *http.Client, regis
 		return nil, "", false, fmt.Errorf("fetch federation registry: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotModified {
+	if resp.StatusCode == http.StatusNotModified && etag != "" {
 		return nil, etag, true, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -1101,79 +1091,8 @@ func fetchRobosatsFederationFrom(ctx context.Context, client *http.Client, regis
 		return nil, "", false, fmt.Errorf("read federation registry: %w", err)
 	}
 
-	var entries map[string]robosatsFederationEntry
-	if err := json.Unmarshal(body, &entries); err != nil {
-		return nil, "", false, fmt.Errorf("decode federation registry: %w", err)
-	}
-
-	// Sorted keys keep duplicate-onion alias selection deterministic: map
-	// iteration order is random, and the first valid alias wins per onion.
-	keys := make([]string, 0, len(entries))
-	for key := range entries {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	byOnion := make(map[string]robosatsCoordinator)
-	for _, key := range keys {
-		entry := entries[key]
-		if !entry.Federated {
-			continue
-		}
-		onion, ok := validRobosatsOnion(entry.Mainnet.Onion)
-		if !ok {
-			continue
-		}
-		alias := strings.TrimSpace(entry.ShortAlias)
-		if alias == "" {
-			alias = strings.TrimSpace(key)
-		}
-		if !validRobosatsAlias(alias) {
-			continue
-		}
-		if _, dup := byOnion[onion]; !dup {
-			byOnion[onion] = robosatsCoordinator{Alias: alias, Onion: onion}
-		}
-	}
-	if len(byOnion) == 0 {
-		return nil, "", false, fmt.Errorf("federation registry contains no valid federated mainnet onions")
-	}
-
-	coordinators := make([]robosatsCoordinator, 0, len(byOnion))
-	for _, coordinator := range byOnion {
-		coordinators = append(coordinators, coordinator)
-	}
-	sort.Slice(coordinators, func(i, j int) bool { return coordinators[i].Onion < coordinators[j].Onion })
-	return coordinators, resp.Header.Get("ETag"), false, nil
-}
-
-// validRobosatsAlias guards the "alias:id" offer identity: the separator and
-// path characters must not appear in an alias, or frontend links built from
-// the stored id would split on the wrong segment.
-func validRobosatsAlias(alias string) bool {
-	return alias != "" && !strings.ContainsAny(alias, ":/ \t")
-}
-
-func robosatsCoordinatorID(onion string) string {
-	if id := strings.TrimSpace(robosatsCoordinatorIDs[onion]); id != "" {
-		return id
-	}
-	u, err := url.Parse(strings.TrimSpace(onion))
-	if err != nil || u.Hostname() == "" {
-		return strings.TrimSpace(onion)
-	}
-	return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".onion")
-}
-
-func validRobosatsOnion(raw string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme != "http" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return "", false
-	}
-	host := strings.ToLower(u.Hostname())
-	if u.Port() != "" || !strings.HasSuffix(host, ".onion") || len(host) != 62 {
-		return "", false
-	}
-	return "http://" + host, true
+	coordinators, _, err := robosats.Federation(body)
+	return coordinators, resp.Header.Get("ETag"), false, err
 }
 
 func readRobosatsFederationCache(path string) (*robosatsFederationCache, error) {
@@ -1193,14 +1112,27 @@ func readRobosatsFederationCache(path string) (*robosatsFederationCache, error) 
 	// Old cache files stored bare onion strings; they no longer unmarshal into
 	// Coordinators and fall through to a refetch below via the empty check.
 	byOnion := make(map[string]robosatsCoordinator, len(cache.Coordinators))
+	byID := make(map[string]string)
 	for _, coordinator := range cache.Coordinators {
-		onion, ok := validRobosatsOnion(coordinator.Onion)
+		onion, host, ok := robosats.Onion(coordinator.Onion)
 		if !ok {
 			continue
 		}
 		alias := strings.TrimSpace(coordinator.Alias)
-		if alias != "" && !validRobosatsAlias(alias) {
-			continue
+		if alias == "" {
+			alias = strings.TrimSpace(cache.CoordinatorIDs[onion])
+		}
+		if alias == "" {
+			alias = host
+		}
+		if !robosats.ValidAlias(alias, host) {
+			return nil, fmt.Errorf("invalid cached coordinator alias %q", alias)
+		}
+		for _, id := range []string{alias, host} {
+			if byID[id] != "" && byID[id] != onion {
+				return nil, fmt.Errorf("ambiguous cached coordinator %q", id)
+			}
+			byID[id] = onion
 		}
 		if _, dup := byOnion[onion]; !dup {
 			byOnion[onion] = robosatsCoordinator{Alias: alias, Onion: onion}
@@ -1242,9 +1174,6 @@ func robosatsFederationRefreshInterval() time.Duration {
 // refresh retains the last known-good cache; only an empty cache uses fallback.
 func loadRobosatsCoordinators(ctx context.Context, client *http.Client, registryURL, cachePath string, refreshInterval time.Duration, fallback []robosatsCoordinator) []robosatsCoordinator {
 	cache, cacheErr := readRobosatsFederationCache(cachePath)
-	if cacheErr == nil {
-		robosatsCoordinatorIDs = cache.CoordinatorIDs
-	}
 	if cacheErr == nil && time.Since(cache.FetchedAt) < refreshInterval {
 		slog.InfoContext(ctx, "using cached RoboSats federation coordinators", "coordinator_count", len(cache.Coordinators), "cached_at", cache.FetchedAt)
 		return cache.Coordinators
@@ -1266,7 +1195,7 @@ func loadRobosatsCoordinators(ctx context.Context, client *http.Client, registry
 	if notModified {
 		coordinators = cache.Coordinators
 	}
-	updated := robosatsFederationCache{FetchedAt: time.Now().UTC(), ETag: newETag, Coordinators: coordinators, CoordinatorIDs: robosatsCoordinatorIDs}
+	updated := robosatsFederationCache{FetchedAt: time.Now().UTC(), ETag: newETag, Coordinators: coordinators}
 	if err := writeRobosatsFederationCache(cachePath, updated); err != nil {
 		slog.WarnContext(ctx, "could not cache RoboSats federation coordinators", "err", err)
 	}
@@ -1343,7 +1272,7 @@ func fetchRobosatsCurrencyWithMemo(ctx context.Context, direction, currency stri
 		// to the cached registry id (or onion hostname) for coordinator identity.
 		coordinatorID := coordinator.Alias
 		if coordinatorID == "" {
-			coordinatorID = robosatsCoordinatorID(onion)
+			_, coordinatorID, _ = robosats.Onion(onion)
 		}
 		book := robosatsBookKey{
 			coordinator:   coordinator,
@@ -1462,7 +1391,16 @@ func pollRobosatsBook(ctx context.Context, client *http.Client, book robosatsBoo
 		poll.failed(ctx, robosatsPollDecodeError, resp.StatusCode, responseType, err)
 		return robosatsBookResult{}
 	}
-	offers := parseRobosatsOffers(rawOffers, currency, btcPrice, book.coordinator.Alias)
+	if len(rawOffers) > 0 && !robosats.ValidCoordinator(book.coordinatorID) {
+		poll.failed(ctx, robosatsPollDecodeError, resp.StatusCode, responseType, fmt.Errorf("invalid coordinator identity"))
+		return robosatsBookResult{}
+	}
+	offers := parseRobosatsOffers(rawOffers, currency, btcPrice, book.coordinatorID)
+	if _, host, ok := robosats.Onion(book.coordinator.Onion); ok && host != book.coordinatorID {
+		for i := range offers {
+			offers[i].fallbackCoordinator = host
+		}
+	}
 	poll.answered(ctx, resp.StatusCode, responseType, len(offers))
 	return robosatsBookResult{ok: true, empty: len(rawOffers) == 0, offers: offers}
 }
@@ -1539,8 +1477,7 @@ func (p robosatsPoll) attrs(outcome string, ok bool, httpStatus int, responseTyp
 // parseRobosatsOffers maps one coordinator's book lines into offers.
 // coordinatorAlias scopes the stored offer id as "alias:id": order numbers
 // are per-coordinator sequences, so the bare id is ambiguous across the
-// federation and cannot back a per-order link. An empty alias keeps the
-// legacy bare id (used by the alias-less fallback endpoints).
+// federation. Fallback books supply the onion hostname as their alias.
 func parseRobosatsOffers(rawOffers []json.RawMessage, currency string, btcPrice int, coordinatorAlias string) []offer {
 	var offers []offer
 	for _, raw := range rawOffers {
@@ -1602,12 +1539,11 @@ func parseRobosatsOffers(rawOffers []json.RawMessage, currency string, btcPrice 
 		stakePct := depositPct
 
 		alias := strings.TrimSpace(coordinatorAlias)
-		offerID := line.ID.String()
-		if alias != "" && validRobosatsAlias(alias) {
-			offerID = alias + ":" + offerID
-		} else {
-			alias = ""
+		nativeID, err := robosats.NativeOrderID(alias, line.ID.String())
+		if err != nil {
+			continue
 		}
+		offerID := alias + ":" + nativeID
 		newOffer := offer{
 			OfferID:              offerID,
 			FiatCurrency:         currency,
@@ -1871,6 +1807,18 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 			}
 			err := tx.QueryRow(query, args...).Scan(&existingID)
 			found = err == nil
+			// Preserve the listing row and its lifecycle when discovery recovers.
+			// Bare historical IDs have no verifiable owner and must never be claimed.
+			if !found && exchange == "robosats" && o.fallbackCoordinator != "" {
+				nativeID, err := robosats.NativeOrderID(o.VenueCoordinatorID, o.OfferID)
+				if err != nil {
+					return nil, false
+				}
+				err = tx.QueryRow(`UPDATE offers SET venue_coordinator_id = ?, offer_id = ?
+					WHERE exchange = 'robosats' AND fiat_currency = ? AND venue_coordinator_id = ? AND offer_id = ?
+					RETURNING id`, o.VenueCoordinatorID, o.OfferID, fiat, o.fallbackCoordinator, o.fallbackCoordinator+":"+nativeID).Scan(&existingID)
+				found = err == nil
+			}
 		} else {
 			err := tx.QueryRow(`SELECT id FROM offers
 				WHERE exchange = ? AND fiat_currency = ? AND direction = ?
@@ -1907,6 +1855,7 @@ func saveSnapshotPersisted(sdb *dbutil.DB, exchange, fiat, direction string, btc
 			MakerID:                o.MakerID,
 			VenueNodePubKey:        o.VenueNodePubKey,
 			VenueNodeName:          o.VenueNodeName,
+			VenueCoordinatorID:     o.VenueCoordinatorID,
 			SourceEventID:          o.SourceEventID,
 			ProtocolVersion:        o.ProtocolVersion,
 		}

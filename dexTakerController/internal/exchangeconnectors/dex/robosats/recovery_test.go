@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -113,5 +115,49 @@ func TestProtocolDoesNotDefaultMalformedStatusToZero(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &pos); err == nil {
 			t.Fatalf("accepted %s", raw)
 		}
+	}
+}
+
+func TestRoboSatsReleaseUsesPinnedSessionAndNativeID(t *testing.T) {
+	t.Setenv("APP_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	ctx := context.Background()
+	id, err := NewIdentity("original-robot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		if r.Method != "POST" || r.URL.Path != "/api/order/" || r.URL.Query().Get("order_id") != "42" || json.NewDecoder(r.Body).Decode(&body) != nil || body["action"] != "confirm" || r.Header.Get("Authorization") == "" {
+			t.Errorf("wrong confirmation request: %s %s", r.Method, r.URL)
+		}
+		_, _ = w.Write([]byte(`{"id":42,"type":0,"status":10}`))
+	}))
+	defer srv.Close()
+	c := &Coordinator{Store: &memoryStore{}, Registry: map[string]string{"lake": srv.URL}, Token: func(context.Context, int64) (string, error) { return "original-robot", nil }, Dial: func(string, string) (OrderAPI, error) { return identityAPI{&fakeOrderAPI{}, id}, nil }}
+	s := &Session{Request: TakeRequest{RequestID: 11, CoordinatorID: "lake", OrderID: "42", QuoteID: "q"}, Funded: true}
+	if err := c.SnapshotIdentity(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Store.CreateRoboSatsSession(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	c.Dial = nil
+	c.Token = nil
+	c.Registry = nil
+	calls := 0
+	c.DialPinned = func(endpoint, token string) (OrderAPI, error) {
+		calls++
+		if endpoint != srv.URL || token != "original-robot" {
+			t.Fatal("release changed identity")
+		}
+		return NewClient(Config{BaseURL: endpoint, AuthToken: token}), nil
+	}
+	for _, ref := range []string{"temple:42", "lake:43", "42"} {
+		if _, err := c.ConfirmBoundFiat(ctx, 11, ref); err == nil || calls != 0 {
+			t.Fatalf("unbound release %s", ref)
+		}
+	}
+	if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); err != nil || calls != 1 {
+		t.Fatalf("pinned release: %v calls=%d", err, calls)
 	}
 }

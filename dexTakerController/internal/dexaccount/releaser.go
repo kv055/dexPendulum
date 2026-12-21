@@ -33,7 +33,7 @@ type Releaser struct {
 	bisq     *bisq.Client
 	bisq2    *bisq2.Client
 	hodlhodl *hodlhodl.Client
-	robosats *robosats.Client
+	robosats *robosats.Coordinator
 	mostro   *mostro.Manager
 	hhEscrow HodlHodlEscrowConfig
 }
@@ -44,14 +44,14 @@ func NewReleaser(
 	repo *db.TransactionRepository,
 	bisqClient *bisq.Client,
 	hodlhodlClient *hodlhodl.Client,
-	robosatsClient *robosats.Client,
+	robosatsCoordinator *robosats.Coordinator,
 	hhEscrow HodlHodlEscrowConfig,
 ) *Releaser {
 	return &Releaser{
 		repo:     repo,
 		bisq:     bisqClient,
 		hodlhodl: hodlhodlClient,
-		robosats: robosatsClient,
+		robosats: robosatsCoordinator,
 		hhEscrow: hhEscrow,
 	}
 }
@@ -115,7 +115,7 @@ func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult
 	case db.DexBisq2:
 		return r.releaseBisq2(ctx, contractID)
 	case db.DexRoboSats:
-		return r.releaseRoboSats(ctx, contractID)
+		return r.releaseRoboSats(ctx, in.RequestID, contractID)
 	default:
 		return nil, fmt.Errorf("dexaccount: release not supported for exchange %q", in.Exchange)
 	}
@@ -258,23 +258,16 @@ func (r *Releaser) releaseBisq2(ctx context.Context, tradeID string) (*ReleaseRe
 	return &ReleaseResult{Raw: map[string]any{"exchange": "bisq2", "trade_id": tradeID, "event": "SELLER_CONFIRM_FIAT_RECEIPT"}}, nil
 }
 
-// releaseRoboSats confirms fiat received; the coordinator settles the hold invoice to the
-// buyer. Uses the latest stored robot token (same lookup as Taker).
-func (r *Releaser) releaseRoboSats(ctx context.Context, orderID string) (*ReleaseResult, error) {
+// Release with the same robot and coordinator that funded this transaction.
+func (r *Releaser) releaseRoboSats(ctx context.Context, requestID uint64, ref string) (*ReleaseResult, error) {
 	if r.robosats == nil {
-		return nil, fmt.Errorf("robosats client is not configured")
+		return nil, fmt.Errorf("robosats coordinator is not configured")
 	}
-	client := r.robosats
-	if token := robosatsTokenForRepo(ctx, r.repo); token != "" {
-		client = r.robosats.WithAuthToken(token)
-	}
-	pos, err := client.ConfirmFiatReceived(ctx, orderID)
+	pos, err := r.robosats.ConfirmBoundFiat(ctx, requestID, ref)
 	if err != nil {
 		return nil, fmt.Errorf("confirm fiat received: %w", err)
 	}
-	return &ReleaseResult{
-		Raw: map[string]any{"exchange": "robosats", "order_id": orderID, "status": pos.Status},
-	}, nil
+	return &ReleaseResult{Raw: map[string]any{"exchange": "robosats", "order_id": pos.ID, "robosats_trade_ref": ref, "status": pos.Status}}, nil
 }
 
 // robosatsTokenForRepo returns the first active stored Robosats robot token, or "" if none

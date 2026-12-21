@@ -71,7 +71,21 @@ func (c *FuturesClient) ListPortfolios(ctx context.Context) ([]string, error) {
 
 // PlaceOrder places a market IOC order on Coinbase INTX for the given instrument.
 // instrument is e.g. "BTC-PERP". side must be "short" or "long".
-func (c *FuturesClient) PlaceOrder(ctx context.Context, instrument, side string, btcSize float64) (*cex.FuturesOrderResult, error) {
+// clientOrderID is this trade's idempotency key (INTX allows at most 18
+// printable ASCII characters); a timed-out placement is reconciled by querying
+// it back instead of blindly re-placing.
+func (c *FuturesClient) PlaceOrder(ctx context.Context, instrument, side string, btcSize float64, clientOrderID string) (*cex.FuturesOrderResult, error) {
+	return c.placeOrder(ctx, instrument, side, btcSize, clientOrderID, false)
+}
+
+// CloseOrder places a reduce-only market IOC order that can only shrink the
+// position, never grow or flip it. side is the close direction (the opposite
+// of the open: a short is closed with "long"/BUY).
+func (c *FuturesClient) CloseOrder(ctx context.Context, instrument, side string, btcSize float64, clientOrderID string) (*cex.FuturesOrderResult, error) {
+	return c.placeOrder(ctx, instrument, side, btcSize, clientOrderID, true)
+}
+
+func (c *FuturesClient) placeOrder(ctx context.Context, instrument, side string, btcSize float64, clientOrderID string, reduceOnly bool) (*cex.FuturesOrderResult, error) {
 	portfolioID, err := c.fetchPortfolioID(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("coinbase intx portfolio: %w", err)
@@ -89,6 +103,12 @@ func (c *FuturesClient) PlaceOrder(ctx context.Context, instrument, side string,
 		"type":          "MARKET",
 		"size":          strconv.FormatFloat(btcSize, 'f', 8, 64),
 		"tif":           "IOC",
+	}
+	if reduceOnly {
+		orderBody["reduce_only"] = true
+	}
+	if id := strings.TrimSpace(clientOrderID); id != "" {
+		orderBody["client_order_id"] = id
 	}
 	bodyBytes, err := json.Marshal(orderBody)
 	if err != nil {
@@ -110,13 +130,172 @@ func (c *FuturesClient) PlaceOrder(ctx context.Context, instrument, side string,
 	}
 
 	return &cex.FuturesOrderResult{
-		Venue:      "coinbase_futures",
-		Instrument: instrument,
-		Side:       side,
-		OrderID:    resp.Order.OrderID,
-		Status:     strings.ToLower(resp.Order.Status),
-		Raw:        rawResp,
+		Venue:         "coinbase_futures",
+		Instrument:    instrument,
+		Side:          side,
+		OrderID:       resp.Order.OrderID,
+		ClientOrderID: strings.TrimSpace(clientOrderID),
+		Status:        strings.ToLower(resp.Order.Status),
+		Raw:           rawResp,
 	}, nil
+}
+
+// QueryOrder returns the venue's record for one order, by exchange order id or by
+// the client order id supplied at placement. At least one id is required; the
+// exchange id wins when both are given. A venue 404 maps to
+// cex.ErrFuturesOrderNotFound (definitive proof the placement never landed); any
+// other error is ambiguous and must park, never retry.
+func (c *FuturesClient) QueryOrder(ctx context.Context, orderID, clientOrderID string) (*cex.FuturesOrderStatus, error) {
+	orderID = strings.TrimSpace(orderID)
+	clientOrderID = strings.TrimSpace(clientOrderID)
+	if orderID == "" && clientOrderID == "" {
+		return nil, fmt.Errorf("coinbase intx query order: order id or client order id is required")
+	}
+	path := "/api/v1/orders/client-order-id/" + clientOrderID
+	lookup := clientOrderID
+	if orderID != "" {
+		path = "/api/v1/orders/" + orderID
+		lookup = orderID
+	}
+	raw, err := c.signedGet(ctx, path)
+	if err != nil {
+		if isCoinbaseOrderNotFound(err) {
+			return nil, fmt.Errorf("coinbase intx query order %q: %w", lookup, cex.ErrFuturesOrderNotFound)
+		}
+		return nil, fmt.Errorf("coinbase intx query order: %w", err)
+	}
+	status, err := decodeCoinbaseOrderStatus(raw, lookup)
+	if err != nil {
+		return nil, err
+	}
+	if status.OrderID == "" {
+		status.OrderID = orderID
+	}
+	if status.ClientOrderID == "" {
+		status.ClientOrderID = clientOrderID
+	}
+	// A filled order without a parseable fill size is reconciled from its fills
+	// so attribution stays exact instead of falling back to position size.
+	if status.FilledBTC <= 0 && (status.Status == "filled" || status.Status == "partially_filled") && status.OrderID != "" {
+		if fills, ferr := c.orderFillsBTC(ctx, status.OrderID); ferr != nil {
+			return nil, fmt.Errorf("coinbase intx query order %q: fill size unknown: %w", lookup, ferr)
+		} else if fills > 0 {
+			status.FilledBTC = fills
+		}
+	}
+	return status, nil
+}
+
+// isCoinbaseOrderNotFound matches a venue 404 for an unknown order id.
+func isCoinbaseOrderNotFound(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "http 404") || strings.Contains(msg, "not found") || strings.Contains(msg, "unknown order")
+}
+
+// decodeCoinbaseOrderStatus translates a get-order payload into the common
+// schema. It accepts the wrapped {"order": {...}} shape and a bare order
+// object, and reads the fill size from whichever cumulative field is present.
+func decodeCoinbaseOrderStatus(raw []byte, lookup string) (*cex.FuturesOrderStatus, error) {
+	var wrapped struct {
+		Order map[string]any `json:"order"`
+	}
+	obj := map[string]any{}
+	if err := json.Unmarshal(raw, &wrapped); err == nil && len(wrapped.Order) > 0 {
+		obj = wrapped.Order
+	} else if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil, fmt.Errorf("coinbase intx query order %q decode: %w", lookup, err)
+	}
+	if len(obj) == 0 {
+		return nil, fmt.Errorf("coinbase intx query order %q: empty order in response", lookup)
+	}
+	return &cex.FuturesOrderStatus{
+		Venue:         "coinbase_futures",
+		Instrument:    hedgeInstrument,
+		OrderID:       strings.TrimSpace(stringField(obj, "order_id", "orderId", "id")),
+		ClientOrderID: strings.TrimSpace(stringField(obj, "client_order_id", "clientOrderId")),
+		Side:          normalizeINTXSide(stringField(obj, "side")),
+		Status:        normalizeINTXOrderStatus(stringField(obj, "status")),
+		FilledBTC:     floatField(obj, "filled_size", "filledSize", "filled_quantity", "filledQuantity", "executed_size", "executedSize", "cum_filled_size", "cumulative_filled_size"),
+	}, nil
+}
+
+// orderFillsBTC sums the BTC sizes of an order's fills.
+func (c *FuturesClient) orderFillsBTC(ctx context.Context, orderID string) (float64, error) {
+	raw, err := c.signedGet(ctx, "/api/v1/orders/"+orderID+"/fills")
+	if err != nil {
+		return 0, err
+	}
+	var wrapped struct {
+		Fills []map[string]any `json:"fills"`
+	}
+	fills := []map[string]any{}
+	if err := json.Unmarshal(raw, &wrapped); err == nil && wrapped.Fills != nil {
+		fills = wrapped.Fills
+	} else if err := json.Unmarshal(raw, &fills); err != nil {
+		return 0, fmt.Errorf("decode fills: %w", err)
+	}
+	var total float64
+	for _, fill := range fills {
+		total += floatField(fill, "size", "filled_size", "filledSize", "quantity", "amount")
+	}
+	return total, nil
+}
+
+// normalizeINTXSide maps BUY/SELL to long/short.
+func normalizeINTXSide(side string) string {
+	if strings.EqualFold(strings.TrimSpace(side), "BUY") {
+		return "long"
+	}
+	return "short"
+}
+
+// normalizeINTXOrderStatus maps INTX order states to the shared spelling.
+func normalizeINTXOrderStatus(status string) string {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "PARTIALLY_FILLED", "PARTIAL":
+		return "partially_filled"
+	case "FAILED":
+		return "rejected"
+	default:
+		return strings.ToLower(strings.TrimSpace(status))
+	}
+}
+
+// stringField returns the first present non-empty string field.
+func stringField(obj map[string]any, keys ...string) string {
+	for _, key := range keys {
+		switch v := obj[key].(type) {
+		case string:
+			if strings.TrimSpace(v) != "" {
+				return v
+			}
+		case json.Number:
+			if strings.TrimSpace(v.String()) != "" {
+				return v.String()
+			}
+		}
+	}
+	return ""
+}
+
+// floatField returns the first present numeric field, accepting JSON numbers and
+// decimal strings.
+func floatField(obj map[string]any, keys ...string) float64 {
+	for _, key := range keys {
+		switch v := obj[key].(type) {
+		case float64:
+			return v
+		case json.Number:
+			if f, err := v.Float64(); err == nil {
+				return f
+			}
+		case string:
+			if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+				return f
+			}
+		}
+	}
+	return 0
 }
 
 // CurrentPosition fetches the live BTC-PERP position synchronously (a one-shot of

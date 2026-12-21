@@ -49,3 +49,30 @@ func TestStoredQuoteExpiryOnlyAppliesToAdmission(t *testing.T) {
 		t.Fatalf("bound retry not recovered: %v", err)
 	}
 }
+
+func TestStoredQuoteBindsNamespacedRoboSatsListing(t *testing.T) {
+	q := &db.ExecutionQuote{ID: "q", Exchange: "robosats", CoordinatorID: "lake", OfferID: "42", Route: &db.ResolvedRoute{}, ExpiresAt: time.Now().Add(time.Minute)}
+	for _, tc := range []struct {
+		top, nested string
+		ok          bool
+	}{
+		{"lake:42", "lake:42", true}, {"42", "lake:42", true}, {"lake:42", "42", true},
+		{"temple:42", "lake:42", false}, {"lake:42", "temple:42", false}, {"lake:42", "lake:43", false},
+	} {
+		selected, _ := json.Marshal(map[string]string{"offer_id": tc.nested, "venue_coordinator_id": "lake"})
+		req := tradeflowRequest{OfferID: tc.top, SelectedOffer: selected}
+		err := applyStoredQuote(&req, q, time.Now())
+		if (err == nil) != tc.ok {
+			t.Fatalf("inputs %+v: %v", tc, err)
+		}
+		if tc.ok {
+			var got struct {
+				ID          string `json:"offer_id"`
+				Coordinator string `json:"venue_coordinator_id"`
+			}
+			if json.Unmarshal(req.SelectedOffer, &got) != nil || req.OfferID != "42" || got.ID != "42" || got.Coordinator != "lake" {
+				t.Fatalf("bad admission: %s %s", req.OfferID, req.SelectedOffer)
+			}
+		}
+	}
+}

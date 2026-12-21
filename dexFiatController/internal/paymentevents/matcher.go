@@ -79,6 +79,10 @@ func NewMatcher() *Matcher { return &Matcher{} }
 
 // Match applies the shared account, channel, timestamp, amount, currency,
 // sender and reference rules identically for push and email events.
+// A single eligible candidate still requires sender/counterparty evidence:
+// amount+currency alone never auto-selects, otherwise an unrelated payment
+// could auto-authorize a BTC release. Insufficient evidence returns the
+// eligible set as ambiguous so an operator picks and confirms manually.
 func (m *Matcher) Match(event PaymentEvent, candidates []Candidate, now time.Time) (*Candidate, []Candidate) {
 	if event.AmountMinor <= 0 || strings.TrimSpace(event.Currency) == "" {
 		return nil, nil
@@ -112,7 +116,10 @@ func (m *Matcher) Match(event PaymentEvent, candidates []Candidate, now time.Tim
 		return nil, nil
 	}
 	if len(eligible) == 1 {
-		return &eligible[0], nil
+		if evidenceScore(event, eligible[0]) >= nameScoreThreshold {
+			return &eligible[0], nil
+		}
+		return nil, eligible
 	}
 	best, tied := bestCandidateByEvidence(event, eligible)
 	if best != nil && !tied {
@@ -157,18 +164,23 @@ func EligibilityStatus(event PaymentEvent, candidates []Candidate, now time.Time
 	return "unmatched", ""
 }
 
+func evidenceScore(event PaymentEvent, candidate Candidate) float64 {
+	score := nameSimilarity(event.Sender, extractHolderName(candidate.CounterpartyPaymentInfo))
+	rawEvidence := normalizeText(string(candidate.CounterpartyPaymentInfo))
+	description := normalizeText(event.Description)
+	for _, token := range strings.Fields(description) {
+		if len(token) >= 5 && strings.Contains(rawEvidence, token) {
+			score += 0.15
+			break
+		}
+	}
+	return score
+}
+
 func bestCandidateByEvidence(event PaymentEvent, candidates []Candidate) (*Candidate, bool) {
 	bestIndex, bestScore, tied := -1, 0.0, false
-	description := normalizeText(event.Description)
 	for index, candidate := range candidates {
-		score := nameSimilarity(event.Sender, extractHolderName(candidate.CounterpartyPaymentInfo))
-		rawEvidence := normalizeText(string(candidate.CounterpartyPaymentInfo))
-		for _, token := range strings.Fields(description) {
-			if len(token) >= 5 && strings.Contains(rawEvidence, token) {
-				score += 0.15
-				break
-			}
-		}
+		score := evidenceScore(event, candidate)
 		switch {
 		case score > bestScore:
 			bestIndex, bestScore, tied = index, score, false

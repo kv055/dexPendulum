@@ -3,6 +3,7 @@ package robosats
 import (
 	"commons/apierror"
 	"commons/credentialcrypto"
+	identity "commons/robosats"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -545,8 +546,11 @@ func validateTakeRequest(r TakeRequest) error {
 	if r.RequestID == 0 {
 		return fmt.Errorf("robosats: durable transaction id required")
 	}
-	if strings.TrimSpace(r.CoordinatorID) == "" || strings.TrimSpace(r.OrderID) == "" {
-		return fmt.Errorf("robosats: coordinator and order id are required")
+	if id, err := identity.NativeOrderID(r.CoordinatorID, r.OrderID); err != nil || id != r.OrderID {
+		return fmt.Errorf("robosats: valid coordinator and native order id are required")
+	}
+	if r.Terms != nil && (r.Terms.CoordinatorID != r.CoordinatorID || r.Terms.OrderID != r.OrderID) {
+		return fmt.Errorf("robosats: coordinator or order differs from quoted terms")
 	}
 	if strings.TrimSpace(r.FiatAmount) == "" || r.FiatCurrency == "" || r.PaymentMethod == "" {
 		return fmt.Errorf("robosats: selected fiat terms are required")
@@ -708,4 +712,37 @@ func ownMessageContains(thread *ChatThread, template string, nicks ...string) bo
 
 func (p *Position) IsParticipant() bool {
 	return p != nil && (p.IsTaker || p.IsMaker)
+}
+
+// ConfirmBoundFiat uses the admitted robot and endpoint even if credentials
+// or federation aliases have changed since the trade was taken.
+func (c *Coordinator) ConfirmBoundFiat(ctx context.Context, requestID uint64, ref string) (*Position, error) {
+	s, err := c.Progress(ctx, requestID)
+	if err != nil {
+		return nil, err
+	}
+	if requestID == 0 || s == nil || s.Request.RequestID != requestID || !s.Funded || s.TradeRef() != ref ||
+		s.RecoveryEncrypted == "" || s.Request.CoordinatorURL == "" || c.DialPinned == nil {
+		return nil, fmt.Errorf("robosats: funded trade and pinned identity required for release")
+	}
+	id, err := identity.NativeOrderID(s.Request.CoordinatorID, s.Request.OrderID)
+	if err != nil || id != s.Request.OrderID {
+		return nil, fmt.Errorf("robosats: invalid bound order")
+	}
+	api, err := c.SessionAPI(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	client, ok := api.(*Client)
+	if !ok {
+		return nil, fmt.Errorf("robosats: pinned release client unavailable")
+	}
+	pos, err := client.ConfirmFiatReceived(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if pos.ID != id {
+		return nil, fmt.Errorf("robosats: release response order mismatch")
+	}
+	return pos, nil
 }

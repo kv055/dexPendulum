@@ -2,6 +2,7 @@ package dexrelay
 
 import (
 	"context"
+	"fmt"
 
 	lnd "dexTakerController/internal/wallethub"
 )
@@ -14,7 +15,7 @@ type LNDAdapter struct {
 // SendOnChain relays BTC on-chain via LND.
 func (a LNDAdapter) SendOnChain(ctx context.Context, toAddress string, amountSat, satPerVbyte int64) (string, error) {
 	if a.Client == nil {
-		return "", nil
+		return "", fmt.Errorf("LND client is not configured")
 	}
 	return a.Client.SendOnChain(ctx, toAddress, amountSat, satPerVbyte)
 }
@@ -42,4 +43,30 @@ func (a LNDAdapter) ConfirmedBalanceForAddress(ctx context.Context, address stri
 		return 0, nil
 	}
 	return a.Client.ConfirmedBalanceForAddress(ctx, address)
+}
+
+// SendOnChainWithLabel includes the persisted relay reference in wallet history.
+func (a LNDAdapter) SendOnChainWithLabel(ctx context.Context, address string, amountSat, satPerVbyte int64, label string) (string, error) {
+	if a.Client == nil {
+		return "", fmt.Errorf("LND client is not configured")
+	}
+	return a.Client.SendOnChainWithLabel(ctx, address, amountSat, satPerVbyte, label)
+}
+
+// FindLabeledSend reconciles a recorded relay intent against LND wallet
+// history. Read-only: it never sends.
+func (a LNDAdapter) FindLabeledSend(ctx context.Context, address string, amountSat int64, label string) (string, bool, error) {
+	if a.Client == nil {
+		return "", false, fmt.Errorf("LND client is not configured")
+	}
+	return a.Client.FindLabeledSend(ctx, address, amountSat, label)
+}
+
+// LookupLightningPayment reconciles a recorded relay intent against LND
+// payment history. Read-only: it never pays.
+func (a LNDAdapter) LookupLightningPayment(ctx context.Context, paymentHash string) (string, bool, error) {
+	if a.Client == nil {
+		return "", false, fmt.Errorf("LND client is not configured")
+	}
+	return a.Client.LookupLightningPayment(ctx, paymentHash)
 }

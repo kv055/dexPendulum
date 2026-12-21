@@ -114,6 +114,22 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	if !ok {
 		return nil, fmt.Errorf("tradeflow: hedgeless CEX refill service is not configured")
 	}
+	// Claim the idempotency key before the pool reservation check so a retried
+	// key replays (or conflicts) instead of failing the reservation the first
+	// attempt still holds. The claim is released unless the Started row below
+	// binds it.
+	claimedKey, replay, cerr := tf.claimExecutionKey(ctx, order)
+	if cerr != nil || replay != nil {
+		return replay, cerr
+	}
+	keyBound := false
+	if claimedKey != "" {
+		defer func() {
+			if !keyBound {
+				tf.releaseExecutionKey(ctx, claimedKey)
+			}
+		}()
+	}
 	if rows, ok := tf.store.(activeRefillStore); ok {
 		// Only one trade may spend from the shared LND pool at a time. The
 		// database partial unique index enforces the same rule across processes;
@@ -171,6 +187,13 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	txID, err := createHedgelessRow(tf.store, order, poolTarget, report.LNDWithdrawAddress)
 	if err != nil {
 		return nil, fmt.Errorf("tradeflow: reserve hedgeless liquidity pool: %w", err)
+	}
+	if claimedKey != "" {
+		if err := tf.bindExecution(ctx, claimedKey, txID, order.QuoteID); err != nil {
+			_ = markHedgelessPreparationFailed(tf.store, txID, err.Error())
+			return nil, &IdempotencyConflict{TransactionID: txID, Reason: err.Error()}
+		}
+		keyBound = true
 	}
 	if report.SwapRequired {
 		reservationID := fmt.Sprintf("trade-%d", txID)
@@ -582,16 +605,14 @@ func (tf *TradeFlow) startRefill(ctx context.Context, txID uint, order Order, pr
 	if err != nil {
 		return nil, nil, err
 	}
-	if isRoboOrder(order) && (spot == nil || spot.Execution == nil || spot.Execution.FilledBTC <= 0) {
-		return nil, nil, fmt.Errorf("RoboSats refill buy has no confirmed fill; reconcile with CEX")
-	}
-	filled := amountBTC
-	if spot.Execution != nil && spot.Execution.FilledBTC > 0 {
-		// Withdraw what actually filled, not what was requested. A partial fill is
-		// reconciled against the pool target after the withdrawal confirms.
-		filled = spot.Execution.FilledBTC
-	}
 	entry.Spot = spot
+	if !confirmedSpotFill(spot) {
+		if err := replaceLastRefillAttempt(tf.store, txID, lndAddress, entry, refillNeedsReview); err != nil {
+			return spot, nil, err
+		}
+		return spot, nil, fmt.Errorf("refill buy has no confirmed final fill; reconcile with CEX")
+	}
+	filled := spot.Execution.FilledBTC
 	if err := replaceLastRefillAttempt(tf.store, txID, lndAddress, entry, refillSpotBought); err != nil {
 		return nil, nil, err
 	}
@@ -651,9 +672,10 @@ func createHedgelessRow(store transactionStore, order Order, poolTarget float64,
 		if err != nil {
 			return 0, err
 		}
-		if order.QuoteID == "" || existing.Status != db.StatusTransactionNeedsReview || existing.Dex != db.DexRoboSats || existing.DexOfferID != order.OfferID {
+		if !matchesRoboSatsAdmission(existing, order) {
 			return 0, fmt.Errorf("RoboSats transaction is not awaiting initial preparation")
 		}
+		tx.DexOfferDBID = existing.DexOfferDBID
 		tx.ID, tx.CreatedAt = existing.ID, existing.CreatedAt
 		return tx.ID, store.UpdateTransaction(tx)
 	}
@@ -974,13 +996,13 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 		// The process may have died between CEX withdrawal submission and receipt
 		// persistence. First search by the stable id; submit only when the CEX can
 		// prove that no matching withdrawal exists.
-		if time.Since(tx.UpdatedAt) < refillRecoveryGrace || last.Spot == nil {
+		if time.Since(tx.UpdatedAt) < refillRecoveryGrace {
 			return nil
 		}
-		filled := last.RequestedBTC
-		if last.Spot.Execution != nil && last.Spot.Execution.FilledBTC > 0 {
-			filled = last.Spot.Execution.FilledBTC
+		if !confirmedSpotFill(last.Spot) {
+			return markHedgelessNeedsReview(tf.store, tx.ID, false)
 		}
+		filled := last.Spot.Execution.FilledBTC
 		withdrawAmountBTC := filled
 		if strings.EqualFold(rc.order.Provider, "coinbase") {
 			withdrawAmountBTC = last.RequestedBTC - rc.order.CEXWithdrawalFeeBTC

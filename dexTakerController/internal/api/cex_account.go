@@ -4,6 +4,7 @@ import (
 	"commons/apierror"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"commons/mmcapabilities"
+	identity "commons/robosats"
 	"dexTakerController/internal/bisqexec"
 	"dexTakerController/internal/bitcoin"
 	"dexTakerController/internal/cexaccount"
@@ -242,21 +244,43 @@ func (s *Server) handleCexTradeflow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]any{"transaction_id": id, "status_url": fmt.Sprintf("/api/transactions/%d", id)})
 		return
 	}
+	// Every general execution carries one client-generated key (Bisq and
+	// RoboSats returned above through their own atomic gates). TradeFlow
+	// claims it before the first financial step, so a double-click, retry, or
+	// timed-out-and-retried request replays the owning trade instead of
+	// trading twice.
+	idempotencyKey := strings.TrimSpace(req.IdempotencyKey)
+	if idempotencyKey == "" {
+		idempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+	if idempotencyKey == "" {
+		writeError(w, http.StatusBadRequest, apierror.New(tradeflow.CodeIdempotencyRequired, "This trade needs an idempotency key, and the request had none. Close the confirmation and confirm again so a fresh key is generated."))
+		return
+	}
+	if order.OfferID == "" || order.Dex == "" || order.TransactionID != 0 {
+		writeError(w, http.StatusBadRequest, tradeflow.RouteProblem("provide offer_id and dex and omit transaction_id; retry with the original idempotency key"))
+		return
+	}
+	order.IdempotencyKey = idempotencyKey
 	result, err := s.tradeFlow.Run(r.Context(), order)
 	if err != nil {
+		var conflict *tradeflow.IdempotencyConflict
+		if errors.As(err, &conflict) && conflict != nil {
+			body := map[string]any{"code": tradeflow.CodeIdempotencyConflict, "error": conflict.Reason}
+			if conflict.TransactionID > 0 {
+				body["transaction_id"] = conflict.TransactionID
+				body["status_url"] = fmt.Sprintf("/api/transactions/%d", conflict.TransactionID)
+			}
+			writeJSON(w, http.StatusConflict, body)
+			return
+		}
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
-	// Preserve the legacy non-RoboSats quote bookkeeping. RoboSats returned
-	// above and binds atomically before its worker can move funds.
-	if req.QuoteID != "" && result != nil && result.TransactionID > 0 && s.repo != nil {
-		if err := s.repo.BindExecutionQuote(r.Context(), req.QuoteID, result.TransactionID); err != nil {
-			log.Printf("bind non-RoboSats execution quote: %v", err)
-		}
-	}
 
-	// TradeFlow persists each step itself (including the transaction id on result);
-	// the handler no longer writes the row after the fact.
+	// TradeFlow persists each step itself (including the transaction id on
+	// result) and binds the execution quote before any financial step; the
+	// handler no longer writes the row or the quote binding after the fact.
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -289,6 +313,17 @@ func (s *Server) applyExecutionQuote(ctx context.Context, req *tradeflowRequest)
 	return applyStoredQuote(req, quote, time.Now())
 }
 
+func matchesQuotedOffer(q *db.ExecutionQuote, supplied string) bool {
+	if supplied == q.OfferID {
+		return true
+	}
+	if q.Exchange != "robosats" {
+		return false
+	}
+	id, err := identity.NativeOrderID(q.CoordinatorID, supplied)
+	return err == nil && id == q.OfferID
+}
+
 func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.Time) error {
 	if quote == nil {
 		return apierror.New(CodeQuoteNotFound, "This quote no longer exists. Close the confirmation and request a new quote.").WithStatus(http.StatusConflict)
@@ -296,7 +331,15 @@ func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.
 	if req.Dex != "" && !strings.EqualFold(req.Dex, quote.Exchange) {
 		return quoteMismatch("venue")
 	}
-	if req.OfferID != "" && req.OfferID != quote.OfferID {
+	// Both the top-level request and selected_offer can come directly from
+	// a listing. Validate the prefix against the stored coordinator before
+	// replacing either with the quote's native order number.
+	if quote.Exchange == "robosats" && quote.TransactionID == 0 {
+		if id, err := identity.NativeOrderID(quote.CoordinatorID, quote.OfferID); err != nil || id != quote.OfferID {
+			return quoteMismatch("order identity")
+		}
+	}
+	if req.OfferID != "" && !matchesQuotedOffer(quote, req.OfferID) {
 		return quoteMismatch("offer")
 	}
 	if req.TransactionID != 0 && req.TransactionID != quote.TransactionID {
@@ -323,6 +366,12 @@ func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.
 	selected := map[string]any{}
 	if len(req.SelectedOffer) > 0 && json.Unmarshal(req.SelectedOffer, &selected) != nil {
 		return tradeflow.RouteProblem("invalid selected offer")
+	}
+	if selected == nil {
+		return quoteMismatch("selected offer")
+	}
+	if id, ok := selected["offer_id"].(string); ok && matchesQuotedOffer(quote, id) {
+		selected["offer_id"] = quote.OfferID
 	}
 	authoritative := map[string]any{"exchange": quote.Exchange, "offer_id": quote.OfferID, "venue_coordinator_id": quote.CoordinatorID, "quote_id": quote.ID, "max_bond_sat": quote.MaxBondSat, "max_escrow_sat": quote.MaxEscrowSat, "bond_fee_sat": quote.BondFeeSat, "escrow_fee_sat": quote.EscrowFeeSat}
 	for key, want := range authoritative {

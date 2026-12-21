@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	ConfirmationReasonSingleChannel   = "single_channel"
-	ConfirmationReasonChannelMismatch = "channel_mismatch"
-	ConfirmationReasonUserSelection   = "user_selection"
+	ConfirmationReasonSingleChannel        = "single_channel"
+	ConfirmationReasonChannelMismatch      = "channel_mismatch"
+	ConfirmationReasonUserSelection        = "user_selection"
+	ConfirmationReasonOperatorVerification = "operator_verification"
 
 	confirmationDecisionPending  = "pending"
 	confirmationDecisionApproved = "approved"
@@ -31,7 +32,7 @@ CREATE TABLE IF NOT EXISTS fiat_payment_confirmation_requests (
     id BIGSERIAL PRIMARY KEY,
     transaction_id BIGINT NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
     payment_event_id BIGINT NOT NULL REFERENCES fiat_payment_events(id) ON DELETE RESTRICT,
-    reason VARCHAR(32) NOT NULL CHECK (reason IN ('single_channel','channel_mismatch','user_selection')),
+    reason VARCHAR(32) NOT NULL CHECK (reason IN ('single_channel','channel_mismatch','user_selection','operator_verification')),
     comparison JSONB NOT NULL DEFAULT '{}'::jsonb,
     message_text TEXT NOT NULL,
     telegram_chat_id TEXT,
@@ -106,7 +107,11 @@ func manualConfirmationReason(event PaymentEvent, other *PaymentEvent, required 
 	if len(mismatches) > 0 {
 		return ConfirmationReasonChannelMismatch, mismatches
 	}
-	return "", nil
+	// Agreeing channels would otherwise auto-release: an unrelated payment
+	// matching amount/currency from the wrong sender still reconciles across
+	// channels. Every release requires explicit operator verification against
+	// the provider account.
+	return ConfirmationReasonOperatorVerification, nil
 }
 
 func comparePaymentEvents(a, b PaymentEvent) []string {
@@ -242,14 +247,17 @@ func paymentConfirmationMessage(candidate Candidate, current PaymentEvent, other
 		reasonText = "Email and push details differ: " + strings.Join(mismatches, ", ") + "."
 	} else if reason == ConfirmationReasonUserSelection {
 		reasonText = "This transaction was selected from multiple possible matches."
+	} else if reason == ConfirmationReasonOperatorVerification {
+		reasonText = "Every BTC release requires operator verification. Verify the sender and reference in the provider account before approving."
 	}
+	expectedSender := displayValue(extractHolderName(candidate.CounterpartyPaymentInfo))
 	return fmt.Sprintf(
 		"⚠️ Confirm incoming payment\n\n"+
-			"Transaction #%d\nDEX: %s\nPayment method: %s\nExpected amount: %.2f %s\n\n"+
+			"Transaction #%d\nDEX: %s\nPayment method: %s\nExpected amount: %.2f %s\nExpected sender: %s\n\n"+
 			"Push: %s\nEmail: %s\n\n"+
 			"Reason: %s\n\nDoes this payment belong to transaction #%d?",
 		candidate.ID, displayValue(candidate.Dex), displayValue(candidate.PaymentMethod),
-		candidate.FiatAmount, strings.ToUpper(candidate.FiatCurrency),
+		candidate.FiatAmount, strings.ToUpper(candidate.FiatCurrency), expectedSender,
 		push, email, reasonText, candidate.ID,
 	)
 }

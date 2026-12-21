@@ -914,6 +914,12 @@ func maxHedgeBTC() float64 {
 	return value
 }
 
+// ErrHedgeOrderNotFound reports that the venue definitively has no record of the
+// queried hedge order: the placement never landed. Only venues with long-lived
+// order records (Binance, Coinbase) produce it; any other query error is
+// ambiguous and must park, never retry.
+var ErrHedgeOrderNotFound = cex.ErrFuturesOrderNotFound
+
 // HedgeOpenResult is the normalized result of opening a perpetual hedge position.
 type HedgeOpenResult struct {
 	Venue       string          `json:"venue"`
@@ -921,9 +927,30 @@ type HedgeOpenResult struct {
 	Side        string          `json:"side"`
 	BTCNotional float64         `json:"btc_notional"`
 	OrderID     string          `json:"order_id"`
-	Status      string          `json:"status"`
-	SubmittedAt string          `json:"submitted_at"`
-	Raw         json.RawMessage `json:"raw,omitempty"`
+	// ClientOrderID is the per-trade idempotency key sent at placement. It is
+	// persisted with the trade so an ambiguous placement can be reconciled by
+	// id (QueryHedgeOrder) instead of by aggregate position size.
+	ClientOrderID string          `json:"client_order_id,omitempty"`
+	Status        string          `json:"status"`
+	SubmittedAt   string          `json:"submitted_at"`
+	Raw           json.RawMessage `json:"raw,omitempty"`
+}
+
+// HedgeOrderStatus is the normalized, order-level state of one hedge order: the
+// venue's record for a single placement, used to reconcile ambiguous outcomes
+// and to attribute fills to the trade that placed them.
+type HedgeOrderStatus struct {
+	Venue         string  `json:"venue"`
+	Instrument    string  `json:"instrument"`
+	OrderID       string  `json:"order_id"`
+	ClientOrderID string  `json:"client_order_id,omitempty"`
+	Side          string  `json:"side,omitempty"`
+	// Status is normalized: "filled", "open", "partially_filled", "cancelled",
+	// "rejected" or "expired".
+	Status string `json:"status"`
+	// FilledBTC is this order's cumulative filled size in BTC — and only this
+	// order's. It is the attribution proof; aggregate position size is not.
+	FilledBTC float64 `json:"filled_btc"`
 }
 
 var supportedHedgeVenues = map[string]bool{
@@ -935,9 +962,14 @@ var supportedHedgeVenues = map[string]bool{
 // OpenHedge opens a perpetual hedge position on the given futures venue.
 // venue must be one of "kraken_futures", "coinbase_futures", "binance_futures".
 // side must be "short" or "long". btcNotional is the BTC amount to hedge.
-func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional, leverage float64) (*HedgeOpenResult, error) {
+// clientOrderID is the caller's per-trade idempotency key: it is sent to the
+// venue (which enforces its uniqueness) and echoed back on the result so an
+// ambiguous placement — timeout, lost confirmation — can later be reconciled
+// by id instead of by aggregate position size.
+func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional, leverage float64, clientOrderID string) (*HedgeOpenResult, error) {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	side = strings.ToLower(strings.TrimSpace(side))
+	clientOrderID = strings.TrimSpace(clientOrderID)
 
 	if !supportedHedgeVenues[venue] {
 		return nil, fmt.Errorf("unsupported hedge venue %q; supported: kraken_futures, coinbase_futures, binance_futures", venue)
@@ -957,16 +989,17 @@ func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional
 	}
 
 	result := &HedgeOpenResult{
-		Venue:       venue,
-		Side:        side,
-		BTCNotional: btcNotional,
-		SubmittedAt: time.Now().UTC().Format(time.RFC3339),
+		Venue:         venue,
+		Side:          side,
+		BTCNotional:   btcNotional,
+		ClientOrderID: clientOrderID,
+		SubmittedAt:   time.Now().UTC().Format(time.RFC3339),
 	}
 
 	switch venue {
 	case "kraken_futures":
 		client := kraken.NewFuturesClient(key.APIKey, key.APISecret)
-		order, err := client.PlaceOrder(ctx, "PI_XBTUSD", side, btcNotional)
+		order, err := client.PlaceOrder(ctx, "PI_XBTUSD", side, btcNotional, clientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -977,7 +1010,7 @@ func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional
 
 	case "coinbase_futures":
 		client := coinbase.NewFuturesClient(key.APIKey, key.APISecret, key.Passphrase)
-		order, err := client.PlaceOrder(ctx, "BTC-PERP", side, btcNotional)
+		order, err := client.PlaceOrder(ctx, "BTC-PERP", side, btcNotional, clientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -992,7 +1025,7 @@ func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional
 		if lev <= 0 {
 			lev = 1
 		}
-		order, err := client.PlaceOrder(ctx, "BTCUSDT", side, btcNotional, lev)
+		order, err := client.PlaceOrder(ctx, "BTCUSDT", side, btcNotional, lev, clientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -1002,7 +1035,168 @@ func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional
 		result.Raw = order.Raw
 	}
 
+	// A nil-error open without an order id is a phantom fill: it would be recorded
+	// as an open hedge and unlock withdrawal on an unhedged position. Fail here so
+	// every present and future venue is held to the same receipt contract.
+	if strings.TrimSpace(result.OrderID) == "" {
+		return nil, fmt.Errorf("%s hedge open returned no order id (status=%q); treating as failure", venue, result.Status)
+	}
+
 	return result, nil
+}
+
+// HedgeCloseResult is the normalized result of closing a perpetual hedge
+// position with a reduce-only order.
+type HedgeCloseResult struct {
+	Venue       string  `json:"venue"`
+	Instrument  string  `json:"instrument"`
+	Side        string  `json:"side"`
+	BTCNotional float64 `json:"btc_notional"`
+	OrderID     string  `json:"order_id"`
+	// ClientOrderID is the per-trade idempotency key sent at placement, echoed
+	// back so an ambiguous close can be reconciled by id (QueryHedgeOrder).
+	ClientOrderID string `json:"client_order_id,omitempty"`
+	Status        string `json:"status"`
+	SubmittedAt   string `json:"submitted_at"`
+	// ReduceOnly is always true: a close must only shrink the position, never
+	// grow or flip it — even when the requested size overshoots the live
+	// position (partial fills, another trade's close, manual intervention).
+	ReduceOnly bool            `json:"reduce_only"`
+	Raw        json.RawMessage `json:"raw,omitempty"`
+}
+
+// CloseHedge closes a perpetual hedge position on the given futures venue with
+// a reduce-only market order.
+// venue must be one of "kraken_futures", "coinbase_futures", "binance_futures".
+// side is the close direction — the opposite of the open ("long" closes a bid
+// short, "short" closes an ask long). btcNotional is the BTC size to close.
+// clientOrderID is the caller's per-trade idempotency key: it is sent to the
+// venue and echoed back on the result so an ambiguous close — timeout, lost
+// confirmation — can later be reconciled by id instead of by aggregate
+// position size.
+func (s *Service) CloseHedge(ctx context.Context, venue, side string, btcNotional float64, clientOrderID string) (*HedgeCloseResult, error) {
+	venue = strings.ToLower(strings.TrimSpace(venue))
+	side = strings.ToLower(strings.TrimSpace(side))
+	clientOrderID = strings.TrimSpace(clientOrderID)
+
+	if !supportedHedgeVenues[venue] {
+		return nil, fmt.Errorf("unsupported hedge venue %q; supported: kraken_futures, coinbase_futures, binance_futures", venue)
+	}
+	if side != "short" && side != "long" {
+		return nil, fmt.Errorf("side must be %q or %q, got %q", "short", "long", side)
+	}
+	if btcNotional <= 0 {
+		return nil, fmt.Errorf("btc_notional must be greater than zero")
+	}
+	if cap := maxHedgeBTC(); btcNotional > cap {
+		return nil, fmt.Errorf("btc_notional %.8f exceeds the configured per-order cap of %.8f BTC", btcNotional, cap)
+	}
+	key, err := s.futuresKey(ctx, venue)
+	if err != nil {
+		return nil, err
+	}
+
+	result := &HedgeCloseResult{
+		Venue:         venue,
+		Side:          side,
+		BTCNotional:   btcNotional,
+		ClientOrderID: clientOrderID,
+		SubmittedAt:   time.Now().UTC().Format(time.RFC3339),
+		ReduceOnly:    true,
+	}
+
+	switch venue {
+	case "kraken_futures":
+		client := kraken.NewFuturesClient(key.APIKey, key.APISecret)
+		order, err := client.CloseOrder(ctx, "PI_XBTUSD", side, btcNotional, clientOrderID)
+		if err != nil {
+			return nil, err
+		}
+		result.Instrument = order.Instrument
+		result.OrderID = order.OrderID
+		result.Status = order.Status
+		result.Raw = order.Raw
+
+	case "coinbase_futures":
+		client := coinbase.NewFuturesClient(key.APIKey, key.APISecret, key.Passphrase)
+		order, err := client.CloseOrder(ctx, "BTC-PERP", side, btcNotional, clientOrderID)
+		if err != nil {
+			return nil, err
+		}
+		result.Instrument = order.Instrument
+		result.OrderID = order.OrderID
+		result.Status = order.Status
+		result.Raw = order.Raw
+
+	case "binance_futures":
+		client := binance.NewFuturesClient(key.APIKey, key.APISecret)
+		order, err := client.CloseOrder(ctx, "BTCUSDT", side, btcNotional, clientOrderID)
+		if err != nil {
+			return nil, err
+		}
+		result.Instrument = order.Instrument
+		result.OrderID = order.OrderID
+		result.Status = order.Status
+		result.Raw = order.Raw
+	}
+
+	// A nil-error close without an order id is a phantom fill: it would be
+	// recorded as a closed hedge while the short is still open and accruing
+	// losses. Fail here so every present and future venue is held to the same
+	// receipt contract.
+	if strings.TrimSpace(result.OrderID) == "" {
+		return nil, fmt.Errorf("%s hedge close returned no order id (status=%q); treating as failure", venue, result.Status)
+	}
+
+	return result, nil
+}
+
+// QueryHedgeOrder returns the venue's record for one hedge order, by exchange
+// order id or by the client order id sent at placement. At least one id is
+// required; the exchange id wins when both are given.
+//
+// Errors wrap ErrHedgeOrderNotFound only when the venue definitively has no such
+// order (the placement never landed). Every other error — transport failure,
+// unknown order on a venue without long-lived records (Kraken), unparseable
+// fill size — leaves the outcome ambiguous and the caller must park the trade
+// for review: it must neither retry the placement nor advance the trade.
+func (s *Service) QueryHedgeOrder(ctx context.Context, venue, orderID, clientOrderID string) (*HedgeOrderStatus, error) {
+	venue = strings.ToLower(strings.TrimSpace(venue))
+	if !supportedHedgeVenues[venue] {
+		return nil, fmt.Errorf("unsupported hedge venue %q", venue)
+	}
+	if strings.TrimSpace(orderID) == "" && strings.TrimSpace(clientOrderID) == "" {
+		return nil, fmt.Errorf("order id or client order id is required")
+	}
+	key, err := s.futuresKey(ctx, venue)
+	if err != nil {
+		return nil, err
+	}
+
+	var (
+		status   *cex.FuturesOrderStatus
+		queryErr error
+	)
+	switch venue {
+	case "kraken_futures":
+		status, queryErr = kraken.NewFuturesClient(key.APIKey, key.APISecret).QueryOrder(ctx, "PI_XBTUSD", orderID, clientOrderID)
+	case "coinbase_futures":
+		status, queryErr = coinbase.NewFuturesClient(key.APIKey, key.APISecret, key.Passphrase).QueryOrder(ctx, orderID, clientOrderID)
+	case "binance_futures":
+		status, queryErr = binance.NewFuturesClient(key.APIKey, key.APISecret).QueryOrder(ctx, "BTCUSDT", orderID, clientOrderID)
+	}
+	if queryErr != nil {
+		return nil, queryErr
+	}
+	return &HedgeOrderStatus{
+		Venue:         status.Venue,
+		Instrument:    status.Instrument,
+		OrderID:       status.OrderID,
+		ClientOrderID: status.ClientOrderID,
+		Side:          status.Side,
+		Status:        status.Status,
+		FilledBTC:     status.FilledBTC,
+	}, nil
 }
 
 // HedgeSnapshot is the live, exchange-sourced state of the hedge instrument on a

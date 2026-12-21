@@ -22,10 +22,11 @@ func (r *TransactionRepository) AdmitRoboSats(ctx context.Context, quoteID strin
 	var id uint
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var locked struct {
+			OfferDBID     *int64
 			TransactionID *uint
 			ExpiresAt     time.Time
 		}
-		res := tx.Raw(`SELECT transaction_id, expires_at FROM execution_quotes WHERE id=? FOR UPDATE`, quoteID).Scan(&locked)
+		res := tx.Raw(`SELECT offer_db_id, transaction_id, expires_at FROM execution_quotes WHERE id=? FOR UPDATE`, quoteID).Scan(&locked)
 		if res.Error != nil {
 			return res.Error
 		}
@@ -63,7 +64,7 @@ func (r *TransactionRepository) AdmitRoboSats(ctx context.Context, quoteID strin
 		}
 		selected, _ := json.Marshal(map[string]any{"exchange": q.Exchange, "offer_id": q.OfferID, "venue_coordinator_id": q.CoordinatorID, "quote_id": q.ID, "max_bond_sat": q.MaxBondSat, "max_escrow_sat": q.MaxEscrowSat, "bond_fee_sat": q.BondFeeSat, "escrow_fee_sat": q.EscrowFeeSat, "direction": "bid", "native_terms": q.NativeTerms})
 		meta, _ := MarshalDexOfferCreation(DexOfferMeta{SelectedOffer: selected, ResolvedRoute: q.Route, TradeflowOrder: order})
-		transaction := &Transaction{Direction: "bid", Dex: DexRoboSats, DexOfferID: q.OfferID, FiatAmount: q.FiatAmount, FiatCurrency: q.Route.FiatCurrency, PaymentMethod: q.PaymentMethod, Cex: CexExchangeFromProvider(q.Route.Provider), TradeMode: q.Route.TradeMode, Status: StatusTransactionNeedsReview, DexOfferCreation: meta}
+		transaction := &Transaction{Direction: "bid", Dex: DexRoboSats, DexOfferID: q.OfferID, DexOfferDBID: locked.OfferDBID, FiatAmount: q.FiatAmount, FiatCurrency: q.Route.FiatCurrency, PaymentMethod: q.PaymentMethod, Cex: CexExchangeFromProvider(q.Route.Provider), TradeMode: q.Route.TradeMode, Status: StatusTransactionNeedsReview, DexOfferCreation: meta}
 		reason := "RoboSats execution admitted; awaiting worker"
 		transaction.StatusReason = &reason
 		transaction.BTCRequiredLiquidity = q.Route.RequiredBTCLiquidity

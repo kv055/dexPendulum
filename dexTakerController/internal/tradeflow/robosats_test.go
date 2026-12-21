@@ -16,7 +16,7 @@ func TestRoboSatsDoesNotRetryAnAmbiguousInitialHedge(t *testing.T) {
 	svc := happyFake()
 	svc.hedgeErr = errors.New("lost hedge response")
 	order := Order{Dex: "robosats", QuoteID: "q", HedgeVenue: "binance_futures", HedgeSide: "short", HedgeNotionalBTC: 0.01}
-	if _, err := New(svc, newFakeStore()).openHedgeWithRetry(context.Background(), order); err == nil {
+	if _, err := New(svc, newFakeStore()).openHedgeWithRetry(context.Background(), order, 0); err == nil {
 		t.Fatal("ambiguous hedge accepted")
 	}
 	if svc.hedgeCallCount != 1 {
@@ -62,6 +62,30 @@ func (r *roboMemory) SaveRoboSatsSession(_ context.Context, s *robosats.Session)
 	return nil
 }
 
+func TestRoboSatsHedgePlacedButFillUnconfirmed_ParksWithoutRetry(t *testing.T) {
+	svc := happyFake()
+	svc.livePositions = nil // venue stays flat despite the placement receipt
+	order := Order{Dex: "robosats", QuoteID: "q", HedgeVenue: "binance_futures", HedgeSide: "short", HedgeNotionalBTC: 0.01}
+	if _, err := New(svc, newFakeStore()).openHedgeWithRetry(context.Background(), order, 0); err == nil {
+		t.Fatal("unconfirmed robo hedge accepted")
+	}
+	if svc.hedgeCallCount != 1 {
+		t.Fatal("hedge was retried")
+	}
+}
+
+func TestRoboSatsHedgeConfirmed_Accepted(t *testing.T) {
+	svc := happyFake() // baseline flat, then the short present
+	order := Order{Dex: "robosats", QuoteID: "q", HedgeVenue: "binance_futures", HedgeSide: "short", HedgeNotionalBTC: 0.01}
+	hedge, err := New(svc, newFakeStore()).openHedgeWithRetry(context.Background(), order, 0)
+	if err != nil {
+		t.Fatalf("confirmed robo hedge rejected: %v", err)
+	}
+	if hedge.OrderID != "hedge-456" {
+		t.Fatalf("order_id = %q, want hedge-456", hedge.OrderID)
+	}
+}
+
 func TestBoundAdmissionDoesNotRepeatPreflightOrMoneyMovement(t *testing.T) {
 	r := &roboMemory{fakeStore: newFakeStore(), quote: &db.ExecutionQuote{TransactionID: 42}}
 	svc := happyFake()
@@ -72,7 +96,7 @@ func TestBoundAdmissionDoesNotRepeatPreflightOrMoneyMovement(t *testing.T) {
 }
 
 func TestRoboSatsWorkerDoesNotReplayAmbiguousCEXOperations(t *testing.T) {
-	for _, status := range []db.TransactionStatus{db.StatusCexTradeflowStarted, db.StatusCexTradeSuccessful, db.StatusHedgeFailedNeedsReview} {
+	for _, status := range []db.TransactionStatus{db.StatusCexTradeflowStarted, db.StatusCexTradeflowNeedsReview, db.StatusCexTradeSuccessful, db.StatusHedgeFailedNeedsReview} {
 		t.Run(string(status), func(t *testing.T) {
 			r := &roboMemory{fakeStore: newFakeStore(), job: db.RoboSatsJob{TransactionID: 1, State: "running", OrderData: json.RawMessage(`{"Dex":"robosats","QuoteID":"q"}`)}}
 			r.CreateTransaction(&db.Transaction{Status: status})
@@ -119,5 +143,79 @@ func TestRoboSatsHedgelessResumeRefillsOnceFromDurableEscrow(t *testing.T) {
 	tx, _ := r.GetTransaction(id)
 	if tx.Status != db.StatusDexPositionTaken {
 		t.Fatalf("funded trade regressed: %s", tx.Status)
+	}
+}
+
+func TestRoboSatsPreparationPreservesListingAndChecksCoordinator(t *testing.T) {
+	for _, mode := range []string{"hedgeless", "hedged"} {
+		t.Run(mode, func(t *testing.T) {
+			store := newFakeStore()
+			selected := json.RawMessage(`{"venue_coordinator_id":"lake","offer_id":"42","quote_id":"q"}`)
+			meta, err := db.MarshalDexOfferCreation(db.DexOfferMeta{SelectedOffer: selected})
+			if err != nil {
+				t.Fatal(err)
+			}
+			listingID := int64(11)
+			tx := &db.Transaction{Dex: db.DexRoboSats, Status: db.StatusTransactionNeedsReview, DexOfferID: "42", DexOfferDBID: &listingID, DexOfferCreation: meta}
+			if err := store.CreateTransaction(tx); err != nil {
+				t.Fatal(err)
+			}
+			order := Order{TransactionID: tx.ID, QuoteID: "q", OfferID: "42", Dex: "robosats", SelectedOffer: json.RawMessage(`{"venue_coordinator_id":"temple"}`)}
+			prepare := func() (uint, error) {
+				if mode == "hedgeless" {
+					return createHedgelessRow(store, order, 0.1, "dest")
+				}
+				return createTradeflowRow(store, order, "dest", "")
+			}
+			if _, err := prepare(); err == nil {
+				t.Fatal("prepared wrong coordinator")
+			}
+			order.SelectedOffer = selected
+			id, err := prepare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.GetTransaction(id)
+			if err != nil || got.DexOfferDBID == nil || *got.DexOfferDBID != listingID {
+				t.Fatalf("lost listing: %+v %v", got, err)
+			}
+		})
+	}
+}
+
+func TestQueuedRoboSatsStartsMatchingAdmissionOnce(t *testing.T) {
+	r := &roboMemory{fakeStore: newFakeStore(), session: &robosats.Session{}}
+	svc := happyFake()
+	svc.spotResult.Execution.FilledBTC = 0.01
+	o := persistOrder()
+	o.Dex = "robosats"
+	o.QuoteID = "q"
+	o.SelectedOffer = json.RawMessage(`{"venue_coordinator_id":"lake","quote_id":"q"}`)
+	meta, err := db.MarshalDexOfferCreation(db.DexOfferMeta{SelectedOffer: o.SelectedOffer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &db.Transaction{Dex: db.DexRoboSats, DexOfferID: o.OfferID, Status: db.StatusTransactionNeedsReview, DexOfferCreation: meta}
+	if err := r.CreateTransaction(tx); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.job = db.RoboSatsJob{TransactionID: tx.ID, State: "queued", OrderData: raw}
+	tf := New(svc, r).WithHedgelessExecution(&fakeHedgelessDEX{}, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
+	if err := tf.runRoboSatsJob(context.Background(), r, r.job); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.only(t); got.Status != db.StatusCexCryptoWithdrawalInitiated || got.ID != tx.ID {
+		t.Fatalf("wrong admission after execution: %d %s", got.ID, got.Status)
+	}
+	o.TransactionID = tx.ID
+	if _, err := tf.Run(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if svc.spotCallCount != 1 || svc.hedgeCallCount != 1 || svc.withdrawCallCount != 1 {
+		t.Fatal("admitted job did not execute exactly once")
 	}
 }
