@@ -104,6 +104,12 @@ func TestRoboSatsAtomicAdmissionPostgres(t *testing.T) {
 		t.Fatalf("quote bound after rollback: %+v %v", q, err)
 	}
 	id := makeQuote(time.Now().Add(time.Minute))
+	if err := gdb.Exec(`INSERT INTO offers(id,exchange,venue_coordinator_id,offer_id) VALUES(10,'robosats','temple','temple:42'),(11,'robosats','lake','lake:42')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := gdb.Exec(`UPDATE execution_quotes SET offer_db_id=11 WHERE id=?`, id).Error; err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
 	ids, errs := make(chan uint, 12), make(chan error, 12)
 	for i := 0; i < 12; i++ {
@@ -145,6 +151,21 @@ func TestRoboSatsAtomicAdmissionPostgres(t *testing.T) {
 	tx, err := repo.GetTransaction(transaction)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if tx.DexOfferDBID == nil || *tx.DexOfferDBID != 11 || tx.DexOfferID != "42" {
+		t.Fatalf("admission lost original listing: %+v", tx.DexOfferDBID)
+	}
+	tx.DexOfferDBID = nil
+	repo.maybeResolveOfferDBID(tx)
+	if tx.DexOfferDBID == nil || *tx.DexOfferDBID != 11 {
+		t.Fatal("failed to resolve the coordinator-scoped listing")
+	}
+	recovered, err := repo.RoboSatsSessionForRef(ctx, "lake", "42")
+	if err != nil || recovered.TradeRef() != "lake:42" {
+		t.Fatalf("recover pinned session: %v", err)
+	}
+	if _, err := repo.RoboSatsSessionForRef(ctx, "temple", "42"); err == nil {
+		t.Fatal("cross-coordinator session lookup succeeded")
 	}
 	if err := repo.UpdateTransaction(tx); err != nil {
 		t.Fatalf("nullable fields failed on update: %v", err)

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"commons/apierror"
+	"commons/robosats"
 	"context"
 	"encoding/json"
 	"errors"
@@ -66,7 +67,11 @@ func loadRoboNativeTerms(ctx context.Context, req executionQuoteRequest, offer *
 			"The Unified API can't ask the Taker Controller for RoboSats quotes because INTERNAL_API_SECRET is not set. Set the same secret for both services and restart them.").
 			WithStatus(http.StatusServiceUnavailable)
 	}
-	body, err := json.Marshal(map[string]string{"venue_coordinator_id": offer.VenueCoordinatorID, "offer_id": *offer.OfferID, "amount": req.Amount, "unit": req.Unit, "fiat_currency": offer.FiatCurrency, "payment_method": method})
+	orderID, err := robosats.NativeOrderID(offer.VenueCoordinatorID, *offer.OfferID)
+	if err != nil {
+		return nil, apierror.Wrap(err, "offer_changed", "The RoboSats order and coordinator do not match. Refresh the offer list.").WithStatus(http.StatusConflict)
+	}
+	body, err := json.Marshal(map[string]string{"venue_coordinator_id": offer.VenueCoordinatorID, "offer_id": orderID, "amount": req.Amount, "unit": req.Unit, "fiat_currency": offer.FiatCurrency, "payment_method": method})
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +102,7 @@ func loadRoboNativeTerms(ctx context.Context, req executionQuoteRequest, offer *
 			"The Taker Controller sent a RoboSats quote the Unified API can't read. Make sure both services run the same release.").
 			WithStatus(http.StatusBadGateway)
 	}
-	if terms.OrderID != *offer.OfferID || terms.CoordinatorID != offer.VenueCoordinatorID || terms.Currency != offer.FiatCurrency || terms.PaymentMethod != method || terms.PrincipalSat <= 0 || terms.MaxBondSat <= 0 || terms.MaxEscrowSat < terms.PrincipalSat || !terms.ExpiresAt.After(time.Now().Add(30*time.Second)) {
+	if terms.OrderID != orderID || terms.CoordinatorID != offer.VenueCoordinatorID || terms.Currency != offer.FiatCurrency || terms.PaymentMethod != method || terms.PrincipalSat <= 0 || terms.MaxBondSat <= 0 || terms.MaxEscrowSat < terms.PrincipalSat || !terms.ExpiresAt.After(time.Now().Add(30*time.Second)) {
 		return nil, apierror.Wrap(fmt.Errorf("native RoboSats quote has inconsistent terms: %+v", terms), "robosats_terms_changed",
 			"The RoboSats quote doesn't match this offer any more (it changed or is about to expire while it was being priced). Try again; if it keeps happening, refresh the offer list.").
 			WithStatus(http.StatusConflict)

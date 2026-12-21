@@ -337,11 +337,8 @@ func main() {
 	} else {
 		robosatsRegistry = registry
 	}
-	for id, coordinatorURL := range robosats.ParseCoordinatorPairs(envOr("ROBOSATS_COORDINATORS", "")) {
-		robosatsRegistry[id] = coordinatorURL
-	}
-	if strings.TrimSpace(robosatsURL) != "" {
-		robosatsRegistry["configured"] = strings.TrimRight(robosatsURL, "/")
+	for _, id := range robosats.AddConfiguredCoordinators(robosatsRegistry, envOr("ROBOSATS_COORDINATORS", ""), robosatsURL) {
+		log.Printf("RoboSats coordinator %q disabled due to invalid or conflicting configuration", id)
 	}
 	robosatsCoord := &robosats.Coordinator{
 		Enabled:  strings.EqualFold(envOr("ROBOSATS_ENABLED", "false"), "true"),
@@ -392,7 +389,7 @@ func main() {
 	})
 	// dexReleaser performs Stage-6 BTC release; dexReleaseWorker drains the webhook-fed
 	// queue and runs the (idempotent) releases in the background.
-	dexReleaser := dexaccount.NewReleaser(repo, bq, hh, rs, dexaccount.HodlHodlEscrowConfig{
+	dexReleaser := dexaccount.NewReleaser(repo, bq, hh, robosatsCoord, dexaccount.HodlHodlEscrowConfig{
 		EncryptedSeed:   hhEscrowSeed,
 		PaymentPassword: hhEscrowPaymentPassword,
 	})

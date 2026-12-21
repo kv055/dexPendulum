@@ -121,3 +121,40 @@ func TestRoboSatsHedgelessResumeRefillsOnceFromDurableEscrow(t *testing.T) {
 		t.Fatalf("funded trade regressed: %s", tx.Status)
 	}
 }
+
+func TestRoboSatsPreparationPreservesListingAndChecksCoordinator(t *testing.T) {
+	for _, mode := range []string{"hedgeless", "hedged"} {
+		t.Run(mode, func(t *testing.T) {
+			store := newFakeStore()
+			selected := json.RawMessage(`{"venue_coordinator_id":"lake","offer_id":"42","quote_id":"q"}`)
+			meta, err := db.MarshalDexOfferCreation(db.DexOfferMeta{SelectedOffer: selected})
+			if err != nil {
+				t.Fatal(err)
+			}
+			listingID := int64(11)
+			tx := &db.Transaction{Dex: db.DexRoboSats, Status: db.StatusTransactionNeedsReview, DexOfferID: "42", DexOfferDBID: &listingID, DexOfferCreation: meta}
+			if err := store.CreateTransaction(tx); err != nil {
+				t.Fatal(err)
+			}
+			order := Order{TransactionID: tx.ID, QuoteID: "q", OfferID: "42", Dex: "robosats", SelectedOffer: json.RawMessage(`{"venue_coordinator_id":"temple"}`)}
+			prepare := func() (uint, error) {
+				if mode == "hedgeless" {
+					return createHedgelessRow(store, order, 0.1, "dest")
+				}
+				return createTradeflowRow(store, order, "dest", "")
+			}
+			if _, err := prepare(); err == nil {
+				t.Fatal("prepared wrong coordinator")
+			}
+			order.SelectedOffer = selected
+			id, err := prepare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.GetTransaction(id)
+			if err != nil || got.DexOfferDBID == nil || *got.DexOfferDBID != listingID {
+				t.Fatalf("lost listing: %+v %v", got, err)
+			}
+		})
+	}
+}

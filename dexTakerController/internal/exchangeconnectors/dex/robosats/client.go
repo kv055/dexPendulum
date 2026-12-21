@@ -2,6 +2,7 @@ package robosats
 
 import (
 	"bytes"
+	identity "commons/robosats"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -22,12 +23,7 @@ const defaultTimeout = 60 * time.Second
 // tokens are coordinator-specific, so callers without a configured base URL
 // can probe these in order. All coordinators are Tor onion services and
 // require a SOCKS proxy (Config.ProxyURL).
-var DefaultCoordinatorURLs = []string{
-	"http://ngdk7ocdzmz5kzsysa3om6du7ycj2evxp2f2olfkyq37htx3gllwp2yd.onion",
-	"http://mmhaqzuirth5rx7gl24d4773lknltjhik57k7ahec5iefktezv4b3uid.onion",
-	"http://4t4jxmivv6uqej6xzx2jx3fxh75gtt65v3szjoqmc4ugdlhipzdat6yd.onion",
-	"http://otmoonrndnrddqdlhu6b36heunmbyw3cgvadqo2oqeau3656wfv7fwad.onion",
-}
+var DefaultCoordinatorURLs = identity.DefaultCoordinatorURLs()
 
 // Config represents a config.
 type Config struct {

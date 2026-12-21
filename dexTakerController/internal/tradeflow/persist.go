@@ -96,8 +96,11 @@ func createTradeflowRow(store transactionStore, order Order, target string, sett
 		if err != nil {
 			return 0, err
 		}
-		if strings.EqualFold(order.Dex, "robosats") && (order.QuoteID == "" || existing.Status != db.StatusTransactionNeedsReview || existing.Dex != db.DexRoboSats || existing.DexOfferID != order.OfferID) {
-			return 0, fmt.Errorf("RoboSats transaction has already started or is not the admitted offer")
+		if strings.EqualFold(order.Dex, "robosats") {
+			if !matchesRoboSatsAdmission(existing, order) {
+				return 0, fmt.Errorf("RoboSats transaction has already started or is not the admitted offer")
+			}
+			tx.DexOfferDBID = existing.DexOfferDBID
 		}
 		if hasFinancialReceipt(existing) {
 			return existing.ID, nil

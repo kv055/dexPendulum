@@ -96,6 +96,9 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusConflict, err)
 			return
 		}
+		// The UI selects a namespaced listing. Execution and recovery use the
+		// verified native number paired with the coordinator from that listing.
+		nativeID = native.OrderID
 	}
 
 	offerPrice := offer.Price

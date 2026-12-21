@@ -279,7 +279,7 @@ func TestLoadRobosatsCoordinatorsFallsBackOnRegistryFailure(t *testing.T) {
 	if len(got) != 1 || got[0] != fallback[0] {
 		t.Fatalf("coordinators = %v, want fallback %v", got, fallback)
 	}
-	// Alias-less fallback coordinators keep bare numeric offer ids.
+	// Fallbacks resolve the hostname at poll time.
 	if got[0].Alias != "" {
 		t.Fatalf("fallback alias = %q, want empty", got[0].Alias)
 	}
@@ -413,8 +413,8 @@ func TestParseRobosatsOffersLeavesRatingUnavailable(t *testing.T) {
 		t.Fatalf("VolumeDenomination = %q, want EUR", offers[0].VolumeDenomination)
 	}
 	bare := parseRobosatsOffers(raw, "EUR", 60000, "")
-	if len(bare) != 1 || bare[0].OfferID != "42" || bare[0].VenueNodeName != "" {
-		t.Fatalf("bare offers = %#v, want id 42 with no venue name", bare)
+	if len(bare) != 0 {
+		t.Fatalf("bare offers = %#v, want no unscoped orders", bare)
 	}
 	got := offers[0]
 	if got.SellerRatingScore != nil {
@@ -431,5 +431,56 @@ func TestParseRobosatsOffersLeavesRatingUnavailable(t *testing.T) {
 	}
 	if got.CounterpartyStakeBTC == nil || *got.CounterpartyStakeBTC != *got.SecurityDepositBTC {
 		t.Fatalf("CounterpartyStakeBTC = %v, want same as SecurityDepositBTC %v", got.CounterpartyStakeBTC, got.SecurityDepositBTC)
+	}
+}
+
+func TestRobosatsFallbackAndDiscoveryPreserveDistinctRows(t *testing.T) {
+	db := openLiveStatusDB(t)
+	a, b := strings.Repeat("a", 56), strings.Repeat("b", 56)
+	sources := []robosatsCoordinator{{Onion: "http://" + a + ".onion"}, {Onion: "http://" + b + ".onion"}}
+	price := "61000"
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		p := "62000"
+		if r.URL.Hostname() == a+".onion" {
+			p = price
+		}
+		return jsonResponse(http.StatusOK, `[{"id":42,"price":`+p+`,"premium":0,"amount":400,"payment_method":"SEPA","bond_size":3}]`), nil
+	})}
+	persist := func() map[string]int64 {
+		t.Helper()
+		res := fetchRobosatsCurrencyFrom(context.Background(), "bid", "EUR", 60000, client, sources)
+		if res == nil || len(res.Offers) != 2 {
+			t.Fatalf("fetched %+v", res)
+		}
+		live, ok := saveSnapshotPersisted(db, "robosats", "EUR", "bid", 60000, res.Offers)
+		if !ok || len(live) != 2 {
+			t.Fatalf("persisted %+v", live)
+		}
+		ids := map[string]int64{}
+		for _, o := range live {
+			if o.OfferID == nil || *o.OfferID != o.VenueCoordinatorID+":42" {
+				t.Fatalf("bad listing %+v", o)
+			}
+			ids[o.VenueCoordinatorID] = o.ID
+		}
+		return ids
+	}
+	first := persist()
+	if first[a] == 0 || first[b] == 0 || first[a] == first[b] {
+		t.Fatalf("fallback rows: %v", first)
+	}
+	sources[0].Alias = "lake"
+	sources[1].Alias = "temple"
+	price = "63000"
+	for i := 0; i < 2; i++ {
+		got := persist()
+		if got["lake"] != first[a] || got["temple"] != first[b] {
+			t.Fatalf("changed row identity: %v -> %v", first, got)
+		}
+	}
+	var total, correct int
+	err := db.QueryRow(`SELECT count(*),count(*) FILTER (WHERE (offer_id='lake:42' AND venue_coordinator_id='lake' AND price=63000) OR (offer_id='temple:42' AND venue_coordinator_id='temple' AND price=62000)) FROM offers WHERE exchange='robosats'`).Scan(&total, &correct)
+	if err != nil || total != 2 || correct != 2 {
+		t.Fatalf("rows=%d correct=%d err=%v", total, correct, err)
 	}
 }

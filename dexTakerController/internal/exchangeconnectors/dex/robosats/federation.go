@@ -2,8 +2,8 @@ package robosats
 
 import (
 	"commons/apierror"
+	identity "commons/robosats"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-const DefaultFederationURL = "https://raw.githubusercontent.com/RoboSats/robosats/main/frontend/static/federation.json"
+const DefaultFederationURL = identity.DefaultFederationURL
 
 func LoadFederation(ctx context.Context, client *http.Client, registry map[string]string, source string) (map[string]string, error) {
 	u, err := url.Parse(source)
@@ -42,54 +42,28 @@ func LoadFederation(ctx context.Context, client *http.Client, registry map[strin
 func RegistryFromOnions(onions []string) map[string]string {
 	out := make(map[string]string, len(onions))
 	for _, onion := range onions {
-		id, ok := coordinatorIDFromURL(onion)
+		endpoint, id, ok := identity.Onion(onion)
 		if !ok {
 			continue
 		}
-		out[id] = strings.TrimRight(onion, "/")
+		out[id] = endpoint
 	}
 	return out
 }
 
-func coordinatorIDFromURL(raw string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
-		return "", false
-	}
-	return strings.TrimSuffix(u.Host, ".onion"), true
-}
-
-// MergeFederation inserts stable federation aliases (object keys) mapped to
-// their mainnet onion URLs. Alias keys win for execution; onion-host keys remain
-// as a fallback.
+// MergeFederation preserves configured destinations on an invalid or conflicting refresh.
 func MergeFederation(registry map[string]string, body []byte) (map[string]string, error) {
-	if registry == nil {
-		registry = map[string]string{}
+	_, discovered, err := identity.Federation(body)
+	if err != nil {
+		return nil, err
 	}
-	var entries map[string]struct {
-		Federated bool `json:"federated"`
-		Mainnet   struct {
-			Onion string `json:"onion"`
-		} `json:"mainnet"`
-	}
-	if err := json.Unmarshal(body, &entries); err != nil {
-		return nil, fmt.Errorf("robosats: decode federation registry: %w", err)
-	}
-	for id, entry := range entries {
-		if !entry.Federated {
-			continue
+	for id, endpoint := range registry {
+		if other, ok := discovered[id]; ok && other != endpoint {
+			return nil, fmt.Errorf("conflicting RoboSats coordinator %q", id)
 		}
-		onion := strings.TrimRight(strings.TrimSpace(entry.Mainnet.Onion), "/")
-		u, err := url.Parse(onion)
-		if err != nil || u.Scheme != "http" || !strings.HasSuffix(u.Hostname(), ".onion") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
-			continue
-		}
-		registry[strings.TrimSpace(id)] = onion
-		if host, ok := coordinatorIDFromURL(onion); ok {
-			registry[host] = onion
-		}
+		discovered[id] = endpoint
 	}
-	return registry, nil
+	return discovered, nil
 }
 
 func TradeRef(coordinatorID, orderID string) string {
@@ -113,18 +87,32 @@ func SplitTradeRef(ref string) (coordinatorID, orderID string) {
 	return strings.TrimSpace(coordinatorID), strings.TrimSpace(orderID)
 }
 
-func ParseCoordinatorPairs(spec string) map[string]string {
-	out := map[string]string{}
-	for _, part := range strings.Split(spec, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+// AddConfiguredCoordinators disables conflicting aliases instead of silently
+// routing orders to whichever configuration happened to be applied last.
+func AddConfiguredCoordinators(registry map[string]string, spec, baseURL string) []string {
+	var conflicts []string
+	bind := func(id, endpoint string) {
+		id = strings.TrimSpace(id)
+		endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
+		canonical, host, ok := identity.Onion(endpoint)
+		if ok {
+			endpoint = canonical
 		}
-		id, url, ok := strings.Cut(part, "=")
-		if !ok {
-			continue
+		previous, exists := registry[id]
+		if !identity.ValidAlias(id, host) || endpoint == "" || (exists && previous != endpoint) {
+			registry[id] = ""
+			conflicts = append(conflicts, id)
+			return
 		}
-		out[strings.TrimSpace(id)] = strings.TrimRight(strings.TrimSpace(url), "/")
+		registry[id] = endpoint
 	}
-	return out
+	for _, part := range strings.Split(spec, ",") {
+		if id, endpoint, ok := strings.Cut(part, "="); ok {
+			bind(id, endpoint)
+		}
+	}
+	if strings.TrimSpace(baseURL) != "" {
+		bind("configured", baseURL)
+	}
+	return conflicts
 }

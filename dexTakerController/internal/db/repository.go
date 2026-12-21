@@ -10,6 +10,7 @@ import (
 
 	"commons/credentialcrypto"
 	"commons/paymentmethods"
+	"commons/robosats"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -403,8 +404,16 @@ func (r *TransactionRepository) maybeResolveOfferDBID(tx *Transaction) {
 		if json.Unmarshal(meta.SelectedOffer, &selected) != nil || selected.CoordinatorID == "" {
 			return
 		}
+		native, err := robosats.NativeOrderID(selected.CoordinatorID, tx.DexOfferID)
+		if err != nil {
+			return
+		}
+		// Prefer the namespaced listing. Older rows may already carry a
+		// coordinator alongside a bare numeric order.
+		listing := selected.CoordinatorID + ":" + native
 		var id int64
-		result := r.db.Raw(`SELECT id FROM offers WHERE exchange='robosats' AND venue_coordinator_id=? AND offer_id=? LIMIT 1`, selected.CoordinatorID, tx.DexOfferID).Scan(&id)
+		result := r.db.Raw(`SELECT id FROM offers WHERE exchange='robosats' AND venue_coordinator_id=? AND offer_id IN (?,?)
+            ORDER BY (offer_id=?) DESC LIMIT 1`, selected.CoordinatorID, listing, native, listing).Scan(&id)
 		if result.Error == nil && id > 0 {
 			tx.DexOfferDBID = &id
 		}

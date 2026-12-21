@@ -651,9 +651,10 @@ func createHedgelessRow(store transactionStore, order Order, poolTarget float64,
 		if err != nil {
 			return 0, err
 		}
-		if order.QuoteID == "" || existing.Status != db.StatusTransactionNeedsReview || existing.Dex != db.DexRoboSats || existing.DexOfferID != order.OfferID {
+		if !matchesRoboSatsAdmission(existing, order) {
 			return 0, fmt.Errorf("RoboSats transaction is not awaiting initial preparation")
 		}
+		tx.DexOfferDBID = existing.DexOfferDBID
 		tx.ID, tx.CreatedAt = existing.ID, existing.CreatedAt
 		return tx.ID, store.UpdateTransaction(tx)
 	}

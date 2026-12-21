@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"commons/mmcapabilities"
+	identity "commons/robosats"
 	"dexTakerController/internal/bisqexec"
 	"dexTakerController/internal/bitcoin"
 	"dexTakerController/internal/cexaccount"
@@ -289,6 +290,17 @@ func (s *Server) applyExecutionQuote(ctx context.Context, req *tradeflowRequest)
 	return applyStoredQuote(req, quote, time.Now())
 }
 
+func matchesQuotedOffer(q *db.ExecutionQuote, supplied string) bool {
+	if supplied == q.OfferID {
+		return true
+	}
+	if q.Exchange != "robosats" {
+		return false
+	}
+	id, err := identity.NativeOrderID(q.CoordinatorID, supplied)
+	return err == nil && id == q.OfferID
+}
+
 func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.Time) error {
 	if quote == nil {
 		return apierror.New(CodeQuoteNotFound, "This quote no longer exists. Close the confirmation and request a new quote.").WithStatus(http.StatusConflict)
@@ -296,7 +308,15 @@ func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.
 	if req.Dex != "" && !strings.EqualFold(req.Dex, quote.Exchange) {
 		return quoteMismatch("venue")
 	}
-	if req.OfferID != "" && req.OfferID != quote.OfferID {
+	// Both the top-level request and selected_offer can come directly from
+	// a listing. Validate the prefix against the stored coordinator before
+	// replacing either with the quote's native order number.
+	if quote.Exchange == "robosats" && quote.TransactionID == 0 {
+		if id, err := identity.NativeOrderID(quote.CoordinatorID, quote.OfferID); err != nil || id != quote.OfferID {
+			return quoteMismatch("order identity")
+		}
+	}
+	if req.OfferID != "" && !matchesQuotedOffer(quote, req.OfferID) {
 		return quoteMismatch("offer")
 	}
 	if req.TransactionID != 0 && req.TransactionID != quote.TransactionID {
@@ -323,6 +343,12 @@ func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.
 	selected := map[string]any{}
 	if len(req.SelectedOffer) > 0 && json.Unmarshal(req.SelectedOffer, &selected) != nil {
 		return tradeflow.RouteProblem("invalid selected offer")
+	}
+	if selected == nil {
+		return quoteMismatch("selected offer")
+	}
+	if id, ok := selected["offer_id"].(string); ok && matchesQuotedOffer(quote, id) {
+		selected["offer_id"] = quote.OfferID
 	}
 	authoritative := map[string]any{"exchange": quote.Exchange, "offer_id": quote.OfferID, "venue_coordinator_id": quote.CoordinatorID, "quote_id": quote.ID, "max_bond_sat": quote.MaxBondSat, "max_escrow_sat": quote.MaxEscrowSat, "bond_fee_sat": quote.BondFeeSat, "escrow_fee_sat": quote.EscrowFeeSat}
 	for key, want := range authoritative {

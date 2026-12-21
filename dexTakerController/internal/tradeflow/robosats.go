@@ -42,6 +42,20 @@ func (tf *TradeFlow) QuoteRoboSats(ctx context.Context, input robosats.QuoteInpu
 	return p.QuoteRoboSats(ctx, input)
 }
 
+// A numeric order ID alone cannot identify the transaction to prepare.
+func matchesRoboSatsAdmission(existing *db.Transaction, order Order) bool {
+	if order.QuoteID == "" || existing.Status != db.StatusTransactionNeedsReview || existing.Dex != db.DexRoboSats || existing.DexOfferID != order.OfferID {
+		return false
+	}
+	meta, err := db.ParseDexOfferCreation(existing.DexOfferCreation)
+	if err != nil {
+		return false
+	}
+	coordinator := stringFromOfferJSON(meta.SelectedOffer, "venue_coordinator_id")
+	return coordinator != "" && coordinator == stringFromOfferJSON(order.SelectedOffer, "venue_coordinator_id") &&
+		stringFromOfferJSON(meta.SelectedOffer, "quote_id") == order.QuoteID
+}
+
 func (tf *TradeFlow) AdmitRoboSats(ctx context.Context, order Order) (uint, error) {
 	repo, ok := tf.store.(roboJobStore)
 	if !ok {
@@ -58,6 +72,9 @@ func (tf *TradeFlow) AdmitRoboSats(ctx context.Context, order Order) (uint, erro
 	}
 	if !tf.roboWorkerEnabled || tf.robo == nil || !tf.robo.Enabled {
 		return 0, robosats.ErrDisabled()
+	}
+	if q.CoordinatorID == "" || q.CoordinatorID != stringFromOfferJSON(order.SelectedOffer, "venue_coordinator_id") {
+		return 0, RouteProblem("RoboSats coordinator does not match the confirmed quote")
 	}
 	if order.Dex != "robosats" || order.MarketSide != "bid" || order.TransactionID != 0 || q.Exchange != "robosats" || q.OfferID != order.OfferID || q.Route == nil {
 		return 0, RouteProblem("RoboSats admission requires an unbound bid quote (dex=%q side=%q tx=%d quote_exchange=%q quote_offer=%q offer=%q has_route=%t)",

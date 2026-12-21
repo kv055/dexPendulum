@@ -3,6 +3,7 @@ package main
 import (
 	"commons/apierror"
 	"context"
+	"dexunifiedapi/internal/testdb"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +23,7 @@ func TestNativeQuoteUsesAuthenticatedMMBoundary(t *testing.T) {
 		}
 		var input map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&input)
-		if input["amount"] != "100" || input["fiat_currency"] != "EUR" || input["venue_coordinator_id"] != "lake" {
+		if input["offer_id"] != "42" || input["amount"] != "100" || input["fiat_currency"] != "EUR" || input["venue_coordinator_id"] != "lake" {
 			t.Errorf("wrong quote input: %+v", input)
 		}
 		terms := roboNativeTerms{CoordinatorID: "lake", OrderID: "42", FiatAmount: "100.00", Currency: "EUR", PaymentMethod: "SEPA", PrincipalSat: 100000, MaxBondSat: 3000, MaxEscrowSat: 100100, ExpiresAt: time.Now().Add(time.Minute)}
@@ -33,7 +34,7 @@ func TestNativeQuoteUsesAuthenticatedMMBoundary(t *testing.T) {
 	}))
 	defer upstream.Close()
 	t.Setenv("TAKER_CONTROLLER_API_URL", upstream.URL)
-	id := "42"
+	id := "lake:42"
 	offer := &LiveOffer{OfferID: &id, VenueCoordinatorID: "lake", FiatCurrency: "EUR"}
 	request := executionQuoteRequest{Amount: "100", Unit: "fiat"}
 	terms, err := loadRoboNativeTerms(context.Background(), request, offer, "SEPA")
@@ -92,5 +93,46 @@ func TestExecutionQuoteErrorsAreJSONForTheOperator(t *testing.T) {
 	}
 	if rec.Code != http.StatusBadRequest || body.Code != "invalid_amount" || !strings.HasPrefix(body.Error, "Enter an amount greater than zero") {
 		t.Fatalf("status %d body %+v", rec.Code, body)
+	}
+}
+
+func TestRoboSatsPersistedQuoteSeparatesListingAndNativeOrder(t *testing.T) {
+	oldDB, oldHub, oldSecret := db, hub, internalAPISecret
+	t.Cleanup(func() { db, hub, internalAPISecret = oldDB, oldHub, oldSecret })
+	db = testdb.Open(t)
+	internalAPISecret = "test-secret"
+	if _, err := db.Exec(`INSERT INTO offers(id,exchange,fiat_currency,direction,price,offer_id,venue_coordinator_id,payment_methods,is_live)
+ VALUES (1,'robosats','EUR','bid',100000,'lake:42','lake',ARRAY['SEPA'],TRUE),
+ (2,'robosats','EUR','bid',100000,'temple:42','temple',ARRAY['SEPA'],TRUE)`); err != nil {
+		t.Fatal(err)
+	}
+	offers, err := newLiveOfferRepository(db).Load(context.Background())
+	if err != nil || len(offers) != 2 {
+		t.Fatalf("load listings: %v %v", offers, err)
+	}
+	for i := range offers {
+		offers[i].ReferencePrice = 95000
+	}
+	hub = &LiveHub{offers: offers}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in["venue_coordinator_id"] != "lake" || in["offer_id"] != "42" {
+			t.Errorf("quote input: %v, %v", in, err)
+		}
+		_ = json.NewEncoder(w).Encode(roboNativeTerms{CoordinatorID: "lake", OrderID: "42", Price: "100000", BondPercent: "3", FiatAmount: "100.00", Currency: "EUR", PaymentMethod: "SEPA", PrincipalSat: 100000, MaxBondSat: 3000, MaxEscrowSat: 100100, ExpiresAt: time.Now().Add(2 * time.Minute)})
+	}))
+	defer upstream.Close()
+	t.Setenv("TAKER_CONTROLLER_API_URL", upstream.URL)
+	req := httptest.NewRequest(http.MethodPost, "/api/execution-quotes", strings.NewReader(`{"offer_db_id":1,"exchange":"robosats","offer_id":"lake:42","venue_coordinator_id":"lake","amount":"100","unit":"fiat","payment_method":"SEPA"}`))
+	rec := httptest.NewRecorder()
+	handleExecutionQuotes(rec, req)
+	var resp executionQuoteResponse
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.OfferID != "42" || resp.CoordinatorID != "lake" {
+		t.Fatalf("quote HTTP %d: %s", rec.Code, rec.Body)
+	}
+	var matched bool
+	err = db.QueryRow(`SELECT offer_db_id=1 AND offer_id='42' AND coordinator_id='lake' AND native_terms->>'offer_id'='42' FROM execution_quotes WHERE id=?`, resp.QuoteID).Scan(&matched)
+	if err != nil || !matched {
+		t.Fatalf("stored identity mismatch: %v", err)
 	}
 }

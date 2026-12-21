@@ -3,6 +3,7 @@ package robosats
 import (
 	"commons/apierror"
 	"commons/fiat"
+	identity "commons/robosats"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -63,6 +64,11 @@ func ceilSats(v *big.Rat) (int64, error) {
 
 // Quote uses authenticated fresh order/info responses, never the CEX reference price.
 func (c *Client) Quote(ctx context.Context, in QuoteInput) (*NativeTerms, error) {
+	orderID, err := identity.NativeOrderID(in.CoordinatorID, in.OrderID)
+	if err != nil {
+		return nil, err
+	}
+	in.OrderID = orderID
 	robot, err := c.GetRobot(ctx)
 	if err != nil {
 		return nil, explainCoordinatorError(err, "load your robot")
