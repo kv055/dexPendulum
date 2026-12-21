@@ -181,7 +181,10 @@ const (
 	// outcome while continuing to hold the singleton pool reservation.
 	StatusHedgelessFundingNeedsReview TransactionStatus = "HedgelessFundingNeedsReview"
 	// StatusDexTakenFundingNeedsReview means the DEX offer is already taken but
-	// the actual invoice failed validation or exceeds prepared liquidity.
+	// funding did not complete cleanly: the invoice failed validation or
+	// exceeds prepared liquidity, or a relay broadcast has an ambiguous
+	// outcome that must be reconciled against wallet history by hand. Workers
+	// never auto-resend from this state.
 	StatusDexTakenFundingNeedsReview TransactionStatus = "DexTakenFundingNeedsReview"
 	// StatusCexTradeSuccessful means the spot purchase and counter-hedge are
 	// durably recorded, but the BTC withdrawal is not yet recorded.

@@ -605,6 +605,7 @@ type OnChainBalanceResponse struct {
 
 // SendOnChainRequest represents a send on chain request.
 type SendOnChainRequest struct {
+	Label string `json:"label,omitempty"`
 	// Addr is the wallet or peer address used by the send on chain request.
 	Addr string `json:"addr"`
 	// Amount is the amount value for the send on chain request.
@@ -697,7 +698,13 @@ func (c *Client) SendOnChain(
 	toAddress string,
 	amountSat, satPerVbyte int64,
 ) (string, error) {
+	return c.SendOnChainWithLabel(ctx, toAddress, amountSat, satPerVbyte, "")
+}
+
+// SendOnChainWithLabel records a caller-supplied reference in LND wallet history.
+func (c *Client) SendOnChainWithLabel(ctx context.Context, toAddress string, amountSat, satPerVbyte int64, label string) (string, error) {
 	req := SendOnChainRequest{
+		Label:       label,
 		Addr:        toAddress,
 		Amount:      amountSat,
 		SatPerVbyte: satPerVbyte,

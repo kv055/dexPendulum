@@ -3,12 +3,15 @@ package coinbase
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"context"
+
+	"dexTakerController/internal/exchangeconnectors/cex"
 )
 
 func TestNewFuturesClientUsesSuppliedCredentials(t *testing.T) {
@@ -88,7 +91,7 @@ func TestCoinbaseFuturesPlaceOrderShort(t *testing.T) {
 		http:       &http.Client{},
 	}
 
-	res, err := client.PlaceOrder(context.Background(), "BTC-PERP", "short", 0.25)
+	res, err := client.PlaceOrder(context.Background(), "BTC-PERP", "short", 0.25, "tf-1-h1")
 	if err != nil {
 		t.Fatalf("PlaceOrder: %v", err)
 	}
@@ -98,8 +101,12 @@ func TestCoinbaseFuturesPlaceOrderShort(t *testing.T) {
 	if res.Side != "short" {
 		t.Fatalf("side = %q, want short", res.Side)
 	}
-	// Body must contain portfolio UUID, SELL side, instrument, and IOC TIF.
-	for _, want := range []string{"uuid-abc", `"SELL"`, "BTC-PERP", "IOC"} {
+	if res.ClientOrderID != "tf-1-h1" {
+		t.Fatalf("client_order_id = %q, want tf-1-h1", res.ClientOrderID)
+	}
+	// Body must contain portfolio UUID, SELL side, instrument, IOC TIF and the
+	// client order id.
+	for _, want := range []string{"uuid-abc", `"SELL"`, "BTC-PERP", "IOC", "tf-1-h1"} {
 		if !strings.Contains(gotOrderBody, want) {
 			t.Fatalf("order body %q missing %q", gotOrderBody, want)
 		}
@@ -132,7 +139,7 @@ func TestCoinbaseFuturesPlaceOrderLongUsesBuy(t *testing.T) {
 		passphrase: "p",
 		http:       &http.Client{},
 	}
-	if _, err := client.PlaceOrder(context.Background(), "BTC-PERP", "long", 0.1); err != nil {
+	if _, err := client.PlaceOrder(context.Background(), "BTC-PERP", "long", 0.1, "tf-2-h1"); err != nil {
 		t.Fatalf("PlaceOrder long: %v", err)
 	}
 	if gotSide != "BUY" {
@@ -153,8 +160,63 @@ func TestCoinbaseFuturesNoPortfolioError(t *testing.T) {
 		passphrase: "p",
 		http:       &http.Client{},
 	}
-	_, err := client.PlaceOrder(context.Background(), "BTC-PERP", "short", 0.1)
+	_, err := client.PlaceOrder(context.Background(), "BTC-PERP", "short", 0.1, "tf-3-h1")
 	if err == nil || !strings.Contains(err.Error(), "no portfolios") {
 		t.Fatalf("expected no portfolios error, got %v", err)
+	}
+}
+
+func TestCoinbaseFuturesQueryOrderByClientID(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"order": map[string]any{
+				"order_id": "CB-ORDER-789", "client_order_id": "tf-1-h1",
+				"side": "SELL", "status": "FILLED", "filled_size": "0.01",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client := &FuturesClient{
+		baseURL:    srv.URL,
+		apiKey:     "k",
+		apiSecret:  base64.StdEncoding.EncodeToString([]byte("s")),
+		passphrase: "p",
+		http:       &http.Client{},
+	}
+	status, err := client.QueryOrder(context.Background(), "", "tf-1-h1")
+	if err != nil {
+		t.Fatalf("QueryOrder: %v", err)
+	}
+	if gotPath != "/api/v1/orders/client-order-id/tf-1-h1" {
+		t.Fatalf("path = %q", gotPath)
+	}
+	if status.OrderID != "CB-ORDER-789" || status.Status != "filled" || status.FilledBTC != 0.01 || status.Side != "short" {
+		t.Fatalf("status = %+v", status)
+	}
+}
+
+func TestCoinbaseFuturesQueryOrderNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"order not found"}`))
+	}))
+	defer srv.Close()
+
+	client := &FuturesClient{
+		baseURL:    srv.URL,
+		apiKey:     "k",
+		apiSecret:  base64.StdEncoding.EncodeToString([]byte("s")),
+		passphrase: "p",
+		http:       &http.Client{},
+	}
+	_, err := client.QueryOrder(context.Background(), "CB-NOPE", "")
+	if err == nil {
+		t.Fatal("expected not-found error")
+	}
+	if !errors.Is(err, cex.ErrFuturesOrderNotFound) {
+		t.Fatalf("expected ErrFuturesOrderNotFound, got %v", err)
 	}
 }

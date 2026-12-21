@@ -606,7 +606,8 @@ func main() {
 		WithPaymentResolver(dexPaymentResolver).
 		WithMostro(mostroManager).
 		WithTelegramRelay(telegramSvc, anomalyNotifier).
-		WithBisq(bq)
+		WithBisq(bq).
+		WithHedgeCloser(cexAccountService)
 	apiServer = apiServer.WithRepository(repo).
 		WithAccountHealth(exchangeAccountHealth).
 		WithCapabilities(capabilityStore).

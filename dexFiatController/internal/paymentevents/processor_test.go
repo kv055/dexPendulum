@@ -14,10 +14,10 @@ import (
 func TestMatcherScopesProviderChannelAndTimestamp(t *testing.T) {
 	now := time.Now().UTC()
 	candidates := []Candidate{
-		{ID: 1, FiatAmount: 10, FiatCurrency: "EUR", AccountID: 1, AccountProvider: "WISE", NotificationChannels: []string{"push"}, PendingSince: now.Add(-time.Minute)},
+		{ID: 1, FiatAmount: 10, FiatCurrency: "EUR", AccountID: 1, AccountProvider: "WISE", NotificationChannels: []string{"push"}, PendingSince: now.Add(-time.Minute), CounterpartyPaymentInfo: []byte(`{"holder_name":"Jane Doe"}`)},
 		{ID: 2, FiatAmount: 10, FiatCurrency: "EUR", AccountID: 2, AccountProvider: "PayPal", NotificationChannels: []string{"email"}, PendingSince: now.Add(-time.Minute)},
 	}
-	event := PaymentEvent{Source: SourceEmail, Provider: "WISE", AmountMinor: 1000, Currency: "EUR", ProviderTimestamp: now}
+	event := PaymentEvent{Source: SourceEmail, Provider: "WISE", Sender: "Jane Doe", AmountMinor: 1000, Currency: "EUR", ProviderTimestamp: now}
 	candidate, ambiguous := NewMatcher().Match(event, candidates, now)
 	if candidate != nil || len(ambiguous) != 0 {
 		t.Fatalf("unselected/wrong-provider event matched: %v %v", candidate, ambiguous)
@@ -31,6 +31,32 @@ func TestMatcherScopesProviderChannelAndTimestamp(t *testing.T) {
 	candidate, _ = NewMatcher().Match(event, candidates, now)
 	if candidate != nil {
 		t.Fatalf("stale event matched: %v", candidate)
+	}
+}
+
+func TestMatcherSingleCandidateRequiresSenderEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	candidate := Candidate{ID: 1, FiatAmount: 10, FiatCurrency: "EUR", AccountID: 1, AccountProvider: "WISE", NotificationChannels: []string{SourceEmail}, PendingSince: now.Add(-time.Minute), CounterpartyPaymentInfo: []byte(`{"holder_name":"Jane Doe"}`)}
+	unrelated := PaymentEvent{Source: SourceEmail, Provider: "WISE", Sender: "Mallory Unrelated", AmountMinor: 1000, Currency: "EUR", ProviderTimestamp: now}
+	matched, ambiguous := NewMatcher().Match(unrelated, []Candidate{candidate}, now)
+	if matched != nil {
+		t.Fatalf("unrelated sender auto-matched single candidate: %v", matched)
+	}
+	if len(ambiguous) != 1 {
+		t.Fatalf("unrelated sender should be ambiguous for operator pick, got %v", ambiguous)
+	}
+	missing := PaymentEvent{Source: SourceEmail, Provider: "WISE", AmountMinor: 1000, Currency: "EUR", ProviderTimestamp: now}
+	matched, ambiguous = NewMatcher().Match(missing, []Candidate{candidate}, now)
+	if matched != nil {
+		t.Fatalf("missing sender auto-matched single candidate: %v", matched)
+	}
+	if len(ambiguous) != 1 {
+		t.Fatalf("missing sender should be ambiguous for operator pick, got %v", ambiguous)
+	}
+	legit := PaymentEvent{Source: SourceEmail, Provider: "WISE", Sender: "Jane Doe", AmountMinor: 1000, Currency: "EUR", ProviderTimestamp: now}
+	matched, _ = NewMatcher().Match(legit, []Candidate{candidate}, now)
+	if matched == nil || matched.ID != 1 {
+		t.Fatalf("matching sender did not match: %v", matched)
 	}
 }
 
@@ -94,6 +120,7 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() {
+		_, _ = db.ExecContext(ctx, `DELETE FROM fiat_payment_confirmation_requests WHERE transaction_id=$1`, transactionID)
 		_, _ = db.ExecContext(ctx, `DELETE FROM fiat_transaction_confirmations WHERE transaction_id=$1`, transactionID)
 		_, _ = db.ExecContext(ctx, `DELETE FROM fiat_payment_events WHERE matched_transaction_id=$1 OR account_id=$2`, transactionID, accountID)
 		_, _ = db.ExecContext(ctx, `DELETE FROM transactions WHERE id=$1`, transactionID)
@@ -128,8 +155,21 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.State != CompletionReleased || !second.Ready || !second.Advanced {
-		t.Fatalf("both channels did not advance: %+v", second)
+	if second.State != CompletionManual || !second.ManualRequired || second.Request == nil {
+		t.Fatalf("agreeing channels auto-released without operator verification: %+v", second)
+	}
+	if second.Request.Reason != ConfirmationReasonOperatorVerification {
+		t.Fatalf("release gate reason = %q, want %q", second.Request.Reason, ConfirmationReasonOperatorVerification)
+	}
+	if len(releaser.transactionIDs) != 0 {
+		t.Fatalf("release before operator approval: %v", releaser.transactionIDs)
+	}
+	approved, _, err := processor.DecideConfirmation(ctx, second.Request.ID, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approved.State != CompletionReleased || !approved.Ready || !approved.Advanced {
+		t.Fatalf("approved release did not advance: %+v", approved)
 	}
 	if len(releaser.transactionIDs) != 1 || releaser.transactionIDs[0] != uint(transactionID) {
 		t.Fatalf("release calls = %v", releaser.transactionIDs)

@@ -476,6 +476,10 @@ export function TradeTracingPanel({
   const [quoteNow, setQuoteNow] = useState(() => Date.now());
   const [admitted, setAdmitted] = useState<{ id: number; status: string; reason?: string } | null>(null);
   const submitting = useRef(false);
+  // One idempotency key per trade intent (offer + route + quote). A retry of
+  // the same confirmation replays the owning trade server-side instead of
+  // trading twice; a new intent (or a finished trade) mints a fresh key.
+  const tradeIntentRef = useRef<{ intent: string; key: string } | null>(null);
   // The last Bisq quote response, tagged with the request it answers; the
   // effective bisqQuote is derived from it once quotePayload is known.
   const [bisqQuoteResult, setBisqQuoteResult] = useState<(BisqQuoteState & { key: string }) | null>(null);
@@ -884,8 +888,16 @@ export function TradeTracingPanel({
     // when there is one, else the backend's priority pick echoed in the report.
     const tradePaymentMethod = (isRobosats ? quote?.payment_method : undefined) || resolvedPaymentMethod || (checks.phase === 'done' ? checks.report?.resolved_payment_method ?? '' : '');
 
+    const tradeIntent = `${offer.id ?? ''}|${routeIdentity}|${quote?.quote_id ?? ''}`;
+    let tradeKey = tradeIntentRef.current?.intent === tradeIntent ? tradeIntentRef.current.key : '';
+    if (!tradeKey) {
+      tradeKey = crypto.randomUUID();
+      tradeIntentRef.current = { intent: tradeIntent, key: tradeKey };
+    }
+
     try {
       const result = await cexTradeflow({
+        idempotency_key: tradeKey,
         quote_id: isRobosats ? quote?.quote_id : undefined,
         provider: route.provider,
         market_side: route.market_side,
@@ -928,6 +940,10 @@ export function TradeTracingPanel({
           metadata: offer.metadata,
         },
       });
+      // The request landed: every exit below reports this trade, so a later
+      // trade for the same offer mints a fresh key. Errors keep the key for
+      // a same-confirmation retry.
+      tradeIntentRef.current = null;
       if ('status_url' in result) {
         setAdmitted({ id: result.transaction_id, status: 'Admitted — awaiting execution' });
         setSubmit({ phase: 'idle' });

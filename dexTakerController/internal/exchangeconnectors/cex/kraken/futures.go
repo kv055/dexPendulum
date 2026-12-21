@@ -114,7 +114,18 @@ func (c *FuturesClient) CheckAPIKey(ctx context.Context) (*FuturesAPIKeyInfo, er
 	return &info, nil
 }
 
-func (c *FuturesClient) PlaceOrder(ctx context.Context, symbol, side string, btcNotional float64) (*cex.FuturesOrderResult, error) {
+func (c *FuturesClient) PlaceOrder(ctx context.Context, symbol, side string, btcNotional float64, clientOrderID string) (*cex.FuturesOrderResult, error) {
+	return c.placeOrder(ctx, symbol, side, btcNotional, clientOrderID, false)
+}
+
+// CloseOrder places a reduce-only market order that can only shrink the
+// position, never grow or flip it. side is the close direction (the opposite
+// of the open: a short is closed with "long"/buy).
+func (c *FuturesClient) CloseOrder(ctx context.Context, symbol, side string, btcNotional float64, clientOrderID string) (*cex.FuturesOrderResult, error) {
+	return c.placeOrder(ctx, symbol, side, btcNotional, clientOrderID, true)
+}
+
+func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btcNotional float64, clientOrderID string, reduceOnly bool) (*cex.FuturesOrderResult, error) {
 	markPrice, err := c.fetchMarkPrice(ctx, symbol)
 	if err != nil {
 		return nil, fmt.Errorf("kraken futures mark price: %w", err)
@@ -138,7 +149,10 @@ func (c *FuturesClient) PlaceOrder(ctx context.Context, symbol, side string, btc
 	}
 	resp, err := callKraken[sendResult](c, ctx, derivatives.RequestOptions{
 		Method: "POST", Path: "/derivatives/api/v3/sendorder", Auth: true,
-		Body: &derivatives.OrderRequest{OrderType: "mkt", Symbol: symbol, Side: krakenSide, Size: strconv.FormatInt(contracts, 10)},
+		// The client order id is this trade's idempotency key: a timed-out
+		// placement is reconciled by querying it back instead of blindly
+		// re-placing.
+		Body: &derivatives.OrderRequest{OrderType: "mkt", Symbol: symbol, Side: krakenSide, Size: strconv.FormatInt(contracts, 10), ClientOrderID: strings.TrimSpace(clientOrderID), ReduceOnly: reduceOnly},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("kraken futures sendorder: %w", err)
@@ -146,7 +160,140 @@ func (c *FuturesClient) PlaceOrder(ctx context.Context, symbol, side string, btc
 	if resp.Result.Result != "success" {
 		return nil, fmt.Errorf("kraken futures sendorder: result=%q error=%q", resp.Result.Result, resp.Result.Error)
 	}
-	return &cex.FuturesOrderResult{Venue: "kraken_futures", Instrument: symbol, Side: side, OrderID: resp.Result.SendStatus.OrderID, Status: resp.Result.SendStatus.Status}, nil
+	// Kraken reports per-order rejections (e.g. insufficientAvailableFunds) inside
+	// sendStatus while the top-level result stays "success". Only "placed" with a
+	// real order id proves the hedge exists; anything else must fail here, never
+	// pass a phantom fill downstream where it would be recorded as an open hedge.
+	ss := resp.Result.SendStatus
+	if !strings.EqualFold(strings.TrimSpace(ss.Status), "placed") {
+		return nil, fmt.Errorf("kraken futures sendorder: rejected: status=%q error=%q order_id=%q", ss.Status, resp.Result.Error, ss.OrderID)
+	}
+	if strings.TrimSpace(ss.OrderID) == "" {
+		return nil, fmt.Errorf("kraken futures sendorder: empty order_id (status=%q error=%q)", ss.Status, resp.Result.Error)
+	}
+	return &cex.FuturesOrderResult{Venue: "kraken_futures", Instrument: symbol, Side: side, OrderID: ss.OrderID, ClientOrderID: strings.TrimSpace(clientOrderID), Status: ss.Status}, nil
+}
+
+// QueryOrder returns the venue's record for one order, by exchange order id or by
+// the client order id supplied at placement. At least one id is required; the
+// exchange id wins when both are given.
+//
+// Kraken only reports orders that are still open or were filled/cancelled in the
+// last few seconds, so an absence proves nothing: unlike the other venues this
+// method never returns cex.ErrFuturesOrderNotFound. An unknown order yields an
+// ambiguity error and the caller must park, never retry.
+func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientOrderID string) (*cex.FuturesOrderStatus, error) {
+	orderID = strings.TrimSpace(orderID)
+	clientOrderID = strings.TrimSpace(clientOrderID)
+	if orderID == "" && clientOrderID == "" {
+		return nil, fmt.Errorf("kraken futures query order: order id or client order id is required")
+	}
+	query := map[string]any{}
+	lookup := clientOrderID
+	if orderID != "" {
+		query["orderIds"] = []string{orderID}
+		lookup = orderID
+	} else {
+		query["cliOrdIds"] = []string{clientOrderID}
+	}
+	type krakenOrder struct {
+		OrderID       string  `json:"orderId"`
+		OrderIDSnake  string  `json:"order_id"`
+		ClientOrderID string  `json:"cliOrdId"`
+		Side          string  `json:"side"`
+		Quantity      float64 `json:"quantity"`
+		Filled        float64 `json:"filled"`
+		FilledSize    float64 `json:"filledSize"`
+	}
+	type orderEntry struct {
+		Order  krakenOrder `json:"order"`
+		Status string     `json:"status"`
+	}
+	type statusResult struct {
+		Result string       `json:"result"`
+		Error  string       `json:"error"`
+		Orders []orderEntry `json:"orders"`
+	}
+	resp, err := callKraken[statusResult](c, ctx, derivatives.RequestOptions{
+		Method: "POST", Path: "/derivatives/api/v3/orders/status", Auth: true, Query: query,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("kraken futures orders/status: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(resp.Result.Result), "success") {
+		return nil, fmt.Errorf("kraken futures orders/status: result=%q error=%q", resp.Result.Result, resp.Result.Error)
+	}
+	for _, entry := range resp.Result.Orders {
+		id := entry.Order.OrderID
+		if strings.TrimSpace(id) == "" {
+			id = entry.Order.OrderIDSnake
+		}
+		if orderID != "" && !strings.EqualFold(strings.TrimSpace(id), orderID) {
+			continue
+		}
+		if orderID == "" && !strings.EqualFold(strings.TrimSpace(entry.Order.ClientOrderID), clientOrderID) {
+			continue
+		}
+		filledContracts := entry.Order.Filled + entry.Order.FilledSize
+		var filledBTC float64
+		if filledContracts > 0 {
+			markPrice, merr := c.fetchMarkPrice(ctx, symbol)
+			if merr != nil {
+				return nil, fmt.Errorf("kraken futures query order %q: fill size unknown: %w", lookup, merr)
+			}
+			filledBTC = filledContracts / markPrice
+		}
+		krakenSide := strings.ToLower(strings.TrimSpace(entry.Order.Side))
+		side := "short"
+		if krakenSide == "buy" || krakenSide == "long" {
+			side = "long"
+		}
+		return &cex.FuturesOrderStatus{
+			Venue:         "kraken_futures",
+			Instrument:    symbol,
+			OrderID:       strings.TrimSpace(id),
+			ClientOrderID: strings.TrimSpace(entry.Order.ClientOrderID),
+			Side:          side,
+			Status:        normalizeKrakenOrderStatus(entry.Status, filledContracts, entry.Order.Quantity),
+			FilledBTC:     filledBTC,
+		}, nil
+	}
+	return nil, fmt.Errorf("kraken futures query order %q: order not reported (Kraken only keeps open and seconds-old orders; outcome is ambiguous)", lookup)
+}
+
+// normalizeKrakenOrderStatus maps Kraken futures order states to the shared
+// spelling, using the filled/quantity ratio to detect (partial) fills when the
+// status text is unrecognized.
+func normalizeKrakenOrderStatus(status string, filled, quantity float64) string {
+	lower := strings.ToLower(strings.TrimSpace(status))
+	switch {
+	case strings.Contains(lower, "cancel"):
+		return "cancelled"
+	case strings.Contains(lower, "reject"):
+		return "rejected"
+	case strings.Contains(lower, "expir"):
+		return "expired"
+	case strings.Contains(lower, "partial"):
+		return "partially_filled"
+	case strings.Contains(lower, "fill") || strings.Contains(lower, "execut"):
+		if quantity > 0 && filled+1e-9 < quantity {
+			return "partially_filled"
+		}
+		return "filled"
+	case strings.Contains(lower, "place") || strings.Contains(lower, "book") || strings.Contains(lower, "open") || strings.Contains(lower, "enter"):
+		if filled > 0 {
+			return "partially_filled"
+		}
+		return "open"
+	default:
+		if filled > 0 {
+			if quantity > 0 && filled+1e-9 < quantity {
+				return "partially_filled"
+			}
+			return "filled"
+		}
+		return lower
+	}
 }
 
 func (c *FuturesClient) fetchMarkPrice(ctx context.Context, symbol string) (float64, error) {

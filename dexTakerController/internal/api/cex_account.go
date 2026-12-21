@@ -4,6 +4,7 @@ import (
 	"commons/apierror"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -243,21 +244,43 @@ func (s *Server) handleCexTradeflow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, map[string]any{"transaction_id": id, "status_url": fmt.Sprintf("/api/transactions/%d", id)})
 		return
 	}
+	// Every general execution carries one client-generated key (Bisq and
+	// RoboSats returned above through their own atomic gates). TradeFlow
+	// claims it before the first financial step, so a double-click, retry, or
+	// timed-out-and-retried request replays the owning trade instead of
+	// trading twice.
+	idempotencyKey := strings.TrimSpace(req.IdempotencyKey)
+	if idempotencyKey == "" {
+		idempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+	if idempotencyKey == "" {
+		writeError(w, http.StatusBadRequest, apierror.New(tradeflow.CodeIdempotencyRequired, "This trade needs an idempotency key, and the request had none. Close the confirmation and confirm again so a fresh key is generated."))
+		return
+	}
+	if order.OfferID == "" || order.Dex == "" || order.TransactionID != 0 {
+		writeError(w, http.StatusBadRequest, tradeflow.RouteProblem("provide offer_id and dex and omit transaction_id; retry with the original idempotency key"))
+		return
+	}
+	order.IdempotencyKey = idempotencyKey
 	result, err := s.tradeFlow.Run(r.Context(), order)
 	if err != nil {
+		var conflict *tradeflow.IdempotencyConflict
+		if errors.As(err, &conflict) && conflict != nil {
+			body := map[string]any{"code": tradeflow.CodeIdempotencyConflict, "error": conflict.Reason}
+			if conflict.TransactionID > 0 {
+				body["transaction_id"] = conflict.TransactionID
+				body["status_url"] = fmt.Sprintf("/api/transactions/%d", conflict.TransactionID)
+			}
+			writeJSON(w, http.StatusConflict, body)
+			return
+		}
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
-	// Preserve the legacy non-RoboSats quote bookkeeping. RoboSats returned
-	// above and binds atomically before its worker can move funds.
-	if req.QuoteID != "" && result != nil && result.TransactionID > 0 && s.repo != nil {
-		if err := s.repo.BindExecutionQuote(r.Context(), req.QuoteID, result.TransactionID); err != nil {
-			log.Printf("bind non-RoboSats execution quote: %v", err)
-		}
-	}
 
-	// TradeFlow persists each step itself (including the transaction id on result);
-	// the handler no longer writes the row after the fact.
+	// TradeFlow persists each step itself (including the transaction id on
+	// result) and binds the execution quote before any financial step; the
+	// handler no longer writes the row or the quote binding after the fact.
 	writeJSON(w, http.StatusOK, result)
 }
 

@@ -120,6 +120,13 @@ func NewEventStore(db *sql.DB) (*EventStore, error) {
 			return nil, fmt.Errorf("payment events: ensure payment event schema: %w", err)
 		}
 	}
+	_, _ = db.Exec(`
+		ALTER TABLE fiat_payment_confirmation_requests
+			DROP CONSTRAINT IF EXISTS fiat_payment_confirmation_requests_reason_check;
+		ALTER TABLE fiat_payment_confirmation_requests
+			ADD CONSTRAINT fiat_payment_confirmation_requests_reason_check
+			CHECK (reason IN ('single_channel','channel_mismatch','user_selection','operator_verification'));
+	`)
 	return &EventStore{db: db}, nil
 }
 

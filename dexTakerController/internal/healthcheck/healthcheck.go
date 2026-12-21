@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"dexTakerController/internal/bitcoin"
+	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/dexnotify"
@@ -113,6 +114,7 @@ type HealthChecker struct {
 	bisq                    bisqPositionSource
 	resolver                paymentResolver
 	robosats                roboSatsOrderSource
+	hedge                   hedgeCloseSource
 	reviews                 reviewFlagger
 	telegram                tradeChatRegistrar
 	anomaly                 anomalyNotifier
@@ -215,6 +217,19 @@ func (h *HealthChecker) WithBisq(bq *bisq.Client) *HealthChecker {
 		h.bisq = nil
 	} else {
 		h.bisq = bq
+	}
+	return h
+}
+
+// WithHedgeCloser wires the futures hedge closer used to unwind the
+// counter-hedge before a released row completes. Without it, rows carrying an
+// open hedge cannot complete (they error until a closer is configured); rows
+// without a hedge complete on DEX evidence alone.
+func (h *HealthChecker) WithHedgeCloser(s *cexaccount.Service) *HealthChecker {
+	if s == nil {
+		h.hedge = nil
+	} else {
+		h.hedge = s
 	}
 	return h
 }
@@ -613,9 +628,9 @@ func (h *HealthChecker) verifyDexPositionReleased(ctx context.Context, tx *db.Tr
 			return fmt.Errorf("verifyDexPositionReleased: %w", err)
 		}
 		if completed {
-			tx.SetStatus(db.StatusDexPositionReleased, "")
-			tx.TransactionComplete = true
-			return h.repo.UpdateTransaction(tx)
+			if err := h.completeReleasedTransaction(ctx, tx); err != nil {
+				return fmt.Errorf("verifyDexPositionReleased: %w", err)
+			}
 		}
 	case db.DexBisq:
 		return h.verifyBisqPositionReleased(ctx, tx)
@@ -625,8 +640,9 @@ func (h *HealthChecker) verifyDexPositionReleased(ctx context.Context, tx *db.Tr
 			return err
 		}
 		if complete {
-			tx.TransactionComplete = true
-			return h.repo.UpdateTransaction(tx)
+			if err := h.completeReleasedTransaction(ctx, tx); err != nil {
+				return fmt.Errorf("verifyDexPositionReleased: %w", err)
+			}
 		}
 	case db.DexRoboSats:
 		return h.verifyRoboSatsPositionReleased(ctx, tx)
@@ -729,9 +745,20 @@ func (h *HealthChecker) verifyBisqPositionReleased(ctx context.Context, tx *db.T
 		return fmt.Errorf("verifyBisqPositionReleased: marshal execution metadata: %w", err)
 	}
 	tx.DexOfferCreation = raw
+	closed, err := h.ensureHedgeClosed(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("verifyBisqPositionReleased: hedge close: %w", err)
+	}
+	if !closed {
+		// The futures short is still open: keep the row (and its DEX
+		// verification, persisted with the close progress) for the next tick
+		// instead of reporting done while exposure accrues.
+		return nil
+	}
 	tx.SetStatus(db.StatusDexPositionReleased, "")
 	tx.TransactionComplete = true
 	if err := h.repo.UpdateTransaction(tx); err != nil {
+		tx.TransactionComplete = false
 		return fmt.Errorf("verifyBisqPositionReleased: persist verification: %w", err)
 	}
 	return nil
@@ -903,10 +930,8 @@ func (h *HealthChecker) verifyRoboSatsPositionReleased(ctx context.Context, tx *
 	var reason, review string
 	switch pos.Status {
 	case robosats.StatusSuccessfulTrade:
-		tx.TransactionComplete = true
-		if err := h.repo.UpdateTransaction(tx); err != nil {
-			tx.TransactionComplete = false
-			return fmt.Errorf("verifyRoboSatsPositionReleased: persist completion: %w", err)
+		if err := h.completeReleasedTransaction(ctx, tx); err != nil {
+			return fmt.Errorf("verifyRoboSatsPositionReleased: %w", err)
 		}
 		return nil
 	case robosats.StatusInDispute, robosats.StatusWaitDisputeResolution,

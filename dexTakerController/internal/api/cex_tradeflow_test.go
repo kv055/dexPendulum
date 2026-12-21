@@ -242,6 +242,8 @@ func TestHandleCexTradeflowSuccess(t *testing.T) {
 		HedgeNotionalBTC: 0.01,
 		Leverage:         10,
 		ResolvedRoute:    authoritativeTestRoute(cexaccount.TradeModeHedgefullSingleCollateral, "onchain_hub"),
+		IdempotencyKey:   "test-key-1",
+		Dex:              "hodlhodl", OfferID: "offer-1",
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/cex/tradeflow", bytes.NewReader(payload))
 	rec := httptest.NewRecorder()
@@ -305,7 +307,8 @@ func TestHandleCexTradeflowAcceptsHedgelessWithoutHedgeFields(t *testing.T) {
 		Provider: "binance", MarketSide: "bid", BTCAmount: 0.01, FiatCurrency: "EUR",
 		RequiredCapital: 500, RequiredBTCLiquidity: 0.0115, SecurityDepositBTC: 0.0015,
 		OfferID: "offer-1", Dex: "hodlhodl", TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral,
-		ResolvedRoute: authoritativeTestRoute(cexaccount.TradeModeHedgelessDoubleCollateral, "onchain_hub"),
+		ResolvedRoute:  authoritativeTestRoute(cexaccount.TradeModeHedgelessDoubleCollateral, "onchain_hub"),
+		IdempotencyKey: "test-key-hedgeless-1",
 	})
 	req := httptest.NewRequest(http.MethodPost, "/api/cex/tradeflow", bytes.NewReader(payload))
 	rec := httptest.NewRecorder()
