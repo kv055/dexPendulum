@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS fiat_payment_confirmation_requests (
     id BIGSERIAL PRIMARY KEY,
     transaction_id BIGINT NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
     payment_event_id BIGINT NOT NULL REFERENCES fiat_payment_events(id) ON DELETE RESTRICT,
-    reason VARCHAR(32) NOT NULL CHECK (reason IN ('single_channel','channel_mismatch','user_selection','operator_verification')),
+    reason VARCHAR(32) NOT NULL CHECK (reason IN ('single_channel','channel_mismatch','user_selection')),
     comparison JSONB NOT NULL DEFAULT '{}'::jsonb,
     message_text TEXT NOT NULL,
     telegram_chat_id TEXT,
