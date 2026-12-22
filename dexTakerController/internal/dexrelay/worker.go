@@ -2,6 +2,7 @@ package dexrelay
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +42,21 @@ type Worker struct {
 }
 type invoiceDecoder interface {
 	DecodeInvoice(context.Context, string) (*lnd.DecodedInvoice, error)
+}
+
+type labeledSender interface {
+	SendOnChainWithLabel(ctx context.Context, address string, amountSat, satPerVbyte int64, label string) (string, error)
+}
+
+// onchainSendFinder and lightningPaymentQuerier reconcile a recorded relay
+// intent against LND wallet history. Both are read-only: they never move
+// funds. Optional like invoiceDecoder: LND clients without them force the
+// worker to park a resumed intent instead of reconciling it.
+type onchainSendFinder interface {
+	FindLabeledSend(ctx context.Context, address string, amountSat int64, label string) (txid string, found bool, err error)
+}
+type lightningPaymentQuerier interface {
+	LookupLightningPayment(ctx context.Context, paymentHash string) (status string, found bool, err error)
 }
 type relayLiquidity interface {
 	PrepareOutbound(context.Context, string, uint, int64, int64) error
@@ -315,6 +331,24 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		tx.DexOfferID = offerID
 	}
 
+	// A recorded intent means a previous run reached the broadcast step: the
+	// send and the finishRelay persist are not atomic, so a DB failure or a
+	// crash between them would otherwise double-send on retry. Reconcile
+	// against LND history here — before Take (which re-runs and overwrites
+	// Execution on some routes) — and never auto-resend.
+	if _, recorded := meta.Execution[relayIntentKey]; recorded {
+		intent, ok := relayIntentFromExecution(meta.Execution)
+		if !ok {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("invalid recorded relay intent; refusing to auto-resend"))
+		}
+		paymentSat, _ := relayLightningBudget(tx, meta)
+		return w.reconcileRelayIntent(ctx, tx, meta, exchange, db.CexToDexRelayDetails{
+			AmountSat:   paymentSat,
+			SatPerVbyte: w.satPerVb,
+			SentAt:      time.Now().UTC(),
+		}, intent)
+	}
+
 	paymentSat, routingFeeSat := relayLightningBudget(tx, meta)
 	prepared := false
 	var roboPreparation interface {
@@ -372,9 +406,9 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 			ProtocolVersion: intFromSelectedOffer(meta.SelectedOffer, "protocol_version", 0),
 			SourceEventID:   strings.TrimSpace(stringFromSelectedOffer(meta.SelectedOffer, "source_event_id")),
 			FiatCurrency:    tx.FiatCurrency, PaymentMethod: tx.PaymentMethod,
-			MaxPaymentSat: maxSatFromSelectedOffer(meta.SelectedOffer, "max_escrow_sat", paymentSat-int64(math.Round(meta.ResolvedRoute.SecurityDepositBTC*1e8))),
-			MaxBondSat:    maxSatFromSelectedOffer(meta.SelectedOffer, "max_bond_sat", int64(math.Round(meta.ResolvedRoute.SecurityDepositBTC*1e8))),
-			RoutingFeeSat: routingFeeSat,
+			MaxPaymentSat:      maxSatFromSelectedOffer(meta.SelectedOffer, "max_escrow_sat", paymentSat-int64(math.Round(meta.ResolvedRoute.SecurityDepositBTC*1e8))),
+			MaxBondSat:         maxSatFromSelectedOffer(meta.SelectedOffer, "max_bond_sat", int64(math.Round(meta.ResolvedRoute.SecurityDepositBTC*1e8))),
+			RoutingFeeSat:      routingFeeSat,
 			PaymentAccountID:   takePaymentAccountID(meta),
 			MaxWalletDebitSats: takeMaxWalletDebit(meta),
 			MinVolumeAsLong:    takeMinVolume(meta),
@@ -465,9 +499,52 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		return w.parkTakenFundingReview(tx, fmt.Errorf("invalid relay amount"))
 	}
 
+	// Decode and validate the LN invoice before the intent is recorded so the
+	// payment hash is part of the durable pre-broadcast intent. Like the
+	// broadcast below, an on-chain deposit address takes precedence over an
+	// invoice when both are present.
+	var decoded *lnd.DecodedInvoice
+	if depositAddr == "" && invoice != "" {
+		decoder, ok := w.lnd.(invoiceDecoder)
+		if !ok {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("LND invoice decoder is not configured"))
+		}
+		var decodeErr error
+		decoded, decodeErr = decoder.DecodeInvoice(ctx, invoice)
+		if decodeErr != nil {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("decode RoboSats invoice: %w", decodeErr))
+		}
+		if validationErr := validateInvoice(invoice, decoded, relayDetails.AmountSat, time.Now()); validationErr != nil {
+			return w.parkTakenFundingReview(tx, validationErr)
+		}
+	}
+	if depositAddr == "" && invoice == "" {
+		return w.parkTakenFundingReview(tx, fmt.Errorf("no deposit address or invoice available for relay"))
+	}
+
+	// Persist the payment intent BEFORE any broadcast. If the DB is down the
+	// persist fails and nothing is sent, so a run can never leave an
+	// unreconciled broadcast behind. A resume finds the intent at the top of
+	// this function and reconciles instead of reaching this point again.
+	paymentHash := ""
+	if decoded != nil {
+		paymentHash = decoded.PaymentHash
+	}
+	if err := w.persistRelayIntent(tx, &meta, depositAddr, invoice, paymentHash, relayDetails); err != nil {
+		return err
+	}
+
 	switch {
 	case depositAddr != "":
-		txid, sendErr := w.lnd.SendOnChain(ctx, depositAddr, relayDetails.AmountSat, w.satPerVb)
+		sender, ok := w.lnd.(labeledSender)
+		intent, valid := relayIntentFromExecution(meta.Execution)
+		if !ok || !valid {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("cannot send a traceable on-chain relay"))
+		}
+		txid, sendErr := sender.SendOnChainWithLabel(ctx, depositAddr, relayDetails.AmountSat, w.satPerVb, intent.Label)
+		if sendErr == nil && strings.TrimSpace(txid) == "" {
+			sendErr = fmt.Errorf("missing transaction ID")
+		}
 		if sendErr != nil {
 			return w.parkTakenFundingReview(tx, fmt.Errorf("LND send on-chain: %w", sendErr))
 		}
@@ -475,21 +552,8 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		relayDetails.DepositAddress = depositAddr
 		relayDetails.PaymentMethod = "onchain"
 		tx.DestinationAddress = depositAddr
-		if err := reportVenueBtcSent(ctx, w.taker, exchange, meta.Execution, txid); err != nil {
-			return w.parkTakenFundingReview(tx, err)
-		}
+		return w.completeRelayWithProof(ctx, tx, meta, exchange, relayDetails, txid)
 	case invoice != "":
-		decoder, ok := w.lnd.(invoiceDecoder)
-		if !ok {
-			return w.parkTakenFundingReview(tx, fmt.Errorf("LND invoice decoder is not configured"))
-		}
-		decoded, decodeErr := decoder.DecodeInvoice(ctx, invoice)
-		if decodeErr != nil {
-			return w.parkTakenFundingReview(tx, fmt.Errorf("decode RoboSats invoice: %w", decodeErr))
-		}
-		if validationErr := validateInvoice(invoice, decoded, relayDetails.AmountSat, time.Now()); validationErr != nil {
-			return w.parkTakenFundingReview(tx, validationErr)
-		}
 		_, payErr := w.lnd.PayInvoice(ctx, invoice, routingFeeSat)
 		if payErr != nil {
 			return w.parkTakenFundingReview(tx, fmt.Errorf("LND pay invoice: %w", payErr))
@@ -497,14 +561,10 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		relayDetails.PaymentHash = decoded.PaymentHash
 		relayDetails.Invoice = invoice
 		relayDetails.PaymentMethod = "lightning"
-		if err := reportVenueBtcSent(ctx, w.taker, exchange, meta.Execution, decoded.PaymentHash); err != nil {
-			return w.parkTakenFundingReview(tx, err)
-		}
+		return w.completeRelayWithProof(ctx, tx, meta, exchange, relayDetails, decoded.PaymentHash)
 	default:
 		return w.parkTakenFundingReview(tx, fmt.Errorf("no deposit address or invoice available for relay"))
 	}
-
-	return w.finishRelay(tx, meta, relayDetails)
 }
 
 func relayLightningBudget(tx *db.Transaction, meta db.DexOfferMeta) (paymentSat, routingFeeSat int64) {
@@ -659,6 +719,206 @@ func (w *Worker) finishRelay(tx *db.Transaction, meta db.DexOfferMeta, relayDeta
 	tx.SetStatus(db.StatusDexPositionTaken, "")
 	tx.DexOfferTaken = time.Now().UTC()
 	return w.repo.UpdateTransaction(tx)
+}
+
+// relayIntentKey is the DexOfferCreation execution field holding the durable
+// pre-broadcast payment intent. Its presence means a previous run got as far
+// as the broadcast step, so a resume must reconcile — never auto-resend.
+const relayIntentKey = "relay_intent"
+
+// relayIntent is the durable pre-broadcast record of one LND relay: what the
+// worker is about to send, persisted before SendOnChain/PayInvoice runs.
+type relayIntent struct {
+	Label       string
+	Method      string
+	Address     string
+	Invoice     string
+	PaymentHash string
+	AmountSat   int64
+	SatPerVbyte int64
+}
+
+// relayIntentFromExecution reads the recorded intent, if any. It tolerates the
+// JSON round-trip (numbers decode as float64) and rejects malformed intents.
+func relayIntentFromExecution(execution map[string]any) (*relayIntent, bool) {
+	if execution == nil {
+		return nil, false
+	}
+	raw, ok := execution[relayIntentKey].(map[string]any)
+	if !ok || raw == nil {
+		return nil, false
+	}
+	intent := &relayIntent{
+		Label:       dexaccount.StringField(raw, "label"),
+		Method:      dexaccount.StringField(raw, "method"),
+		Address:     dexaccount.StringField(raw, "address"),
+		Invoice:     dexaccount.StringField(raw, "invoice"),
+		PaymentHash: dexaccount.StringField(raw, "payment_hash"),
+		AmountSat:   intField(raw, "amount_sat"),
+		SatPerVbyte: intField(raw, "sat_per_vbyte"),
+	}
+	if intent.AmountSat <= 0 {
+		return nil, false
+	}
+	switch intent.Method {
+	case "onchain":
+		if intent.Address == "" || intent.Label == "" {
+			return nil, false
+		}
+	case "lightning":
+		if intent.PaymentHash == "" {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	return intent, true
+}
+
+func intField(m map[string]any, key string) int64 {
+	switch v := m[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+// persistRelayIntent records what the worker is about to broadcast and returns
+// nil only once that intent is durable. Callers must not broadcast on error.
+func (w *Worker) persistRelayIntent(tx *db.Transaction, meta *db.DexOfferMeta, depositAddr, invoice, paymentHash string, relayDetails db.CexToDexRelayDetails) error {
+	if meta.Execution == nil {
+		meta.Execution = map[string]any{}
+	}
+	intent := map[string]any{
+		"amount_sat":    relayDetails.AmountSat,
+		"created_at":    time.Now().UTC().Format(time.RFC3339Nano),
+		"sat_per_vbyte": relayDetails.SatPerVbyte,
+	}
+	if depositAddr != "" {
+		intent["method"] = "onchain"
+		intent["label"] = "dexrelay-" + rand.Text()
+		intent["address"] = depositAddr
+	} else {
+		intent["method"] = "lightning"
+		intent["invoice"] = invoice
+		intent["payment_hash"] = paymentHash
+	}
+	meta.Execution[relayIntentKey] = intent
+	raw, err := db.MarshalDexOfferCreation(*meta)
+	if err != nil {
+		delete(meta.Execution, relayIntentKey)
+		return err
+	}
+	tx.DexOfferCreation = raw
+	if err := w.repo.UpdateTransaction(tx); err != nil {
+		return fmt.Errorf("persist relay intent: %w", err)
+	}
+	return nil
+}
+
+// reconcileRelayIntent resumes a run that recorded an intent but never
+// finished. It never broadcasts: a send proven by LND history completes the
+// relay, anything else parks for manual review.
+func (w *Worker) reconcileRelayIntent(ctx context.Context, tx *db.Transaction, meta db.DexOfferMeta, exchange string, relayDetails db.CexToDexRelayDetails, intent *relayIntent) error {
+	switch intent.Method {
+	case "onchain":
+		finder, ok := w.lnd.(onchainSendFinder)
+		if !ok {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("relay intent already recorded for %s; LND history lookup unavailable, refusing to auto-resend", intent.Address))
+		}
+		txid, found, err := finder.FindLabeledSend(ctx, intent.Address, intent.AmountSat, intent.Label)
+		if err != nil {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("reconcile relay intent for %s: %v; refusing to auto-resend", intent.Address, err))
+		}
+		if !found || strings.TrimSpace(txid) == "" {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("relay intent already recorded for %s (%d sats) with no matching LND send; refusing to auto-resend", intent.Address, intent.AmountSat))
+		}
+		relayDetails.TxID = txid
+		relayDetails.DepositAddress = intent.Address
+		relayDetails.AmountSat = intent.AmountSat
+		relayDetails.PaymentMethod = "onchain"
+		tx.DestinationAddress = intent.Address
+		return w.completeRelayWithProof(ctx, tx, meta, exchange, relayDetails, txid)
+	case "lightning":
+		querier, ok := w.lnd.(lightningPaymentQuerier)
+		if !ok {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("relay intent already recorded for payment %s; LND history lookup unavailable, refusing to auto-resend", intent.PaymentHash))
+		}
+		status, found, err := querier.LookupLightningPayment(ctx, intent.PaymentHash)
+		if err != nil {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("reconcile relay intent for payment %s: %v; refusing to auto-resend", intent.PaymentHash, err))
+		}
+		if !found || !strings.EqualFold(strings.TrimSpace(status), "SUCCEEDED") {
+			reason := fmt.Sprintf("no succeeded LND payment for recorded relay intent (payment %s)", intent.PaymentHash)
+			if found {
+				reason = fmt.Sprintf("recorded relay payment %s is %s", intent.PaymentHash, strings.TrimSpace(status))
+			}
+			return w.parkTakenFundingReview(tx, fmt.Errorf("%s; refusing to auto-resend", reason))
+		}
+		relayDetails.PaymentHash = intent.PaymentHash
+		relayDetails.Invoice = intent.Invoice
+		relayDetails.AmountSat = intent.AmountSat
+		relayDetails.PaymentMethod = "lightning"
+		return w.completeRelayWithProof(ctx, tx, meta, exchange, relayDetails, intent.PaymentHash)
+	default:
+		return w.parkTakenFundingReview(tx, fmt.Errorf("unknown relay intent method %q; refusing to auto-resend", intent.Method))
+	}
+}
+
+// completeRelayWithProof reports the venue notification and then persists the
+// relay outcome. Both steps run after funds moved, so any failure parks with
+// the broadcast receipt attached instead of dropping the txid/payment hash.
+func (w *Worker) completeRelayWithProof(ctx context.Context, tx *db.Transaction, meta db.DexOfferMeta, exchange string, relayDetails db.CexToDexRelayDetails, proof string) error {
+	if err := reportVenueBtcSent(ctx, w.taker, exchange, meta.Execution, proof); err != nil {
+		return w.parkBroadcastWithReceipt(tx, meta, relayDetails, err)
+	}
+	if err := w.finishRelay(tx, meta, relayDetails); err != nil {
+		return w.parkBroadcastWithReceipt(tx, meta, relayDetails, fmt.Errorf("persist relay receipt: %w", err))
+	}
+	return nil
+}
+
+// parkBroadcastWithReceipt parks a row whose funds already moved, keeping the
+// txid/payment hash on the row so the operator can reconcile the broadcast.
+// Like parkTakenFundingReview it returns the cause when the park persists.
+func (w *Worker) parkBroadcastWithReceipt(tx *db.Transaction, meta db.DexOfferMeta, relayDetails db.CexToDexRelayDetails, cause error) error {
+	if tx == nil {
+		return cause
+	}
+	if relayJSON, err := json.Marshal(relayDetails); err == nil {
+		tx.CexToDexWithdrawalTxDetails = relayJSON
+	}
+	if metaRaw, err := db.MarshalDexOfferCreation(meta); err == nil {
+		tx.DexOfferCreation = metaRaw
+	}
+	reason := cause.Error()
+	if proof := relayProof(relayDetails); proof != "" {
+		reason = fmt.Sprintf("%s (relay proof: %s)", reason, proof)
+	}
+	tx.SetStatus(db.StatusDexTakenFundingNeedsReview, reason)
+	if err := w.repo.UpdateTransaction(tx); err != nil {
+		return fmt.Errorf("%v; persist DexTakenFundingNeedsReview: %w", cause, err)
+	}
+	return cause
+}
+
+func relayProof(relayDetails db.CexToDexRelayDetails) string {
+	if txid := strings.TrimSpace(relayDetails.TxID); txid != "" {
+		return txid
+	}
+	return strings.TrimSpace(relayDetails.PaymentHash)
 }
 
 // deriveExchange resolves the DEX venue slug from the offer metadata, falling back to

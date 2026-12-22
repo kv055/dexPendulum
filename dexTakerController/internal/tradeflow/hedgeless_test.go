@@ -422,3 +422,36 @@ func TestReconcilePoolRefillRequiresRestoredBalance(t *testing.T) {
 		t.Fatalf("status = %q", reconciled.BTCPoolRefillStatus)
 	}
 }
+
+type unconfirmedRefillService struct{ *hedgelessFakeService }
+
+func (s *unconfirmedRefillService) MarketBuyBTCForRefill(context.Context, float64, pretrade.Params) (*cexaccount.SpotOrderResult, error) {
+	return &cexaccount.SpotOrderResult{OrderID: "pending", Status: "submitted", Execution: &cexaccount.ExecutionDetail{OrderStatus: "unknown", PollIncomplete: true}}, nil
+}
+
+func TestRefillNeverWithdrawsRequestedAmountForUnknownFill(t *testing.T) {
+	svc := &unconfirmedRefillService{hedgelessService()}
+	store := newFakeStore()
+	tf := New(svc, store)
+	order := hedgelessOrder("hodlhodl")
+	id, err := createHedgelessRow(store, order, 0.2, "bc1qtest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tf.startRefill(context.Background(), id, order, pretrade.Params{}, "bc1qtest", 0.01, 1); err == nil {
+		t.Fatal("unconfirmed refill accepted")
+	}
+	row := store.only(t)
+	if row.BTCPoolRefillStatus != refillNeedsReview || !strings.Contains(string(row.BTCPoolRefillDetails), "pending") {
+		t.Fatal("missing review state or receipt")
+	}
+	row.Status = db.StatusDexPositionTaken
+	row.BTCPoolRefillStatus = refillSpotBought
+	row.UpdatedAt = time.Now().Add(-2 * refillRecoveryGrace)
+	if err := tf.advanceRefill(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	if svc.withdrawCallCount != 0 || store.only(t).BTCPoolRefillStatus != refillNeedsReview {
+		t.Fatal("unknown refill allowed withdrawal")
+	}
+}

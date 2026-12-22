@@ -70,10 +70,15 @@ type fakeLND struct {
 	sendCalls    int
 	payCalls     int
 	lastSendAddr string
+	lastLabel    string
 	events       *[]string
 	decodedSat   string
 }
 
+func (f *fakeLND) SendOnChainWithLabel(ctx context.Context, addr string, amount, fee int64, label string) (string, error) {
+	f.lastLabel = label
+	return f.SendOnChain(ctx, addr, amount, fee)
+}
 func (f *fakeLND) SendOnChain(_ context.Context, addr string, _, _ int64) (string, error) {
 	f.sendCalls++
 	f.lastSendAddr = addr

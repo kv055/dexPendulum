@@ -22,6 +22,30 @@ type DexOfferMeta struct {
 	TradeflowOrder json.RawMessage `json:"tradeflow_order,omitempty"`
 	// BisqExecution is the versioned Bisq v1 quote, limits, and stage metadata.
 	BisqExecution *BisqExecutionPlan `json:"bisq_execution,omitempty"`
+	// HedgeAttempts is the durable log of hedge placements for this trade. Each
+	// attempt's client order id is recorded BEFORE the order is sent, so a
+	// timed-out or crashed placement can still be reconciled by id — and so
+	// recovery can prove a fill belongs to THIS trade instead of attributing
+	// another trade's aggregate position to it.
+	HedgeAttempts []HedgeAttemptMeta `json:"hedge_attempts,omitempty"`
+	// HedgeCloseAttempts is the durable log of reduce-only hedge closes for
+	// this trade, mirroring HedgeAttempts. Each attempt's client order id is
+	// recorded BEFORE the close order is sent, so a timed-out or crashed
+	// close can be reconciled by id on the next healthcheck tick instead of
+	// being blindly re-placed, and so settlement can prove the trade's own
+	// exposure is flat before marking the transaction complete.
+	HedgeCloseAttempts []HedgeAttemptMeta `json:"hedge_close_attempts,omitempty"`
+}
+
+// HedgeAttemptMeta records one hedge placement attempt for order-level
+// reconciliation. ClientOrderID is written before placement; OrderID is
+// attached when the venue acknowledges the order.
+type HedgeAttemptMeta struct {
+	Attempt       int    `json:"attempt"`
+	ClientOrderID string `json:"client_order_id"`
+	OrderID       string `json:"order_id,omitempty"`
+	Venue         string `json:"venue,omitempty"`
+	At            string `json:"at,omitempty"`
 }
 
 // ResolvedRoute is the immutable execution route selected by Unified API and

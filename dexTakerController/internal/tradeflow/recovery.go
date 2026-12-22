@@ -80,7 +80,7 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 		return err
 	}
 
-	if rc.bundle.Spot == nil {
+	if !confirmedSpotFill(rc.bundle.Spot) {
 		slog.Error("tradeflow recovery: spot-buy outcome unknown — parking for manual review",
 			"transaction_id", tx.ID, "provider", rc.order.Provider)
 		return mutateRow(tf.store, tx.ID, func(t *db.Transaction) {
@@ -88,10 +88,17 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 		})
 	}
 
-	// Spot is confirmed. Open the hedge (guarded against double-open) and advance.
+	// A crash can leave a logged attempt without its final hedge receipt.
+	// Reconcile that attempt by ID, never by opening another position.
+	if rc.bundle.Hedge == nil && len(hedgeAttempts(tx)) != 0 {
+		if err := markHedgeFailed(tf.store, tx.ID, rc.bundle.Spot, fmt.Errorf("interrupted hedge placement requires reconciliation")); err != nil {
+			return err
+		}
+		return tf.RecoverHedge(ctx, tx)
+	}
 	hedge := rc.bundle.Hedge
 	if hedge == nil {
-		hedge, err = tf.openHedgeWithRetry(ctx, rc.order)
+		hedge, err = tf.openHedgeWithRetry(ctx, rc.order, tx.ID)
 		if err != nil {
 			slog.Error("tradeflow recovery: hedge still failing — parking at HedgeFailedNeedsReview",
 				"transaction_id", tx.ID, "hedge_venue", rc.order.HedgeVenue, "err", err)
@@ -106,10 +113,15 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 	return nil
 }
 
-// RecoverHedge re-checks the venue for a row stuck at HedgeFailedNeedsReview: a hedge
-// that errored during Run may have actually opened (delayed fill / lost confirmation).
-// If the position is now present at the expected side and size, it records the hedge
-// and advances to CexTradeSuccessful. Otherwise it leaves the row for manual review.
+// RecoverHedge reconciles a row stuck at HedgeFailedNeedsReview: a hedge that
+// errored during Run may have actually opened (delayed fill / lost
+// confirmation). It advances to CexTradeSuccessful only when the venue proves
+// that THIS trade's order — one of the client order ids logged on the row —
+// filled at the expected side and size, and the live position covers that
+// fill. Aggregate position size alone never advances the row: the instrument is
+// shared, so any open position could belong to another trade. Anything
+// unproven — no logged attempts, ambiguous order queries, an unreadable or
+// inconsistent live position — leaves the row for manual review.
 func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err error) {
 	defer func() { metrics.TradeflowRecoveries.WithLabelValues("hedge", metrics.Result(err)).Inc() }()
 	if tf.store == nil {
@@ -119,32 +131,92 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 	if err != nil {
 		return err
 	}
-	if rc.bundle.Spot == nil {
+	if !confirmedSpotFill(rc.bundle.Spot) {
 		return fmt.Errorf("tradeflow recovery: HedgeFailedNeedsReview row has no recorded spot fill")
 	}
 
+	attempts := hedgeAttempts(tx)
+	if len(attempts) == 0 {
+		// No order-level proof is possible (rows written before attempt logging
+		// existed, or a hedge that never reached placement): advancing on
+		// position size would risk attributing another trade's position.
+		slog.Info("tradeflow recovery: no logged hedge attempts; leaving for manual review",
+			"transaction_id", tx.ID, "venue", rc.order.HedgeVenue)
+		return nil
+	}
+
 	side := strings.ToLower(strings.TrimSpace(rc.order.HedgeSide))
+	var filled *cexaccount.HedgeOrderStatus
+	for _, attempt := range attempts {
+		if strings.TrimSpace(attempt.ClientOrderID) == "" && strings.TrimSpace(attempt.OrderID) == "" {
+			return nil
+		}
+		status, qerr := tf.svc.QueryHedgeOrder(ctx, rc.order.HedgeVenue, attempt.OrderID, attempt.ClientOrderID)
+		if qerr != nil {
+			// One ambiguous attempt poisons the verdict: it may have filled
+			// alongside (or instead of) the others, so no fill can be safely
+			// attributed until every attempt resolves.
+			slog.Warn("tradeflow recovery: hedge order query inconclusive; leaving for manual review",
+				"transaction_id", tx.ID, "client_order_id", attempt.ClientOrderID, "err", qerr)
+			return nil
+		}
+		if hedgeFillEnough(status, side, rc.order.HedgeNotionalBTC) {
+			if filled != nil {
+				slog.Warn("tradeflow recovery: multiple logged hedge orders filled; possible double hedge, leaving for manual review",
+					"transaction_id", tx.ID, "first_order_id", filled.OrderID, "second_order_id", status.OrderID)
+				return nil
+			}
+			filled = status
+		} else if !hedgeOrderDead(status) {
+			// An open or partially filled sibling could add exposure.
+			return nil
+		}
+	}
+	if filled == nil {
+		// None of this trade's orders filled — still unhedged. Never place a
+		// fresh hedge from here and never read the aggregate position as ours.
+		return nil
+	}
+
 	snap, err := tf.svc.LiveHedgePosition(ctx, rc.order.HedgeVenue)
 	if err != nil {
-		return fmt.Errorf("tradeflow recovery: live hedge position check: %w", err)
+		slog.Warn("tradeflow recovery: hedge order filled but live position unreadable; leaving for manual review",
+			"transaction_id", tx.ID, "order_id", filled.OrderID, "err", err)
+		return nil
 	}
-	if snap == nil || snap.Side != side || snap.SizeBTC < rc.order.HedgeNotionalBTC*hedgeOpenedFraction {
-		// Still unhedged — nothing safe to do automatically; leave for manual review.
+	if snap == nil || snap.Side != side || snap.SizeBTC+1e-9 < filled.FilledBTC {
+		slog.Warn("tradeflow recovery: hedge order filled but live position disagrees; leaving for manual review",
+			"transaction_id", tx.ID, "order_id", filled.OrderID, "filled_btc", filled.FilledBTC)
 		return nil
 	}
 
 	hedge := &cexaccount.HedgeOpenResult{
-		Venue:       rc.order.HedgeVenue,
-		Side:        side,
-		BTCNotional: snap.SizeBTC,
-		Status:      "open_detected_during_recovery",
+		Venue:         rc.order.HedgeVenue,
+		Side:          side,
+		BTCNotional:   filled.FilledBTC,
+		OrderID:       filled.OrderID,
+		ClientOrderID: filled.ClientOrderID,
+		Status:        "open_reconciled_during_recovery",
+	}
+	if strings.TrimSpace(hedge.ClientOrderID) == "" {
+		hedge.ClientOrderID = filledClientOrderID(attempts, filled.OrderID)
 	}
 	if err := recordHedge(tf.store, tx.ID, rc.order, rc.bundle.Spot, hedge); err != nil {
 		return fmt.Errorf("tradeflow recovery: persist recovered hedge: %w", err)
 	}
-	slog.Warn("tradeflow recovery: hedge found open on venue during review — advancing to CexTradeSuccessful",
-		"transaction_id", tx.ID, "venue", rc.order.HedgeVenue, "size_btc", snap.SizeBTC)
+	slog.Warn("tradeflow recovery: this trade's hedge order proven filled — advancing to CexTradeSuccessful",
+		"transaction_id", tx.ID, "venue", rc.order.HedgeVenue, "order_id", filled.OrderID, "filled_btc", filled.FilledBTC)
 	return nil
+}
+
+// filledClientOrderID finds the logged client id for a reconciled venue order id.
+func filledClientOrderID(attempts []db.HedgeAttemptMeta, orderID string) string {
+	for _, attempt := range attempts {
+		if strings.TrimSpace(attempt.OrderID) != "" && strings.EqualFold(strings.TrimSpace(attempt.OrderID), strings.TrimSpace(orderID)) {
+			return attempt.ClientOrderID
+		}
+	}
+	return ""
 }
 
 // ResumeWithdrawal recovers a row stuck at CexTradeSuccessful (spot + hedge done,
@@ -161,7 +233,7 @@ func (tf *TradeFlow) ResumeWithdrawal(ctx context.Context, tx *db.Transaction) (
 	if err != nil {
 		return err
 	}
-	if rc.bundle.Spot == nil || rc.bundle.Hedge == nil {
+	if !confirmedSpotFill(rc.bundle.Spot) || rc.bundle.Hedge == nil {
 		return fmt.Errorf("tradeflow recovery: CexTradeSuccessful row missing spot/hedge details")
 	}
 	if rc.lndAddr == "" {

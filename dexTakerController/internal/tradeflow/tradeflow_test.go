@@ -2,6 +2,7 @@ package tradeflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -30,6 +31,15 @@ type fakeService struct {
 	// element repeats once exhausted); nil yields a flat snapshot.
 	livePositions []*cexaccount.HedgeSnapshot
 	liveErr       error
+	// Hedge order-query fixtures, routed by whether the caller passes an
+	// exchange order id (receipt confirmation) or only a client id (error-path
+	// reconciliation / recovery). An unset by-client query defaults to
+	// ErrHedgeOrderNotFound (proven non-placement); an unset by-order query
+	// defaults to a filled 0.01 BTC order.
+	queryByOrderResult  *cexaccount.HedgeOrderStatus
+	queryByOrderErr     error
+	queryByClientResult *cexaccount.HedgeOrderStatus
+	queryByClientErr    error
 	// withdrawAlreadySent is returned by WithdrawalAlreadySent (nil = safe to send).
 	withdrawAlreadySent    *cexaccount.WithdrawalStatus
 	withdrawAlreadySentErr error
@@ -38,6 +48,8 @@ type fakeService struct {
 	spotCallCount           int
 	lastSpotAmount          float64
 	hedgeCallCount          int
+	hedgeClientIDs          []string
+	queryCallCount          int
 	withdrawCallCount       int
 	liveCallCount           int
 	alreadySentCallCount    int
@@ -56,15 +68,39 @@ func (f *fakeService) MarketBuyBTC(_ context.Context, amount float64, _ pretrade
 	return f.spotResult, f.spotErr
 }
 
-func (f *fakeService) OpenHedge(_ context.Context, _, _ string, _, _ float64) (*cexaccount.HedgeOpenResult, error) {
+func (f *fakeService) OpenHedge(_ context.Context, _, _ string, _, _ float64, clientOrderID string) (*cexaccount.HedgeOpenResult, error) {
 	f.hedgeCallCount++
+	f.hedgeClientIDs = append(f.hedgeClientIDs, clientOrderID)
 	if f.hedgeFailFirstN > 0 && f.hedgeCallCount <= f.hedgeFailFirstN {
 		return nil, errors.New("hedge transient error")
 	}
 	if f.hedgeErr != nil {
 		return nil, f.hedgeErr
 	}
+	if f.hedgeResult != nil && f.hedgeResult.ClientOrderID == "" {
+		f.hedgeResult.ClientOrderID = clientOrderID
+	}
 	return f.hedgeResult, nil
+}
+
+func (f *fakeService) QueryHedgeOrder(_ context.Context, venue, orderID, clientOrderID string) (*cexaccount.HedgeOrderStatus, error) {
+	f.queryCallCount++
+	if strings.TrimSpace(orderID) != "" {
+		if f.queryByOrderErr != nil {
+			return nil, f.queryByOrderErr
+		}
+		if f.queryByOrderResult != nil {
+			return f.queryByOrderResult, nil
+		}
+		return &cexaccount.HedgeOrderStatus{Venue: venue, OrderID: orderID, ClientOrderID: clientOrderID, Status: "filled", FilledBTC: 0.01}, nil
+	}
+	if f.queryByClientErr != nil {
+		return nil, f.queryByClientErr
+	}
+	if f.queryByClientResult != nil {
+		return f.queryByClientResult, nil
+	}
+	return nil, cexaccount.ErrHedgeOrderNotFound
 }
 
 func (f *fakeService) LiveHedgePosition(_ context.Context, venue string) (*cexaccount.HedgeSnapshot, error) {
@@ -196,6 +232,12 @@ func happyFake() *fakeService {
 			Venue:   "binance_futures",
 			OrderID: "hedge-456",
 			Status:  "filled",
+		},
+		// A nil-error hedge open is only trusted after the venue confirms the
+		// position delta: baseline flat, then the 0.01 BTC short present.
+		livePositions: []*cexaccount.HedgeSnapshot{
+			{Venue: "binance_futures", Side: "flat"},
+			{Venue: "binance_futures", Side: "short", SizeBTC: 0.01},
 		},
 		withdrawResult: &lnd.WithdrawFromExchangeResult{
 			WithdrawalID:    "wd-789",
@@ -332,6 +374,7 @@ func TestRun_SpotBuyFails_SkipsHedgeAndWithdraw(t *testing.T) {
 func TestRun_HedgeFails_SkipsWithdraw(t *testing.T) {
 	svc := happyFake()
 	svc.hedgeErr = errors.New("futures API error")
+	svc.livePositions = nil // venue stays flat: every attempt genuinely failed
 
 	_, err := New(svc, nil).Run(context.Background(), validOrder())
 	if err == nil {
@@ -609,6 +652,7 @@ func TestRun_Persist_HappyPath_FinalStatus(t *testing.T) {
 func TestRun_Persist_HedgeExhausted_MarksNeedsReview(t *testing.T) {
 	svc := happyFake()
 	svc.hedgeErr = errors.New("futures down") // always fails; live stays flat
+	svc.livePositions = nil
 	store := newFakeStore()
 
 	_, err := New(svc, store).Run(context.Background(), persistOrder())
@@ -630,6 +674,13 @@ func TestRun_Persist_HedgeExhausted_MarksNeedsReview(t *testing.T) {
 func TestRun_Persist_HedgeRetrySucceeds(t *testing.T) {
 	svc := happyFake()
 	svc.hedgeFailFirstN = 1 // first attempt fails, second succeeds
+	// Baseline flat, still flat after the failed attempt (so it retries), then the
+	// short present to confirm the successful open.
+	svc.livePositions = []*cexaccount.HedgeSnapshot{
+		{Venue: "binance_futures", Side: "flat"},
+		{Venue: "binance_futures", Side: "flat"},
+		{Venue: "binance_futures", Side: "short", SizeBTC: 0.01},
+	}
 	store := newFakeStore()
 
 	_, err := New(svc, store).Run(context.Background(), persistOrder())
@@ -652,7 +703,11 @@ func TestRun_Persist_HedgeRetrySucceeds(t *testing.T) {
 func TestRun_Persist_HedgeErrorButPositionOpen_NoDoubleOpen(t *testing.T) {
 	svc := happyFake()
 	svc.hedgeErr = errors.New("lost confirmation") // call errors every time...
-	// ...but the venue reports the short actually opened (baseline flat, then open).
+	// ...but this trade's order actually filled: the order query proves it and
+	// the live position is consistent (baseline flat, then open).
+	svc.queryByClientResult = &cexaccount.HedgeOrderStatus{
+		Venue: "binance_futures", OrderID: "hedge-attr-1", Status: "filled", FilledBTC: 0.01,
+	}
 	svc.livePositions = []*cexaccount.HedgeSnapshot{
 		{Venue: "binance_futures", Side: "flat"},
 		{Venue: "binance_futures", Side: "short", SizeBTC: 0.01},
@@ -664,14 +719,45 @@ func TestRun_Persist_HedgeErrorButPositionOpen_NoDoubleOpen(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if svc.hedgeCallCount != 1 {
-		t.Errorf("must not re-open hedge once the venue confirms it is open; got %d calls", svc.hedgeCallCount)
+		t.Errorf("must not re-open hedge once this trade's order is proven filled; got %d calls", svc.hedgeCallCount)
 	}
-	if result.Hedge.Status != "open_detected_after_error" {
-		t.Errorf("hedge status: want open_detected_after_error, got %s", result.Hedge.Status)
+	if result.Hedge.Status != "open_reconciled_after_error" {
+		t.Errorf("hedge status: want open_reconciled_after_error, got %s", result.Hedge.Status)
+	}
+	if result.Hedge.OrderID != "hedge-attr-1" || result.Hedge.BTCNotional != 0.01 {
+		t.Errorf("attribution: want order hedge-attr-1 / 0.01 BTC, got %+v", result.Hedge)
 	}
 	row := store.only(t)
 	if row.Status != db.StatusCexCryptoWithdrawalInitiated {
 		t.Errorf("final status: want %s, got %s", db.StatusCexCryptoWithdrawalInitiated, row.Status)
+	}
+}
+
+func TestRun_Persist_HedgeErrorPositionOpenButOrderUnknown_Retries(t *testing.T) {
+	// The aggregate position shows a short, but this trade's order provably never
+	// landed (venue: unknown id) — the position belongs to another trade, so a
+	// retry with a fresh client id is safe and must happen.
+	svc := happyFake()
+	svc.hedgeFailFirstN = 1
+	svc.queryByClientErr = nil // default: ErrHedgeOrderNotFound
+	svc.livePositions = []*cexaccount.HedgeSnapshot{
+		{Venue: "binance_futures", Side: "flat"},
+		{Venue: "binance_futures", Side: "short", SizeBTC: 0.01}, // another trade's
+		{Venue: "binance_futures", Side: "short", SizeBTC: 0.02}, // + ours after retry
+	}
+	svc.queryByOrderResult = &cexaccount.HedgeOrderStatus{
+		Venue: "binance_futures", OrderID: "hedge-456", Status: "filled", FilledBTC: 0.01,
+	}
+	store := newFakeStore()
+
+	if _, err := New(svc, store).Run(context.Background(), persistOrder()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if svc.hedgeCallCount != 2 {
+		t.Fatalf("hedge should be retried once the failed attempt is proven absent, got %d calls", svc.hedgeCallCount)
+	}
+	if len(svc.hedgeClientIDs) != 2 || svc.hedgeClientIDs[0] == svc.hedgeClientIDs[1] {
+		t.Fatalf("retries must use distinct client order ids, got %q", svc.hedgeClientIDs)
 	}
 }
 
@@ -824,6 +910,9 @@ func hedgeFailedRow(t *testing.T, store *fakeStore, svc *fakeService) *db.Transa
 	if err := recordSpotBuy(store, id, svc.spotResult, 0.00999); err != nil {
 		t.Fatalf("recordSpotBuy: %v", err)
 	}
+	if err := recordHedgeAttempt(store, id, db.HedgeAttemptMeta{Attempt: 1, ClientOrderID: "tf-1-h1", Venue: "binance_futures"}); err != nil {
+		t.Fatalf("recordHedgeAttempt: %v", err)
+	}
 	if err := markHedgeFailed(store, id, svc.spotResult, errors.New("hedge unavailable")); err != nil {
 		t.Fatalf("markHedgeFailed: %v", err)
 	}
@@ -831,8 +920,12 @@ func hedgeFailedRow(t *testing.T, store *fakeStore, svc *fakeService) *db.Transa
 	return tx
 }
 
-func TestRecoverHedge_VenueShowsOpen_Advances(t *testing.T) {
+func TestRecoverHedge_OwnOrderFilled_Advances(t *testing.T) {
 	svc := happyFake()
+	// This trade's logged order filled and the live position covers it.
+	svc.queryByClientResult = &cexaccount.HedgeOrderStatus{
+		Venue: "binance_futures", OrderID: "hedge-rec-1", ClientOrderID: "tf-1-h1", Status: "filled", FilledBTC: 0.01,
+	}
 	svc.livePositions = []*cexaccount.HedgeSnapshot{{Venue: "binance_futures", Side: "short", SizeBTC: 0.01}}
 	store := newFakeStore()
 	tx := hedgeFailedRow(t, store, svc)
@@ -840,13 +933,28 @@ func TestRecoverHedge_VenueShowsOpen_Advances(t *testing.T) {
 	if err := New(svc, store).RecoverHedge(context.Background(), tx); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if row := store.only(t); row.Status != db.StatusCexTradeSuccessful {
-		t.Errorf("status: want %s, got %s", db.StatusCexTradeSuccessful, row.Status)
+	row := store.only(t)
+	if row.Status != db.StatusCexTradeSuccessful {
+		t.Fatalf("status: want %s, got %s", db.StatusCexTradeSuccessful, row.Status)
+	}
+	var bundle struct {
+		Hedge *cexaccount.HedgeOpenResult `json:"hedge"`
+	}
+	if err := json.Unmarshal(row.CexTransactionDetails, &bundle); err != nil {
+		t.Fatalf("unmarshal hedge bundle: %v", err)
+	}
+	if bundle.Hedge == nil || bundle.Hedge.OrderID != "hedge-rec-1" || bundle.Hedge.BTCNotional != 0.01 {
+		t.Fatalf("recovered hedge must attribute this trade's order, got %+v", bundle.Hedge)
 	}
 }
 
-func TestRecoverHedge_StillFlat_StaysForReview(t *testing.T) {
-	svc := happyFake() // LiveHedgePosition defaults to flat
+func TestRecoverHedge_PositionOpenButOwnOrderAbsent_StaysForReview(t *testing.T) {
+	// The aggregate position shows a full short, but this trade's logged order
+	// provably never landed: the position belongs to another trade and must
+	// never be recorded as this trade's hedge.
+	svc := happyFake()
+	svc.queryByClientErr = nil // default: ErrHedgeOrderNotFound
+	svc.livePositions = []*cexaccount.HedgeSnapshot{{Venue: "binance_futures", Side: "short", SizeBTC: 0.01}}
 	store := newFakeStore()
 	tx := hedgeFailedRow(t, store, svc)
 
@@ -855,5 +963,429 @@ func TestRecoverHedge_StillFlat_StaysForReview(t *testing.T) {
 	}
 	if row := store.only(t); row.Status != db.StatusHedgeFailedNeedsReview {
 		t.Errorf("status: want %s (unchanged), got %s", db.StatusHedgeFailedNeedsReview, row.Status)
+	}
+}
+
+func TestRecoverHedge_NoLoggedAttempts_StaysForReview(t *testing.T) {
+	// Without logged attempt ids there is no order-level proof possible — not
+	// even a matching aggregate position may advance the row.
+	svc := happyFake()
+	svc.livePositions = []*cexaccount.HedgeSnapshot{{Venue: "binance_futures", Side: "short", SizeBTC: 0.01}}
+	store := newFakeStore()
+	order := persistOrder()
+	id, _ := createTradeflowRow(store, order, "bc1qtest", "onchain_hub")
+	if err := recordSpotBuy(store, id, svc.spotResult, 0.00999); err != nil {
+		t.Fatalf("recordSpotBuy: %v", err)
+	}
+	if err := markHedgeFailed(store, id, svc.spotResult, errors.New("hedge unavailable")); err != nil {
+		t.Fatalf("markHedgeFailed: %v", err)
+	}
+	tx, _ := store.GetTransaction(id)
+
+	if err := New(svc, store).RecoverHedge(context.Background(), tx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if row := store.only(t); row.Status != db.StatusHedgeFailedNeedsReview {
+		t.Errorf("status: want %s (unchanged), got %s", db.StatusHedgeFailedNeedsReview, row.Status)
+	}
+	if svc.queryCallCount != 0 {
+		t.Errorf("no order query is possible without logged attempts, got %d", svc.queryCallCount)
+	}
+}
+
+func TestRecoverHedge_AmbiguousOrderQuery_StaysForReview(t *testing.T) {
+	svc := happyFake()
+	svc.queryByClientErr = errors.New("venue timeout")
+	svc.livePositions = []*cexaccount.HedgeSnapshot{{Venue: "binance_futures", Side: "short", SizeBTC: 0.01}}
+	store := newFakeStore()
+	tx := hedgeFailedRow(t, store, svc)
+
+	if err := New(svc, store).RecoverHedge(context.Background(), tx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if row := store.only(t); row.Status != db.StatusHedgeFailedNeedsReview {
+		t.Errorf("status: want %s (unchanged), got %s", db.StatusHedgeFailedNeedsReview, row.Status)
+	}
+}
+
+func TestRecoverHedge_StillFlat_StaysForReview(t *testing.T) {
+	svc := happyFake() // LiveHedgePosition defaults to flat
+	svc.livePositions = nil
+	svc.queryByClientResult = &cexaccount.HedgeOrderStatus{
+		Venue: "binance_futures", Status: "cancelled", FilledBTC: 0,
+	}
+	store := newFakeStore()
+	tx := hedgeFailedRow(t, store, svc)
+
+	if err := New(svc, store).RecoverHedge(context.Background(), tx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if row := store.only(t); row.Status != db.StatusHedgeFailedNeedsReview {
+		t.Errorf("status: want %s (unchanged), got %s", db.StatusHedgeFailedNeedsReview, row.Status)
+	}
+}
+
+// --- Hedge fill confirmation -----------------------------------------------
+
+func TestRun_Persist_HedgePlacedButFillUnconfirmed_ParksWithoutWithdrawal(t *testing.T) {
+	svc := happyFake()
+	svc.livePositions = nil // venue stays flat despite the placement receipt
+	svc.queryByOrderResult = &cexaccount.HedgeOrderStatus{
+		Venue: "binance_futures", OrderID: "hedge-456", Status: "open", FilledBTC: 0,
+	}
+	store := newFakeStore()
+
+	_, err := New(svc, store).Run(context.Background(), persistOrder())
+	if err == nil || !strings.Contains(err.Error(), "unconfirmed") {
+		t.Fatalf("expected unconfirmed-fill error, got %v", err)
+	}
+	if svc.hedgeCallCount != 1 {
+		t.Errorf("must not retry a placed-but-unconfirmed hedge (double-hedge risk); got %d calls", svc.hedgeCallCount)
+	}
+	if svc.withdrawCallCount != 0 {
+		t.Errorf("withdraw must not run without a confirmed hedge, called %d", svc.withdrawCallCount)
+	}
+	if row := store.only(t); row.Status != db.StatusHedgeFailedNeedsReview {
+		t.Errorf("status: want %s, got %s", db.StatusHedgeFailedNeedsReview, row.Status)
+	}
+}
+
+func TestRun_Persist_HedgeNilResult_FailsClosed(t *testing.T) {
+	svc := happyFake()
+	svc.hedgeResult = nil // OpenHedge returns (nil, nil): must error, never panic or advance
+	svc.livePositions = nil
+	store := newFakeStore()
+
+	_, err := New(svc, store).Run(context.Background(), persistOrder())
+	if err == nil {
+		t.Fatal("expected error for nil hedge result")
+	}
+	if svc.withdrawCallCount != 0 {
+		t.Errorf("withdraw must not run without a hedge result, called %d", svc.withdrawCallCount)
+	}
+	if row := store.only(t); row.Status != db.StatusHedgeFailedNeedsReview {
+		t.Errorf("status: want %s, got %s", db.StatusHedgeFailedNeedsReview, row.Status)
+	}
+}
+
+func TestRecordHedge_NilHedge_FailsClosed(t *testing.T) {
+	svc := happyFake()
+	store := newFakeStore()
+	order := persistOrder()
+	id, err := createTradeflowRow(store, order, "bc1qtest", "onchain_hub")
+	if err != nil {
+		t.Fatalf("createTradeflowRow: %v", err)
+	}
+	if err := recordHedge(store, id, order, svc.spotResult, nil); err == nil {
+		t.Fatal("expected error for nil hedge")
+	}
+	row, err := store.GetTransaction(id)
+	if err != nil {
+		t.Fatalf("GetTransaction: %v", err)
+	}
+	if row.Status != db.StatusCexTradeflowStarted {
+		t.Errorf("status: want %s (unchanged), got %s", db.StatusCexTradeflowStarted, row.Status)
+	}
+}
+
+// --- Ambiguity parks: no auto-retry, no auto-advance --------------------------
+
+func TestRun_Persist_HedgeBaselineUnknown_ParksWithoutPlacing(t *testing.T) {
+	svc := happyFake()
+	svc.liveErr = errors.New("venue unreachable") // baseline unreadable
+	store := newFakeStore()
+
+	_, err := New(svc, store).Run(context.Background(), persistOrder())
+	if err == nil || !strings.Contains(err.Error(), "baseline unknown") {
+		t.Fatalf("expected baseline-unknown park, got %v", err)
+	}
+	if svc.hedgeCallCount != 0 {
+		t.Errorf("no order may be placed without a baseline, got %d calls", svc.hedgeCallCount)
+	}
+	if row := store.only(t); row.Status != db.StatusHedgeFailedNeedsReview {
+		t.Errorf("status: want %s, got %s", db.StatusHedgeFailedNeedsReview, row.Status)
+	}
+}
+
+func TestRun_Persist_HedgeErrorPlusLiveQueryError_ParksWithoutRetry(t *testing.T) {
+	// The double-open: placement errored and the live check errored too, so the
+	// order may or may not have landed. Retrying could open a second hedge.
+	svc := happyFake()
+	svc.hedgeErr = errors.New("gateway timeout")
+	svc.queryByClientErr = errors.New("venue timeout") // order outcome unknown...
+	svc.livePositions = []*cexaccount.HedgeSnapshot{{Venue: "binance_futures", Side: "flat"}}
+	store := newFakeStore()
+
+	// ...and the position unreadable past the baseline: fail every live call
+	// except the first via a wrapping service.
+	wrapped := &failLiveAfterBaseline{fakeService: svc}
+	_, err := New(wrapped, store).Run(context.Background(), persistOrder())
+	if err == nil {
+		t.Fatal("expected park error when execution is ambiguous")
+	}
+	if svc.hedgeCallCount != 1 {
+		t.Errorf("ambiguous execution must not be retried; got %d hedge calls", svc.hedgeCallCount)
+	}
+	if svc.withdrawCallCount != 0 {
+		t.Errorf("withdraw must not run after an ambiguous hedge, called %d", svc.withdrawCallCount)
+	}
+	if row := store.only(t); row.Status != db.StatusHedgeFailedNeedsReview {
+		t.Errorf("status: want %s, got %s", db.StatusHedgeFailedNeedsReview, row.Status)
+	}
+}
+
+// failLiveAfterBaseline serves the first live query (baseline) then fails the rest.
+type failLiveAfterBaseline struct {
+	*fakeService
+}
+
+func (f *failLiveAfterBaseline) LiveHedgePosition(ctx context.Context, venue string) (*cexaccount.HedgeSnapshot, error) {
+	if f.fakeService.liveCallCount > 0 {
+		f.fakeService.liveCallCount++
+		return nil, errors.New("venue timeout")
+	}
+	return f.fakeService.LiveHedgePosition(ctx, venue)
+}
+
+func TestRun_Persist_HedgeErrorPlusOrderQueryError_ParksWithoutRetry(t *testing.T) {
+	// Placement errored; the order query fails so the outcome is unknown even
+	// though the live position reads flat. A flat aggregate read cannot prove a
+	// timed-out order never landed (propagation lag), so no retry.
+	svc := happyFake()
+	svc.hedgeErr = errors.New("gateway timeout")
+	svc.queryByClientErr = errors.New("order lookup timeout")
+	svc.livePositions = nil // flat
+	store := newFakeStore()
+
+	_, err := New(svc, store).Run(context.Background(), persistOrder())
+	if err == nil {
+		t.Fatal("expected park error when the order outcome is unknown")
+	}
+	if svc.hedgeCallCount != 1 {
+		t.Errorf("unknown order outcome must not be retried; got %d hedge calls", svc.hedgeCallCount)
+	}
+	if row := store.only(t); row.Status != db.StatusHedgeFailedNeedsReview {
+		t.Errorf("status: want %s, got %s", db.StatusHedgeFailedNeedsReview, row.Status)
+	}
+}
+
+func TestRun_Persist_HedgeDeadOrder_RetriesWithFreshID(t *testing.T) {
+	// The failed attempt's order is provably dead (rejected, zero fill) and the
+	// live read is clean: a retry with a fresh client id is safe.
+	svc := happyFake()
+	svc.hedgeFailFirstN = 1
+	svc.queryByClientResult = &cexaccount.HedgeOrderStatus{
+		Venue: "binance_futures", Status: "rejected", FilledBTC: 0,
+	}
+	store := newFakeStore()
+
+	if _, err := New(svc, store).Run(context.Background(), persistOrder()); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if svc.hedgeCallCount != 2 {
+		t.Fatalf("dead order should allow one retry, got %d calls", svc.hedgeCallCount)
+	}
+	if svc.hedgeClientIDs[0] == svc.hedgeClientIDs[1] {
+		t.Fatalf("retry reused client id %q", svc.hedgeClientIDs[0])
+	}
+}
+
+func TestRun_Persist_HedgeShortFill_ParksWithoutRetryOrWithdraw(t *testing.T) {
+	// Our order filled, but short of the notional: advancing would under-hedge,
+	// and retrying could over-hedge if the remainder fills late. Park.
+	svc := happyFake()
+	svc.livePositions = []*cexaccount.HedgeSnapshot{
+		{Venue: "binance_futures", Side: "flat"},
+		{Venue: "binance_futures", Side: "short", SizeBTC: 0.005},
+	}
+	svc.queryByOrderResult = &cexaccount.HedgeOrderStatus{
+		Venue: "binance_futures", OrderID: "hedge-456", Status: "partially_filled", FilledBTC: 0.005,
+	}
+	store := newFakeStore()
+
+	_, err := New(svc, store).Run(context.Background(), persistOrder())
+	if err == nil {
+		t.Fatal("expected park error on short fill")
+	}
+	if svc.hedgeCallCount != 1 {
+		t.Errorf("short-filled order must not be retried; got %d calls", svc.hedgeCallCount)
+	}
+	if svc.withdrawCallCount != 0 {
+		t.Errorf("withdraw must not run on a short fill, called %d", svc.withdrawCallCount)
+	}
+}
+
+func TestRun_Persist_HedgeNilResult_ParksWithoutRetry(t *testing.T) {
+	// (nil, nil) proves nothing about whether an order left the venue.
+	svc := happyFake()
+	svc.hedgeResult = nil
+	svc.livePositions = nil
+	store := newFakeStore()
+
+	if _, err := New(svc, store).Run(context.Background(), persistOrder()); err == nil {
+		t.Fatal("expected error for nil hedge result")
+	}
+	if svc.hedgeCallCount != 1 {
+		t.Errorf("nil receipt must not be retried; got %d calls", svc.hedgeCallCount)
+	}
+}
+
+// --- Durable per-trade client order ids ---------------------------------------
+
+func TestRun_Persist_HedgeAttemptIDsLoggedBeforePlacement(t *testing.T) {
+	svc := happyFake()
+	svc.hedgeFailFirstN = 1 // two attempts, two logged ids
+	store := newFakeStore()
+
+	result, err := New(svc, store).Run(context.Background(), persistOrder())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	row := store.only(t)
+	meta, err := db.ParseDexOfferCreation(row.DexOfferCreation)
+	if err != nil {
+		t.Fatalf("parse meta: %v", err)
+	}
+	if len(meta.HedgeAttempts) != 2 {
+		t.Fatalf("want 2 logged hedge attempts, got %+v", meta.HedgeAttempts)
+	}
+	wantFirst := fmt.Sprintf("tf-%d-h1", result.TransactionID)
+	wantSecond := fmt.Sprintf("tf-%d-h2", result.TransactionID)
+	if meta.HedgeAttempts[0].ClientOrderID != wantFirst || meta.HedgeAttempts[1].ClientOrderID != wantSecond {
+		t.Fatalf("attempt ids = %q/%q, want %q/%q",
+			meta.HedgeAttempts[0].ClientOrderID, meta.HedgeAttempts[1].ClientOrderID, wantFirst, wantSecond)
+	}
+	if meta.HedgeAttempts[1].OrderID != "hedge-456" {
+		t.Fatalf("second attempt should carry the venue order id, got %+v", meta.HedgeAttempts[1])
+	}
+	if len(svc.hedgeClientIDs) != 2 || svc.hedgeClientIDs[0] != wantFirst || svc.hedgeClientIDs[1] != wantSecond {
+		t.Fatalf("placed client ids = %q, want logged ids", svc.hedgeClientIDs)
+	}
+}
+
+func TestResumeFromTradeflowStartedReconcilesPriorPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status *cexaccount.HedgeOrderStatus
+		want   db.TransactionStatus
+	}{
+		{"filled", &cexaccount.HedgeOrderStatus{OrderID: "previous", Side: "short", Status: "filled", FilledBTC: 0.01}, db.StatusCexTradeSuccessful},
+		{"unknown", nil, db.StatusHedgeFailedNeedsReview},
+		{"working", &cexaccount.HedgeOrderStatus{Status: "partially_filled", Side: "short", FilledBTC: 0.0099}, db.StatusHedgeFailedNeedsReview},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, store, order := happyFake(), newFakeStore(), persistOrder()
+			id, err := createTradeflowRow(store, order, "bc1qtest", "onchain_hub")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := recordSpotBuy(store, id, svc.spotResult, 0.00999); err != nil {
+				t.Fatal(err)
+			}
+			if err := recordHedgeAttempt(store, id, db.HedgeAttemptMeta{Attempt: 1, ClientOrderID: hedgeClientOrderID(id, 1), Venue: order.HedgeVenue}); err != nil {
+				t.Fatal(err)
+			}
+			svc.queryByClientResult = tc.status
+			svc.livePositions = []*cexaccount.HedgeSnapshot{{Side: "short", SizeBTC: 0.01}}
+			if err := New(svc, store).ResumeFromTradeflowStarted(context.Background(), store.only(t)); err != nil {
+				t.Fatal(err)
+			}
+			if svc.hedgeCallCount != 0 || svc.queryCallCount != 1 || store.only(t).Status != tc.want {
+				t.Fatalf("placement=%v queries=%d status=%s", svc.hedgeClientIDs, svc.queryCallCount, store.only(t).Status)
+			}
+		})
+	}
+}
+
+func TestHedgeClientOrderIDFitsEveryVenue(t *testing.T) {
+	// INTX allows at most 18 chars; Binance's charset covers [./A-Z:/a-z0-9_-].
+	for _, txID := range []uint{0, 1, 42, 999999999} {
+		for attempt := 1; attempt <= hedgeMaxAttempts; attempt++ {
+			id := hedgeClientOrderID(txID, attempt)
+			if len(id) > 18 {
+				t.Fatalf("id %q exceeds 18 chars", id)
+			}
+			for _, r := range id {
+				if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+					t.Fatalf("id %q uses %q, outside the venue charset", id, r)
+				}
+			}
+		}
+	}
+	if hedgeClientOrderID(7, 1) != hedgeClientOrderID(7, 1) {
+		t.Fatal("attempt keys must be deterministic per (tx, attempt)")
+	}
+	if hedgeClientOrderID(7, 1) == hedgeClientOrderID(7, 2) {
+		t.Fatal("attempt keys must differ per attempt")
+	}
+	// Absurd ids still produce a short deterministic key, never an overlong one.
+	huge := hedgeClientOrderID(18446744073709551615, 3)
+	if len(huge) > 18 || huge != hedgeClientOrderID(18446744073709551615, 3) {
+		t.Fatalf("huge tx id produced %q", huge)
+	}
+	if ephemeralHedgeBase() == ephemeralHedgeBase() {
+		t.Fatal("ephemeral bases must differ per invocation")
+	}
+	if len(ephemeralHedgeBase()+"-1") > 18 {
+		t.Fatal("ephemeral attempt key exceeds 18 chars")
+	}
+}
+
+func TestRunParksUnconfirmedSpotBeforeHedgeOrWithdrawal(t *testing.T) {
+	for _, kind := range []string{"nil", "no execution", "missing ID", "zero", "unknown", "incomplete", "partial"} {
+		t.Run(kind, func(t *testing.T) {
+			svc, store := happyFake(), newFakeStore()
+			switch kind {
+			case "nil":
+				svc.spotResult = nil
+			case "no execution":
+				svc.spotResult.Execution = nil
+			case "missing ID":
+				svc.spotResult.OrderID = ""
+			case "zero":
+				svc.spotResult.Execution.FilledBTC = 0
+			case "unknown":
+				svc.spotResult.Execution.OrderStatus = "unknown"
+			case "incomplete":
+				svc.spotResult.Execution.PollIncomplete = true
+			case "partial":
+				svc.spotResult.Execution.OrderStatus = "partially_filled"
+			}
+			tf := New(svc, store)
+			if _, err := tf.Run(context.Background(), persistOrder()); err == nil {
+				t.Fatal("unconfirmed buy succeeded")
+			}
+			row := store.only(t)
+			if row.Status != db.StatusCexTradeflowNeedsReview || row.CexBitcoinAmount != 0 {
+				t.Fatalf("unconfirmed buy recorded as %s, amount=%f", row.Status, row.CexBitcoinAmount)
+			}
+			if svc.spotResult != nil && svc.spotResult.OrderID != "" && !strings.Contains(string(row.CexTransactionDetails), svc.spotResult.OrderID) {
+				t.Fatal("lost order ID")
+			}
+			// A legacy Started row with this receipt must also fail closed.
+			row.Status = db.StatusCexTradeflowStarted
+			if err := tf.ResumeFromTradeflowStarted(context.Background(), row); err != nil {
+				t.Fatal(err)
+			}
+			if store.only(t).Status != db.StatusCexTradeflowNeedsReview || svc.spotCallCount != 1 || svc.hedgeCallCount+svc.withdrawCallCount != 0 {
+				t.Fatal("unconfirmed spot triggered further activity")
+			}
+		})
+	}
+}
+
+func TestHedgeReceiptUsesConfirmedLotSize(t *testing.T) {
+	svc, store := happyFake(), newFakeStore()
+	svc.hedgeResult.BTCNotional = 0.01
+	svc.queryByOrderResult = &cexaccount.HedgeOrderStatus{OrderID: "hedge-456", Side: "short", Status: "filled", FilledBTC: 0.00999}
+	if _, err := New(svc, store).Run(context.Background(), persistOrder()); err != nil {
+		t.Fatal(err)
+	}
+	var receipt cexaccount.HedgeOpenResult
+	if err := json.Unmarshal(store.only(t).CexCounterPositionOpenDetails, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	if receipt.BTCNotional != 0.00999 {
+		t.Fatalf("close would use requested amount instead of fill: %+v", receipt)
 	}
 }

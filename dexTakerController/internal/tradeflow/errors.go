@@ -21,7 +21,44 @@ const (
 	CodeBookkeepingFailed = "bookkeeping_failed"
 	CodeNeedsReconcile    = "needs_reconciliation"
 	CodeTradeflowOff      = "tradeflow_unavailable"
+	// CodeIdempotencyConflict marks a retried execution whose key (or
+	// transaction) is already owned by another trade: in-flight, parked for
+	// review, or bound to a different quote. The dashboard must not retry
+	// with a fresh key; it polls the returned transaction instead.
+	CodeIdempotencyConflict = "idempotency_conflict"
+	// CodeIdempotencyRequired marks a new execution request without a key.
+	CodeIdempotencyRequired = "idempotency_key_required"
 )
+
+// IdempotencyConflict is returned when an execution request must not start
+// financial steps because its idempotency key or transaction is already owned:
+// the first attempt is still in flight, is parked for review, or finished a
+// different trade. TransactionID is the owning trade (0 when the winner has
+// not bound its Started row yet).
+type IdempotencyConflict struct {
+	TransactionID uint
+	Reason        string
+}
+
+func (e *IdempotencyConflict) Error() string {
+	if e == nil {
+		return "tradeflow: idempotent execution conflict"
+	}
+	if e.TransactionID > 0 {
+		return fmt.Sprintf("tradeflow: execution is already owned by transaction %d: %s", e.TransactionID, e.Reason)
+	}
+	return fmt.Sprintf("tradeflow: execution already in progress: %s", e.Reason)
+}
+
+// ConflictTransactionID extracts the owning transaction from an
+// IdempotencyConflict error.
+func ConflictTransactionID(err error) (uint, bool) {
+	var conflict *IdempotencyConflict
+	if errors.As(err, &conflict) && conflict != nil {
+		return conflict.TransactionID, true
+	}
+	return 0, false
+}
 
 // Trade legs, used by the dashboard to show which part of a trade failed.
 const (

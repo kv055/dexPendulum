@@ -374,13 +374,30 @@ func NewTransactionRepository(db *gorm.DB) *TransactionRepository {
 	return &TransactionRepository{db: db}
 }
 
+// transactionWrite leaves unset optional fields NULL on insert and preserves
+// their stored values on update. Empty provider/refill strings and zero
+// required liquidity violate the PostgreSQL enum and CHECK constraints.
+func (r *TransactionRepository) transactionWrite(tx *Transaction) *gorm.DB {
+	var omit []string
+	if tx.CexHedgingPosition == "" {
+		omit = append(omit, "CexHedgingPosition")
+	}
+	if tx.BTCPoolRefillStatus == "" {
+		omit = append(omit, "BTCPoolRefillStatus")
+	}
+	if tx.BTCRequiredLiquidity == 0 {
+		omit = append(omit, "BTCRequiredLiquidity")
+	}
+	return r.db.Omit(omit...)
+}
+
 // CreateTransaction creates a new transaction record
 func (r *TransactionRepository) CreateTransaction(tx *Transaction) error {
 	if err := r.assignPrimaryWalletAddress(tx); err != nil {
 		return err
 	}
 	r.maybeResolveOfferDBID(tx)
-	if err := r.db.Create(tx).Error; err != nil {
+	if err := r.transactionWrite(tx).Create(tx).Error; err != nil {
 		return fmt.Errorf("failed to create transaction: %w", err)
 	}
 	return nil
@@ -590,20 +607,7 @@ func (r *TransactionRepository) UpdateTransaction(tx *Transaction) error {
 		return errors.New("transaction ID is required for update")
 	}
 	r.maybeResolveOfferDBID(tx)
-	query := r.db
-	if IsDurableRoboSats(tx) {
-		// Save includes zero values; optional enum/check-constrained fields
-		// must remain SQL NULL until this trade has a value for them.
-		var omit []string
-		if tx.CexHedgingPosition == "" {
-			omit = append(omit, "CexHedgingPosition")
-		}
-		if tx.BTCPoolRefillStatus == "" {
-			omit = append(omit, "BTCPoolRefillStatus")
-		}
-		query = query.Omit(omit...)
-	}
-	if err := query.Save(tx).Error; err != nil {
+	if err := r.transactionWrite(tx).Save(tx).Error; err != nil {
 		return fmt.Errorf("failed to update transaction: %w", err)
 	}
 	return nil

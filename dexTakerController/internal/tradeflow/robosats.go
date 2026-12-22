@@ -44,11 +44,19 @@ func (tf *TradeFlow) QuoteRoboSats(ctx context.Context, input robosats.QuoteInpu
 
 // A numeric order ID alone cannot identify the transaction to prepare.
 func matchesRoboSatsAdmission(existing *db.Transaction, order Order) bool {
-	if order.QuoteID == "" || existing.Status != db.StatusTransactionNeedsReview || existing.Dex != db.DexRoboSats || existing.DexOfferID != order.OfferID {
+	if existing == nil || !isRoboOrder(order) || existing.Status != db.StatusTransactionNeedsReview ||
+		existing.Dex != db.DexRoboSats || existing.DexOfferID != order.OfferID {
+		return false
+	}
+	if existing.TransactionComplete || existing.CexBitcoinAmount != 0 || len(existing.CexTransactionDetails) != 0 ||
+		len(existing.CexToDexWithdrawalTxDetails) != 0 || len(existing.CexCounterPositionOpenDetails) != 0 {
 		return false
 	}
 	meta, err := db.ParseDexOfferCreation(existing.DexOfferCreation)
 	if err != nil {
+		return false
+	}
+	if meta.TradeflowAt != nil || len(meta.HedgeAttempts) != 0 || len(meta.Execution) != 0 {
 		return false
 	}
 	coordinator := stringFromOfferJSON(meta.SelectedOffer, "venue_coordinator_id")
@@ -200,7 +208,7 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				return park("liquidity preparation was interrupted; reconcile its outcome before resuming")
 			}
 			_, err = tf.resumeRoboSatsHedgeless(ctx, tx.ID, order)
-		case db.StatusCexTradeflowStarted, db.StatusHedgeFailedNeedsReview, db.StatusCexTradeSuccessful:
+		case db.StatusCexTradeflowStarted, db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview, db.StatusCexTradeSuccessful:
 			// A CEX call may have succeeded without a local receipt. Existing
 			// cross-venue recovery cannot prove absence of a delayed fill. Do not
 			// re-buy, re-hedge or re-withdraw automatically in this ambiguity.

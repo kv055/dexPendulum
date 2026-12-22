@@ -101,9 +101,8 @@ func createTradeflowRow(store transactionStore, order Order, target string, sett
 				return 0, fmt.Errorf("RoboSats transaction has already started or is not the admitted offer")
 			}
 			tx.DexOfferDBID = existing.DexOfferDBID
-		}
-		if hasFinancialReceipt(existing) {
-			return existing.ID, nil
+		} else if hasFinancialReceipt(existing) {
+			return 0, fmt.Errorf("transaction already has financial activity")
 		}
 		tx.ID = existing.ID
 		tx.CreatedAt = existing.CreatedAt
@@ -129,6 +128,19 @@ func mutateRow(store transactionStore, id uint, mutate func(*db.Transaction)) er
 	return store.UpdateTransaction(existing)
 }
 
+// Keep any exchange receipt for the operator, without promoting a provisional
+// amount to the trade's confirmed BTC balance.
+func parkUnconfirmedSpot(store transactionStore, id uint, spot *cexaccount.SpotOrderResult) error {
+	details, err := bundleCexDetails(spot, nil, nil)
+	if err != nil {
+		return err
+	}
+	return mutateRow(store, id, func(tx *db.Transaction) {
+		tx.CexTransactionDetails = details
+		tx.SetStatus(db.StatusCexTradeflowNeedsReview, "spot order has no confirmed final fill; reconcile before continuing")
+	})
+}
+
 // recordSpotBuy persists the spot fill immediately after it succeeds.
 func recordSpotBuy(store transactionStore, id uint, spot *cexaccount.SpotOrderResult, filledBTC float64) error {
 	details, err := bundleCexDetails(spot, nil, nil)
@@ -146,6 +158,9 @@ func recordSpotBuy(store transactionStore, id uint, spot *cexaccount.SpotOrderRe
 // recordHedge persists the hedge immediately after it opens, advancing the row to
 // StatusCexTradeSuccessful (spot + hedge done, withdrawal not yet sent).
 func recordHedge(store transactionStore, id uint, order Order, spot *cexaccount.SpotOrderResult, hedge *cexaccount.HedgeOpenResult) error {
+	if hedge == nil {
+		return fmt.Errorf("record hedge: no hedge result to persist")
+	}
 	details, err := bundleCexDetails(spot, hedge, nil)
 	if err != nil {
 		return err
@@ -160,6 +175,61 @@ func recordHedge(store transactionStore, id uint, order Order, spot *cexaccount.
 		tx.CexTransactionDetails = details
 		tx.CexCounterPositionOpenDetails = hedgeOpen
 	})
+}
+
+// recordHedgeAttempt durably logs one hedge placement attempt on the row BEFORE
+// the order is sent (or attaches the venue's order id to an already-logged
+// attempt when orderID is set). The log is what lets recovery reconcile by
+// order id; without it a timed-out placement is unattributable, so callers
+// must park the trade when this write fails.
+func recordHedgeAttempt(store transactionStore, id uint, attempt db.HedgeAttemptMeta) error {
+	if strings.TrimSpace(attempt.ClientOrderID) == "" {
+		return fmt.Errorf("record hedge attempt: client order id is required")
+	}
+	if strings.TrimSpace(attempt.At) == "" {
+		attempt.At = time.Now().UTC().Format(time.RFC3339)
+	}
+	tx, err := store.GetTransaction(id)
+	if err != nil {
+		return err
+	}
+	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+	if err != nil {
+		return err
+	}
+	updated := false
+	for i := range meta.HedgeAttempts {
+		if strings.EqualFold(strings.TrimSpace(meta.HedgeAttempts[i].ClientOrderID), strings.TrimSpace(attempt.ClientOrderID)) {
+			if strings.TrimSpace(attempt.OrderID) != "" {
+				meta.HedgeAttempts[i].OrderID = strings.TrimSpace(attempt.OrderID)
+			}
+			if strings.TrimSpace(attempt.Venue) != "" {
+				meta.HedgeAttempts[i].Venue = strings.TrimSpace(attempt.Venue)
+			}
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		meta.HedgeAttempts = append(meta.HedgeAttempts, attempt)
+	}
+	tx.DexOfferCreation, err = db.MarshalDexOfferCreation(meta)
+	if err != nil {
+		return err
+	}
+	return store.UpdateTransaction(tx)
+}
+
+// hedgeAttempts loads the durable hedge attempt log from a row.
+func hedgeAttempts(tx *db.Transaction) []db.HedgeAttemptMeta {
+	if tx == nil {
+		return nil
+	}
+	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+	if err != nil {
+		return nil
+	}
+	return meta.HedgeAttempts
 }
 
 // markHedgeFailed records that the spot filled but the hedge could not be opened or
@@ -224,6 +294,7 @@ func recordWithdrawal(store transactionStore, id uint, order Order, spot *cexacc
 			TradeflowAt:    &now,
 			TradeflowOrder: orderSnapshot,
 			BisqExecution:  existingMeta.BisqExecution,
+			HedgeAttempts:  existingMeta.HedgeAttempts,
 		}
 		if meta.BisqExecution == nil {
 			meta.BisqExecution = order.BisqPlan
@@ -262,6 +333,85 @@ func hasFinancialReceipt(tx *db.Transaction) bool {
 	default:
 		return true
 	}
+}
+
+// executionState classifies a persisted row for idempotent admission: fresh
+// rows may proceed to financial steps, complete rows replay their recorded
+// result, and owned rows (partial receipts, parked, or in-flight) must never
+// re-execute.
+type executionState int
+
+const (
+	stateFresh executionState = iota
+	stateComplete
+	stateOwned
+)
+
+// classifyExecution sorts a persisted trade into fresh/complete/owned. A row
+// is complete only when Run's own terminal write is present: the withdrawal
+// leg for hedgefull, the DEX-taken status for hedgeless. Anything with
+// receipts short of that is owned (in-flight, parked, or half-finished) and
+// must be reconciled, never re-driven.
+func classifyExecution(tx *db.Transaction) (executionState, *Result) {
+	if tx == nil || !hasFinancialReceipt(tx) {
+		return stateFresh, nil
+	}
+	switch tx.Status {
+	case db.StatusDexPositionTaken, db.StatusDexFiatHasArrived, db.StatusDexPositionReleased:
+		return stateComplete, replayResultFromRow(tx)
+	}
+	var bundle struct {
+		Withdrawal *WithdrawalResult `json:"withdrawal"`
+	}
+	if err := json.Unmarshal(tx.CexTransactionDetails, &bundle); err == nil && bundle.Withdrawal != nil {
+		return stateComplete, replayResultFromRow(tx)
+	}
+	return stateOwned, nil
+}
+
+// replayResultFromRow rebuilds the Run result from the row's persisted legs so
+// a retried execution returns the recorded outcome instead of trading again.
+// Legs that were never recorded stay nil; the transaction id is always set.
+func replayResultFromRow(tx *db.Transaction) *Result {
+	res := &Result{TransactionID: tx.ID, TradeMode: tx.TradeMode}
+	var bundle struct {
+		Spot       *cexaccount.SpotOrderResult `json:"spot"`
+		Hedge      *cexaccount.HedgeOpenResult `json:"hedge"`
+		Withdrawal *WithdrawalResult           `json:"withdrawal"`
+	}
+	if err := json.Unmarshal(tx.CexTransactionDetails, &bundle); err == nil {
+		res.SpotBuy, res.Hedge, res.Withdrawal = bundle.Spot, bundle.Hedge, bundle.Withdrawal
+	}
+	if len(tx.CexToDexWithdrawalTxDetails) > 0 {
+		var relay db.CexToDexRelayDetails
+		if err := json.Unmarshal(tx.CexToDexWithdrawalTxDetails, &relay); err == nil &&
+			(strings.TrimSpace(relay.TxID) != "" || strings.TrimSpace(relay.PaymentHash) != "") {
+			res.DEXFunding = &DEXFundingResult{
+				Exchange:    string(tx.Dex),
+				Method:      relay.PaymentMethod,
+				AmountBTC:   float64(relay.AmountSat) / 1e8,
+				TxID:        relay.TxID,
+				PaymentHash: relay.PaymentHash,
+				Destination: relay.DepositAddress,
+				Status:      "funded",
+			}
+		}
+	}
+	if details := decodeRefillDetails(tx.BTCPoolRefillDetails); len(details.Attempts) > 0 {
+		last := details.Attempts[len(details.Attempts)-1]
+		if res.SpotBuy == nil {
+			res.SpotBuy = last.Spot
+		}
+		if res.Withdrawal == nil {
+			res.Withdrawal = last.Withdrawal
+		}
+		res.PoolRefill = &PoolRefillResult{
+			TargetBTC: tx.BTCPoolTargetBTC,
+			Status:    tx.BTCPoolRefillStatus,
+			Attempt:   last.Attempt,
+		}
+	}
+	return res
 }
 
 // bundleCexDetails serializes the spot/hedge/withdrawal outcomes known so far into

@@ -347,6 +347,24 @@ describe('TradeTracingPanel trade errors', () => {
     expect(await screen.findByText(/The trade may still have started; check the Transactions panel/)).toBeTruthy();
   });
 
+  it('reuses the idempotency key when the same confirmation is retried', async () => {
+    vi.mocked(cexPreTradeCheck).mockResolvedValue({ ok: true, checks: [{ name: 'capital', label: 'Capital', passed: true, message: 'ok' }] });
+    vi.mocked(cexTradeflow).mockRejectedValueOnce(new ApiError('Could not reach the dashboard server.', { status: 0, detail: 'Failed to fetch' }));
+    const user = userEvent.setup();
+    renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
+    await user.click(screen.getByRole('button', { name: 'Start trade' }));
+    await user.click(await screen.findByRole('button', { name: 'Confirm buy' }));
+    expect(await screen.findByText(/The trade may still have started/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Preview' }));
+    await user.click(screen.getByRole('button', { name: 'Start trade' }));
+    await user.click(await screen.findByRole('button', { name: 'Confirm buy' }));
+    await waitFor(() => expect(cexTradeflow).toHaveBeenCalledTimes(2));
+    const first = vi.mocked(cexTradeflow).mock.calls[0][0] as { idempotency_key?: string };
+    const second = vi.mocked(cexTradeflow).mock.calls[1][0] as { idempotency_key?: string };
+    expect(first.idempotency_key).toEqual(expect.any(String));
+    expect(second.idempotency_key).toBe(first.idempotency_key);
+  });
+
   it('discards a saved Bisq acceptance when the backend reports the quote expired', async () => {
     const user = userEvent.setup();
     window.localStorage.setItem('bisq-acceptance:offer-1', JSON.stringify({ quote_id: 'old', idempotency_key: 'k' }));
