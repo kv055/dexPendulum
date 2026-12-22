@@ -191,6 +191,7 @@ jobs:
           set -Eeuo pipefail
           bash scripts/test-image-service-inputs.sh
           bash scripts/test-bisq-pins.sh
+          bash scripts/test-renovate.sh
           python3 scripts/test-release-images.py
           python3 scripts/test-promote-pr-body.py
           bash deploy/test-transactional-deploy.sh
@@ -359,7 +360,7 @@ jobs:
           cache: npm
           cache-dependency-path: dexMonitor/react-frontend/package-lock.json
 
-      - run: npm ci
+      - run: npm ci --strict-peer-deps
 
       - name: Verify generated API contracts
         run: npm run check:api-contract
@@ -459,6 +460,12 @@ jobs:
       - name: Decide whether Renovate is due
         id: due
         run: bash scripts/renovate-due.sh check
+
+      - uses: actions/setup-node@v7
+        if: steps.due.outputs.due == 'true'
+        with:
+          node-version: 26
+          package-manager-cache: false
 
       - name: Restore Renovate cache
         if: steps.due.outputs.due == 'true'

@@ -270,7 +270,7 @@ with zipfile.ZipFile(dbp_path, "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr(f"projects/{project_name}/.project", project_xml)
     # Explicit directory entries (trailing slash) are required: the importer
     # calls ZipFile.getEntry(path) then ZipEntry.isDirectory() to decide whether
-    # to recurse. Without a "...​/.dbeaver/" entry the folder resource resolves to
+    # to recurse. Without a ".../.dbeaver/" entry the folder resource resolves to
     # null and its children are never extracted.
     z.writestr(f"projects/{project_name}/", b"")
     z.writestr(f"projects/{project_name}/.dbeaver/", b"")

@@ -90,8 +90,8 @@ backend-check: ## Test, vet, lint, and report dead backend Go code in every modu
 	@BACKEND_TOOLS_DIR=$(BACKEND_TOOLS_DIR) bash scripts/backend-check.sh
 
 api-install: ## Install the pinned OpenAPI toolchain
-	npm --prefix tools/openapi ci
-	npm --prefix dexMonitor/react-frontend ci
+	npm --prefix tools/openapi ci --strict-peer-deps
+	npm --prefix dexMonitor/react-frontend ci --strict-peer-deps
 	go -C tools/openapi mod download
 
 api-bundle: ## Build self-contained OpenAPI bundles for generators and Swagger

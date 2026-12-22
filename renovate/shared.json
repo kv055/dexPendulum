@@ -19,6 +19,7 @@
   "minimumReleaseAge": "3 days",
   "internalChecksFilter": "strict",
   "automerge": false,
+  "rebaseWhen": "behind-base-branch",
   "osvVulnerabilityAlerts": true,
   "vulnerabilityAlerts": {
     "enabled": true,
@@ -54,7 +55,7 @@
       "groupSlug": "all"
     },
     {
-      "description": "One branch-mode post-upgrade task for the whole PR: scripts/renovate/post-upgrade.sh looks at what the branch changed and runs npm-peer-sync.sh (peer-compatible npm set + lock), go-mod-sync.sh (go mod tidy in every module, commons first; fails on a Go minor raise) and the OpenAPI regeneration (make api-generate) only where needed. One script instead of per-manager task rules so the order is fixed (npm first, since it picks the redocly/openapi-typescript versions, then Go, then API regeneration with both in place); Renovate dedupes identical branch-mode tasks, so it runs once per branch. Renovate's own npm lock step still runs before the task, so the top-level npmrc (legacy-peer-deps, allow-remote for tarball-URL deps such as Tailwind's wasm package) keeps that superseded step from failing; npm-peer-sync itself resolves peers strictly.",
+      "description": "Run once per branch to tidy dependent Go modules and regenerate API contracts. npm peer constraints are applied before lookup by scripts/renovate-run.sh. Only collect generated outputs from the task.",
       "matchPackageNames": [
         "*"
       ],
@@ -63,7 +64,13 @@
           "bash /tmp/renovate-tools/post-upgrade.sh {{{baseBranch}}}"
         ],
         "fileFilters": [
-          "**/*"
+          "**/go.mod",
+          "**/go.sum",
+          "api-docs/specs/**/*.openapi.yaml",
+          "**/internal/api/gen/**/*.gen.go",
+          "**/internal/api/gen/**/*.gen_test.go",
+          "commons/api/client/**/*.gen.go",
+          "dexMonitor/react-frontend/src/generated/*.ts"
         ],
         "executionMode": "branch",
         "installTools": {
@@ -185,7 +192,7 @@
   ],
   "separateMajorMinor": false,
   "separateMultipleMajor": false,
-  "npmrc": "legacy-peer-deps=true\nallow-remote=all",
+  "npmrc": "strict-peer-deps=true\nallow-remote=all",
   "customManagers": [
     {
       "customType": "regex",
