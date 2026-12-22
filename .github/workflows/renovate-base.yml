@@ -1,0 +1,52 @@
+name: Restore Renovate base after promotion
+
+on:
+  pull_request:
+    branches: [main]
+    types: [closed]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  restore-base:
+    if: >-
+      github.event.pull_request.merged &&
+      github.head_ref == 'develop' &&
+      github.event.pull_request.head.repo.id == github.event.repository.id
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Return stacked dependency updates to develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.event.repository.id }}
+          PROMOTION: ${{ github.event.number }}
+        run: |
+          set -euo pipefail
+          stack=$(gh api graphql -F owner='{owner}' -F name='{repo}' -F pr="$PROMOTION" \
+            -f query='query($owner:String!, $name:String!, $pr:Int!) {
+              repository(owner:$owner, name:$name) {
+                pullRequest(number:$pr) { stack { number } }
+              }
+            }' --jq '.data.repository.pullRequest.stack.number // empty')
+          [[ -n "$stack" ]] || exit 0
+
+          # GitHub moves the next PR to main on merge. Unstack affects every
+          # eligible PR, so only handle a promotion with one Renovate PR.
+          api="repos/$GH_REPO"
+          number=$(gh api "$api/stacks/$stack" | jq -r \
+            --argjson promotion "$PROMOTION" --argjson repo "$REPO_ID" '
+              select(.open and .base.ref == "main")
+              | .pull_requests
+              | select(length == 2 and .[0].number == $promotion and .[0].merged_at)
+              | .[1]
+              | select(.state == "open" and .head.repo.id == $repo
+                  and (.head.ref | startswith("renovate/")))
+              | .number')
+          [[ -n "$number" ]] || exit 0
+
+          gh api --method POST "$api/stacks/$stack/unstack" --silent
+          gh api --method PATCH "$api/pulls/$number" -f base=develop --silent
+          echo "Restored #$number to develop after promotion #$PROMOTION."
