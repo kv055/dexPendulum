@@ -1,0 +1,31 @@
+package main
+
+import "testing"
+
+func TestLiveTradingRequiresBothGatesAndValidLimits(t *testing.T) {
+	for _, key := range []string{"ENABLE_LIVE_TRADING", "ENABLE_AUTOMATED_TRADEFLOW_WORKERS", "MAX_TRADE_BTC", "MAX_TRADES_24H"} {
+		t.Setenv(key, "")
+	}
+	if tradeLimits().Enabled {
+		t.Fatal("enabled by default")
+	}
+	t.Setenv("ENABLE_AUTOMATED_TRADEFLOW_WORKERS", "true")
+	if tradeLimits().Enabled {
+		t.Fatal("workers enabled live trading")
+	}
+	t.Setenv("ENABLE_LIVE_TRADING", "true")
+	if limits := tradeLimits(); !limits.Enabled || limits.MaxBTC != .001 || limits.MaxTrades24h != 3 {
+		t.Fatalf("unexpected limits %+v", limits)
+	}
+	for _, value := range []string{"0", "-1", "NaN", "Infinity", "invalid"} {
+		t.Setenv("MAX_TRADE_BTC", value)
+		if tradeLimits().Enabled {
+			t.Fatalf("accepted cap %q", value)
+		}
+	}
+	t.Setenv("MAX_TRADE_BTC", ".001")
+	t.Setenv("MAX_TRADES_24H", "0")
+	if tradeLimits().Enabled {
+		t.Fatal("accepted invalid count")
+	}
+}

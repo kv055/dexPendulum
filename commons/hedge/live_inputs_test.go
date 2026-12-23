@@ -21,7 +21,7 @@ func TestFetchKrakenPerpInputs(t *testing.T) {
 		"volumesByFeeSchedule": map[string]any{"sched-1": 100000.0},
 	})
 
-	got, err := FetchKrakenPerpInputs("PI_XBTUSD", credentials)
+	got, err := FetchKrakenPerpInputs("PF_XBTUSD", credentials)
 	if err != nil {
 		t.Fatalf("FetchKrakenPerpInputs returned error: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestFetchKrakenPerpInputsWithoutTradingVolumeUsesBaseTier(t *testing.T) {
 		"volumesByFeeSchedule": map[string]any{},
 	})
 
-	got, err := FetchKrakenPerpInputs("PI_XBTUSD", credentials)
+	got, err := FetchKrakenPerpInputs("PF_XBTUSD", credentials)
 	if err != nil {
 		t.Fatalf("FetchKrakenPerpInputs returned error: %v", err)
 	}
@@ -57,7 +57,7 @@ func TestFetchKrakenPerpInputsRejectsVolumeError(t *testing.T) {
 		"error":  "authenticationError",
 	})
 
-	if _, err := FetchKrakenPerpInputs("PI_XBTUSD", credentials); err == nil {
+	if _, err := FetchKrakenPerpInputs("PF_XBTUSD", credentials); err == nil {
 		t.Fatal("expected an error for a failed fee schedule volume lookup")
 	}
 }

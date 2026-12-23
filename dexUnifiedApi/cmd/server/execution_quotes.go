@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -70,6 +71,10 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 	}
 	if paymentMethod == "" {
 		apiFail(w, http.StatusBadRequest, "payment_method_required", "This offer accepts several payment methods. Choose one before requesting a quote.")
+		return
+	}
+	if !slices.Contains(offer.PaymentMethods, paymentMethod) {
+		apiFail(w, http.StatusConflict, "payment_method_changed", "This payment method is no longer offered.")
 		return
 	}
 	nativeID := ""
@@ -137,11 +142,39 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 	}
 	btcAmount, fiatAmount = sized.BTC, sized.Fiat
 
+	if (unit == "btc" && amount != btcAmount) || (unit == "fiat" && amount != fiatAmount) {
+		apiFail(w, http.StatusConflict, "amount_changed", "The venue cannot execute the exact amount entered. Check the amount and precision.")
+		return
+	}
+	if strings.EqualFold(offer.Exchange, "mostro") && math.Trunc(fiatAmount) != fiatAmount {
+		apiFail(w, http.StatusBadRequest, "invalid_amount", "Mostro needs a whole fiat amount.")
+		return
+	}
 	settings := hub.snapshotRoutingSettings()
+	now := time.Now().UTC()
+	seen, seenErr := parseOfferSeen(offer.LastSeen)
+	if seenErr != nil || now.Sub(seen) > 5*time.Minute || seen.After(now.Add(10*time.Second)) {
+		apiFail(w, http.StatusConflict, "offer_stale", "The order book has no recent observation of this offer. Refresh it before trading.")
+		return
+	}
+	if settings.SnapshotRevision <= 0 || settings.ConfigVersion <= 0 || settings.AmountFiat == nil || *settings.AmountFiat <= 0 ||
+		!strings.EqualFold(settings.FiatCurrency, offer.FiatCurrency) || settings.TargetDirection != "bid" || marketSideForOffer(offer.Direction) != "bid" ||
+		(settings.TradeMode != tradecost.TradeModeHedgelessDoubleCollateral && settings.TradeMode != tradecost.TradeModeHedgefullSingleCollateral) ||
+		offer.ReferencePrice <= 0 || math.IsNaN(offer.ReferencePrice) || math.IsInf(offer.ReferencePrice, 0) || btcAmount <= 0 || fiatAmount <= 0 ||
+		btcAmount*offer.ReferencePrice > *settings.AmountFiat+1e-8 {
+		apiFail(w, http.StatusConflict, "unsupported_route", "The offer or size is outside the current trading settings.")
+		return
+	}
+	settings.ResolvedAt = now.Format(time.RFC3339Nano)
 	pct := computeDirectionalPremiumPct(offer.Direction, offerPrice, offer.ReferencePrice)
+	if pct <= 0 {
+		apiFail(w, http.StatusConflict, "non_positive_premium", "This offer has no positive premium at the current reference price.")
+		return
+	}
 	spot, hedge := hub.capabilityExclusions()
 	_, _, bd := computeNetPremiumFieldsFull(pct, btcAmount, offer.ReferencePrice, offer.Exchange, offer.Direction, 0, spot, hedge, settings.FeeTier, settings.CoupledHedge, offer.SecurityDepositPct)
 	if settings.TradeMode == tradecost.TradeModeHedgelessDoubleCollateral {
+		bd = tradecost.CostBreakdown{}
 		if hedgeless := computeHedgelessOnlyBreakdown(pct, btcAmount, offer.ReferencePrice, offer.Exchange, offer.Direction, 0, spot, hedge, settings.FeeTier, settings.CoupledHedge, offer.SecurityDepositPct); hedgeless != nil {
 			bd = *hedgeless
 		}
@@ -150,6 +183,7 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 	if route != nil {
 		route.FiatAmount = fiatAmount
 		route.BTCAmount = btcAmount
+		route.CEXWithdrawalFeeBTC = bd.WithdrawalFeeBTC
 	}
 	// Guard the float->satoshi conversions: an out-of-range float would
 	// otherwise wrap int64 and persist a corrupt bond/escrow amount.
@@ -159,7 +193,7 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	maxBond := int64(math.Ceil(math.Max(0, bondBTC) * 1e8))
-	maxEscrow := int64(math.Ceil(btcAmount * 1e8))
+	maxEscrow := int64(math.Round(btcAmount * 1e8))
 	if native != nil {
 		maxBond, maxEscrow = native.MaxBondSat, native.MaxEscrowSat
 		if route != nil {
@@ -169,6 +203,16 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 			// fee difference in addition to the principal used for route selection.
 			extra := math.Max(0, float64(maxEscrow-native.PrincipalSat)/1e8-bd.DexFeeBTC)
 			route.RequiredCapital += extra * offer.ReferencePrice
+			route.TotalCostBTC += extra
+			route.TotalCostPercent += extra / btcAmount * 100
+			route.CostInputs.DEXFeeBTC += extra
+		}
+	}
+	if route != nil {
+		route.NetPremiumPercent = executionNetPremium(route)
+		if route.NetPremiumPercent <= 0 || math.IsNaN(route.NetPremiumPercent) || math.IsInf(route.NetPremiumPercent, 0) {
+			apiFail(w, http.StatusConflict, "non_positive_premium", "The quoted proceeds do not cover the estimated costs.")
+			return
 		}
 	}
 	if maxEscrow <= 0 {
@@ -180,7 +224,10 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 		bondFee = route.RoutingFeeAllowanceSat / 2
 		escrowFee = route.RoutingFeeAllowanceSat - bondFee
 	}
-	expires := time.Now().UTC().Add(60 * time.Second)
+	expires := now.Add(time.Minute)
+	if limit := seen.Add(5 * time.Minute); limit.Before(expires) {
+		expires = limit
+	}
 	var nativeJSON any
 	if native != nil {
 		if native.ExpiresAt.Add(-30 * time.Second).Before(expires) {
@@ -189,7 +236,27 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 		raw, _ := json.Marshal(native)
 		nativeJSON = string(raw)
 	}
-	routeJSON, _ := json.Marshal(route)
+	if strings.EqualFold(offer.Exchange, "mostro") {
+		if offer.VenueNodePubKey == "" || offer.SourceEventID == "" || offer.ProtocolVersion <= 0 {
+			apiFail(w, http.StatusConflict, "offer_incomplete", "Mostro listing identity is incomplete.")
+			return
+		}
+		raw, err := json.Marshal(map[string]any{"venue_node_pubkey": offer.VenueNodePubKey, "source_event_id": offer.SourceEventID, "protocol_version": offer.ProtocolVersion})
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, err)
+			return
+		}
+		nativeJSON = string(raw)
+	}
+	if !expires.After(time.Now()) {
+		apiFail(w, http.StatusConflict, "quote_expired", "The quote expired before confirmation.")
+		return
+	}
+	routeJSON, err := json.Marshal(route)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err)
+		return
+	}
 	var quoteID string
 	if db == nil {
 		apiFail(w, http.StatusServiceUnavailable, "quotes_unavailable", "Quotes can't be saved because the Unified API has no database connection. Check the Postgres container and the Unified API log.")
@@ -216,6 +283,23 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 		resp.BlockedReason = noRouteReason(spot, hedge, settings.TradeMode)
 	}
 	writeJSON(w, resp)
+}
+
+// Evaluate actual fiat proceeds after rounding to the venue's units.
+// Never round a marginal loss into a positive percentage.
+func executionNetPremium(route *resolvedRoute) float64 {
+	value := route.BTCAmount * route.CostInputs.ReferencePrice
+	profit := route.FiatAmount - value - route.TotalCostBTC*route.CostInputs.ReferencePrice
+	return math.Floor(profit/value*1e6) / 1e4
+}
+
+// The live repository formats PostgreSQL timestamps in UTC without a
+// suffix. In-memory listings can also carry RFC3339 timestamps.
+func parseOfferSeen(value string) (time.Time, error) {
+	if seen, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return seen, nil
+	}
+	return time.Parse("2006-01-02 15:04:05", value)
 }
 
 func nullIfBlank(v string) any {
@@ -248,9 +332,16 @@ func (h *LiveHub) offerByIdentity(dbID int64, exchange, offerID, coordinatorID s
 }
 
 func (h *LiveHub) snapshotRoutingSettings() transactionalRoutingSettings {
-	h.routingSettingsMu.RLock()
-	defer h.routingSettingsMu.RUnlock()
-	return h.routingSettings
+	settings := h.transactionalRoutingSettings()
+	// The revision is assigned when the route book is built. The persisted
+	// settings alone have no revision and cannot authorize execution.
+	h.bookMu.RLock()
+	settings.SnapshotRevision = h.bookRevision
+	h.bookMu.RUnlock()
+	if settings.FeeTier == "" {
+		settings.FeeTier = "economic"
+	}
+	return settings
 }
 
 // noRouteReason explains why no exchange can carry a trade of this size.

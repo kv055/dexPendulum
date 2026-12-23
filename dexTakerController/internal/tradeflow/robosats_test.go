@@ -115,6 +115,7 @@ func TestRoboSatsWorkerDoesNotReplayAmbiguousCEXOperations(t *testing.T) {
 
 func TestRoboSatsHedgelessResumeRefillsOnceFromDurableEscrow(t *testing.T) {
 	order := hedgelessOrder("robosats")
+	order.RoutingFeeAllowanceSat = 10
 	order.QuoteID = "q"
 	order.SelectedOffer = json.RawMessage(`{"exchange":"robosats","offer_id":"offer-1","venue_coordinator_id":"lake","quote_id":"q"}`)
 	r := &roboMemory{fakeStore: newFakeStore()}

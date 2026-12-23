@@ -75,7 +75,7 @@ func (h *LiveHub) requoteBisq(req bisqroute.Request, now time.Time) (*resolvedRo
 	case offer.ReferencePrice <= 0 || math.IsNaN(offer.ReferencePrice) || math.IsInf(offer.ReferencePrice, 0):
 		return nil, requoteFailed("there is no current exchange reference price for %s", req.FiatCurrency)
 	}
-	seen, err := time.Parse(time.RFC3339Nano, offer.LastSeen)
+	seen, err := parseOfferSeen(offer.LastSeen)
 	if err != nil || now.Sub(seen) > 5*time.Minute || seen.After(now.Add(time.Second*10)) {
 		age := "an unknown time"
 		if err == nil {
@@ -138,6 +138,14 @@ func (h *LiveHub) requoteBisq(req bisqroute.Request, now time.Time) (*resolvedRo
 	route.CostInputs.SpotTakerFeeBTC = spotBTC * feeRate
 	route.CostInputs.DEXFeeBTC = float64(req.TakerFeeSats) / 1e8
 	route.CostInputs.MinerFeeBTC = float64(req.MiningFeeSats+req.FundingFeeCapSats) / 1e8
+	// Use daemon proceeds and exact fee amounts, including the cost of
+	// acquiring the deposit. The refundable principal is not itself a cost.
+	route.TotalCostBTC += route.CostInputs.SpotTakerFeeBTC - bd.CexTakerFeeBTC + route.CostInputs.DEXFeeBTC - bd.DexFeeBTC + route.CostInputs.MinerFeeBTC - bd.NetworkFeeBTC
+	route.TotalCostPercent = route.TotalCostBTC / btc * 100
+	route.NetPremiumPercent = executionNetPremium(route)
+	if route.NetPremiumPercent <= 0 {
+		return nil, requoteFailed("the quoted proceeds do not cover the estimated costs")
+	}
 	route.RequiredCapital = math.Ceil((spotBTC*offer.ReferencePrice+bd.Capital.HedgeCollateral+bd.Hedge.OpenFeeBTC*offer.ReferencePrice)*100) / 100
 	return route, nil
 }

@@ -2140,6 +2140,9 @@ export interface components {
         APIError: {
             error: string;
             code?: string;
+            detail?: string;
+            leg?: string;
+            ref?: string;
             provider?: string;
             operation?: string;
         };
@@ -2519,6 +2522,7 @@ export interface components {
             side: string;
             btc_notional: number;
             order_id: string;
+            client_order_id?: string;
             status: string;
             /** Format: date-time */
             submitted_at: string;
@@ -3823,8 +3827,26 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             409: components["responses"]["Conflict"];
+            /** @description Execution bookkeeping failed. Reconcile the transaction before retrying. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
             502: components["responses"]["BadGateway"];
             503: components["responses"]["Unavailable"];
+            /** @description The exchange timed out and the order outcome may be unknown. */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["APIError"];
+                };
+            };
         };
     };
     proxyTrackCexWithdrawal: {

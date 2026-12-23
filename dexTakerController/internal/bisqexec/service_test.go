@@ -276,3 +276,6 @@ func TestQuoteRejectsUnapprovedDestination(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func (*fakeStore) LockExecution(context.Context) (func(), error)       { return func() {}, nil }
+func (*fakeStore) BeginTrade(context.Context, float64) (func(), error) { return func() {}, nil }

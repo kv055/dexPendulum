@@ -16,7 +16,7 @@ import (
 	krakenapi "github.com/krakenfx/api-go/v2/pkg/kraken"
 )
 
-const hedgeInstrument = "PI_XBTUSD"
+const hedgeInstrument = "PF_XBTUSD"
 
 // StreamPositions uses Kraken's official Futures WebSocket client for the
 // authenticated open_positions and public ticker feeds.

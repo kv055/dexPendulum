@@ -14,7 +14,7 @@ import (
 
 func idempotentTradeflowPayload(t *testing.T, key string) []byte {
 	t.Helper()
-	payload, err := json.Marshal(tradeflowRequest{
+	payload, err := json.Marshal(tradeflowRequest{QuoteID: "q",
 		Provider:         "binance",
 		MarketSide:       "bid",
 		BTCAmount:        0.01,
@@ -37,7 +37,7 @@ func idempotentTradeflowPayload(t *testing.T, key string) []byte {
 
 func TestHandleCexTradeflowRequiresIdempotencyKey(t *testing.T) {
 	runner := &fakeTradeFlowRunner{result: &tradeflow.Result{}}
-	s := (&Server{}).WithTradeFlow(runner)
+	s := withTestQuote((&Server{}).WithTradeFlow(runner), authoritativeTestRoute(cexaccount.TradeModeHedgefullSingleCollateral, "onchain_hub"))
 	req := httptest.NewRequest(http.MethodPost, "/api/cex/tradeflow", bytes.NewReader(idempotentTradeflowPayload(t, "")))
 	rec := httptest.NewRecorder()
 
@@ -60,7 +60,7 @@ func TestHandleCexTradeflowRequiresIdempotencyKey(t *testing.T) {
 
 func TestHandleCexTradeflowAcceptsKeyFromHeader(t *testing.T) {
 	runner := &fakeTradeFlowRunner{result: &tradeflow.Result{TransactionID: 3}}
-	s := (&Server{}).WithTradeFlow(runner)
+	s := withTestQuote((&Server{}).WithTradeFlow(runner), authoritativeTestRoute(cexaccount.TradeModeHedgefullSingleCollateral, "onchain_hub"))
 	req := httptest.NewRequest(http.MethodPost, "/api/cex/tradeflow", bytes.NewReader(idempotentTradeflowPayload(t, "")))
 	req.Header.Set("Idempotency-Key", "header-key-1")
 	rec := httptest.NewRecorder()
@@ -77,7 +77,7 @@ func TestHandleCexTradeflowAcceptsKeyFromHeader(t *testing.T) {
 
 func TestHandleCexTradeflowMapsIdempotencyConflict(t *testing.T) {
 	runner := &fakeTradeFlowRunner{err: &tradeflow.IdempotencyConflict{TransactionID: 7, Reason: "the owning trade is still starting"}}
-	s := (&Server{}).WithTradeFlow(runner)
+	s := withTestQuote((&Server{}).WithTradeFlow(runner), authoritativeTestRoute(cexaccount.TradeModeHedgefullSingleCollateral, "onchain_hub"))
 	req := httptest.NewRequest(http.MethodPost, "/api/cex/tradeflow", bytes.NewReader(idempotentTradeflowPayload(t, "key-1")))
 	rec := httptest.NewRecorder()
 
@@ -115,7 +115,7 @@ func TestGeneralTradeflowRequiresOfferAndRejectsClientTransactionID(t *testing.T
 				t.Fatal(err)
 			}
 			runner := &fakeTradeFlowRunner{}
-			s := (&Server{}).WithTradeFlow(runner)
+			s := withTestQuote((&Server{}).WithTradeFlow(runner), authoritativeTestRoute(cexaccount.TradeModeHedgefullSingleCollateral, "onchain_hub"))
 			rec := httptest.NewRecorder()
 			s.handleCexTradeflow(rec, httptest.NewRequest(http.MethodPost, "/api/cex/tradeflow", bytes.NewReader(raw)))
 			if rec.Code != http.StatusBadRequest || runner.gotOrder.Provider != "" {

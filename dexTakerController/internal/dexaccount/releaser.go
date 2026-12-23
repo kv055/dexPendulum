@@ -95,6 +95,34 @@ type SecurityDepositReturnResult struct {
 	TxID   string
 }
 
+// ReconcileRelease is strictly read-only. Only a payout for this exact
+// contract is sufficient evidence to resume downstream settlement.
+func (r *Releaser) ReconcileRelease(ctx context.Context, in ReleaseInput) (*ReleaseResult, error) {
+	switch db.DexPlatformFromSlug(in.Exchange) {
+	case db.DexHodlHodl:
+		if r.hodlhodl != nil {
+			contract, err := r.hodlhodl.GetContract(ctx, in.ContractID)
+			if err != nil {
+				return nil, err
+			}
+			if contract != nil && contract.ID == in.ContractID && contract.Status == hodlhodl.ContractCompleted && strings.TrimSpace(contract.Escrow.ReleaseTransactionID) != "" {
+				return &ReleaseResult{ReleaseTxID: contract.Escrow.ReleaseTransactionID}, nil
+			}
+		}
+	case db.DexBisq:
+		if r.bisq != nil {
+			trade, err := r.bisq.GetPosition(ctx, in.ContractID)
+			if err != nil {
+				return nil, err
+			}
+			if trade != nil && trade.TradeID == in.ContractID && strings.TrimSpace(trade.PayoutTxID) != "" {
+				return &ReleaseResult{ReleaseTxID: trade.PayoutTxID}, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("no verified payout for %s contract %s", in.Exchange, in.ContractID)
+}
+
 // Release releases the escrowed BTC to the buyer on the given DEX.
 func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult, error) {
 	contractID := strings.TrimSpace(in.ContractID)
@@ -193,6 +221,15 @@ func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string) (*Rel
 	if err != nil {
 		return nil, fmt.Errorf("get contract: %w", err)
 	}
+	if contract == nil || contract.ID != contractID || !strings.EqualFold(contract.YourRole, "seller") {
+		return nil, fmt.Errorf("hodlhodl: release contract identity mismatch")
+	}
+	if contract.Status == hodlhodl.ContractCompleted && strings.TrimSpace(contract.Escrow.ReleaseTransactionID) != "" {
+		return &ReleaseResult{ReleaseTxID: contract.Escrow.ReleaseTransactionID}, nil
+	}
+	if contract.Status != hodlhodl.ContractPaid {
+		return nil, fmt.Errorf("hodlhodl: contract %s is not awaiting release", contractID)
+	}
 	witnessScript, err := hex.DecodeString(strings.TrimSpace(contract.Escrow.WitnessScript))
 	if err != nil {
 		return nil, fmt.Errorf("decode escrow witness script: %w", err)
@@ -219,6 +256,9 @@ func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string) (*Rel
 	updated, err := r.hodlhodl.SubmitReleaseTransaction(ctx, contractID, signedHex)
 	if err != nil {
 		return nil, fmt.Errorf("submit release transaction: %w", err)
+	}
+	if updated == nil || updated.ID != contractID || strings.TrimSpace(updated.Escrow.ReleaseTransactionID) == "" {
+		return nil, fmt.Errorf("hodlhodl: missing payout receipt for contract %s", contractID)
 	}
 	return &ReleaseResult{
 		ReleaseTxID: updated.Escrow.ReleaseTransactionID,

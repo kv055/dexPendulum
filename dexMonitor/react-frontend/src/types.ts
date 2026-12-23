@@ -1107,7 +1107,7 @@ export type {
 // `currency` (the venue's quote currency, typically USD/USDT).
 export interface HedgePositionUpdate {
   venue: string;              // kraken_futures | binance_futures | coinbase_futures
-  instrument: string;         // PI_XBTUSD | BTCUSDT | BTC-PERP
+  instrument: string;         // PF_XBTUSD | BTCUSDT | BTC-PERP
   side: string;               // long | short | flat
   size_btc: number;
   entry_price: number;

@@ -378,6 +378,11 @@ func (s *Service) Accept(ctx context.Context, req AcceptRequest) (*AcceptResult,
 	if err := driver.BisqReady(ctx, order); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAutomatedDisabled, err)
 	}
+	unlock, err := tradeflow.BeginTrade(ctx, store, order)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	tx, err := store.AcceptBisqQuote(ctx, quote.ID, key, func(q *db.BisqExecutionQuote, now time.Time) (*db.Transaction, error) {
 		return acceptedRow(q, key, now)
 	})

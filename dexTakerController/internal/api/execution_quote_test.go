@@ -8,7 +8,7 @@ import (
 )
 
 func TestStoredQuoteRejectsChangedExecutionIdentityAndCaps(t *testing.T) {
-	q := &db.ExecutionQuote{ID: "quote", Exchange: "robosats", CoordinatorID: "coordinator", OfferID: "42", PaymentMethod: "SEPA", MaxBondSat: 30000, MaxEscrowSat: 1000000, BondFeeSat: 5, EscrowFeeSat: 5, ExpiresAt: time.Now().Add(time.Minute), Route: &db.ResolvedRoute{}}
+	q := &db.ExecutionQuote{ID: "quote", Exchange: "robosats", CoordinatorID: "coordinator", OfferID: "42", PaymentMethod: "SEPA", MaxBondSat: 30000, MaxEscrowSat: 1000000, BondFeeSat: 5, EscrowFeeSat: 5, ExpiresAt: time.Now().Add(time.Minute), BTCAmount: .01, FiatAmount: 500, Route: authoritativeTestRoute("hedgefull_single_collateral", "onchain_swap")}
 	cases := []struct {
 		name string
 		req  tradeflowRequest
@@ -39,7 +39,7 @@ func TestStoredQuoteRejectsChangedExecutionIdentityAndCaps(t *testing.T) {
 }
 
 func TestStoredQuoteExpiryOnlyAppliesToAdmission(t *testing.T) {
-	q := &db.ExecutionQuote{ID: "q", Exchange: "robosats", OfferID: "42", Route: &db.ResolvedRoute{}, ExpiresAt: time.Now().Add(-time.Minute)}
+	q := &db.ExecutionQuote{ID: "q", Exchange: "robosats", OfferID: "42", PaymentMethod: "SEPA", BTCAmount: .01, FiatAmount: 500, Route: authoritativeTestRoute("hedgefull_single_collateral", "onchain_swap"), ExpiresAt: time.Now().Add(-time.Minute)}
 	if err := applyStoredQuote(&tradeflowRequest{}, q, time.Now()); err == nil {
 		t.Fatal("expired unbound quote accepted")
 	}
@@ -51,7 +51,7 @@ func TestStoredQuoteExpiryOnlyAppliesToAdmission(t *testing.T) {
 }
 
 func TestStoredQuoteBindsNamespacedRoboSatsListing(t *testing.T) {
-	q := &db.ExecutionQuote{ID: "q", Exchange: "robosats", CoordinatorID: "lake", OfferID: "42", Route: &db.ResolvedRoute{}, ExpiresAt: time.Now().Add(time.Minute)}
+	q := &db.ExecutionQuote{ID: "q", Exchange: "robosats", CoordinatorID: "lake", OfferID: "42", PaymentMethod: "SEPA", BTCAmount: .01, FiatAmount: 500, Route: authoritativeTestRoute("hedgefull_single_collateral", "onchain_swap"), ExpiresAt: time.Now().Add(time.Minute)}
 	for _, tc := range []struct {
 		top, nested string
 		ok          bool

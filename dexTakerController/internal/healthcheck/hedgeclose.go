@@ -16,12 +16,8 @@
 //   - every close attempt's client order id is persisted BEFORE the order is
 //     sent, so a timed-out or crashed close is reconciled by id on the next
 //     tick instead of being blindly re-placed (recovery/resume);
-//   - completion requires order-level proof (this trade's close fills cover
-//     the open size) or a live venue read showing no exposure left on the
-//     open side (residual monitor). Aggregate size alone never proves OUR
-//     close filled — the instrument is shared with other trades — but an
-//     aggregate-flat read proves no exposure of ours remains, however it got
-//     there.
+//   - settlement requires a fresh flat position. A complete fill with a
+//     remaining position blocks both completion and another close.
 //
 // Hedgeless rows and rows with no recorded hedge open carry no hedge and
 // complete on DEX evidence alone, as before.
@@ -133,15 +129,19 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 		return false, nil
 	}
 	if hedgeResidualFlat(leg.sizeBTC - closed) {
-		h.recordCloseProof(tx, leg, closed, "order_fills", h.bestEffortLive(ctx, leg.venue))
-		if err := h.repo.UpdateTransaction(tx); err != nil {
-			return false, fmt.Errorf("persist hedge close verification: %w", err)
+		live, err := h.hedge.LiveHedgePosition(ctx, leg.venue)
+		if err != nil {
+			return false, err
 		}
-		return true, nil
+		if !hedgeLiveFlat(live) {
+			return false, nil
+		}
+		h.recordCloseProof(tx, leg, closed, "order_fills", live)
+		return true, h.repo.UpdateTransaction(tx)
 	}
 
 	live, liveErr := h.hedge.LiveHedgePosition(ctx, leg.venue)
-	if liveErr == nil && hedgeLiveFlatFor(live, leg.side) {
+	if liveErr == nil && hedgeLiveFlat(live) {
 		h.recordCloseProof(tx, leg, closed, "live_flat", live)
 		if err := h.repo.UpdateTransaction(tx); err != nil {
 			return false, fmt.Errorf("persist hedge close verification: %w", err)
@@ -165,12 +165,11 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 	if liveErr == nil && live != nil && strings.EqualFold(strings.TrimSpace(live.Side), leg.side) && live.SizeBTC < size {
 		size = live.SizeBTC
 	}
-	if size <= hedgeCloseFlatDustBTC {
-		h.recordCloseProof(tx, leg, closed, "live_flat", live)
-		if err := h.repo.UpdateTransaction(tx); err != nil {
-			return false, fmt.Errorf("persist hedge close verification: %w", err)
-		}
-		return true, nil
+	if liveErr != nil {
+		return false, liveErr
+	}
+	if live == nil || live.Side != leg.side || !(size > hedgeCloseFlatDustBTC) {
+		return false, h.parkHedgeClose(ctx, tx, "hedge_close_inconsistent", "live hedge is inconsistent with the recorded open position")
 	}
 
 	if err := h.placeHedgeClose(ctx, tx, leg, size); err != nil {
@@ -190,13 +189,17 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 		return false, nil
 	}
 	if hedgeResidualFlat(leg.sizeBTC - closed) {
-		h.recordCloseProof(tx, leg, closed, "order_fills", h.bestEffortLive(ctx, leg.venue))
-		if err := h.repo.UpdateTransaction(tx); err != nil {
-			return false, fmt.Errorf("persist hedge close verification: %w", err)
+		live, err := h.hedge.LiveHedgePosition(ctx, leg.venue)
+		if err != nil {
+			return false, err
 		}
-		return true, nil
+		if !hedgeLiveFlat(live) {
+			return false, nil
+		}
+		h.recordCloseProof(tx, leg, closed, "order_fills", live)
+		return true, h.repo.UpdateTransaction(tx)
 	}
-	if live, liveErr := h.hedge.LiveHedgePosition(ctx, leg.venue); liveErr == nil && hedgeLiveFlatFor(live, leg.side) {
+	if live, liveErr := h.hedge.LiveHedgePosition(ctx, leg.venue); liveErr == nil && hedgeLiveFlat(live) {
 		h.recordCloseProof(tx, leg, closed, "live_flat", live)
 		if err := h.repo.UpdateTransaction(tx); err != nil {
 			return false, fmt.Errorf("persist hedge close verification: %w", err)
@@ -321,7 +324,7 @@ func (h *HealthChecker) confirmCloseFill(ctx context.Context, leg *hedgeOpenLeg,
 			}
 		}
 		status, qerr := h.hedge.QueryHedgeOrder(ctx, leg.venue, orderID, clientOrderID)
-		if qerr != nil {
+		if qerr != nil || status == nil {
 			continue // propagation lag or ambiguity: consume budget, reconcile later
 		}
 		switch strings.ToLower(strings.TrimSpace(status.Status)) {
@@ -371,19 +374,6 @@ func (h *HealthChecker) recordHedgeCloseAttempt(tx *db.Transaction, attempt db.H
 	return h.repo.UpdateTransaction(tx)
 }
 
-// bestEffortLive reads the venue's live position for the close audit record.
-// A failed read yields nil and never blocks a close the order fills already
-// prove: the fills are the gate, the live snapshot is the residual monitor.
-func (h *HealthChecker) bestEffortLive(ctx context.Context, venue string) *cexaccount.HedgeSnapshot {
-	live, err := h.hedge.LiveHedgePosition(ctx, venue)
-	if err != nil {
-		return nil
-	}
-	return live
-}
-
-// recordCloseProof writes the verified close audit record onto the row (in
-// memory; the caller persists it together with completion or verification).
 func (h *HealthChecker) recordCloseProof(tx *db.Transaction, leg *hedgeOpenLeg, closedBTC float64, proof string, live *cexaccount.HedgeSnapshot) {
 	verifiedAt := time.Now().UTC()
 	if h.now != nil {
@@ -432,8 +422,10 @@ func hedgeOpenLegOf(tx *db.Transaction) (*hedgeOpenLeg, error) {
 		return nil, nil
 	}
 	leg := &hedgeOpenLeg{}
+	var instrument string
 	if hasOpen {
 		var open struct {
+			Instrument  string  `json:"instrument"`
 			Venue       string  `json:"venue"`
 			Side        string  `json:"side"`
 			BTCNotional float64 `json:"btc_notional"`
@@ -441,12 +433,16 @@ func hedgeOpenLegOf(tx *db.Transaction) (*hedgeOpenLeg, error) {
 		if err := json.Unmarshal(tx.CexCounterPositionOpenDetails, &open); err != nil {
 			return nil, fmt.Errorf("hedge open details are not parseable: %w", err)
 		}
+		instrument = open.Instrument
 		leg.venue = strings.ToLower(strings.TrimSpace(open.Venue))
 		leg.side = strings.ToLower(strings.TrimSpace(open.Side))
 		leg.sizeBTC = open.BTCNotional
 	}
 	if leg.venue == "" {
 		leg.venue = hedgeVenueFromCex(tx.CexHedgingPosition)
+	}
+	if leg.venue == "kraken_futures" && (instrument != "PF_XBTUSD" || leg.sizeBTC <= 0) {
+		return nil, fmt.Errorf("legacy or unidentified Kraken hedge %q requires manual reconciliation", instrument)
 	}
 	if leg.side == "" {
 		leg.side = "short"
@@ -497,19 +493,8 @@ func hedgeResidualFlat(residualBTC float64) bool {
 	return residualBTC <= hedgeCloseFlatDustBTC
 }
 
-// hedgeLiveFlatFor reports whether the venue's live read shows no exposure
-// left on the open side: flat, on the opposite side (the open side was netted
-// away), or dust. A non-flat aggregate may belong to other trades sharing the
-// instrument, so it never proves OUR residual — but a flat one proves no
-// exposure of ours remains, however it got there.
-func hedgeLiveFlatFor(live *cexaccount.HedgeSnapshot, openSide string) bool {
-	if live == nil {
-		return false
-	}
-	if !strings.EqualFold(strings.TrimSpace(live.Side), openSide) {
-		return true
-	}
-	return live.SizeBTC <= hedgeCloseFlatDustBTC
+func hedgeLiveFlat(live *cexaccount.HedgeSnapshot) bool {
+	return live != nil && strings.EqualFold(live.Side, "flat") && live.SizeBTC == 0
 }
 
 // hedgeCloseFillProven reports whether the venue confirms a close order

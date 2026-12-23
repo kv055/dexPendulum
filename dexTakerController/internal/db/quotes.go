@@ -82,12 +82,12 @@ func (r *TransactionRepository) BindExecutionQuote(ctx context.Context, quoteID 
 		return fmt.Errorf("execution quote and transaction are required")
 	}
 	res := r.db.WithContext(ctx).Exec(`UPDATE execution_quotes SET transaction_id=?
-		WHERE id=? AND (transaction_id IS NULL OR transaction_id=?)`, transactionID, quoteID, transactionID)
+		WHERE id=? AND ((transaction_id IS NULL AND expires_at > clock_timestamp()) OR transaction_id=?)`, transactionID, quoteID, transactionID)
 	if res.Error != nil {
 		return fmt.Errorf("bind execution quote: %w", res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return fmt.Errorf("execution quote is already bound to another trade")
+		return fmt.Errorf("execution quote expired or is already bound to another trade")
 	}
 	return nil
 }

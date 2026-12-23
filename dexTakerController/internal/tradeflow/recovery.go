@@ -66,6 +66,17 @@ func loadRecoveryContext(tx *db.Transaction) (*recoveryContext, error) {
 	return &recoveryContext{order: order, bundle: bundle, lndAddr: lndAddr}, nil
 }
 
+func (rc *recoveryContext) confirmedSpot() bool {
+	if _, err := spotWithdrawal(rc.bundle.Spot, rc.order); err != nil {
+		return false
+	}
+	requested := rc.bundle.Spot.RequestedBTC
+	if requested == 0 {
+		requested = rc.order.BTCAmount
+	}
+	return requested >= rc.order.BTCAmount-0.5e-8 && spotMatchesOrder(rc.bundle.Spot, requested)
+}
+
 // ResumeFromTradeflowStarted recovers a row stuck at CexTradeflowStarted. If the spot
 // fill was already recorded (so the buy definitely happened), it resumes from the
 // hedge step. If the spot outcome is unknown it cannot safely re-buy, so it parks the
@@ -80,7 +91,7 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 		return err
 	}
 
-	if !confirmedSpotFill(rc.bundle.Spot) {
+	if !rc.confirmedSpot() {
 		slog.Error("tradeflow recovery: spot-buy outcome unknown — parking for manual review",
 			"transaction_id", tx.ID, "provider", rc.order.Provider)
 		return mutateRow(tf.store, tx.ID, func(t *db.Transaction) {
@@ -98,6 +109,12 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 	}
 	hedge := rc.bundle.Hedge
 	if hedge == nil {
+		// A legacy row can predate durable hedge attempts. Never add to
+		// an existing position when recovering a missing receipt.
+		snap, checkErr := tf.svc.LiveHedgePosition(ctx, rc.order.HedgeVenue)
+		if checkErr != nil || snap == nil || snap.Side != "flat" || snap.SizeBTC != 0 || strings.EqualFold(rc.order.HedgeVenue, "kraken_futures") {
+			return markHedgeFailed(tf.store, tx.ID, rc.bundle.Spot, fmt.Errorf("missing hedge receipt: verify position and instrument before resuming"))
+		}
 		hedge, err = tf.openHedgeWithRetry(ctx, rc.order, tx.ID)
 		if err != nil {
 			slog.Error("tradeflow recovery: hedge still failing — parking at HedgeFailedNeedsReview",
@@ -131,7 +148,7 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 	if err != nil {
 		return err
 	}
-	if !confirmedSpotFill(rc.bundle.Spot) {
+	if !rc.confirmedSpot() {
 		return fmt.Errorf("tradeflow recovery: HedgeFailedNeedsReview row has no recorded spot fill")
 	}
 
@@ -184,7 +201,7 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 			"transaction_id", tx.ID, "order_id", filled.OrderID, "err", err)
 		return nil
 	}
-	if snap == nil || snap.Side != side || snap.SizeBTC+1e-9 < filled.FilledBTC {
+	if snap == nil || snap.Side != side || !sameBTC(snap.SizeBTC, filled.FilledBTC) {
 		slog.Warn("tradeflow recovery: hedge order filled but live position disagrees; leaving for manual review",
 			"transaction_id", tx.ID, "order_id", filled.OrderID, "filled_btc", filled.FilledBTC)
 		return nil
@@ -192,6 +209,7 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 
 	hedge := &cexaccount.HedgeOpenResult{
 		Venue:         rc.order.HedgeVenue,
+		Instrument:    filled.Instrument,
 		Side:          side,
 		BTCNotional:   filled.FilledBTC,
 		OrderID:       filled.OrderID,
@@ -219,11 +237,8 @@ func filledClientOrderID(attempts []db.HedgeAttemptMeta, orderID string) string 
 	return ""
 }
 
-// ResumeWithdrawal recovers a row stuck at CexTradeSuccessful (spot + hedge done,
-// withdrawal not sent). It first checks the exchange's withdrawal history so a retry
-// can't double-withdraw on venues without an idempotency key; if a matching
-// withdrawal already exists it records that and advances, otherwise it issues the
-// withdrawal with the stable per-transaction key.
+// ResumeWithdrawal only adopts a receipt identified by the original client key.
+// An incomplete exchange history cannot rule out a successful submission.
 func (tf *TradeFlow) ResumeWithdrawal(ctx context.Context, tx *db.Transaction) (err error) {
 	defer func() { metrics.TradeflowRecoveries.WithLabelValues("withdrawal", metrics.Result(err)).Inc() }()
 	if tf.store == nil {
@@ -233,7 +248,7 @@ func (tf *TradeFlow) ResumeWithdrawal(ctx context.Context, tx *db.Transaction) (
 	if err != nil {
 		return err
 	}
-	if !confirmedSpotFill(rc.bundle.Spot) || rc.bundle.Hedge == nil {
+	if !rc.confirmedSpot() || rc.bundle.Hedge == nil {
 		return fmt.Errorf("tradeflow recovery: CexTradeSuccessful row missing spot/hedge details")
 	}
 	if rc.lndAddr == "" {
@@ -244,19 +259,9 @@ func (tf *TradeFlow) ResumeWithdrawal(ctx context.Context, tx *db.Transaction) (
 		return err
 	}
 
-	filledBTC := tx.CexBitcoinAmount
-	if filledBTC <= 0 && rc.bundle.Spot.Execution != nil {
-		filledBTC = rc.bundle.Spot.Execution.FilledBTC
-	}
-	if filledBTC <= 0 {
-		return fmt.Errorf("tradeflow recovery: cannot determine filled BTC for row %d", tx.ID)
-	}
-	withdrawAmountBTC := filledBTC
-	if strings.EqualFold(rc.order.Provider, "coinbase") {
-		withdrawAmountBTC -= rc.order.CEXWithdrawalFeeBTC
-		if withdrawAmountBTC <= 0 {
-			return fmt.Errorf("tradeflow recovery: Coinbase fill does not cover withdrawal reserve for row %d", tx.ID)
-		}
+	withdrawAmountBTC, err := spotWithdrawal(rc.bundle.Spot, rc.order)
+	if err != nil {
+		return err
 	}
 	clientReqID := fmt.Sprintf("tradeflow-%d", tx.ID)
 
@@ -272,26 +277,9 @@ func (tf *TradeFlow) ResumeWithdrawal(ctx context.Context, tx *db.Transaction) (
 		return recordWithdrawal(tf.store, tx.ID, rc.order, rc.bundle.Spot, rc.bundle.Hedge, result, rc.lndAddr, settlement)
 	}
 
-	wd, err := tf.svc.WithdrawSpotToLND(ctx, rc.order.Provider, withdrawAmountBTC, rc.lndAddr, clientReqID)
-	if err != nil {
-		return fmt.Errorf("tradeflow recovery: withdrawal failed: %w", err)
-	}
-	slog.Info("tradeflow recovery: withdrawal issued",
-		"transaction_id", tx.ID, "withdrawal_id", wd.WithdrawalID)
-	result := &Result{
-		SpotBuy: rc.bundle.Spot,
-		Hedge:   rc.bundle.Hedge,
-		Withdrawal: &WithdrawalResult{
-			Provider:        rc.order.Provider,
-			WithdrawalID:    wd.WithdrawalID,
-			ClientRequestID: wd.ClientRequestID,
-			WalletAddress:   wd.WalletAddress,
-			AmountBTC:       withdrawAmountBTC,
-			CexStatus:       "submitted",
-		},
-		TransactionID: tx.ID,
-	}
-	return recordWithdrawal(tf.store, tx.ID, rc.order, rc.bundle.Spot, rc.bundle.Hedge, result, rc.lndAddr, settlement)
+	return mutateRow(tf.store, tx.ID, func(row *db.Transaction) {
+		row.SetStatus(db.StatusCexTradeflowNeedsReview, "Withdrawal has no matching receipt. Reconcile with the exchange before any new transfer.")
+	})
 }
 
 // withdrawalResultFrom builds a Result around an already-existing withdrawal found by

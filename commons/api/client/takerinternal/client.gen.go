@@ -282,9 +282,12 @@ func (e TradeMode) Valid() bool {
 // APIError defines model for APIError.
 type APIError struct {
 	Code      *string `json:"code,omitempty"`
+	Detail    *string `json:"detail,omitempty"`
 	Error     string  `json:"error"`
+	Leg       *string `json:"leg,omitempty"`
 	Operation *string `json:"operation,omitempty"`
 	Provider  *string `json:"provider,omitempty"`
+	Ref       *string `json:"ref,omitempty"`
 }
 
 // BisqExecutionAcceptRequest defines model for BisqExecutionAcceptRequest.
@@ -400,14 +403,15 @@ type CexDepositAddress struct {
 
 // CexHedgeOpenResult defines model for CexHedgeOpenResult.
 type CexHedgeOpenResult struct {
-	BtcNotional float32   `json:"btc_notional"`
-	Instrument  string    `json:"instrument"`
-	OrderId     string    `json:"order_id"`
-	Raw         any       `json:"raw,omitempty"`
-	Side        string    `json:"side"`
-	Status      string    `json:"status"`
-	SubmittedAt time.Time `json:"submitted_at"`
-	Venue       string    `json:"venue"`
+	BtcNotional   float32   `json:"btc_notional"`
+	ClientOrderId *string   `json:"client_order_id,omitempty"`
+	Instrument    string    `json:"instrument"`
+	OrderId       string    `json:"order_id"`
+	Raw           any       `json:"raw,omitempty"`
+	Side          string    `json:"side"`
+	Status        string    `json:"status"`
+	SubmittedAt   time.Time `json:"submitted_at"`
+	Venue         string    `json:"venue"`
 }
 
 // CexPreTradeCheckRequest defines model for CexPreTradeCheckRequest.
@@ -8011,10 +8015,14 @@ type StartCexTradeflowResponse struct {
 	JSON400 *BadRequest
 	// JSON409 the response for an HTTP 409 `application/json` response
 	JSON409 *Conflict
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *APIError
 	// JSON502 the response for an HTTP 502 `application/json` response
 	JSON502 *BadGateway
 	// JSON503 the response for an HTTP 503 `application/json` response
 	JSON503 *Unavailable
+	// JSON504 the response for an HTTP 504 `application/json` response
+	JSON504 *APIError
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
@@ -8037,6 +8045,11 @@ func (r StartCexTradeflowResponse) GetJSON409() *Conflict {
 	return r.JSON409
 }
 
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r StartCexTradeflowResponse) GetJSON500() *APIError {
+	return r.JSON500
+}
+
 // GetJSON502 returns the response for an HTTP 502 `application/json` response
 func (r StartCexTradeflowResponse) GetJSON502() *BadGateway {
 	return r.JSON502
@@ -8045,6 +8058,11 @@ func (r StartCexTradeflowResponse) GetJSON502() *BadGateway {
 // GetJSON503 returns the response for an HTTP 503 `application/json` response
 func (r StartCexTradeflowResponse) GetJSON503() *Unavailable {
 	return r.JSON503
+}
+
+// GetJSON504 returns the response for an HTTP 504 `application/json` response
+func (r StartCexTradeflowResponse) GetJSON504() *APIError {
+	return r.JSON504
 }
 
 // GetBody returns the raw response body bytes
@@ -12342,6 +12360,13 @@ func ParseStartCexTradeflowResponse(rsp *http.Response) (*StartCexTradeflowRespo
 		}
 		response.JSON409 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest APIError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 502:
 		var dest BadGateway
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -12355,6 +12380,13 @@ func ParseStartCexTradeflowResponse(rsp *http.Response) (*StartCexTradeflowRespo
 			return nil, err
 		}
 		response.JSON503 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest APIError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 

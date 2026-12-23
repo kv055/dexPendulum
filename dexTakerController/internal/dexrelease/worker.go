@@ -9,6 +9,7 @@ package dexrelease
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -46,7 +47,7 @@ type anomalyNotifier interface {
 // txStore is the transaction-row access the worker needs (satisfied by
 // *db.TransactionRepository).
 type txStore interface {
-	GetTransaction(id uint) (*db.Transaction, error)
+	db.ExecutionStore
 	UpdateTransaction(tx *db.Transaction) error
 }
 
@@ -182,7 +183,16 @@ func (w *Worker) sweep(ctx context.Context) {
 
 // process runs one release job and tracks consecutive failures for the trade.
 func (w *Worker) process(ctx context.Context, txID uint) {
-	err := w.releaseWithRetry(ctx, txID)
+	unlock, err := w.repo.LockExecution(ctx)
+	if err != nil {
+		w.mu.Lock()
+		delete(w.pending, txID)
+		w.mu.Unlock()
+		log.Printf("dexrelease: deferring tx %d: %v", txID, err)
+		return
+	}
+	defer unlock()
+	err = w.releaseWithRetry(ctx, txID)
 
 	w.mu.Lock()
 	delete(w.pending, txID)
@@ -199,7 +209,7 @@ func (w *Worker) process(ctx context.Context, txID uint) {
 		return
 	}
 	log.Printf("dexrelease: tx %d release failed after retries (%d/%d): %v", txID, failures, w.maxFailures, err)
-	if failures >= w.maxFailures {
+	if errors.Is(err, errReleaseUncertain) || failures >= w.maxFailures {
 		w.giveUp(ctx, txID, failures, err)
 		w.mu.Lock()
 		delete(w.failures, txID)
@@ -208,8 +218,7 @@ func (w *Worker) process(ctx context.Context, txID uint) {
 }
 
 // giveUp parks a still-unreleased fiat-arrived trade for operator review so the sweep stops
-// retrying it, and alerts the operator. The buyer has paid, so the BTC must be released
-// by hand on the venue.
+// retrying it. Operators must check the actual venue outcome first.
 func (w *Worker) giveUp(ctx context.Context, txID uint, failures int, cause error) {
 	tx, err := w.repo.GetTransaction(txID)
 	if err != nil {
@@ -221,7 +230,7 @@ func (w *Worker) giveUp(ctx context.Context, txID uint, failures int, cause erro
 	}
 	meta, _ := db.ParseDexOfferCreation(tx.DexOfferCreation)
 	exchange := deriveExchange(tx, meta)
-	reason := fmt.Sprintf("BTC release failed %d times after the fiat arrived: %v", failures, cause)
+	reason := fmt.Sprintf("BTC release needs review after %d failed jobs. Check the venue before taking any action. %v", failures, cause)
 	tx.SetStatus(db.StatusTransactionNeedsReview, reason)
 	if err := w.repo.UpdateTransaction(tx); err != nil {
 		log.Printf("dexrelease: tx %d give up: mark needs review: %v", txID, err)
@@ -235,7 +244,7 @@ func (w *Worker) giveUp(ctx context.Context, txID uint, failures int, cause erro
 	if tradeID == "" {
 		tradeID = fmt.Sprintf("tx %d", txID)
 	}
-	detail := fmt.Sprintf("Transaction %d: fiat received but BTC release failed %d times; retries stopped and the trade is marked TransactionNeedsReview. Release on %s by hand.\nLast error: %v", txID, failures, exchange, cause)
+	detail := fmt.Sprintf("Transaction %d on %s. Automatic retries stopped. %s", txID, exchange, reason)
 	if err := w.notifier.NotifyAnomaly(ctx, exchange, tradeID, "BTC release stuck", detail); err != nil {
 		log.Printf("dexrelease: tx %d give up: telegram alert: %v", txID, err)
 	}
@@ -243,12 +252,16 @@ func (w *Worker) giveUp(ctx context.Context, txID uint, failures int, cause erro
 
 // releaseWithRetry retries transient failures a few times. A persistent
 // post-release collateral-return failure is parked for operator review; failures
-// before the DEX release leave the row retryable by a later webhook.
+// before a durable intent leave the row retryable by a later webhook.
+// Once the request may have been sent, only a read-only lookup is safe.
 func (w *Worker) releaseWithRetry(ctx context.Context, txID uint) error {
 	var lastErr error
 	for attempt := 1; attempt <= w.maxRetries; attempt++ {
 		if err := w.release(ctx, txID); err != nil {
 			lastErr = err
+			if errors.Is(err, errReleaseUncertain) {
+				return err
+			}
 			log.Printf("dexrelease: tx %d release attempt %d/%d: %v", txID, attempt, w.maxRetries, err)
 			if attempt < w.maxRetries {
 				select {
@@ -265,6 +278,60 @@ func (w *Worker) releaseWithRetry(ctx context.Context, txID uint) error {
 		return fmt.Errorf("%v; persist security-deposit review state: %w", lastErr, err)
 	}
 	return lastErr
+}
+
+var errReleaseUncertain = errors.New("release may have succeeded")
+
+type releaseReader interface {
+	ReconcileRelease(context.Context, dexaccount.ReleaseInput) (*dexaccount.ReleaseResult, error)
+}
+
+// submitRelease writes the intent before the only permitted submission.
+// A restart may read venue evidence or park the trade, never submit again.
+func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db.DexOfferMeta, in dexaccount.ReleaseInput) (*dexaccount.ReleaseResult, error) {
+	if intent := meta.ReleaseIntent; intent != nil {
+		if intent.Exchange != in.Exchange || intent.Reference != in.ContractID {
+			return nil, fmt.Errorf("%w: release identity changed", errReleaseUncertain)
+		}
+		if reader, ok := w.releaser.(releaseReader); ok {
+			result, err := reader.ReconcileRelease(ctx, in)
+			if err == nil && result != nil && strings.TrimSpace(result.ReleaseTxID) != "" {
+				return result, nil
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errReleaseUncertain, err)
+			}
+		}
+		return nil, errReleaseUncertain
+	}
+	if db.DexPlatformFromSlug(in.Exchange) == db.DexBisq2 {
+		return w.releaser.Release(ctx, in)
+	}
+	meta.ReleaseIntent = &db.VenueIntent{Exchange: in.Exchange, Reference: in.ContractID, StartedAt: time.Now().UTC()}
+	raw, err := db.MarshalDexOfferCreation(*meta)
+	if err != nil {
+		return nil, err
+	}
+	tx.DexOfferCreation = raw
+	if err := w.repo.UpdateTransaction(tx); err != nil {
+		return nil, fmt.Errorf("persist release intent: %w", err)
+	}
+	result, err := w.releaser.Release(ctx, in)
+	if err != nil || result == nil {
+		// A lost response may hide a completed payout. Read once before
+		// parking. Never submit the release a second time.
+		if reader, ok := w.releaser.(releaseReader); ok {
+			proof, lookupErr := reader.ReconcileRelease(ctx, in)
+			if lookupErr == nil && proof != nil && strings.TrimSpace(proof.ReleaseTxID) != "" {
+				return proof, nil
+			}
+		}
+		if err == nil {
+			err = errors.New("empty receipt")
+		}
+		return nil, fmt.Errorf("%w: %v", errReleaseUncertain, err)
+	}
+	return result, nil
 }
 
 // release performs one idempotent release for a transaction id.
@@ -299,7 +366,7 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 	}
 
 	if !releaseDone {
-		result, err := w.releaser.Release(ctx, dexaccount.ReleaseInput{Exchange: exchange, ContractID: contractID, RequestID: uint64(tx.ID)})
+		result, err := w.submitRelease(ctx, tx, &meta, dexaccount.ReleaseInput{Exchange: exchange, ContractID: contractID, RequestID: uint64(tx.ID)})
 		if err != nil {
 			return fmt.Errorf("release on %s: %w", exchange, err)
 		}
@@ -315,6 +382,10 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 		if err != nil {
 			return fmt.Errorf("parse latest DexOfferCreation: %w", err)
 		}
+		if tx.Status != db.StatusDexFiatHasArrived || meta.ContractID() != contractID || deriveExchange(tx, meta) != exchange {
+			return fmt.Errorf("%w: transaction changed during release", errReleaseUncertain)
+		}
+		meta.ReleaseIntent = nil
 		tx.DexBtcRelease = time.Now().UTC()
 		tx.SetStatus(db.StatusDexPositionReleased, "")
 		if meta.Execution == nil {
@@ -324,9 +395,11 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 			meta.Execution["release_tx_id"] = result.ReleaseTxID
 		}
 		meta.Execution["released_at"] = tx.DexBtcRelease.Format(time.RFC3339)
-		if raw, mErr := db.MarshalDexOfferCreation(meta); mErr == nil {
-			tx.DexOfferCreation = raw
+		raw, mErr := db.MarshalDexOfferCreation(meta)
+		if mErr != nil {
+			return mErr
 		}
+		tx.DexOfferCreation = raw
 		if err := w.repo.UpdateTransaction(tx); err != nil {
 			return fmt.Errorf("persist release: %w", err)
 		}

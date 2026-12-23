@@ -206,7 +206,7 @@ func storedPastOfferFixture(direction string) map[string]any {
 		"hedge_funding_fee_btc":     0.0001,
 		"hedge_fee_sum_btc":         0.0003,
 		"hedge_venue":               "kraken_futures",
-		"hedge_instrument":          "PI_XBTUSD",
+		"hedge_instrument":          "PF_XBTUSD",
 		"hedge_transfer_minutes":    int64(30),
 		"avg_net_premium_pct":       3.8,
 		"avg_estimated_profit_btc":  0.038,

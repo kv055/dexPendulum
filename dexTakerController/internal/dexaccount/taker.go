@@ -122,7 +122,7 @@ func (t *Taker) Take(ctx context.Context, in OfferInput) (*TakeResult, error) {
 
 	switch db.DexPlatformFromSlug(in.Exchange) {
 	case db.DexHodlHodl:
-		return t.takeHodlHodl(ctx, offerID, in.FiatAmount, in.PaymentMethod)
+		return t.takeHodlHodl(ctx, in)
 	case db.DexBisq:
 		return t.takeBisq(ctx, in)
 	case db.DexBisq2:
@@ -224,7 +224,23 @@ func (t *Taker) ResolveDeposit(ctx context.Context, exchange string, execution m
 	return "", "", fmt.Errorf("dexaccount: deposit destination not available for %s after %s", exchange, depositPollTimeout)
 }
 
-func (t *Taker) takeHodlHodl(ctx context.Context, offerID string, fiatAmount float64, paymentMethod string) (*TakeResult, error) {
+func validateHodlContract(in OfferInput, contract *hodlhodl.Contract) error {
+	if contract == nil || strings.TrimSpace(contract.ID) == "" || strings.TrimSpace(contract.Escrow.Address) == "" {
+		return fmt.Errorf("hodlhodl: missing contract identity or escrow address")
+	}
+	btc, btcErr := strconv.ParseFloat(contract.Volume, 64)
+	fiat, fiatErr := strconv.ParseFloat(contract.Value, 64)
+	if contract.OfferID != strings.TrimSpace(in.OfferID) || !strings.EqualFold(contract.YourRole, "seller") ||
+		!strings.EqualFold(contract.AssetCode, "BTC") || !strings.EqualFold(contract.CurrencyCode, in.FiatCurrency) ||
+		(contract.Status != hodlhodl.ContractPending && contract.Status != hodlhodl.ContractDepositing) ||
+		btcErr != nil || fiatErr != nil || btc != in.BTCAmount || fiat != in.FiatAmount || btc <= 0 || fiat <= 0 {
+		return fmt.Errorf("hodlhodl: contract %s does not match the confirmed sale. Check the contract before funding", contract.ID)
+	}
+	return nil
+}
+
+func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, error) {
+	offerID, fiatAmount, paymentMethod := strings.TrimSpace(in.OfferID), in.FiatAmount, in.PaymentMethod
 	if t.hodlhodl == nil {
 		return nil, fmt.Errorf("hodlhodl client is not configured")
 	}
@@ -243,6 +259,9 @@ func (t *Taker) takeHodlHodl(ctx context.Context, offerID string, fiatAmount flo
 	fiatStr := strconv.FormatFloat(fiatAmount, 'f', 2, 64)
 	escrowAddress, contract, err := t.hodlhodl.TakeOffer(ctx, offerID, fiatStr, mapping.HodlHodlInstructionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateHodlContract(in, contract); err != nil {
 		return nil, err
 	}
 	return &TakeResult{

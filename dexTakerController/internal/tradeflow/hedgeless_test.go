@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"dexTakerController/internal/bitcoin"
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
@@ -22,6 +23,7 @@ type hedgelessFakeService struct {
 	balances       []float64
 	refillCalls    int
 	refillAmounts  []float64
+	refillFees     []cexaccount.FeeLine
 	withdrawStatus *cexaccount.WithdrawalStatus
 }
 
@@ -30,6 +32,10 @@ func (s *hedgelessFakeService) GetWithdrawalStatus(context.Context, string, stri
 }
 
 type confirmedChain struct{}
+
+func (confirmedChain) ProveFunding(_ context.Context, id, addr string, sats uint64, _ int64) (*bitcoin.FundingProof, error) {
+	return &bitcoin.FundingProof{TxID: id, Address: addr, AmountSats: sats, Confirmations: 6}, nil
+}
 
 func (confirmedChain) TransactionConfirmations(context.Context, string) (int, error) { return 6, nil }
 
@@ -47,7 +53,7 @@ func (s *hedgelessFakeService) LNDPoolBalanceBTC(context.Context, string) (float
 func (s *hedgelessFakeService) MarketBuyBTCForRefill(_ context.Context, amount float64, _ pretrade.Params) (*cexaccount.SpotOrderResult, error) {
 	s.refillCalls++
 	s.refillAmounts = append(s.refillAmounts, amount)
-	return &cexaccount.SpotOrderResult{Provider: "binance", OrderID: "refill-1", Status: "filled", Execution: &cexaccount.ExecutionDetail{FilledBTC: amount}}, nil
+	return &cexaccount.SpotOrderResult{Provider: "binance", OrderID: "refill-1", Status: "filled", Execution: &cexaccount.ExecutionDetail{FilledBTC: amount, Fees: s.refillFees}}, nil
 }
 
 type fakeHedgelessDEX struct {
@@ -161,6 +167,14 @@ func TestRunHedgelessHodlHodlFundsBeforeRefillAndSkipsHedge(t *testing.T) {
 	if row.Status != "DexPositionTaken" || row.BTCPoolRefillStatus != refillWithdrawalInitiated || row.BTCPoolTargetBTC != 0.10 {
 		t.Fatalf("row = %+v", row)
 	}
+	svc.balances = []float64{.1}
+	if err := tf.advanceRefill(context.Background(), row); err != nil {
+		t.Fatal(err)
+	}
+	if store.only(t).BTCPoolRefillStatus != refillWithdrawalInitiated {
+		t.Fatal("unrelated pool funds bypassed pending withdrawal")
+	}
+
 }
 
 func TestRunHedgelessCoinbaseRefillGrossesUpAndWithdrawsNet(t *testing.T) {
@@ -348,7 +362,7 @@ func TestAdvanceRefillDoesNotReleaseAmbiguousFundingReservation(t *testing.T) {
 	}
 }
 
-func TestAdvanceRefillWaitsForDepositThenCorrectsReturnFee(t *testing.T) {
+func TestAdvanceRefillParksConfirmedShortfallWithoutAnotherBuy(t *testing.T) {
 	svc := hedgelessService()
 	store := newFakeStore()
 	dex := &fakeHedgelessDEX{result: &dexaccount.TakeResult{Execution: map[string]any{"trade_id": "trade-1", "exchange": "bisq"}}}
@@ -358,7 +372,7 @@ func TestAdvanceRefillWaitsForDepositThenCorrectsReturnFee(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	row := store.rows[result.TransactionID]
-	svc.withdrawStatus = &cexaccount.WithdrawalStatus{CexStatus: "completed", TxHash: "refill-tx"}
+	svc.withdrawStatus = &cexaccount.WithdrawalStatus{Provider: "binance", WithdrawalID: "wd-789", CexStatus: "completed", TxHash: "refill-tx"}
 	svc.balances = []float64{0.098, 0.098}
 	if err := tf.advanceRefill(context.Background(), row); err != nil {
 		t.Fatalf("advance initial refill: %v", err)
@@ -378,23 +392,8 @@ func TestAdvanceRefillWaitsForDepositThenCorrectsReturnFee(t *testing.T) {
 	if err := tf.advanceRefill(context.Background(), row); err != nil {
 		t.Fatalf("advance returned deposit: %v", err)
 	}
-	if svc.refillCalls != 2 {
-		t.Fatalf("refill calls after confirmed return fee = %d, want 2", svc.refillCalls)
-	}
-	if got := svc.refillAmounts[1]; math.Abs(got-0.0001) > 1e-12 {
-		t.Fatalf("corrective refill = %.8f, want 0.00010000", got)
-	}
-	row = store.rows[result.TransactionID]
-	svc.balances = []float64{0.10}
-	if err := tf.advanceRefill(context.Background(), row); err != nil {
-		t.Fatalf("complete corrected pool: %v", err)
-	}
-	row = store.rows[result.TransactionID]
-	if row.BTCPoolRefillStatus != refillRestored {
-		t.Fatalf("final pool status = %q", row.BTCPoolRefillStatus)
-	}
-	if audit := decodeRefillDetails(row.BTCPoolRefillDetails).SecurityDepositReturn; audit == nil || audit.Status != "returned" {
-		t.Fatalf("final deposit-return audit = %+v", audit)
+	if svc.refillCalls != 1 || store.rows[result.TransactionID].BTCPoolRefillStatus != refillNeedsReview {
+		t.Fatalf("shortfall authorized another purchase or skipped review: %v", svc.refillAmounts)
 	}
 }
 

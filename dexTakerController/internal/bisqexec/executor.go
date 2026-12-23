@@ -16,6 +16,7 @@ import (
 )
 
 type DurableStore interface {
+	tradeflow.TradeGate
 	AcceptBisqQuote(context.Context, string, string, func(*db.BisqExecutionQuote, time.Time) (*db.Transaction, error)) (*db.Transaction, error)
 	ClaimBisqRun(context.Context, uint, string) (*db.BisqLease, error)
 	RenewBisqLease(context.Context, db.BisqLease) error

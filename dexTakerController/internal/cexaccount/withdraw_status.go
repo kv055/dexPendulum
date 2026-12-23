@@ -60,18 +60,15 @@ func (s *Service) GetWithdrawalStatus(ctx context.Context, rawProvider, withdraw
 	}
 }
 
-// WithdrawalAlreadySent reports whether a BTC withdrawal matching this trade has
-// already gone out, so a recovery retry doesn't double-withdraw. It returns the
-// matched status (non-nil) when one is found, or nil when it is safe to (re)send.
-//
-// Binance is matched exactly by clientRequestID (it stores withdrawOrderId). Kraken
-// has no client key, so it is matched heuristically by destination address + amount
-// within the given lookback window. Records in a cancelled/rejected/failed state do
-// not count as sent (the funds never left), so a retry is allowed.
+// WithdrawalAlreadySent searches only by a stable request identifier.
+// A nil result is ambiguous and must never trigger automatic resubmission.
 func (s *Service) WithdrawalAlreadySent(ctx context.Context, rawProvider, clientRequestID string, amountBTC float64, address string, within time.Duration) (*WithdrawalStatus, error) {
 	provider, key, err := s.spotAPIKeyFor(ctx, rawProvider, PermWithdraw)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(clientRequestID) == "" {
+		return nil, fmt.Errorf("withdrawal client id required")
 	}
 	if within <= 0 {
 		within = 24 * time.Hour
@@ -81,7 +78,7 @@ func (s *Service) WithdrawalAlreadySent(ctx context.Context, rawProvider, client
 	case "binance":
 		return s.binanceWithdrawalAlreadySent(ctx, key, clientRequestID, amountBTC, address, within)
 	case "kraken":
-		return s.krakenWithdrawalAlreadySent(ctx, key, amountBTC, address, within)
+		return nil, nil // Kraken has no stable client identifier.
 	case "coinbase":
 		return s.coinbaseWithdrawalAlreadySent(ctx, key, clientRequestID, amountBTC, address, within)
 	default:
@@ -115,9 +112,7 @@ func (s *Service) coinbaseWithdrawalAlreadySent(ctx context.Context, key db.APIK
 		if !created.IsZero() && created.Before(cutoff) {
 			continue
 		}
-		amount := strings.TrimPrefix(strings.TrimSpace(tx.Amount.Value), "-")
-		if strings.EqualFold(strings.TrimSpace(tx.Idem), wantIdem) ||
-			(addressMatches(tx.To.Address, address) && amountMatches(amount, amountBTC)) {
+		if tx.ID != "" && strings.EqualFold(strings.TrimSpace(tx.Idem), wantIdem) {
 			return coinbaseWithdrawalStatusFromTransaction(tx), nil
 		}
 	}
@@ -187,59 +182,12 @@ func (s *Service) binanceWithdrawalAlreadySent(ctx context.Context, key db.APIKe
 			return nil, fmt.Errorf("binance: withdraw history: %w", err)
 		}
 		for _, rec := range recs {
-			if binanceWithdrawCountsAsSent(rec.Status) {
+			if rec.ClientRequestID == clientRequestID && rec.ID != "" && binanceWithdrawCountsAsSent(rec.Status) {
 				return binanceWithdrawalStatusFromRecord(rec), nil
 			}
 		}
 	}
 
-	// Fallback: address + amount within the window over recent history.
-	recs, err := bridge.GetWithdrawHistory(ctx, lnd.ExchangeWithdrawHistoryParams{Coin: "BTC"})
-	if err != nil {
-		return nil, fmt.Errorf("binance: withdraw history: %w", err)
-	}
-	for _, rec := range recs {
-		if !binanceWithdrawCountsAsSent(rec.Status) {
-			continue
-		}
-		if addressMatches(rec.Address, address) && amountMatches(rec.Amount, amountBTC) {
-			return binanceWithdrawalStatusFromRecord(rec), nil
-		}
-	}
-	return nil, nil
-}
-
-func (s *Service) krakenWithdrawalAlreadySent(ctx context.Context, key db.APIKey, amountBTC float64, address string, within time.Duration) (*WithdrawalStatus, error) {
-	client := kraken.NewClient(s.cfg.KrakenBaseURL, key.APIKey, key.APISecret)
-	end := time.Now()
-	start := end.Add(-within)
-	records, err := client.GetWithdrawStatus(ctx, kraken.WithdrawStatusRequest{
-		Asset:     "XBT",
-		Method:    "Bitcoin",
-		StartTime: &start,
-		EndTime:   &end,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("kraken: withdraw status: %w", err)
-	}
-	for _, rec := range records {
-		if !krakenWithdrawCountsAsSent(rec.Status) {
-			continue
-		}
-		if addressMatches(rec.Info, address) && amountMatches(rec.Amount, amountBTC) {
-			return &WithdrawalStatus{
-				Provider:      "kraken",
-				WithdrawalID:  rec.RefID,
-				CexStatus:     krakenWithdrawStatusLabel(rec.Status),
-				CexStatusCode: krakenWithdrawStatusCode(rec.Status),
-				TxHash:        strings.TrimSpace(rec.TxID),
-				Address:       rec.Info,
-				AmountBTC:     rec.Amount,
-				FeeBTC:        parseDecimal(rec.Fee),
-				UpdatedAt:     time.Unix(rec.Time, 0).UTC().Format(time.RFC3339),
-			}, nil
-		}
-	}
 	return nil, nil
 }
 
@@ -252,35 +200,6 @@ func binanceWithdrawCountsAsSent(status int) bool {
 	default:
 		return true
 	}
-}
-
-// krakenWithdrawCountsAsSent is false only for an explicit Failure.
-func krakenWithdrawCountsAsSent(status string) bool {
-	return strings.TrimSpace(status) != "Failure"
-}
-
-func addressMatches(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	return a != "" && a == b
-}
-
-// amountMatches compares a decimal-string amount to a target BTC amount, tolerating
-// small fee/rounding differences.
-func amountMatches(raw string, target float64) bool {
-	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil {
-		return false
-	}
-	diff := v - target
-	if diff < 0 {
-		diff = -diff
-	}
-	tol := target * 0.01
-	if tol < 1e-5 {
-		tol = 1e-5
-	}
-	return diff <= tol
 }
 
 func (s *Service) binanceWithdrawalStatus(ctx context.Context, key db.APIKey, withdrawalID, clientRequestID string) (*WithdrawalStatus, error) {

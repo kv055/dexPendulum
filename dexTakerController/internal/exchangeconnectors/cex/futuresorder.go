@@ -5,20 +5,16 @@ import (
 	"errors"
 )
 
-// ErrFuturesOrderNotFound reports that the venue definitively has no record of
-// the queried order id: the placement never landed. Callers may treat this as
-// proof of non-placement — but only when the venue's order records are
-// long-lived (Binance/Coinbase). Kraken Futures only reports open orders and
-// fills from the last few seconds, so its client must never return this
-// sentinel from a bare absence; it returns an ambiguity error instead.
+// ErrFuturesOrderNotFound means the venue returned no order. A delayed
+// record is possible, so this alone can never authorize another placement.
 var ErrFuturesOrderNotFound = errors.New("futures order not found on venue")
 
 // FuturesOrderResult is the normalized result returned by any futures PlaceOrder call.
 type FuturesOrderResult struct {
-	Venue      string          `json:"venue"`
-	Instrument string          `json:"instrument"`
-	Side       string          `json:"side"`
-	OrderID    string          `json:"order_id"`
+	Venue      string `json:"venue"`
+	Instrument string `json:"instrument"`
+	Side       string `json:"side"`
+	OrderID    string `json:"order_id"`
 	// ClientOrderID echoes the per-trade idempotency key the caller supplied at
 	// placement. It is persisted with the trade so a timed-out placement can be
 	// reconciled by id instead of by aggregate position size.
@@ -31,9 +27,9 @@ type FuturesOrderResult struct {
 // used to reconcile an ambiguous placement (timeout / lost confirmation) and to
 // attribute fills to the trade that placed them.
 type FuturesOrderStatus struct {
-	Venue      string  `json:"venue"`
-	Instrument string  `json:"instrument"`
-	OrderID    string  `json:"order_id"`
+	Venue      string `json:"venue"`
+	Instrument string `json:"instrument"`
+	OrderID    string `json:"order_id"`
 	// ClientOrderID is the venue-echoed idempotency key, when the venue returns it.
 	ClientOrderID string `json:"client_order_id,omitempty"`
 	// Side is the normalized trade side ("short"|"long"), when reported.
@@ -50,7 +46,7 @@ type FuturesOrderStatus struct {
 // (the venue's quote currency, typically USD).
 type HedgePositionUpdate struct {
 	Venue            string  `json:"venue"`      // kraken_futures|binance_futures|coinbase_futures
-	Instrument       string  `json:"instrument"` // PI_XBTUSD|BTCUSDT|BTC-PERP
+	Instrument       string  `json:"instrument"` // PF_XBTUSD|BTCUSDT|BTC-PERP
 	Side             string  `json:"side"`       // long|short|flat
 	SizeBTC          float64 `json:"size_btc"`
 	EntryPrice       float64 `json:"entry_price"`

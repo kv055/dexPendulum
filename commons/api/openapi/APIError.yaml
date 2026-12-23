@@ -6,6 +6,12 @@ properties:
     type: string
   code:
     type: string
+  detail:
+    type: string
+  leg:
+    type: string
+  ref:
+    type: string
   provider:
     type: string
   operation:
