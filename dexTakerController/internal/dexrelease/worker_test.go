@@ -438,9 +438,9 @@ func TestDuplicateEnqueueReleasesOnce(t *testing.T) {
 	}
 }
 
-// After maxFailures consecutive failed jobs the worker parks the trade for review, alerts
+// After an ambiguous submission the worker parks the trade for review, alerts
 // once, and later sweeps no longer pick it up.
-func TestGiveUpAfterMaxFailures(t *testing.T) {
+func TestParkAfterAmbiguousRelease(t *testing.T) {
 	store := &sweepStore{fakeStore: newFakeStore(fiatArrivedTx()), listed: make(chan struct{}, 64)}
 	rel := &fakeReleaser{err: fmt.Errorf("venue down")}
 	notifier := &recordingNotifier{}
@@ -455,8 +455,8 @@ func TestGiveUpAfterMaxFailures(t *testing.T) {
 	if got.StatusReason == nil || !got.DexBtcRelease.IsZero() {
 		t.Fatalf("parked row = %+v", got)
 	}
-	if calls := rel.callCount(); calls != 3 {
-		t.Fatalf("releaser calls = %d, want 3", calls)
+	if calls := rel.callCount(); calls != 1 {
+		t.Fatalf("releaser calls = %d, want 1", calls)
 	}
 	if notifier.tradeID != "C123" {
 		t.Fatalf("alert trade id = %q", notifier.tradeID)
@@ -473,7 +473,7 @@ func TestGiveUpAfterMaxFailures(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		<-store.listed
 	}
-	if calls := rel.callCount(); calls != 3 {
+	if calls := rel.callCount(); calls != 1 {
 		t.Fatalf("releaser called after give-up: %d", calls)
 	}
 	if notifier.count() != 1 {
@@ -483,8 +483,8 @@ func TestGiveUpAfterMaxFailures(t *testing.T) {
 
 // A success resets the failure streak, so only consecutive failures count.
 func TestSuccessResetsFailureCount(t *testing.T) {
-	store := newFakeStore(fiatArrivedTx())
-	rel := &fakeReleaser{err: fmt.Errorf("transient")}
+	store := &failingReleaseStore{fakeStore: newFakeStore(fiatArrivedTx()), first: true, failIntent: true}
+	rel := &fakeReleaser{result: &dexaccount.ReleaseResult{ReleaseTxID: "txabc"}}
 	w := NewWorker(store, rel).WithMaxFailures(2)
 	w.maxRetries = 1
 
@@ -492,9 +492,9 @@ func TestSuccessResetsFailureCount(t *testing.T) {
 	if w.failures[42] != 1 {
 		t.Fatalf("failures = %d, want 1", w.failures[42])
 	}
-	rel.mu.Lock()
-	rel.err = nil
-	rel.mu.Unlock()
+	if rel.callCount() != 0 {
+		t.Fatal("release before intent was durable")
+	}
 	w.process(context.Background(), 42)
 	if _, ok := w.failures[42]; ok {
 		t.Fatal("success did not reset the failure count")
@@ -503,3 +503,5 @@ func TestSuccessResetsFailureCount(t *testing.T) {
 		t.Fatal("row not released")
 	}
 }
+
+func (*fakeStore) LockExecution(context.Context) (func(), error) { return func() {}, nil }

@@ -10,7 +10,7 @@ func TestPositionUpdateFromKrakenFrameLong(t *testing.T) {
 		"feed": "open_positions",
 		"positions": []any{
 			map[string]any{
-				"instrument":            "PI_XBTUSD",
+				"instrument":            "PF_XBTUSD",
 				"balance":               0.5,
 				"entry_price":           50000.0,
 				"mark_price":            51000.0,
@@ -26,7 +26,7 @@ func TestPositionUpdateFromKrakenFrameLong(t *testing.T) {
 	if !ok {
 		t.Fatal("expected ok=true")
 	}
-	if update.Venue != "kraken_futures" || update.Instrument != "PI_XBTUSD" {
+	if update.Venue != "kraken_futures" || update.Instrument != "PF_XBTUSD" {
 		t.Errorf("venue/instrument: got %s/%s", update.Venue, update.Instrument)
 	}
 	if update.Side != "long" {
@@ -55,7 +55,7 @@ func TestPositionUpdateFromKrakenFrameLong(t *testing.T) {
 func TestPositionUpdateFromKrakenFrameShort(t *testing.T) {
 	frame := map[string]any{
 		"positions": []any{
-			map[string]any{"instrument": "PI_XBTUSD", "balance": -1.25, "mark_price": 60000.0},
+			map[string]any{"instrument": "PF_XBTUSD", "balance": -1.25, "mark_price": 60000.0},
 		},
 	}
 	update, ok := positionUpdateFromKrakenFrame(frame, 0)
@@ -71,7 +71,7 @@ func TestPositionUpdateFromKrakenFrameShort(t *testing.T) {
 }
 
 func TestPositionUpdateFromKrakenFrameFlat(t *testing.T) {
-	// No PI_XBTUSD position in the frame → flat.
+	// No PF_XBTUSD position in the frame → flat.
 	frame := map[string]any{
 		"positions": []any{
 			map[string]any{"instrument": "PI_ETHUSD", "balance": 3.0},
@@ -95,7 +95,7 @@ func TestPositionUpdateFromKrakenFrameNoPositionsKey(t *testing.T) {
 func TestPositionUpdateFromKrakenFrameJSONNumbers(t *testing.T) {
 	frame := map[string]any{
 		"positions": []any{map[string]any{
-			"instrument":  "PI_XBTUSD",
+			"instrument":  "PF_XBTUSD",
 			"balance":     json.Number("-1.25"),
 			"entry_price": json.Number("50000.5"),
 			"mark_price":  json.Number("50100.5"),

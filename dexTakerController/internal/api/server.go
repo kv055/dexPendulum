@@ -35,6 +35,7 @@ type Server struct {
 	addr                    string
 	repoMu                  sync.RWMutex
 	repo                    *db.TransactionRepository
+	loadExecutionQuote      func(context.Context, string) (*db.ExecutionQuote, error)
 	dexPendingLiquidityRepo interface {
 		GetDexPendingLiquidity() (float64, int64, error)
 	}

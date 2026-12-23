@@ -72,18 +72,21 @@ func (s *Server) handleCexTradeflow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
 		return
 	}
+	if isBisqV1(req.Dex) {
+		// Bisq v1 uses its own daemon quote and atomic acceptance.
+		s.acceptBisqTradeflow(w, r, req)
+		return
+	}
+	if strings.TrimSpace(req.OfferID) == "" || strings.TrimSpace(req.Dex) == "" || req.TransactionID != 0 {
+		writeError(w, http.StatusBadRequest, tradeflow.RouteProblem("provide offer_id and dex and omit transaction_id"))
+		return
+	}
 	if err := s.applyExecutionQuote(r.Context(), &req); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
 	}
-	if strings.EqualFold(req.Dex, "robosats") && req.TransactionID > 0 {
+	if req.TransactionID > 0 {
 		writeJSON(w, http.StatusAccepted, map[string]any{"transaction_id": req.TransactionID, "status_url": fmt.Sprintf("/api/transactions/%d", req.TransactionID)})
-		return
-	}
-	if isBisqV1(req.Dex) {
-		// Bisq execution inputs are bound to the stored quote. In particular an
-		// idempotent retry must not depend on current CEX health or client routes.
-		s.acceptBisqTradeflow(w, r, req)
 		return
 	}
 	if req.ResolvedRoute == nil && len(req.SelectedOffer) > 0 {
@@ -257,10 +260,6 @@ func (s *Server) handleCexTradeflow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, apierror.New(tradeflow.CodeIdempotencyRequired, "This trade needs an idempotency key, and the request had none. Close the confirmation and confirm again so a fresh key is generated."))
 		return
 	}
-	if order.OfferID == "" || order.Dex == "" || order.TransactionID != 0 {
-		writeError(w, http.StatusBadRequest, tradeflow.RouteProblem("provide offer_id and dex and omit transaction_id; retry with the original idempotency key"))
-		return
-	}
 	order.IdempotencyKey = idempotencyKey
 	result, err := s.tradeFlow.Run(r.Context(), order)
 	if err != nil {
@@ -298,15 +297,26 @@ func (s *Server) applyExecutionQuote(ctx context.Context, req *tradeflowRequest)
 	}
 	quoteID := strings.TrimSpace(req.QuoteID)
 	if quoteID == "" {
-		if strings.EqualFold(strings.TrimSpace(req.Dex), "robosats") {
-			return apierror.New(CodeQuoteMissing, "RoboSats trades need a fresh quote, and this request had none. Close the confirmation, wait for the quote to load, then confirm again.").WithStatus(http.StatusBadRequest)
+		if db.DexPlatformFromSlug(req.Dex) == db.DexBisq2 {
+			// A legacy Bisq Easy request may only identify Bisq Easy.
+			var selected struct {
+				Exchange string `json:"exchange"`
+			}
+			if len(req.SelectedOffer) > 0 && (json.Unmarshal(req.SelectedOffer, &selected) != nil || selected.Exchange != "" && db.DexPlatformFromSlug(selected.Exchange) != db.DexBisq2) {
+				return quoteMismatch("venue")
+			}
+			return nil
 		}
-		return nil
+		return apierror.New(CodeQuoteMissing, "A fresh execution quote is required. Reopen confirmation and check the amount.").WithStatus(http.StatusBadRequest)
 	}
-	if s.repo == nil {
-		return apierror.New(tradeflow.CodeTradeflowOff, "Execution quotes can't be checked because the Taker Controller has no database connection. Check its startup log.").WithStatus(http.StatusServiceUnavailable)
+	load := s.loadExecutionQuote
+	if repo := s.currentRepo(); load == nil && repo != nil {
+		load = repo.LoadExecutionQuote
 	}
-	quote, err := s.repo.LoadExecutionQuote(ctx, quoteID)
+	if load == nil {
+		return apierror.New(tradeflow.CodeTradeflowOff, "Execution quotes cannot be checked without a database connection.").WithStatus(http.StatusServiceUnavailable)
+	}
+	quote, err := load(ctx, quoteID)
 	if err != nil {
 		return err
 	}
@@ -359,6 +369,22 @@ func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.
 	if quote.Route == nil {
 		return apierror.New(tradeflow.CodeInvalidRoute, "This quote has no route, so the trade can't be started. Close the confirmation and request a new quote.").WithStatus(http.StatusConflict)
 	}
+	if quote.TransactionID == 0 {
+		route := quote.Route
+		resolved, err := time.Parse(time.RFC3339Nano, route.ResolvedAt)
+		if err != nil || resolved.After(now.Add(5*time.Second)) || !now.Before(resolved.Add(time.Minute)) {
+			return apierror.New(CodeQuoteExpired, "The route is stale. Request a fresh quote.").WithStatus(http.StatusConflict)
+		}
+		if !(route.NetPremiumPercent > 0) || route.MarketSide != "bid" {
+			return tradeflow.RouteProblem("a positive net premium and a bid route are required")
+		}
+		if quote.BTCAmount <= 0 || quote.FiatAmount <= 0 || quote.BTCAmount != route.BTCAmount || quote.FiatAmount != route.FiatAmount || strings.TrimSpace(quote.PaymentMethod) == "" {
+			return quoteMismatch("amount or payment method")
+		}
+		if req.ResolvedRoute != nil && *req.ResolvedRoute != *route {
+			return quoteMismatch("route")
+		}
+	}
 	req.ResolvedRoute = quote.Route
 	if quote.PaymentMethod != "" {
 		req.PaymentMethod = quote.PaymentMethod
@@ -374,6 +400,22 @@ func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.
 		selected["offer_id"] = quote.OfferID
 	}
 	authoritative := map[string]any{"exchange": quote.Exchange, "offer_id": quote.OfferID, "venue_coordinator_id": quote.CoordinatorID, "quote_id": quote.ID, "max_bond_sat": quote.MaxBondSat, "max_escrow_sat": quote.MaxEscrowSat, "bond_fee_sat": quote.BondFeeSat, "escrow_fee_sat": quote.EscrowFeeSat}
+	if quote.Exchange == "mostro" && quote.TransactionID == 0 {
+		var terms struct {
+			Node    string `json:"venue_node_pubkey"`
+			Event   string `json:"source_event_id"`
+			Version int    `json:"protocol_version"`
+		}
+		if json.Unmarshal(quote.NativeTerms, &terms) != nil || terms.Node == "" || terms.Event == "" || terms.Version <= 0 {
+			return quoteMismatch("Mostro listing")
+		}
+		authoritative["venue_node_pubkey"] = terms.Node
+		authoritative["source_event_id"] = terms.Event
+		authoritative["protocol_version"] = terms.Version
+	}
+	if exchange, ok := selected["exchange"].(string); ok && strings.EqualFold(exchange, quote.Exchange) {
+		selected["exchange"] = quote.Exchange
+	}
 	for key, want := range authoritative {
 		if got, ok := selected[key]; ok && got != nil && got != "" {
 			actual, _ := json.Marshal(got)
@@ -554,7 +596,7 @@ func (s *Server) handleCexPreTradeCheck(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
 		return
 	}
-	if strings.EqualFold(req.Dex, "robosats") {
+	if req.QuoteID != "" || strings.EqualFold(req.Dex, "robosats") {
 		bound := tradeflowRequest{QuoteID: req.QuoteID, Dex: req.Dex, PaymentMethod: req.PaymentMethod}
 		if err := s.applyExecutionQuote(r.Context(), &bound); err != nil {
 			writeError(w, http.StatusConflict, err)

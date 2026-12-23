@@ -31,9 +31,11 @@ import (
 //   - Swap (robosats): the CEX withdraws to our LND hub; we watch the hub, then pay the
 //     offer's hold invoice over Lightning.
 type Worker struct {
-	repo      txStore
-	cex       *cexaccount.Service
-	btc       *bitcoin.NetworkDataFetcher
+	repo txStore
+	cex  interface {
+		GetWithdrawalStatus(context.Context, string, string, string) (*cexaccount.WithdrawalStatus, error)
+	}
+	btc       cexaccount.FundingSource
 	taker     offerTaker
 	resolver  paymentResolver
 	lnd       dexaccount.LNDRelay
@@ -75,6 +77,7 @@ func moneyMayHaveMoved(err error) bool {
 // txStore is the transaction-row access the worker needs (satisfied by
 // *db.TransactionRepository).
 type txStore interface {
+	db.ExecutionStore
 	GetTransactionsByStatuses(statuses []db.TransactionStatus, direction string) ([]db.Transaction, error)
 	UpdateTransaction(tx *db.Transaction) error
 }
@@ -124,14 +127,19 @@ func NewWorker(
 	resolver *dexaccount.PaymentResolver,
 ) *Worker {
 	w := &Worker{
-		repo:     repo,
-		cex:      cex,
-		btc:      btc,
+		repo: repo,
+
 		taker:    taker,
 		satPerVb: dexaccount.DefaultSatPerVbyte(),
 	}
 	// Assign through the interface only when non-nil to avoid a typed-nil interface that
 	// would defeat the nil guards in the fetch/share helpers.
+	if cex != nil {
+		w.cex = cex
+	}
+	if btc != nil {
+		w.btc = btc
+	}
 	if resolver != nil {
 		w.resolver = resolver
 	}
@@ -187,6 +195,15 @@ func (w *Worker) runOnce(ctx context.Context) {
 }
 
 func (w *Worker) process(ctx context.Context, tx *db.Transaction) error {
+	return db.WithLockedTrade(ctx, w.repo, tx, func(fresh *db.Transaction) error {
+		if fresh.TransactionComplete || db.IsDurableRoboSats(fresh) {
+			return nil
+		}
+		return w.processLocked(ctx, fresh)
+	})
+}
+
+func (w *Worker) processLocked(ctx context.Context, tx *db.Transaction) error {
 	if db.BisqManaged(tx) {
 		return nil
 	}
@@ -206,7 +223,7 @@ func (w *Worker) ProcessRoboSats(ctx context.Context, tx *db.Transaction) error 
 	if !db.IsDurableRoboSats(tx) {
 		return fmt.Errorf("durable RoboSats transaction required")
 	}
-	return w.process(ctx, tx)
+	return w.processLocked(ctx, tx)
 }
 
 // confirmWithdrawal advances Initiated → Arrived once the required BTC have landed at
@@ -220,84 +237,47 @@ func (w *Worker) confirmWithdrawal(ctx context.Context, tx *db.Transaction) erro
 		return fmt.Errorf("transaction has no valid resolved_route")
 	}
 
-	var arrived bool
-	if meta.ResolvedRoute.UsesHub() {
-		arrived, err = w.hubFundsArrived(ctx, tx, &meta)
-	} else {
-		arrived, err = w.destinationFundsArrived(ctx, tx)
+	wd := meta.CexWithdrawal
+	if wd == nil || wd.WithdrawalID == "" || w.cex == nil || w.btc == nil {
+		return fmt.Errorf("withdrawal receipt and proof sources required")
 	}
+	address := strings.TrimSpace(tx.DestinationAddress)
+	if meta.ResolvedRoute.UsesHub() {
+		address = strings.TrimSpace(tx.HubAddress)
+		if address == "" {
+			address = strings.TrimSpace(meta.LNDReceiveAddress)
+		}
+		if meta.LNDReceiveAddress != "" && address != meta.LNDReceiveAddress {
+			return fmt.Errorf("inconsistent hub withdrawal address")
+		}
+	}
+	status, err := w.cex.GetWithdrawalStatus(ctx, wd.Provider, wd.WithdrawalID, wd.ClientRequestID)
 	if err != nil {
 		return err
 	}
-	if !arrived {
-		return nil
+	proof, err := cexaccount.VerifyWithdrawal(ctx, w.btc, status, wd.Provider, wd.WithdrawalID, wd.TxHash, address, tx.CexBitcoinAmount)
+	if err != nil || proof == nil {
+		return err
 	}
-
+	wd.TxHash = proof.TxID
+	wd.Confirmations = int(proof.Confirmations)
+	tx.CexWithdrawalFee = status.FeeBTC
 	raw, err := db.MarshalDexOfferCreation(meta)
 	if err != nil {
 		return err
 	}
 	tx.DexOfferCreation = raw
+	// A fee deducted from the withdrawal may leave the wallet short. Never
+	// spend unrelated hub funds to make up the difference.
+	if tx.Dex != db.DexBisq2 {
+		required := math.Max(meta.ResolvedRoute.BTCAmount, meta.ResolvedRoute.RequiredBTCLiquidity)
+		if int64(proof.AmountSats) < dexaccount.BTCToSats(required) {
+			tx.SetStatus(db.StatusCexTradeflowNeedsReview, fmt.Sprintf("withdrawal delivered %d sats, need %d sats before taking the offer", proof.AmountSats, dexaccount.BTCToSats(required)))
+			return w.repo.UpdateTransaction(tx)
+		}
+	}
 	tx.SetStatus(db.StatusCexCryptoWithdrawalArrived, "")
 	return w.repo.UpdateTransaction(tx)
-}
-
-// hubFundsArrived checks our LND hub for the incoming CEX withdrawal. It primarily
-// reads the hub address balance from our own wallet, and cross-checks the CEX
-// withdrawal status / on-chain confirmations when available.
-func (w *Worker) hubFundsArrived(ctx context.Context, tx *db.Transaction, meta *db.DexOfferMeta) (bool, error) {
-	// Cross-check via the CEX withdrawal status + on-chain confirmations (informational;
-	// keeps wd.TxHash/Confirmations fresh and confirms via the chain when reachable).
-	confirmations := 0
-	if meta.CexWithdrawal != nil && meta.CexWithdrawal.WithdrawalID != "" {
-		wd := meta.CexWithdrawal
-		if status, err := w.cex.GetWithdrawalStatus(ctx, wd.Provider, wd.WithdrawalID, wd.ClientRequestID); err == nil {
-			if status.TxHash != "" {
-				wd.TxHash = status.TxHash
-				if w.btc != nil {
-					if chainTx, txErr := w.btc.FetchTransaction(ctx, status.TxHash); txErr == nil {
-						confirmations = chainTx.Confirmations
-						wd.Confirmations = confirmations
-					}
-				}
-			}
-			if status.FeeBTC > 0 {
-				tx.CexWithdrawalFee = status.FeeBTC
-			}
-		}
-		meta.CexWithdrawal = wd
-	}
-	if db.WithdrawalConfirmationsMet(confirmations) {
-		return true, nil
-	}
-
-	// Primary: read the hub address balance from our own LND wallet.
-	hub := strings.TrimSpace(tx.HubAddress)
-	if hub == "" {
-		hub = strings.TrimSpace(meta.LNDReceiveAddress)
-	}
-	if w.lnd == nil || hub == "" {
-		return false, nil
-	}
-	balSat, err := w.lnd.ConfirmedBalanceForAddress(ctx, hub)
-	if err != nil {
-		return false, fmt.Errorf("hub balance: %w", err)
-	}
-	return balSat >= requiredSat(tx.CexBitcoinAmount), nil
-}
-
-// destinationFundsArrived checks the bisq wallet (direct route) for the incoming CEX
-// withdrawal via mempool.space, since we don't drive that wallet's API here.
-func (w *Worker) destinationFundsArrived(ctx context.Context, tx *db.Transaction) (bool, error) {
-	dest := strings.TrimSpace(tx.DestinationAddress)
-	if w.btc == nil || dest == "" {
-		return false, nil
-	}
-	bal, err := w.btc.FetchAddressBalance(ctx, dest)
-	if err != nil {
-		return false, fmt.Errorf("destination balance: %w", err)
-	}
-	return bal >= tx.CexBitcoinAmount*0.99, nil
 }
 
 // relayToDEX takes the offer and, per route, forwards the BTC to the DEX: on-chain to
@@ -389,11 +369,26 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		}
 	}
 
-	// Take the offer (idempotent: only when no execution recorded yet).
+	// RoboSats and Mostro reconcile through their durable sessions. A plain
+	// take has no safe automatic retry after the request may have left us.
+	if meta.TakeIntent != nil {
+		return w.parkTakenFundingReview(tx, fmt.Errorf("take outcome unknown for %s offer %s; verify the venue before funding", meta.TakeIntent.Exchange, meta.TakeIntent.Reference))
+	}
 	if strings.EqualFold(exchange, "mostro") && meta.Execution != nil && meta.Execution["mostro_session_id"] == nil {
 		return w.parkTakenFundingReview(tx, fmt.Errorf("mostro: legacy execution needs manual recovery"))
 	}
 	if meta.Execution == nil || strings.EqualFold(exchange, "mostro") || (strings.EqualFold(exchange, "robosats") && meta.Execution["robosats_funded"] != true) {
+		if strings.EqualFold(exchange, "hodlhodl") || strings.EqualFold(exchange, "bisq") {
+			meta.TakeIntent = &db.VenueIntent{Exchange: exchange, Reference: offerID, StartedAt: time.Now().UTC()}
+			raw, err := db.MarshalDexOfferCreation(meta)
+			if err != nil {
+				return err
+			}
+			tx.DexOfferCreation = raw
+			if err := w.repo.UpdateTransaction(tx); err != nil {
+				return fmt.Errorf("persist take intent: %w", err)
+			}
+		}
 		takeResult, takeErr := w.taker.Take(ctx, dexaccount.OfferInput{
 			Exchange:        exchange,
 			OfferID:         offerID,
@@ -413,9 +408,16 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 			MaxWalletDebitSats: takeMaxWalletDebit(meta),
 			MinVolumeAsLong:    takeMinVolume(meta),
 		})
+		if takeErr == nil && (takeResult == nil || len(takeResult.Execution) == 0) {
+			takeErr = fmt.Errorf("venue returned no take receipt")
+		}
 		if takeErr != nil {
+			if meta.TakeIntent != nil {
+				return w.parkTakenFundingReview(tx, fmt.Errorf("verify %s offer %s before funding, take outcome uncertain: %w", exchange, offerID, takeErr))
+			}
 			return fmt.Errorf("take offer: %w", takeErr)
 		}
+		meta.TakeIntent = nil
 		meta.Execution = takeResult.Execution
 		if takeResult.DepositAddress != "" {
 			meta.Execution["deposit_address"] = takeResult.DepositAddress
@@ -586,6 +588,11 @@ func relayLightningBudget(tx *db.Transaction, meta db.DexOfferMeta) (paymentSat,
 				routingFeeSat = snapshot.RoutingFeeAllowanceSat
 			}
 		}
+	}
+	// A withdrawal reserve or a lower actual network fee must never
+	// increase the principal sent to a HodlHodl contract.
+	if meta.ResolvedRoute != nil && strings.EqualFold(meta.Exchange(), "hodlhodl") {
+		amountBTC = meta.ResolvedRoute.BTCAmount
 	}
 	return dexaccount.BTCToSats(amountBTC), routingFeeSat
 }
@@ -943,13 +950,6 @@ func deriveExchange(tx *db.Transaction, meta db.DexOfferMeta) string {
 	default:
 		return strings.ToLower(string(tx.Dex))
 	}
-}
-
-// requiredSat is the minimum satoshi balance we accept as "arrived", allowing a 1%
-// shortfall for the on-chain withdrawal fee deducted by the CEX.
-func requiredSat(btcAmount float64) int64 {
-	full := dexaccount.BTCToSats(btcAmount)
-	return full * 99 / 100
 }
 
 func stringFromSelectedOffer(raw json.RawMessage, field string) string {

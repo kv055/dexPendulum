@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"dexTakerController/internal/db"
@@ -102,7 +103,11 @@ func TestRelayIntentPersistFailureBlocksBroadcast(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			lndClient := &fakeLND{}
-			store := &scriptStore{fail: map[int]error{2: errors.New("db outage")}}
+			intentWrite := 2
+			if c.exchange == "hodlhodl" {
+				intentWrite++
+			}
+			store := &scriptStore{fail: map[int]error{intentWrite: errors.New("db outage")}}
 			w := &Worker{repo: store, taker: c.taker, lnd: lndClient, satPerVb: 2, liquidity: fakeLiquidity{}}
 			tx := &db.Transaction{
 				ID: 1, Status: db.StatusCexCryptoWithdrawalArrived, Dex: db.DexBisq,
@@ -127,7 +132,7 @@ func TestRelayIntentPersistFailureBlocksBroadcast(t *testing.T) {
 func TestRelayNeverResendsAfterFinishPersistFailure(t *testing.T) {
 	dbErr := errors.New("db outage")
 	lndClient := &fakeLND{}
-	store := &scriptStore{fail: map[int]error{3: dbErr, 4: dbErr}}
+	store := &scriptStore{fail: map[int]error{4: dbErr, 5: dbErr}}
 	w := &Worker{repo: store, taker: fakeTaker{deposit: "bc1qdeposit"}, lnd: lndClient, satPerVb: 2, liquidity: fakeLiquidity{}}
 	orig := &db.Transaction{
 		ID: 1, Status: db.StatusCexCryptoWithdrawalArrived, Dex: db.DexBisq,
@@ -316,7 +321,7 @@ func TestRelayPostBroadcastReportFailurePreservesReceipt(t *testing.T) {
 // next write instead of losing the txid.
 func TestRelayFinishFailureParksWithReceipt(t *testing.T) {
 	lndClient := &fakeLND{}
-	store := &scriptStore{fail: map[int]error{3: errors.New("db outage")}}
+	store := &scriptStore{fail: map[int]error{4: errors.New("db outage")}}
 	w := &Worker{repo: store, taker: fakeTaker{deposit: "bc1qdeposit"}, lnd: lndClient, satPerVb: 2, liquidity: fakeLiquidity{}}
 	tx := &db.Transaction{
 		ID: 5, Status: db.StatusCexCryptoWithdrawalArrived, Dex: db.DexBisq,
@@ -359,5 +364,57 @@ func TestRelayIntentSurvivesJSONRoundTrip(t *testing.T) {
 	}
 	if _, ok := relayIntentFromExecution(nil); ok {
 		t.Fatal("nil execution must not report an intent")
+	}
+}
+
+type lockedRelayStore struct {
+	scriptStore
+	mu sync.Mutex
+}
+
+func (s *lockedRelayStore) LockExecution(context.Context) (func(), error) {
+	if !s.mu.TryLock() {
+		return nil, db.ErrExecutionBusy
+	}
+	return s.mu.Unlock, nil
+}
+func (s *lockedRelayStore) GetTransaction(uint) (*db.Transaction, error) {
+	latest := s.saved[len(s.saved)-1]
+	return &latest, nil
+}
+
+func TestRelayReloadsStaleSnapshotsBeforeSend(t *testing.T) {
+	for _, crash := range []bool{false, true} {
+		tx := db.Transaction{ID: 1, Status: db.StatusCexCryptoWithdrawalArrived, Dex: db.DexHodlHodl, CexBitcoinAmount: .01, DexOfferCreation: metaFor("hodlhodl")}
+		store := &lockedRelayStore{scriptStore: scriptStore{saved: []db.Transaction{tx}}}
+		if crash {
+			store.fail = map[int]error{4: errors.New("outage"), 5: errors.New("outage")}
+		}
+		wallet := &reconcileLND{fakeLND: &fakeLND{}, findTxid: "txid", findFound: true}
+		worker := &Worker{repo: store, taker: fakeTaker{deposit: "deposit"}, lnd: wallet, satPerVb: 2, liquidity: fakeLiquidity{}}
+		stale := tx
+		if err := worker.process(context.Background(), &tx); (err != nil) != crash {
+			t.Fatalf("first worker: %v", err)
+		}
+		if err := worker.process(context.Background(), &stale); err != nil {
+			t.Fatalf("second worker: %v", err)
+		}
+		if wallet.sendCalls != 1 {
+			t.Fatalf("stale worker sent %d times", wallet.sendCalls)
+		}
+	}
+}
+
+type preloadedWallet struct{ fakeLND }
+
+func (*preloadedWallet) ConfirmedBalanceForAddress(context.Context, string) (int64, error) {
+	return 1_000_000, nil
+}
+func TestExistingWalletBalanceCannotConfirmWithdrawal(t *testing.T) {
+	tx := db.Transaction{ID: 1, Status: db.StatusCexCryptoWithdrawalInitiated, Dex: db.DexHodlHodl, CexBitcoinAmount: .01, HubAddress: "old", DexOfferCreation: metaFor("hodlhodl")}
+	store := &scriptStore{}
+	w := Worker{repo: store, lnd: &preloadedWallet{}}
+	if err := w.confirmWithdrawal(context.Background(), &tx); err == nil || tx.Status != db.StatusCexCryptoWithdrawalInitiated || store.calls != 0 {
+		t.Fatal("old funds were attributed to this withdrawal")
 	}
 }

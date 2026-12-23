@@ -29,7 +29,8 @@ func applyWithdrawTarget(tx *db.Transaction, meta *db.DexOfferMeta, target strin
 // Each irreversible CEX step is recorded immediately so a half-finished cycle is
 // recoverable from the database rather than living only in an in-flight request.
 type transactionStore interface {
-	GetTransaction(id uint) (*db.Transaction, error)
+	db.ExecutionStore
+	TradeGate
 	CreateTransaction(tx *db.Transaction) error
 	UpdateTransaction(tx *db.Transaction) error
 }
@@ -105,7 +106,7 @@ func createTradeflowRow(store transactionStore, order Order, target string, sett
 			return 0, fmt.Errorf("transaction already has financial activity")
 		}
 		tx.ID = existing.ID
-		tx.CreatedAt = existing.CreatedAt
+		tx.CreatedAt, tx.UpdatedAt = existing.CreatedAt, existing.UpdatedAt
 		if err := store.UpdateTransaction(tx); err != nil {
 			return 0, err
 		}
@@ -323,6 +324,9 @@ func recordWithdrawal(store transactionStore, id uint, order Order, spot *cexacc
 func hasFinancialReceipt(tx *db.Transaction) bool {
 	if tx == nil {
 		return false
+	}
+	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err != nil || meta.TakeIntent != nil || meta.Execution != nil || meta.ReleaseIntent != nil {
+		return true
 	}
 	if tx.CexBitcoinAmount > 0 || len(tx.CexTransactionDetails) > 0 || len(tx.CexToDexWithdrawalTxDetails) > 0 {
 		return true

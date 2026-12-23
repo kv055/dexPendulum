@@ -7,8 +7,18 @@ import (
 	"time"
 )
 
+// VenueIntent survives an ambiguous response or a lost receipt. The venue
+// may have accepted the request even when the caller returned an error.
+type VenueIntent struct {
+	Exchange  string    `json:"exchange"`
+	Reference string    `json:"reference"`
+	StartedAt time.Time `json:"started_at"`
+}
+
 // DexOfferMeta is the structured DexOfferCreation JSON used by bid tradeflow and dexrelay.
 type DexOfferMeta struct {
+	TakeIntent        *VenueIntent       `json:"take_intent,omitempty"`
+	ReleaseIntent     *VenueIntent       `json:"release_intent,omitempty"`
 	SelectedOffer     json.RawMessage    `json:"selected_offer,omitempty"`
 	ResolvedRoute     *ResolvedRoute     `json:"resolved_route,omitempty"`
 	LNDReceiveAddress string             `json:"lnd_receive_address,omitempty"`

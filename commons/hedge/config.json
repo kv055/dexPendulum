@@ -16,7 +16,7 @@
   },
   "venues": {
     "kraken_futures": {
-      "instrument": "PI_XBTUSD",
+      "instrument": "PF_XBTUSD",
       "max_leverage": 5,
       "maintenance_margin_rate": 0.01,
       "funding_interval_hours": 4,

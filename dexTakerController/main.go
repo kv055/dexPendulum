@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -124,7 +125,7 @@ func main() {
 	healthcheckInterval := parseAccountHealthInterval(envOr("HEALTHCHECK_INTERVAL", "30s"))
 	bisqFiatEscalationDelay := parseDurationOr(envOr("BISQ_FIAT_ESCALATION_AFTER", "2h"), 2*time.Hour)
 	fiatArrivedAlertAfter := parseDurationOr(envOr("DEX_FIAT_ARRIVED_ALERT_AFTER", "30m"), 30*time.Minute)
-	automatedTradeflowWorkers := strings.EqualFold(strings.TrimSpace(envOr("ENABLE_AUTOMATED_TRADEFLOW_WORKERS", "false")), "true")
+	limits := tradeLimits()
 	lndBackupInterval := parseLNDBackupInterval(envOr("LND_BACKUP_INTERVAL", ""), accountHealthInterval)
 
 	// Graceful shutdown context for long-running stream.
@@ -173,7 +174,7 @@ func main() {
 	}
 	capabilityStore := mmcapabilities.NewStore(rawDatabase, mmcapabilities.ParseMaxAge(os.Getenv("MM_CEX_CAPABILITY_MAX_AGE")))
 
-	repo := db.NewTransactionRepository(database)
+	repo := db.NewTransactionRepository(database).WithTradeLimits(limits)
 	transactionalLiquiditySettingsRepo := db.NewTransactionalLiquiditySettingsRepository(database)
 	preTradeSettingsRepo := db.NewPreTradeSettingsRepository(database)
 	lspChannelConfigRepo := db.NewLSPChannelConfigRepository(database)
@@ -577,7 +578,7 @@ func main() {
 		WithDirectDestinationResolver(dexaccount.NewDirectResolver(bq)).
 		WithChainConfirmationSource(btc).
 		WithCapabilities(capabilityStore)
-	tradeFlow.WithRoboSats(robosatsCoord, automatedTradeflowWorkers, dexRelayWorker.ProcessRoboSats, func(ctx context.Context, tx *db.Transaction) error {
+	tradeFlow.WithRoboSats(robosatsCoord, limits.Enabled, dexRelayWorker.ProcessRoboSats, func(ctx context.Context, tx *db.Transaction) error {
 		meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
 		if err != nil {
 			return err
@@ -598,7 +599,7 @@ func main() {
 	})
 	bisqExec := bisqexec.New(bq, repo, whitelistFetcher, tradeFlow).
 		WithRouteQuoter(bisqexec.HTTPRouteQuoter{BaseURL: envOr("UNIFIED_API_INTERNAL_URL", "http://unified-api:5010"), Secret: internalAPISecret}).
-		WithEnabled(automatedTradeflowWorkers)
+		WithEnabled(limits.Enabled)
 	hc := healthcheck.NewHealthChecker(repo, btc, hh, tradeFlow).
 		WithRecoveryGracePeriod(parseAccountHealthInterval(envOr("TRADEFLOW_RECOVERY_GRACE", "3m"))).
 		WithBisqFiatEscalationDelay(bisqFiatEscalationDelay).
@@ -608,6 +609,9 @@ func main() {
 		WithTelegramRelay(telegramSvc, anomalyNotifier).
 		WithBisq(bq).
 		WithHedgeCloser(cexAccountService)
+	if limits.Enabled {
+		apiServer = apiServer.WithDexRelease(dexReleaseWorker, dexReleaseToken)
+	}
 	apiServer = apiServer.WithRepository(repo).
 		WithAccountHealth(exchangeAccountHealth).
 		WithCapabilities(capabilityStore).
@@ -615,7 +619,6 @@ func main() {
 		WithTradeFlow(tradeFlow).
 		WithHedgeStream(hedgeStreamManager).
 		WithLNDHealth(lndHealthChecker).
-		WithDexRelease(dexReleaseWorker, dexReleaseToken).
 		WithBisqPayments(bq).
 		WithBisqWallet(bq).
 		WithBisqExec(bisqExec).
@@ -915,7 +918,7 @@ func main() {
 		liquidityExecutor := tradeflow.SwapExecutor{Coordinator: coordinator, Balance: walletRuntime, Status: lspStatusSource}
 		tradeFlow.WithLiquidityExecutor(liquidityExecutor)
 		dexRelayWorker.SetLiquidityExecutor(liquidityExecutor)
-		if automatedTradeflowWorkers {
+		if limits.Enabled {
 			tradeFlow.WithHedgelessExecution(dexTaker, dexrelay.LNDAdapter{Client: lndClient})
 		}
 		// Periodic backup must outlive the request, so use the long-lived app context.
@@ -923,7 +926,7 @@ func main() {
 			go runPeriodicLNDChannelBackup(ctx, lndBackupInterval, repo, lndClient, int64(lndAccount.ID))
 		})
 		lndWorkersOnce.Do(func() {
-			if automatedTradeflowWorkers {
+			if limits.Enabled {
 				go tradeFlow.RunRoboSatsWorker(ctx, 5*time.Second)
 			}
 			lndHealthChecker.RunAndLog(ctx)
@@ -968,20 +971,17 @@ func main() {
 	// Money-moving recovery remains an explicit deployment opt-in. Hedgeless
 	// execution is rejected until the LND wallet is wired, and its refill worker
 	// shares this gate with the existing hedgefull recovery/relay workers.
-	if automatedTradeflowWorkers {
+	if limits.Enabled {
+		go dexReleaseWorker.Run(ctx)
 		go hc.RunPeriodic(ctx, healthcheckInterval)
 		go dexRelayWorker.RunPeriodic(ctx, healthcheckInterval)
 		go tradeFlow.RunRefillWorker(ctx, healthcheckInterval)
 		go bisqExec.RunPeriodic(ctx, healthcheckInterval)
 	} else {
-		log.Println("automated tradeflow workers disabled; set ENABLE_AUTOMATED_TRADEFLOW_WORKERS=true after staging validation")
+		log.Println("live trading and execution workers disabled; check both opt-ins and exposure limits")
 	}
 
 	go exchangeAccountHealth.RunPeriodic(ctx, accountHealthInterval)
-	// The Stage-6 release worker only acts on webhook-delivered jobs (no autonomous
-	// money-moving poll), so it runs unconditionally — unlike the team-gated dexrelay loop.
-	go dexReleaseWorker.Run(ctx)
-
 	<-ctx.Done()
 }
 
@@ -1364,4 +1364,12 @@ func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsR
 			apply()
 		}
 	}
+}
+
+func tradeLimits() db.TradeLimits {
+	enabled := func(key string) bool { return strings.EqualFold(strings.TrimSpace(os.Getenv(key)), "true") }
+	cap, err := strconv.ParseFloat(envOr("MAX_TRADE_BTC", "0.001"), 64)
+	count, countErr := strconv.Atoi(envOr("MAX_TRADES_24H", "3"))
+	valid := err == nil && countErr == nil && cap > 0 && !math.IsInf(cap, 0) && count > 0
+	return db.TradeLimits{Enabled: valid && enabled("ENABLE_LIVE_TRADING") && enabled("ENABLE_AUTOMATED_TRADEFLOW_WORKERS"), MaxBTC: cap, MaxTrades24h: count}
 }

@@ -750,3 +750,13 @@ func TestVerifyDexPositionReleasedWaitsForHedgelessPoolRestoration(t *testing.T)
 		t.Fatal("transaction completed before the pool was restored")
 	}
 }
+
+func (*fakeTransactionStore) LockExecution(context.Context) (func(), error) { return func() {}, nil }
+func (f *fakeTransactionStore) GetTransaction(id uint) (*db.Transaction, error) {
+	for _, tx := range f.transactions {
+		if tx.ID == id {
+			return &tx, nil
+		}
+	}
+	return nil, errors.New("missing transaction")
+}

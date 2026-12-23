@@ -39,6 +39,7 @@ type TradeflowRecoverer interface {
 }
 
 type transactionStore interface {
+	db.ExecutionStore
 	GetTransactionsForHealthcheck() ([]db.Transaction, error)
 	UpdateTransaction(tx *db.Transaction) error
 }
@@ -268,7 +269,12 @@ func (h *HealthChecker) Run(ctx context.Context) error {
 		if tx.Status == db.StatusDexFiatHasArrived {
 			fiatArrived[tx.ID] = true
 		}
-		if err := h.verify(ctx, tx); err != nil {
+		if err := db.WithLockedTrade(ctx, h.repo, tx, func(fresh *db.Transaction) error {
+			if fresh.TransactionComplete {
+				return nil
+			}
+			return h.verify(ctx, fresh)
+		}); err != nil {
 			// Log and continue — one failing transaction should not block the others.
 			fmt.Printf("healthcheck: tx %d (%s): %v\n", tx.ID, tx.Status, err)
 		}

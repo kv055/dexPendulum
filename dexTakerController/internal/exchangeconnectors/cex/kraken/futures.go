@@ -126,13 +126,8 @@ func (c *FuturesClient) CloseOrder(ctx context.Context, symbol, side string, btc
 }
 
 func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btcNotional float64, clientOrderID string, reduceOnly bool) (*cex.FuturesOrderResult, error) {
-	markPrice, err := c.fetchMarkPrice(ctx, symbol)
-	if err != nil {
-		return nil, fmt.Errorf("kraken futures mark price: %w", err)
-	}
-	contracts := int64(math.Round(btcNotional * markPrice))
-	if contracts <= 0 {
-		return nil, fmt.Errorf("kraken futures: computed contract size is zero (btcNotional=%.8f markPrice=%.2f)", btcNotional, markPrice)
+	if (side != "short" && side != "long") || symbol != hedgeInstrument || !validLinearSize(btcNotional) {
+		return nil, fmt.Errorf("kraken futures: require %s in whole 0.0001 BTC lots", hedgeInstrument)
 	}
 	krakenSide := "sell"
 	if side == "long" {
@@ -152,7 +147,7 @@ func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btc
 		// The client order id is this trade's idempotency key: a timed-out
 		// placement is reconciled by querying it back instead of blindly
 		// re-placing.
-		Body: &derivatives.OrderRequest{OrderType: "mkt", Symbol: symbol, Side: krakenSide, Size: strconv.FormatInt(contracts, 10), ClientOrderID: strings.TrimSpace(clientOrderID), ReduceOnly: reduceOnly},
+		Body: &derivatives.OrderRequest{OrderType: "mkt", Symbol: symbol, Side: krakenSide, Size: strconv.FormatFloat(btcNotional, 'f', 4, 64), ClientOrderID: strings.TrimSpace(clientOrderID), ReduceOnly: reduceOnly},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("kraken futures sendorder: %w", err)
@@ -197,6 +192,7 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 		query["cliOrdIds"] = []string{clientOrderID}
 	}
 	type krakenOrder struct {
+		Symbol        string  `json:"symbol"`
 		OrderID       string  `json:"orderId"`
 		OrderIDSnake  string  `json:"order_id"`
 		ClientOrderID string  `json:"cliOrdId"`
@@ -207,7 +203,7 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 	}
 	type orderEntry struct {
 		Order  krakenOrder `json:"order"`
-		Status string     `json:"status"`
+		Status string      `json:"status"`
 	}
 	type statusResult struct {
 		Result string       `json:"result"`
@@ -234,16 +230,23 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 		if orderID == "" && !strings.EqualFold(strings.TrimSpace(entry.Order.ClientOrderID), clientOrderID) {
 			continue
 		}
-		filledContracts := entry.Order.Filled + entry.Order.FilledSize
-		var filledBTC float64
-		if filledContracts > 0 {
-			markPrice, merr := c.fetchMarkPrice(ctx, symbol)
-			if merr != nil {
-				return nil, fmt.Errorf("kraken futures query order %q: fill size unknown: %w", lookup, merr)
-			}
-			filledBTC = filledContracts / markPrice
+		if symbol != hedgeInstrument || !strings.EqualFold(entry.Order.Symbol, symbol) {
+			return nil, fmt.Errorf("kraken futures: unexpected order instrument %q", entry.Order.Symbol)
+		}
+		// Both fields describe the same cumulative fill in native BTC units.
+		filledBTC := entry.Order.Filled
+		if filledBTC == 0 {
+			filledBTC = entry.Order.FilledSize
+		} else if entry.Order.FilledSize != 0 && entry.Order.FilledSize != filledBTC {
+			return nil, fmt.Errorf("kraken futures: conflicting cumulative fills")
+		}
+		if filledBTC != 0 && !validLinearSize(filledBTC) {
+			return nil, fmt.Errorf("kraken futures: invalid filled quantity")
 		}
 		krakenSide := strings.ToLower(strings.TrimSpace(entry.Order.Side))
+		if krakenSide != "sell" && krakenSide != "buy" && krakenSide != "long" && krakenSide != "short" {
+			return nil, fmt.Errorf("kraken futures: unknown order side")
+		}
 		side := "short"
 		if krakenSide == "buy" || krakenSide == "long" {
 			side = "long"
@@ -254,7 +257,7 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 			OrderID:       strings.TrimSpace(id),
 			ClientOrderID: strings.TrimSpace(entry.Order.ClientOrderID),
 			Side:          side,
-			Status:        normalizeKrakenOrderStatus(entry.Status, filledContracts, entry.Order.Quantity),
+			Status:        normalizeKrakenOrderStatus(entry.Status, filledBTC, entry.Order.Quantity),
 			FilledBTC:     filledBTC,
 		}, nil
 	}
@@ -286,32 +289,42 @@ func normalizeKrakenOrderStatus(status string, filled, quantity float64) string 
 		}
 		return "open"
 	default:
-		if filled > 0 {
-			if quantity > 0 && filled+1e-9 < quantity {
-				return "partially_filled"
-			}
-			return "filled"
-		}
 		return lower
 	}
 }
 
-func (c *FuturesClient) fetchMarkPrice(ctx context.Context, symbol string) (float64, error) {
-	type ticker struct {
-		Tag       string  `json:"tag"`
-		MarkPrice float64 `json:"markPrice"`
+// PF_XBTUSD is a linear contract. Its order, fill and position quantities
+// are all BTC, independent of price. Never silently round an invalid lot.
+func validLinearSize(btc float64) bool {
+	lots := btc * 10000
+	return lots >= 1 && math.Abs(lots-math.Round(lots)) < 1e-8
+}
+
+// CheckInstrument is read-only and runs before the spot purchase.
+func (c *FuturesClient) CheckInstrument(ctx context.Context, btc float64) error {
+	if !validLinearSize(btc) {
+		return fmt.Errorf("kraken futures: %s requires whole 0.0001 BTC lots", hedgeInstrument)
+	}
+	type instrument struct {
+		Symbol, Type, Base, Quote                 string
+		ContractSize, MaxPositionSize             float64
+		ContractValueTradePrecision               int
+		Tradeable, Suspended, PostOnly, IsExpired bool
 	}
 	type result struct {
-		Tickers []ticker `json:"tickers"`
+		Result      string
+		Instruments []instrument
 	}
-	resp, err := callKraken[result](c, ctx, derivatives.RequestOptions{Method: "GET", Path: []any{"/derivatives/api/v3/tickers/", symbol}})
+	resp, err := callKraken[result](c, ctx, derivatives.RequestOptions{Method: "GET", Path: "/derivatives/api/v3/instruments"})
 	if err != nil {
-		return 0, err
+		return err
 	}
-	if len(resp.Result.Tickers) == 0 || resp.Result.Tickers[0].MarkPrice <= 0 {
-		return 0, fmt.Errorf("mark price is zero or negative")
+	for _, v := range resp.Result.Instruments {
+		if resp.Result.Result == "success" && v.Symbol == hedgeInstrument && v.Type == "flexible_futures" && v.Base == "BTC" && v.Quote == "USD" && v.ContractSize == 1 && v.ContractValueTradePrecision == 4 && v.MaxPositionSize >= btc && v.Tradeable && !v.Suspended && !v.PostOnly && !v.IsExpired {
+			return nil
+		}
 	}
-	return resp.Result.Tickers[0].MarkPrice, nil
+	return fmt.Errorf("kraken futures: %s unavailable or contract specification changed", hedgeInstrument)
 }
 
 // CurrentPosition uses the official SDK's authenticated request construction for
@@ -332,14 +345,18 @@ func (c *FuturesClient) CurrentPosition(ctx context.Context) (cex.HedgePositionU
 	if !strings.EqualFold(resp.Result.Result, "success") {
 		return cex.HedgePositionUpdate{}, fmt.Errorf("kraken futures openpositions: result=%q", resp.Result.Result)
 	}
+	if resp.Result.OpenPositions == nil {
+		return cex.HedgePositionUpdate{}, fmt.Errorf("kraken futures: missing open positions")
+	}
 	update := cex.HedgePositionUpdate{Venue: "kraken_futures", Instrument: hedgeInstrument, Side: "flat", Currency: "USD", UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
 	for _, pos := range resp.Result.OpenPositions {
 		if !strings.EqualFold(pos.Symbol, hedgeInstrument) {
 			continue
 		}
 		update.Side, update.EntryPrice = strings.ToLower(pos.Side), pos.Price
-		if pos.Price > 0 {
-			update.SizeBTC = absFloat(pos.Size / pos.Price)
+		update.SizeBTC = absFloat(pos.Size)
+		if (update.Side != "long" && update.Side != "short") || !validLinearSize(update.SizeBTC) {
+			return cex.HedgePositionUpdate{}, fmt.Errorf("kraken futures: invalid linear position")
 		}
 		return update, nil
 	}

@@ -2,7 +2,7 @@ package db
 
 import (
 	"context"
-	"database/sql/driver"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,35 +19,7 @@ func (r *TransactionRepository) LockMostro(ctx context.Context, id uint64) (func
 	if id == 0 || id > math.MaxInt64 {
 		return nil, fmt.Errorf("mostro: invalid transaction id")
 	}
-	db, err := r.db.DB()
-	if err != nil {
-		return nil, err
-	}
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	// Namespace the lock by a stable string so other workers' advisory locks do
-	// not accidentally share the transaction-id namespace.
-	key := fmt.Sprintf("mostro:transaction:%d", id)
-	var ok bool
-	if err = conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, key).Scan(&ok); err != nil || !ok {
-		_ = conn.Close()
-		if err == nil {
-			err = fmt.Errorf("mostro: transaction is being reconciled")
-		}
-		return nil, err
-	}
-	return func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		var unlocked bool
-		err := conn.QueryRowContext(cleanup, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key).Scan(&unlocked)
-		if err != nil || !unlocked {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		}
-		_ = conn.Close()
-	}, nil
+	return r.tryLock(ctx, fmt.Sprintf("mostro:transaction:%d", id))
 }
 func (r *TransactionRepository) LoadMostroSession(ctx context.Context, id uint64) (*mostro.Session, error) {
 	var row struct {

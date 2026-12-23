@@ -132,6 +132,7 @@ function renderPanel(currentOffer: Offer) {
 }
 
 beforeEach(() => {
+  vi.mocked(createExecutionQuote).mockImplementation(async p => quoteFor(Number(p.amount)));
   const saved = new Map<string, string>();
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => saved.get(key) ?? null,
@@ -296,6 +297,7 @@ describe('TradeTracingPanel execution route snapshot', () => {
       idempotency_key: expect.any(String),
     })));
     expect(quoteBisqExecution).toHaveBeenCalledTimes(1);
+    expect(cexTradeflow).not.toHaveBeenCalled();
     expect(await screen.findByText(/Closing this page does not cancel/)).toBeTruthy();
   });
 
@@ -328,7 +330,8 @@ describe('TradeTracingPanel trade errors', () => {
     const user = userEvent.setup();
     renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
     await user.click(screen.getByRole('button', { name: 'Start trade' }));
-    await user.click(await screen.findByRole('button', { name: 'Confirm buy' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
+    await user.click(screen.getByRole('button', { name: 'Confirm buy' }));
 
     expect(await screen.findByText('Opening the hedge on kraken_futures failed after the spot buy filled.')).toBeTruthy();
     expect(screen.getByText('Technical details')).toBeTruthy();
@@ -343,7 +346,8 @@ describe('TradeTracingPanel trade errors', () => {
     const user = userEvent.setup();
     renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
     await user.click(screen.getByRole('button', { name: 'Start trade' }));
-    await user.click(await screen.findByRole('button', { name: 'Confirm buy' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
+    await user.click(screen.getByRole('button', { name: 'Confirm buy' }));
     expect(await screen.findByText(/The trade may still have started; check the Transactions panel/)).toBeTruthy();
   });
 
@@ -353,11 +357,13 @@ describe('TradeTracingPanel trade errors', () => {
     const user = userEvent.setup();
     renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
     await user.click(screen.getByRole('button', { name: 'Start trade' }));
-    await user.click(await screen.findByRole('button', { name: 'Confirm buy' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
+    await user.click(screen.getByRole('button', { name: 'Confirm buy' }));
     expect(await screen.findByText(/The trade may still have started/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Preview' }));
     await user.click(screen.getByRole('button', { name: 'Start trade' }));
-    await user.click(await screen.findByRole('button', { name: 'Confirm buy' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
+    await user.click(screen.getByRole('button', { name: 'Confirm buy' }));
     await waitFor(() => expect(cexTradeflow).toHaveBeenCalledTimes(2));
     const first = vi.mocked(cexTradeflow).mock.calls[0][0] as { idempotency_key?: string };
     const second = vi.mocked(cexTradeflow).mock.calls[1][0] as { idempotency_key?: string };
@@ -379,24 +385,8 @@ describe('TradeTracingPanel trade errors', () => {
 describe('TradeTracingPanel custom quotes', () => {
   it('submits the reduced quoted amount instead of the snapshot size', async () => {
     vi.mocked(createExecutionQuote).mockImplementation(async payload => quoteFor(Number(payload.amount)));
-    vi.mocked(quoteBisqExecution).mockResolvedValue({
-      quote_id: 'quote-reduced',
-      expires_at: '2099-01-01T00:00:00Z',
-      trade_mode: 'hedgefull_single_collateral',
-      payment_account_id: 'acct-9',
-      funding_address: 'bc1qdesignated',
-      trade_amount_sats: 500_000,
-      security_deposit_sats: 150_000,
-      taker_fee_sats: 8_000,
-      mining_fee_sats: 2_000,
-      total_to_pay_sats: 660_000,
-      fiat_amount: 250,
-      limits: { max_cex_fiat_spend: 1200, max_wallet_debit_sats: 660_000, min_fiat_proceeds: 250 },
-      is_btc_wallet_funded: false,
-      missing_sats: 660_000,
-    });
     const user = userEvent.setup();
-    renderPanel(offer(snapshotRoute));
+    renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
 
     const amount = screen.getByDisplayValue('0.01');
     await user.clear(amount);
@@ -406,10 +396,12 @@ describe('TradeTracingPanel custom quotes', () => {
     await user.click(screen.getByRole('button', { name: 'Start trade' }));
     await waitFor(() => expect(screen.getByText('0.005 BTC')).toBeTruthy());
     await waitFor(() => expect(cexPreTradeCheck).toHaveBeenCalled());
-    await waitFor(() => expect(quoteBisqExecution).toHaveBeenCalled());
+    expect(quoteBisqExecution).not.toHaveBeenCalled();
 
-    await user.click(await screen.findByRole('button', { name: 'Confirm buy' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
+    await user.click(screen.getByRole('button', { name: 'Confirm buy' }));
     await waitFor(() => expect(cexTradeflow).toHaveBeenCalledWith(expect.objectContaining({
+      quote_id: 'q-0.005',
       btc_amount: 0.005,
       fiat_amount: 250,
       resolved_route: expect.objectContaining({ btc_amount: 0.005 }),
@@ -423,7 +415,7 @@ describe('TradeTracingPanel custom quotes', () => {
       .mockImplementationOnce(() => new Promise(resolve => { resolveStale = resolve; }))
       .mockResolvedValue(quoteFor(0.005));
     const user = userEvent.setup();
-    renderPanel(offer(snapshotRoute));
+    renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
 
     await waitFor(() => expect(createExecutionQuote).toHaveBeenCalled());
     const amount = screen.getByDisplayValue('0.01');
@@ -439,24 +431,8 @@ describe('TradeTracingPanel custom quotes', () => {
 
   it('disables confirmation when the quote has expired', async () => {
     vi.mocked(createExecutionQuote).mockResolvedValue(quoteFor(0.01, { expires_at: new Date(Date.now() - 1000).toISOString() }));
-    vi.mocked(quoteBisqExecution).mockResolvedValue({
-      quote_id: 'quote-live',
-      expires_at: '2099-01-01T00:00:00Z',
-      trade_mode: 'hedgefull_single_collateral',
-      payment_account_id: 'acct-9',
-      funding_address: 'bc1qdesignated',
-      trade_amount_sats: 1_000_000,
-      security_deposit_sats: 150_000,
-      taker_fee_sats: 8_000,
-      mining_fee_sats: 2_000,
-      total_to_pay_sats: 1_160_000,
-      fiat_amount: 550,
-      limits: { max_cex_fiat_spend: 1200, max_wallet_debit_sats: 1_160_000, min_fiat_proceeds: 550 },
-      is_btc_wallet_funded: false,
-      missing_sats: 1_160_000,
-    });
     const user = userEvent.setup();
-    renderPanel(offer(snapshotRoute));
+    renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
     await user.click(screen.getByRole('button', { name: 'Start trade' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', true));
   });
@@ -471,7 +447,7 @@ describe('TradeTracingPanel custom quotes', () => {
       ],
     });
     const user = userEvent.setup();
-    renderPanel(offer(snapshotRoute));
+    renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
     await user.click(screen.getByRole('button', { name: 'Start trade' }));
     const label = await screen.findByText('Skipped');
     expect(label.className).toContain('text-amber-500');
@@ -488,24 +464,8 @@ describe('TradeTracingPanel custom quotes', () => {
       ok: true,
       checks: [{ name: 'lsp_channel', label: 'LSP channel', passed: true, message: 'ready' }],
     });
-    vi.mocked(quoteBisqExecution).mockResolvedValue({
-      quote_id: 'quote-lsp',
-      expires_at: '2099-01-01T00:00:00Z',
-      trade_mode: 'hedgefull_single_collateral',
-      payment_account_id: 'acct-9',
-      funding_address: 'bc1qdesignated',
-      trade_amount_sats: 1_000_000,
-      security_deposit_sats: 150_000,
-      taker_fee_sats: 8_000,
-      mining_fee_sats: 2_000,
-      total_to_pay_sats: 1_160_000,
-      fiat_amount: 550,
-      limits: { max_cex_fiat_spend: 1200, max_wallet_debit_sats: 1_160_000, min_fiat_proceeds: 550 },
-      is_btc_wallet_funded: false,
-      missing_sats: 1_160_000,
-    });
     const user = userEvent.setup();
-    renderPanel(offer({ ...snapshotRoute, settlement: 'onchain_swap', needs_lightning: true, required_btc_liquidity: 0.01 }));
+    renderPanel(offer({ ...snapshotRoute, settlement: 'onchain_swap', needs_lightning: true, required_btc_liquidity: 0.01 }, { exchange: 'Mostro' }));
     await user.click(screen.getByRole('button', { name: 'Start trade' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
   });
@@ -534,7 +494,7 @@ describe('TradeTracingPanel custom quotes', () => {
     let resolve: ((value: ReturnType<typeof quoteFor>) => void) | undefined;
     vi.mocked(createExecutionQuote).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
     const user = userEvent.setup();
-    renderPanel(offer(snapshotRoute));
+    renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
     await waitFor(() => expect(createExecutionQuote).toHaveBeenCalled());
     await user.clear(screen.getByDisplayValue('0.01'));
     await act(async () => { resolve?.(quoteFor(0.01)); });
@@ -544,27 +504,58 @@ describe('TradeTracingPanel custom quotes', () => {
 
   it('expires a previously valid confirmation without another user action', async () => {
     vi.mocked(createExecutionQuote).mockImplementation(async () => quoteFor(0.01, { expires_at: new Date(Date.now() + 1500).toISOString() }));
-    vi.mocked(quoteBisqExecution).mockResolvedValue({
-      quote_id: 'quote-expiring',
-      expires_at: '2099-01-01T00:00:00Z',
-      trade_mode: 'hedgefull_single_collateral',
-      payment_account_id: 'acct-9',
-      funding_address: 'bc1qdesignated',
-      trade_amount_sats: 1_000_000,
-      security_deposit_sats: 150_000,
-      taker_fee_sats: 8_000,
-      mining_fee_sats: 2_000,
-      total_to_pay_sats: 1_160_000,
-      fiat_amount: 550,
-      limits: { max_cex_fiat_spend: 1200, max_wallet_debit_sats: 1_160_000, min_fiat_proceeds: 550 },
-      is_btc_wallet_funded: false,
-      missing_sats: 1_160_000,
-    });
     const user = userEvent.setup();
-    renderPanel(offer(snapshotRoute));
+    renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
     await user.click(screen.getByRole('button', { name: 'Start trade' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', true), { timeout: 3500 });
     expect(cexTradeflow).not.toHaveBeenCalled();
+  });
+  it('submits the displayed HodlHodl amount with the checked quote', async () => {
+    const user = userEvent.setup();
+    const route = { ...snapshotRoute, btc_amount: 0.0008, hedge_notional_btc: 0.0008, fiat_amount: 40, required_capital: 48 };
+    const current = offer(route, { exchange: 'HodlHodl', btc_min: 0.0001, btc_max: 0.0008 });
+    if (current.cost_breakdown) Object.assign(current.cost_breakdown, { route_dex: 'HodlHodl', btc_amount: 0.0008 });
+    renderPanel(current);
+    const amount = screen.getByRole('textbox');
+    await user.clear(amount);
+    await user.type(amount, '0.0002');
+    await user.click(screen.getByRole('button', { name: 'Start trade' }));
+    const confirm = await screen.findByRole('button', { name: 'Confirm buy' });
+    await waitFor(() => expect(confirm).toHaveProperty('disabled', false));
+    expect(screen.getByText('0.0002 BTC')).toBeTruthy();
+    await user.click(confirm);
+    await waitFor(() => expect(cexTradeflow).toHaveBeenCalled());
+    expect(cexPreTradeCheck).toHaveBeenCalledWith(expect.objectContaining({ quote_id: 'q-0.0002' }));
+    expect(cexTradeflow).toHaveBeenCalledWith(expect.objectContaining({ btc_amount: 0.0002, fiat_amount: 10, quote_id: 'q-0.0002' }));
+  });
+
+  it('blocks a different quote amount and allows an explicit refresh', async () => {
+    vi.mocked(createExecutionQuote).mockResolvedValueOnce(quoteFor(0.02));
+    const user = userEvent.setup();
+    renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
+    await user.click(screen.getByRole('button', { name: 'Start trade' }));
+    const refresh = await screen.findByRole('button', { name: 'Refresh quote' });
+    expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', true);
+    expect(cexPreTradeCheck).not.toHaveBeenCalled();
+    await user.click(refresh);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
+    expect(cexTradeflow).not.toHaveBeenCalled();
+  });
+
+  it('binds a chosen payment method to the checks and trade', async () => {
+    const user = userEvent.setup();
+    vi.mocked(createExecutionQuote).mockImplementation(async p => quoteFor(Number(p.amount), { payment_method: p.payment_method }));
+    renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl', payment_methods: ['SEPA', 'Cash'] }));
+    await user.click(screen.getByRole('button', { name: 'Start trade' }));
+    const select = screen.getByRole('combobox', { name: 'Payment method' });
+    expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', true);
+    expect(createExecutionQuote).not.toHaveBeenCalled();
+    await user.selectOptions(select, 'SEPA');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
+    await user.click(screen.getByRole('button', { name: 'Confirm buy' }));
+    const expected = expect.objectContaining({ payment_method: 'SEPA', quote_id: 'q-0.01' });
+    expect(cexPreTradeCheck).toHaveBeenCalledWith(expected);
+    expect(cexTradeflow).toHaveBeenCalledWith(expected);
   });
 });

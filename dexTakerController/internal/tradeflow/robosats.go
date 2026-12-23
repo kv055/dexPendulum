@@ -94,6 +94,11 @@ func (tf *TradeFlow) AdmitRoboSats(ctx context.Context, order Order) (uint, erro
 	if err := tf.requireCapabilities(ctx, order); err != nil {
 		return 0, err
 	}
+	unlock, err := BeginTrade(ctx, tf.store, order)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	p, ok := tf.hedgelessDEX.(roboPreparer)
 	if !ok {
 		return 0, robosats.ErrDisabled()
@@ -151,6 +156,11 @@ func (tf *TradeFlow) runRoboSatsOnce(ctx context.Context) {
 }
 
 func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job db.RoboSatsJob) error {
+	release, err := tf.store.LockExecution(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	unlock, err := repo.LockRoboSatsExecution(ctx, job.TransactionID)
 	if err != nil {
 		return err
@@ -194,7 +204,7 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 		if err := repo.SetRoboSatsJob(ctx, tx.ID, "running", ""); err != nil {
 			return err
 		}
-		_, err = tf.Run(ctx, order)
+		_, err = tf.run(ctx, order, true)
 	} else if job.State != "needs_review" {
 		switch tx.Status {
 		case db.StatusTransactionNeedsReview:

@@ -153,7 +153,7 @@ func (s *EventStore) Insert(ctx context.Context, event PaymentEvent, status stri
 			audit_metadata, template_version, authentication_outcome, status,
 			raw_message_hash
 		)
-		VALUES ($1,$2,$3,$4,NULLIF($5,''),NULLIF($6,0),NULLIF($7,''),
+		VALUES ($1,$2,$3,$4,NULLIF($5,''),NULLIF($6,0),NULLIF($7,'')::fiat_currency,
 		        NULLIF($8,''),$9,$10,$11,
 		        NULLIF($12,''),NULLIF($13,''),$14,$15)
 		ON CONFLICT (source, source_event_id) DO NOTHING

@@ -7,8 +7,8 @@ func TestDefaultVenueProfileByNameKraken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultVenueProfileByName returned error: %v", err)
 	}
-	if got.Instrument != "PI_XBTUSD" {
-		t.Fatalf("instrument = %q, want PI_XBTUSD", got.Instrument)
+	if got.Instrument != "PF_XBTUSD" {
+		t.Fatalf("instrument = %q, want PF_XBTUSD", got.Instrument)
 	}
 	assertFloatClose(t, got.MaxLeverage, 5)
 	assertFloatClose(t, got.MaintenanceMarginRate, 0.01)

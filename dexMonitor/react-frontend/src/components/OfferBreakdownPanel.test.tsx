@@ -39,7 +39,7 @@ const breakdown: CostBreakdown = {
   hedge: {
     open_fee_pct: 0, open_fee_btc: 0, close_fee_pct: 0, close_fee_btc: 0,
     funding_fee_pct: 0, funding_fee_btc: 0, fee_sum_pct: 0.1, fee_sum_btc: 0.00001,
-    side: 'short', venue: 'kraken futures', instrument: 'PI_XBTUSD', transfer_minutes: 0, position: null,
+    side: 'short', venue: 'kraken futures', instrument: 'PF_XBTUSD', transfer_minutes: 0, position: null,
   },
   dex_fee_pct: 0.175,
   dex_fee_btc: 0.0000175,

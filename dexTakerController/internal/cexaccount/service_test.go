@@ -195,7 +195,7 @@ func TestParseIntervalDefaultIsTenMinutes(t *testing.T) {
 func TestHedgePositionFromTransactionActiveVsPast(t *testing.T) {
 	openDetails, _ := json.Marshal(map[string]string{
 		"venue":      "kraken_futures",
-		"instrument": "PI_XBTUSD",
+		"instrument": "PF_XBTUSD",
 	})
 	closeDetails, _ := json.Marshal(map[string]string{"status": "closed"})
 
@@ -208,8 +208,8 @@ func TestHedgePositionFromTransactionActiveVsPast(t *testing.T) {
 		CexCounterPositionFee:         0.0001,
 		CreatedAt:                     time.Now().UTC(),
 	})
-	if active.Venue != "" && active.Instrument != "PI_XBTUSD" {
-		t.Fatalf("instrument = %q, want PI_XBTUSD", active.Instrument)
+	if active.Venue != "" && active.Instrument != "PF_XBTUSD" {
+		t.Fatalf("instrument = %q, want PF_XBTUSD", active.Instrument)
 	}
 
 	past := db.Transaction{

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
@@ -43,9 +44,11 @@ func (f *fakePreTradeChecker) Run(_ context.Context, params pretrade.Params) pre
 
 func (f *fakePreTradeChecker) RunAll(_ context.Context, _ pretrade.Params) error { return nil }
 
+var testQuoteTime = time.Now().UTC().Format(time.RFC3339Nano)
+
 func authoritativeTestRoute(mode, settlement string) *tradeflow.ResolvedRoute {
 	route := &tradeflow.ResolvedRoute{
-		ConfigVersion: 1, SnapshotRevision: 2, ResolvedAt: "2026-08-13T12:00:00Z",
+		ConfigVersion: 1, SnapshotRevision: 2, ResolvedAt: testQuoteTime, NetPremiumPercent: 1,
 		TradeMode: mode, TargetDirection: "bid", MarketSide: "bid", Provider: "binance",
 		Settlement: settlement, NeedsHub: settlement != "onchain_direct", NeedsLightning: settlement == "onchain_swap",
 		FiatCurrency: "EUR", FiatAmount: 500, BTCAmount: 0.01, RequiredCapital: 1000,
@@ -66,6 +69,13 @@ func authoritativeTestRoute(mode, settlement string) *tradeflow.ResolvedRoute {
 		route.RoutingFeeAllowanceSat = 50
 	}
 	return route
+}
+
+func withTestQuote(s *Server, route *db.ResolvedRoute) *Server {
+	s.loadExecutionQuote = func(_ context.Context, id string) (*db.ExecutionQuote, error) {
+		return &db.ExecutionQuote{ID: id, Exchange: "hodlhodl", OfferID: "offer-1", PaymentMethod: "SEPA", BTCAmount: route.BTCAmount, FiatAmount: route.FiatAmount, Route: route, ExpiresAt: time.Now().Add(time.Minute)}, nil
+	}
+	return s
 }
 
 func TestHandleCexPreTradeCheckReportsInvalidUnifiedAPIRouteSnapshot(t *testing.T) {
@@ -101,7 +111,8 @@ func TestHandleCexTradeflowReportsInvalidUnifiedAPIRouteSnapshot(t *testing.T) {
 	s := (&Server{}).WithTradeFlow(runner)
 	route := authoritativeTestRoute(cexaccount.TradeModeHedgefullSingleCollateral, "onchain_swap")
 	route.RequiredBTCLiquidity = 0
-	body, err := json.Marshal(map[string]any{"resolved_route": route})
+	withTestQuote(s, route)
+	body, err := json.Marshal(map[string]any{"resolved_route": route, "quote_id": "q", "dex": "hodlhodl", "offer_id": "offer-1"})
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
 	}
@@ -231,7 +242,8 @@ func TestHandleCexTradeflowSuccess(t *testing.T) {
 		},
 	}
 	s := (&Server{}).WithTradeFlow(runner)
-	payload, _ := json.Marshal(tradeflowRequest{
+	withTestQuote(s, authoritativeTestRoute(cexaccount.TradeModeHedgefullSingleCollateral, "onchain_hub"))
+	payload, _ := json.Marshal(tradeflowRequest{QuoteID: "q",
 		Provider:         "binance",
 		MarketSide:       "bid",
 		BTCAmount:        0.01,
@@ -303,7 +315,8 @@ func TestHandleCexTradeflowNotConfigured(t *testing.T) {
 func TestHandleCexTradeflowAcceptsHedgelessWithoutHedgeFields(t *testing.T) {
 	runner := &fakeTradeFlowRunner{result: &tradeflow.Result{TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral}}
 	s := (&Server{}).WithTradeFlow(runner)
-	payload, _ := json.Marshal(tradeflowRequest{
+	withTestQuote(s, authoritativeTestRoute(cexaccount.TradeModeHedgelessDoubleCollateral, "onchain_hub"))
+	payload, _ := json.Marshal(tradeflowRequest{QuoteID: "q",
 		Provider: "binance", MarketSide: "bid", BTCAmount: 0.01, FiatCurrency: "EUR",
 		RequiredCapital: 500, RequiredBTCLiquidity: 0.0115, SecurityDepositBTC: 0.0015,
 		OfferID: "offer-1", Dex: "hodlhodl", TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral,

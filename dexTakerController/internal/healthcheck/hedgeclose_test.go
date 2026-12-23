@@ -152,7 +152,7 @@ func TestHedgeCloseCompletesEveryDexAfterVerifiedClose(t *testing.T) {
 			orders: map[string]*cexaccount.HedgeOrderStatus{
 				"tf-42-c1": filledCloseOrder("CLOSE-42-c1", "tf-42-c1", 0.01),
 			},
-			live: &cexaccount.HedgeSnapshot{Venue: "binance_futures", Side: "short", SizeBTC: 0.01},
+			liveSeq: []*cexaccount.HedgeSnapshot{{Venue: "binance_futures", Side: "short", SizeBTC: 0.01}, {Side: "flat"}},
 		}
 		h := &HealthChecker{repo: store, hedge: closer}
 		switch dex {
@@ -231,6 +231,7 @@ func TestHedgeCloseResumesUnconfirmedCloseNextTick(t *testing.T) {
 
 	// Next tick reloads the persisted row; the venue now reports the fill.
 	reloaded := *store.updated
+	closer.live = &cexaccount.HedgeSnapshot{Side: "flat"}
 	closer.orders["tf-42-c1"] = filledCloseOrder("CLOSE-42-c1", "tf-42-c1", 0.01)
 	h2 := &HealthChecker{repo: store, hedge: closer, hodlhodl: &fakeHedgeHodlSource{completed: true}}
 	if err := h2.verifyDexPositionReleased(context.Background(), &reloaded); err != nil {
@@ -282,7 +283,7 @@ func TestHedgeClosePartialFillClosesRemainder(t *testing.T) {
 	}
 	closer.orders["tf-42-c1"].Status = "canceled"
 	closer.orders["tf-42-c2"] = filledCloseOrder("CLOSE-42-c2", "tf-42-c2", 0.004)
-	closer.liveSeq = []*cexaccount.HedgeSnapshot{{Venue: "binance_futures", Side: "short", SizeBTC: 0.004}}
+	closer.liveSeq = []*cexaccount.HedgeSnapshot{{Venue: "binance_futures", Side: "short", SizeBTC: 0.004}, {Side: "flat"}}
 	h2 := &HealthChecker{repo: store, hedge: closer, hodlhodl: &fakeHedgeHodlSource{completed: true}}
 	if err := h2.verifyDexPositionReleased(context.Background(), &reloaded); err != nil {
 		t.Fatal(err)
@@ -315,7 +316,7 @@ func TestHedgeCloseLiveFlatCompletesUnqueryableClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	open, _ := json.Marshal(map[string]any{"venue": "kraken_futures", "side": "short", "btc_notional": 0.01})
+	open, _ := json.Marshal(map[string]any{"venue": "kraken_futures", "instrument": "PF_XBTUSD", "side": "short", "btc_notional": 0.01})
 	tx := &db.Transaction{
 		ID: 42, Direction: "bid", Dex: db.DexHodlHodl, Status: db.StatusDexPositionReleased,
 		TradeMode: "hedgefull_single_collateral", CexBitcoinAmount: 0.01,
@@ -353,7 +354,7 @@ func TestHedgeCloseAmbiguousParksWithoutReplacing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	open, _ := json.Marshal(map[string]any{"venue": "kraken_futures", "side": "short", "btc_notional": 0.01})
+	open, _ := json.Marshal(map[string]any{"venue": "kraken_futures", "instrument": "PF_XBTUSD", "side": "short", "btc_notional": 0.01})
 	tx := &db.Transaction{
 		ID: 42, Direction: "bid", Dex: db.DexHodlHodl, Status: db.StatusDexPositionReleased,
 		TradeMode: "hedgefull_single_collateral", CexBitcoinAmount: 0.01,
@@ -437,5 +438,35 @@ func TestHedgeCloseClientOrderIDsFitVenues(t *testing.T) {
 	}
 	if hedgeCloseClientOrderID(7, 1) == "tf-7-h1" {
 		t.Fatal("close key collides with the open key space")
+	}
+}
+
+func TestCloseReceiptWithRemainingExposureBlocksCompletion(t *testing.T) {
+	tx := hedgeReleaseTx(t, db.DexHodlHodl, map[string]any{"exchange": "hodlhodl", "contract_id": "contract-1"})
+	closer := &fakeHedgeCloser{
+		orders:  map[string]*cexaccount.HedgeOrderStatus{"tf-42-c1": filledCloseOrder("close", "tf-42-c1", .01)},
+		liveSeq: []*cexaccount.HedgeSnapshot{{Side: "short", SizeBTC: .01}, {Side: "short", SizeBTC: .001}},
+	}
+	h := HealthChecker{repo: &fakeTransactionStore{}, hedge: closer}
+	for i := 0; i < 2; i++ {
+		if err := h.completeReleasedTransaction(context.Background(), tx); err != nil {
+			t.Fatal(err)
+		}
+		if tx.TransactionComplete || len(closer.closes) != 1 {
+			t.Fatalf("residual exposure ignored or closed twice: %+v", closer.closes)
+		}
+	}
+	closer.liveSeq = []*cexaccount.HedgeSnapshot{{Side: "flat"}}
+	if err := h.completeReleasedTransaction(context.Background(), tx); err != nil || !tx.TransactionComplete {
+		t.Fatalf("flat position did not settle: %v", err)
+	}
+}
+func TestLegacyKrakenHedgeRequiresManualReview(t *testing.T) {
+	for _, instrument := range []string{"PI_XBTUSD", ""} {
+		tx := hedgeReleaseTx(t, db.DexHodlHodl, nil)
+		tx.CexCounterPositionOpenDetails, _ = json.Marshal(cexaccount.HedgeOpenResult{Venue: "kraken_futures", Instrument: instrument, Side: "short", BTCNotional: .01})
+		if _, err := hedgeOpenLegOf(tx); err == nil {
+			t.Fatalf("accepted legacy hedge %q", instrument)
+		}
 	}
 }

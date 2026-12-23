@@ -30,7 +30,7 @@ func defaultVenueProfiles() map[Venue]VenueProfile {
 		return map[Venue]VenueProfile{
 			VenueKrakenFutures: {
 				Venue:                 VenueKrakenFutures,
-				Instrument:            "PI_XBTUSD",
+				Instrument:            "PF_XBTUSD",
 				MaxLeverage:           5,
 				MaintenanceMarginRate: 0.01,
 				FallbackOpenFeeRate:   0.0005,

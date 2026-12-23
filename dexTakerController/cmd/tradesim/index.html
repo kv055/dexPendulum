@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trade simulation · dexPendulum</title>
+<style>
+:root{color-scheme:dark;--base:#0c1118;--panel:#121a24;--line:#263340;--text:#edf3fa;--muted:#a2b3c5;--green:#73e5bb;--amber:#f6cb81}
+*{box-sizing:border-box}
+body{margin:0;background:var(--base);color:var(--text);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main,header>div{max-width:1160px;margin:auto;padding:0 24px}
+header{border-bottom:1px solid var(--line);margin-bottom:32px}
+header>div,.row,dt,dd,.flex{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header>div{min-height:68px;flex-wrap:wrap;padding-block:12px}
+strong{font-weight:650}header strong{font-size:19px;letter-spacing:-.7px}
+.tag,small{font:600 11px/1.6 ui-monospace,monospace;text-transform:uppercase;letter-spacing:1.2px;color:var(--muted)}
+.tag{color:var(--amber);background:#29251d;border:1px solid #5b492d;padding:5px 10px;border-radius:6px}
+h1,h2,p{margin:0}h1{font-size:clamp(28px,4vw,36px);letter-spacing:-1.3px}h2{font-size:17px;letter-spacing:-.3px}
+p,dt,summary{color:var(--muted)}p{margin-top:5px}main{padding-bottom:40px}
+.grid{display:grid;grid-template-columns:1.15fr 1fr;gap:18px;margin-top:24px;align-items:start}
+section{padding:21px 23px;border:1px solid var(--line);background:var(--panel);border-radius:13px;margin-bottom:16px;min-width:0}
+label{display:block;color:var(--muted);font-size:13px;margin:17px 0 6px}
+select,button{border-radius:7px;padding:12px 14px;font:inherit;width:100%;cursor:pointer;color:var(--text);border:1px solid #3c4a5a;background:var(--base)}
+button{border:none;background:var(--green);font-weight:680;color:#0b211c;margin-top:16px}
+button:hover{filter:brightness(1.09)}button:disabled,select:disabled{opacity:.55;cursor:default}
+button.secondary{background:none;color:var(--muted);border:1px solid var(--line);padding:8px;margin-top:10px}
+button.attention{background:var(--amber)}
+dl{margin:14px 0 0}.row{font-size:14px;padding:8px 0;border-top:1px solid var(--line)}dd{margin:0;font:14px/1.5 ui-monospace,monospace;text-align:right;overflow-wrap:anywhere;display:block}
+dl div:first-child{border-top:none}
+ol,ul{list-style:none;padding:0;margin:13px 0 0}
+li{font-size:14px;display:flex;align-items:baseline;gap:10px;padding:7px 0;overflow-wrap:anywhere}
+ol{counter-reset:step}ol li:before{counter-increment:step;content:counter(step,decimal-leading-zero);font:12px ui-monospace,monospace;color:var(--green)}
+ul li:before{content:"✓";color:var(--green)}
+#warning,.warn{color:var(--amber)}.positive{color:var(--green)}.negative,#error,li.fail,li.fail:before{color:#ff9e9e}li.fail:before{content:"×"}
+#warning,#error{overflow-wrap:anywhere;margin-top:10px;font-size:14px}
+#state{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+#profit{font-size:31px;letter-spacing:-1.3px}details{margin-top:15px}summary{cursor:pointer;font-size:14px}
+[hidden]{display:none!important}
+@media(max-width:820px){.grid{grid-template-columns:1fr;gap:0}main,header>div{padding-inline:16px}section{padding:18px}.row,dd{font-size:13px}header{margin-bottom:20px}}
+</style>
+</head>
+<body>
+<header><div><strong>dexPendulum</strong><span class="tag">Simulation only · No real funds</span></div></header>
+<main>
+<h1>Trade simulation</h1>
+<p>Kraken → Bitcoin wallet → HodlHodl · SEPA settlement in EUR</p>
+<div class="grid">
+<div>
+<section>
+<div class="flex"><h2>Trade controls</h2><small id="identity">Ready</small></div>
+<label for="mode">Execution mode</label>
+<select id="mode">
+<option value="hedgefull_single_collateral">Hedgefull · Single collateral</option>
+<option value="hedgeless_double_collateral">Hedgeless · Double collateral</option>
+<option value="hedgeless_deposit">Hedgeless · Synthetic deposit test</option>
+</select>
+<p id="description"></p>
+<dl id="terms"></dl>
+<details id="policy" hidden><summary id="policyLabel"></summary><ul id="checks"></ul></details>
+<p id="warning" role="status"></p>
+<button id="action" disabled>Get execution quote</button>
+<button id="refresh" class="secondary" hidden>Refresh quote</button>
+<p id="error" role="alert"></p>
+</section>
+<section>
+<div class="flex"><h2>Execution history</h2><small id="count"></small></div>
+<p id="state" aria-live="polite">Get a quote to run pre-trade checks.</p>
+<ol id="events"></ol>
+</section>
+</div>
+<div>
+<section id="report" hidden>
+<small>Realized profit · Simulation</small>
+<div id="profit"></div><p id="delta"></p>
+<ul id="results"></ul>
+</section>
+<section>
+<div class="flex"><h2>Account balances</h2><small>EUR / SAT</small></div>
+<p id="opening">A fresh simulation starts with each quote.</p>
+<dl id="balances"></dl>
+</section>
+<section>
+<h2>Trading costs</h2>
+<dl id="costs"></dl>
+<p>BTC costs use the fixed €50,000 spot price. The withdrawal fee is part of the gross purchase. The reserve covers wallet, payout and DEX fees.</p>
+</section>
+</div>
+</div>
+<p>Exchange, blockchain, wallet and bank events are simulated. Closing the launcher removes the database.</p>
+</main>
+<script>
+const el=id=>document.getElementById(id)
+const eur=n=>(n/100).toLocaleString('en-IE',{style:'currency',currency:'EUR'})
+const sat=n=>n.toLocaleString('en-US')+' sat'
+const actions={quote:'Get execution quote',start:'Start simulated trade',confirm:'Confirm Bitcoin withdrawal',relay:'Take offer and fund escrow',reserve:'Transfer 5,000 sat from fee reserve',receive:'Simulate incoming SEPA payment',fiat:'Confirm €600 bank receipt',release:'Run escrow release worker',refund:'Confirm collateral return',settle:'Verify settlement and reconcile',done:'Get a new quote',failed:'Simulation stopped'}
+const notes={reserve:'The wallet paid a 5,000 sat mining fee from the pool. Reimburse that exact debit before continuing.',fiat:'Check the simulated bank balance. This confirmation authorizes the queued BTC release.',refund:'Completion is blocked until the deposit returns to the pool.'}
+let version=0,run=null,busy=false
+function rows(id,data){
+ el(id).replaceChildren(...data.map(([label,value])=>{
+  const row=document.createElement('div'),dt=document.createElement('dt'),dd=document.createElement('dd')
+  row.className='row';dt.textContent=label;dd.textContent=value;row.append(dt,dd);return row
+ }))
+}
+function list(id,data,failures=[]){
+ el(id).replaceChildren(...[...data,...failures].map(text=>{
+  const li=document.createElement('li');li.textContent=text
+  if(failures.includes(text))li.className='fail'
+  return li
+ }))
+}
+function next(){
+ if(!run||run.Next==='done'||(run.Next==='start'&&run.Scenario!==el('mode').value))return 'quote'
+ return run.Next
+}
+function controls(){
+ const n=next(),remaining=run?Math.ceil((Date.parse(run.Quote.expires_at)-Date.now())/1000):0
+ el('action').textContent=busy?'Working…':actions[n]
+ el('action').disabled=busy||n==='failed'||(n==='start'&&remaining<=0)
+ el('action').className=['fiat','reserve'].includes(n)?'attention':''
+ el('mode').disabled=busy||!['start','quote'].includes(n)
+ el('refresh').hidden=n!=='start';el('refresh').disabled=busy
+ el('warning').textContent=n==='start'?(remaining>0?'Quote expires in '+remaining+' s':'Quote expired. Refresh to continue.'):(notes[n]||'')
+ el('description').textContent=[
+ 'Buy BTC and open a short before withdrawing to the wallet.',
+ 'Fund escrow from the wallet first, then replace the BTC on Kraken.',
+ 'Adds a fictional 100,000 sat refundable hold to test the collateral gate. This is not a standard HodlHodl term.'
+ ][el('mode').selectedIndex]
+}
+function render(){
+ controls()
+ const v=run?.Venue,b=v?.Balances,r=v?.Receipts,a=run?.Audit,q=run?.Quote.resolved_route
+ el('identity').textContent=run?.ID?'Trade #'+run.ID:run?'Quoted':'Ready'
+ el('state').textContent=run?[run.Status,run.Refill,run.Complete?'Complete':''].filter(Boolean).join(' · ')||'Pre-trade checks passed':'Get a quote to run pre-trade checks.'
+ el('error').textContent=run?.Error||''
+ rows('terms',[['Trade size','0.01000000 BTC'],['Buyer pays','€600.00'],...(q?[['Quoted net premium',q.net_premium_percent.toFixed(2)+'%'],['Refundable deposit',sat(Math.round(q.security_deposit_btc*1e8))]]:[])])
+ el('policy').hidden=!run
+ if(run){el('policyLabel').textContent=run.Preflight.checks.length+' pre-trade checks passed';list('checks',run.Preflight.checks.map(c=>c.label))}
+ el('opening').hidden=!!run
+ rows('balances',b?[
+ ['Exchange cash',eur(b.CashCents)],['Bank credit',eur(b.BankCents)],['Free futures margin',eur(b.MarginCents)],['Locked margin',eur(b.LockedCents)],['Short position',sat(b.ShortSat)],['Exchange BTC',sat(b.SpotSat)],['Withdrawal pending',sat(b.PendingSat)],['Wallet pool',sat(b.PoolSat)],['Fee reserve',sat(b.ReserveSat)],['Escrow',sat(b.EscrowSat)],['Deposit held or returning',sat(b.DepositSat+b.ReturningSat)]
+ ]:[['Exchange cash','€2,000.00'],['Futures margin','€300.00'],['Wallet pool','5,000,000 sat'],['Fee reserve','100,000 sat']])
+ rows('costs',r?[
+ ['Gross spot fill',eur(r.FilledCents)],['Spot fee',eur(r.SpotFeeCents)],['Withdrawal fee',sat(r.WithdrawalSat)],['Mining fees',sat(r.MinerSat)],['DEX fee',sat(r.DexSat)],['Hedge open / close',eur(r.OpenFeeCents)+' / '+eur(r.CloseFeeCents)],['Funding',eur(r.FundingCents)],['Hedge result before fees',eur(r.HedgePnLCents)],...(a?[['All fees',eur(a.FeesCents)]]:[])
+ ]:[])
+ list('events',v?.Events||[]);el('count').textContent=v?v.Events.length+' events':''
+ el('report').hidden=!a
+ if(a){
+  el('profit').textContent=eur(a.RealizedCents);el('profit').className=a.Passed&&a.RealizedCents>=0?'positive':'negative'
+  el('delta').textContent='Balance change '+eur(a.BalanceDeltaCents)+' · '+(a.Passed?'Reconciled':'Review required')
+  list('results',a.Checks,a.Failures||[])
+ }
+}
+async function request(action){
+ if(busy)return
+ busy=true;controls()
+ try{
+  const res=await fetch('/api/simulation',action?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({Version:version,Action:action,Scenario:el('mode').value})}:{})
+  if(!res.ok)throw Error((await res.text())+(res.status===409?' Reload to sync.':''))
+  const data=await res.json();version=data.Version;run=data.Run
+  if(run)el('mode').value=run.Scenario
+  render()
+ }catch(err){el('error').textContent=err.message}finally{busy=false;controls()}
+}
+el('mode').onchange=()=>{if(run?.Next==='start'||run?.Next==='done')run=null;render()}
+el('action').onclick=()=>request(next())
+el('refresh').onclick=()=>request('quote')
+setInterval(controls,1000)
+request()
+</script>
+</body>
+</html>

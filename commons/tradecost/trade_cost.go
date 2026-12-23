@@ -562,7 +562,7 @@ func NewFixedEstimatorWithHedgeRatesForTesting(exchange, dexExchange string, tak
 			FeeSumBTC:       round8(feeBTC),
 			Side:            side,
 			Venue:           "kraken_futures",
-			Instrument:      "PI_XBTUSD",
+			Instrument:      "PF_XBTUSD",
 			TransferMinutes: int(math.Round(in.TransferMinutes)),
 		}
 	}

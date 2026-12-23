@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -410,7 +411,7 @@ func (s *Service) SpotTrades(_ context.Context, _ string, _ int) ([]SpotTrade, e
 }
 
 // defaultMaxMarketBuyBTC is the fallback per-order cap when MAX_MARKET_BUY_BTC is unset.
-const defaultMaxMarketBuyBTC = 1.0
+const defaultMaxMarketBuyBTC = 0.001
 
 // maxMarketBuyBTC returns the configured per-order BTC cap for market buys.
 func maxMarketBuyBTC() float64 {
@@ -419,10 +420,30 @@ func maxMarketBuyBTC() float64 {
 		return defaultMaxMarketBuyBTC
 	}
 	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil || value <= 0 {
-		return defaultMaxMarketBuyBTC
+	if err != nil || !(value > 0) || math.IsInf(value, 0) {
+		return 0
 	}
 	return value
+}
+
+func marketBuyLimit() float64 {
+	cap := maxMarketBuyBTC()
+	if raw := strings.TrimSpace(os.Getenv("MAX_TRADE_BTC")); raw != "" {
+		trade, err := strconv.ParseFloat(raw, 64)
+		if err != nil || !(trade > 0) || math.IsInf(trade, 0) {
+			return 0
+		}
+		return math.Min(cap, trade)
+	}
+	return cap
+}
+
+// CheckSpotSize checks the gross buy before a DEX or wallet commitment.
+func (s *Service) CheckSpotSize(amount float64) error {
+	if !(amount > 0 && amount <= marketBuyLimit()) {
+		return fmt.Errorf("spot purchase outside configured BTC limits")
+	}
+	return nil
 }
 
 // normalizeFiat upper-cases fiatCurrency and defaults it to "EUR" when blank.
@@ -487,7 +508,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 	if btcAmount <= 0 {
 		return nil, fmt.Errorf("btc_amount must be greater than zero")
 	}
-	if cap := maxMarketBuyBTC(); btcAmount > cap {
+	if cap := marketBuyLimit(); !(btcAmount <= cap) {
 		return nil, fmt.Errorf("btc_amount %.8f exceeds the configured per-order cap of %.8f BTC", btcAmount, cap)
 	}
 	if p.RequiredCapital <= 0 {
@@ -900,7 +921,7 @@ func feeLinesFromMap(feesByAsset map[string]float64) []FeeLine {
 	return lines
 }
 
-const defaultMaxHedgeBTC = 1.0
+const defaultMaxHedgeBTC = 0.001
 
 func maxHedgeBTC() float64 {
 	raw := strings.TrimSpace(os.Getenv("MAX_HEDGE_BTC"))
@@ -908,25 +929,22 @@ func maxHedgeBTC() float64 {
 		return defaultMaxHedgeBTC
 	}
 	value, err := strconv.ParseFloat(raw, 64)
-	if err != nil || value <= 0 {
-		return defaultMaxHedgeBTC
+	if err != nil || !(value > 0) || math.IsInf(value, 0) {
+		return 0
 	}
 	return value
 }
 
-// ErrHedgeOrderNotFound reports that the venue definitively has no record of the
-// queried hedge order: the placement never landed. Only venues with long-lived
-// order records (Binance, Coinbase) produce it; any other query error is
-// ambiguous and must park, never retry.
+// A missing order may still be propagating and never authorizes a retry.
 var ErrHedgeOrderNotFound = cex.ErrFuturesOrderNotFound
 
 // HedgeOpenResult is the normalized result of opening a perpetual hedge position.
 type HedgeOpenResult struct {
-	Venue       string          `json:"venue"`
-	Instrument  string          `json:"instrument"`
-	Side        string          `json:"side"`
-	BTCNotional float64         `json:"btc_notional"`
-	OrderID     string          `json:"order_id"`
+	Venue       string  `json:"venue"`
+	Instrument  string  `json:"instrument"`
+	Side        string  `json:"side"`
+	BTCNotional float64 `json:"btc_notional"`
+	OrderID     string  `json:"order_id"`
 	// ClientOrderID is the per-trade idempotency key sent at placement. It is
 	// persisted with the trade so an ambiguous placement can be reconciled by
 	// id (QueryHedgeOrder) instead of by aggregate position size.
@@ -940,11 +958,11 @@ type HedgeOpenResult struct {
 // venue's record for a single placement, used to reconcile ambiguous outcomes
 // and to attribute fills to the trade that placed them.
 type HedgeOrderStatus struct {
-	Venue         string  `json:"venue"`
-	Instrument    string  `json:"instrument"`
-	OrderID       string  `json:"order_id"`
-	ClientOrderID string  `json:"client_order_id,omitempty"`
-	Side          string  `json:"side,omitempty"`
+	Venue         string `json:"venue"`
+	Instrument    string `json:"instrument"`
+	OrderID       string `json:"order_id"`
+	ClientOrderID string `json:"client_order_id,omitempty"`
+	Side          string `json:"side,omitempty"`
 	// Status is normalized: "filled", "open", "partially_filled", "cancelled",
 	// "rejected" or "expired".
 	Status string `json:"status"`
@@ -957,6 +975,26 @@ var supportedHedgeVenues = map[string]bool{
 	"kraken_futures":   true,
 	"coinbase_futures": true,
 	"binance_futures":  true,
+}
+
+// CheckHedgeInstrument rejects an unusable hedge before committing spot capital.
+func (s *Service) CheckHedgeInstrument(ctx context.Context, venue string, size float64) error {
+	if !(size > 0 && size <= maxHedgeBTC()) {
+		return fmt.Errorf("hedge size outside configured cap")
+	}
+	if strings.EqualFold(strings.TrimSpace(venue), "kraken_futures") {
+		if err := kraken.NewFuturesClient("", "").CheckInstrument(ctx, size); err != nil {
+			return err
+		}
+	}
+	live, err := s.LiveHedgePosition(ctx, venue)
+	if err != nil {
+		return err
+	}
+	if live == nil || live.Side != "flat" || live.SizeBTC != 0 {
+		return fmt.Errorf("expected a flat hedge account before buying spot")
+	}
+	return nil
 }
 
 // OpenHedge opens a perpetual hedge position on the given futures venue.
@@ -980,7 +1018,7 @@ func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional
 	if btcNotional <= 0 {
 		return nil, fmt.Errorf("btc_notional must be greater than zero")
 	}
-	if cap := maxHedgeBTC(); btcNotional > cap {
+	if cap := maxHedgeBTC(); !(btcNotional <= cap) {
 		return nil, fmt.Errorf("btc_notional %.8f exceeds the configured per-order cap of %.8f BTC", btcNotional, cap)
 	}
 	key, err := s.futuresKey(ctx, venue)
@@ -999,7 +1037,7 @@ func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional
 	switch venue {
 	case "kraken_futures":
 		client := kraken.NewFuturesClient(key.APIKey, key.APISecret)
-		order, err := client.PlaceOrder(ctx, "PI_XBTUSD", side, btcNotional, clientOrderID)
+		order, err := client.PlaceOrder(ctx, "PF_XBTUSD", side, btcNotional, clientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -1088,7 +1126,7 @@ func (s *Service) CloseHedge(ctx context.Context, venue, side string, btcNotiona
 	if btcNotional <= 0 {
 		return nil, fmt.Errorf("btc_notional must be greater than zero")
 	}
-	if cap := maxHedgeBTC(); btcNotional > cap {
+	if cap := maxHedgeBTC(); !(btcNotional <= cap) {
 		return nil, fmt.Errorf("btc_notional %.8f exceeds the configured per-order cap of %.8f BTC", btcNotional, cap)
 	}
 	key, err := s.futuresKey(ctx, venue)
@@ -1108,7 +1146,7 @@ func (s *Service) CloseHedge(ctx context.Context, venue, side string, btcNotiona
 	switch venue {
 	case "kraken_futures":
 		client := kraken.NewFuturesClient(key.APIKey, key.APISecret)
-		order, err := client.CloseOrder(ctx, "PI_XBTUSD", side, btcNotional, clientOrderID)
+		order, err := client.CloseOrder(ctx, "PF_XBTUSD", side, btcNotional, clientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -1155,11 +1193,8 @@ func (s *Service) CloseHedge(ctx context.Context, venue, side string, btcNotiona
 // order id or by the client order id sent at placement. At least one id is
 // required; the exchange id wins when both are given.
 //
-// Errors wrap ErrHedgeOrderNotFound only when the venue definitively has no such
-// order (the placement never landed). Every other error — transport failure,
-// unknown order on a venue without long-lived records (Kraken), unparseable
-// fill size — leaves the outcome ambiguous and the caller must park the trade
-// for review: it must neither retry the placement nor advance the trade.
+// A missing order may reflect exchange propagation delay. Callers must
+// reconcile the original placement before considering any new exposure.
 func (s *Service) QueryHedgeOrder(ctx context.Context, venue, orderID, clientOrderID string) (*HedgeOrderStatus, error) {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	if !supportedHedgeVenues[venue] {
@@ -1179,7 +1214,7 @@ func (s *Service) QueryHedgeOrder(ctx context.Context, venue, orderID, clientOrd
 	)
 	switch venue {
 	case "kraken_futures":
-		status, queryErr = kraken.NewFuturesClient(key.APIKey, key.APISecret).QueryOrder(ctx, "PI_XBTUSD", orderID, clientOrderID)
+		status, queryErr = kraken.NewFuturesClient(key.APIKey, key.APISecret).QueryOrder(ctx, "PF_XBTUSD", orderID, clientOrderID)
 	case "coinbase_futures":
 		status, queryErr = coinbase.NewFuturesClient(key.APIKey, key.APISecret, key.Passphrase).QueryOrder(ctx, orderID, clientOrderID)
 	case "binance_futures":

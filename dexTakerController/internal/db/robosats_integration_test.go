@@ -88,6 +88,10 @@ func TestRoboSatsAtomicAdmissionPostgres(t *testing.T) {
 	}
 	// Force a failure after the transaction row has been inserted. All four
 	// admission resources must roll back together, including quote binding.
+	expiredID := makeQuote(time.Now().Add(-time.Minute))
+	if err := repo.BindExecutionQuote(ctx, expiredID, 1); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expired quote must be refused at bind time: %v", err)
+	}
 	rollbackID := makeQuote(time.Now().Add(time.Minute))
 	bad := makeSession(rollbackID)
 	bad.Request.CredentialID = 999
@@ -194,6 +198,9 @@ func TestRoboSatsAtomicAdmissionPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock()
+	if err := repo.BindExecutionQuote(ctx, id, transaction); err != nil {
+		t.Fatalf("bound quote did not survive expiry: %v", err)
+	}
 	if err := repo.CompleteRoboSats(ctx, transaction); err == nil {
 		t.Fatal("incomplete trade released")
 	}

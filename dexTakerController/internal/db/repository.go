@@ -34,7 +34,8 @@ const LNDAccountProvider = "LND wallet"
 
 // TransactionRepository provides database operations for transactions
 type TransactionRepository struct {
-	db *gorm.DB
+	limits TradeLimits
+	db     *gorm.DB
 }
 
 // GetPaymentMethodByName retrieves a payment_methods catalog row by canonical
@@ -377,8 +378,7 @@ func NewTransactionRepository(db *gorm.DB) *TransactionRepository {
 // transactionWrite leaves unset optional fields NULL on insert and preserves
 // their stored values on update. Empty provider/refill strings and zero
 // required liquidity violate the PostgreSQL enum and CHECK constraints.
-func (r *TransactionRepository) transactionWrite(tx *Transaction) *gorm.DB {
-	var omit []string
+func (r *TransactionRepository) transactionWrite(tx *Transaction, omit ...string) *gorm.DB {
 	if tx.CexHedgingPosition == "" {
 		omit = append(omit, "CexHedgingPosition")
 	}
@@ -601,15 +601,38 @@ func (r *TransactionRepository) GetTransactionsByCEX(cexName string) ([]Transact
 	return transactions, nil
 }
 
-// UpdateTransaction updates an existing transaction
+var ErrStaleTransaction = errors.New("transaction changed since it was read")
+
+// UpdateTransaction compares the loaded version at the write boundary. A
+// worker may hold an advisory lock while an independent fiat writer commits.
+// Never upsert a missing row or replay a stale snapshot over that commit.
 func (r *TransactionRepository) UpdateTransaction(tx *Transaction) error {
 	if tx.ID == 0 {
 		return errors.New("transaction ID is required for update")
 	}
 	r.maybeResolveOfferDBID(tx)
-	if err := r.transactionWrite(tx).Save(tx).Error; err != nil {
-		return fmt.Errorf("failed to update transaction: %w", err)
+	previous := tx.UpdatedAt.Truncate(time.Microsecond)
+	next := time.Now().UTC().Truncate(time.Microsecond)
+	if !next.After(previous) {
+		next = previous.Add(time.Microsecond)
 	}
+	write := *tx
+	write.UpdatedAt = next
+	// Only the fiat confirmation writers can change the evidence. A completed
+	// trade can still have an outstanding refill, but cannot be reopened here.
+	query := r.transactionWrite(&write, "ID", "CreatedAt", "DexFiatArrival").Model(&Transaction{}).
+		Where("id = ? AND updated_at = ?", tx.ID, previous)
+	if !write.TransactionComplete {
+		query = query.Where("transaction_complete = false")
+	}
+	result := query.Select("*").UpdateColumns(&write)
+	if result.Error != nil {
+		return fmt.Errorf("failed to update transaction: %w", result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return fmt.Errorf("%w: %d", ErrStaleTransaction, tx.ID)
+	}
+	tx.UpdatedAt = next
 	return nil
 }
 

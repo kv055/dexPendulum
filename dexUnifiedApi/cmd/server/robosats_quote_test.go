@@ -113,7 +113,8 @@ func TestRoboSatsPersistedQuoteSeparatesListingAndNativeOrder(t *testing.T) {
 	for i := range offers {
 		offers[i].ReferencePrice = 95000
 	}
-	hub = &LiveHub{offers: offers}
+	amountLimit := 1000.0
+	hub = &LiveHub{offers: offers, bookRevision: 1, routingSettings: transactionalRoutingSettings{ConfigVersion: 1, TradeMode: "hedgefull_single_collateral", TargetDirection: "bid", FiatCurrency: "EUR", AmountFiat: &amountLimit}}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in map[string]string
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in["venue_coordinator_id"] != "lake" || in["offer_id"] != "42" {

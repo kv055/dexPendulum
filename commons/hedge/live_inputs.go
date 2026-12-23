@@ -39,7 +39,7 @@ type LivePerpInputs struct {
 }
 
 // FetchKrakenPerpInputs fetches live taker fee data from Kraken Futures fee schedules
-// and the latest funding rate for the supplied perpetual symbol, such as PI_XBTUSD.
+// and the latest funding rate for the supplied perpetual symbol, such as PF_XBTUSD.
 func FetchKrakenPerpInputs(symbol string, credentials exchangecredentials.Credentials) (LivePerpInputs, error) {
 	if strings.TrimSpace(symbol) == "" {
 		return LivePerpInputs{}, fmt.Errorf("symbol is required")

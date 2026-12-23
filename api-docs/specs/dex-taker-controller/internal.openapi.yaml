@@ -772,10 +772,22 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '409':
           $ref: '#/components/responses/Conflict'
+        '500':
+          description: Execution bookkeeping failed. Reconcile the transaction before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
         '502':
           $ref: '#/components/responses/BadGateway'
         '503':
           $ref: '#/components/responses/Unavailable'
+        '504':
+          description: The exchange timed out and the order outcome may be unknown.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIError'
       security:
         - internalSecret: []
       description: Start one CEX-to-DEX execution flow
@@ -2097,6 +2109,12 @@ components:
           type: string
         code:
           type: string
+        detail:
+          type: string
+        leg:
+          type: string
+        ref:
+          type: string
         provider:
           type: string
         operation:
@@ -3126,6 +3144,8 @@ components:
         btc_notional:
           type: number
         order_id:
+          type: string
+        client_order_id:
           type: string
         status:
           type: string

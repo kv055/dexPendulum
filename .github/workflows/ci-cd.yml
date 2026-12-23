@@ -234,6 +234,14 @@ jobs:
         working-directory: ${{ matrix.module }}
         run: go test ./...
 
+      - name: Verify trade and fiat safeguards against PostgreSQL
+        if: matrix.module == 'dexFiatController' || matrix.module == 'dexTakerController'
+        run: bash scripts/test-trading-postgres.sh "${{ matrix.module }}"
+
+      - name: Simulate both trade modes and reconcile settlement
+        if: matrix.module == 'dexTakerController'
+        run: bash scripts/trade-simulation.sh --check
+
   bisq-patches-apply:
     # Fast guard (seconds, not the full image build): prove the bisq source
     # patches still apply against the pinned BISQ_COMMIT. A version bump that

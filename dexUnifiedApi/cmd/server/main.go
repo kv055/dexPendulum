@@ -130,7 +130,7 @@ func setCexPrice(cex string, p float64) {
 
 // --- Init & Main ---
 
-func init() {
+func configureServer() {
 	publicListenAddr = strings.TrimSpace(os.Getenv("PUBLIC_LISTEN_ADDR"))
 	// Under tests we run without a configured secret; allow insecure so the internal
 	// handler tests exercise the empty-secret path. In prod this is opt-in only.
@@ -233,7 +233,7 @@ func runMigrate() error {
 	return nil
 }
 
-func main() {
+func runServer() {
 	logging.Init(serviceName)
 	tpShutdown, err := tracing.Init(context.Background(), serviceName)
 	if err != nil {

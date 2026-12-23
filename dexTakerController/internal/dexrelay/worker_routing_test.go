@@ -273,3 +273,8 @@ func TestRelayToDEXParksAmbiguousLiquidityPreparation(t *testing.T) {
 		t.Fatalf("events = %v, want preparation only", events)
 	}
 }
+
+func (fakeStore) LockExecution(context.Context) (func(), error) { return func() {}, nil }
+func (fakeStore) GetTransaction(uint) (*db.Transaction, error) {
+	return nil, errors.New("missing transaction")
+}
