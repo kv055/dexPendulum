@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -85,13 +86,20 @@ func (ndf *NetworkDataFetcher) FetchMempoolData() (*MempoolData, error) {
 	if count, ok := mempoolResp["count"].(float64); ok {
 		data.TotalUnconfirmedTxs = int64(count)
 	}
-	if memUsed, ok := mempoolResp["memUsed"].(float64); ok {
+	if vsize, ok := mempoolResp["vsize"].(float64); ok && vsize > 0 {
+		data.TotalMemoryUsed = int64(vsize)
+		if totalFee, ok := mempoolResp["total_fee"].(float64); ok && totalFee > 0 {
+			data.AverageFeeRate = int64(math.Round(totalFee / vsize))
+		}
+	} else if memUsed, ok := mempoolResp["memUsed"].(float64); ok {
 		data.TotalMemoryUsed = int64(memUsed)
 	}
-	if vSizes, ok := mempoolResp["vSizes"].([]interface{}); ok && len(vSizes) > 0 {
-		if vSize, ok := vSizes[0].(map[string]interface{}); ok {
-			if avg, ok := vSize["avgFee"].(float64); ok {
-				data.AverageFeeRate = int64(avg)
+	if data.AverageFeeRate == 0 {
+		if vSizes, ok := mempoolResp["vSizes"].([]interface{}); ok && len(vSizes) > 0 {
+			if vSize, ok := vSizes[0].(map[string]interface{}); ok {
+				if avg, ok := vSize["avgFee"].(float64); ok {
+					data.AverageFeeRate = int64(avg)
+				}
 			}
 		}
 	}
@@ -129,14 +137,19 @@ func (ndf *NetworkDataFetcher) FetchMempoolData() (*MempoolData, error) {
 		if data.MedianFeeRate == 0 {
 			data.MedianFeeRate = blocks[0].MedianFee
 		}
+		if data.AverageFeeRate == 0 && blocks[0].MedianFee > 0 {
+			data.AverageFeeRate = blocks[0].MedianFee
+		}
 	}
 
 	return data, nil
 }
 
 // FetchBlockHeight fetches the current Bitcoin tip block height.
+// Note: the tip height endpoint lives under /api, not /api/v1.
 func (ndf *NetworkDataFetcher) FetchBlockHeight() (int32, error) {
-	resp, err := ndf.makeRequest(ndf.baseURL + "/blocks/tip/height")
+	apiRoot := strings.TrimSuffix(strings.TrimRight(ndf.baseURL, "/"), "/v1")
+	resp, err := ndf.makeRequest(apiRoot + "/blocks/tip/height")
 	if err != nil {
 		return 0, fmt.Errorf("failed to fetch block height: %w", err)
 	}

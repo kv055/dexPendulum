@@ -202,7 +202,11 @@ case "$BISQ_HEAP_MAX" in
     exit 1 ;;
 esac
 
-su -s /bin/sh appuser -c "exec '$JAVA_BIN' \
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+su -s /bin/sh appuser -c "exec $(sh_quote "$JAVA_BIN") \
   -Xmx${BISQ_HEAP_MAX} \
   -XX:+ExitOnOutOfMemoryError \
   -XX:MaxMetaspaceSize=256m \
@@ -211,9 +215,9 @@ su -s /bin/sh appuser -c "exec '$JAVA_BIN' \
   -XX:+UseG1GC \
   -cp '/opt/bisq/bisq-daemon/daemon.jar:/opt/bisq/bisq-daemon/lib/*:/usr/share/java/javafx-base.jar:/usr/share/java/javafx-graphics.jar' \
   bisq.daemon.app.BisqDaemonMain \
-  --apiHost='${BISQ_API_HOST}' \
+  --apiHost=$(sh_quote "$BISQ_API_HOST") \
   --apiPort=9998 \
-  --apiPassword='${BISQ_API_PASSWORD:-}' \
+  --apiPassword=$(sh_quote "${BISQ_API_PASSWORD:-}") \
   --appDataDir=/home/appuser/.local/share/Bisq \
   --nodePort=9999" &
 
@@ -323,7 +327,7 @@ SQL
       exit 1
     fi
 
-    if timeout "${BACKUP_HELPER_TIMEOUT_SEC}s" su -s /bin/sh appuser -c "'$JAVA_BIN' -cp '$HELPER_CP' ExtractBisqSeed '$WALLET_FILE' '${BISQ_WALLET_PASSWORD:-}'" >"$tmp_seed" 2>&1; then
+    if timeout "${BACKUP_HELPER_TIMEOUT_SEC}s" su -s /bin/sh appuser -c "$(sh_quote "$JAVA_BIN") -cp $(sh_quote "$HELPER_CP") ExtractBisqSeed $(sh_quote "$WALLET_FILE") $(sh_quote "${BISQ_WALLET_PASSWORD:-}")" >"$tmp_seed" 2>&1; then
       seed_phrase="$(awk '
         /BISQ_SEED_MNEMONIC=/ {
           sub(/^.*BISQ_SEED_MNEMONIC=/, "")
@@ -383,6 +387,14 @@ matching_seed AS (
     FROM seeds s
     JOIN account_row a ON a.id = s.account_id
     WHERE s.seed_phrase = :'BISQ_SEED_PHRASE_SQL'
+       OR (
+            s.seed_phrase LIKE 'enc:v1:%'
+            AND (
+                NULLIF(:'BISQ_WALLET_CREATED_AT_SQL', '')::timestamptz IS NULL
+                OR s.wallet_created_at IS NULL
+                OR s.wallet_created_at = NULLIF(:'BISQ_WALLET_CREATED_AT_SQL', '')::timestamptz
+            )
+          )
     LIMIT 1
 )
 INSERT INTO seeds (account_id, seed_phrase, wallet_created_at)

@@ -24,7 +24,7 @@ func (a LNDAdapter) SendOnChain(ctx context.Context, toAddress string, amountSat
 // persist the decoded payment hash as the non-secret receipt identifier.
 func (a LNDAdapter) PayInvoice(ctx context.Context, paymentRequest string, feeLimitSat int64) (string, error) {
 	if a.Client == nil {
-		return "", nil
+		return "", fmt.Errorf("LND client is not configured")
 	}
 	_, err := a.Client.PayInvoice(ctx, paymentRequest, feeLimitSat)
 	if err != nil {
@@ -34,15 +34,26 @@ func (a LNDAdapter) PayInvoice(ctx context.Context, paymentRequest string, feeLi
 }
 
 func (a LNDAdapter) DecodeInvoice(ctx context.Context, paymentRequest string) (*lnd.DecodedInvoice, error) {
+	if a.Client == nil {
+		return nil, fmt.Errorf("LND client is not configured")
+	}
 	return a.Client.DecodeInvoice(ctx, paymentRequest)
 }
 
 // ConfirmedBalanceForAddress returns the confirmed satoshi balance at a hub address.
 func (a LNDAdapter) ConfirmedBalanceForAddress(ctx context.Context, address string) (int64, error) {
 	if a.Client == nil {
-		return 0, nil
+		return 0, fmt.Errorf("LND client is not configured")
 	}
 	return a.Client.ConfirmedBalanceForAddress(ctx, address)
+}
+
+// EstimateFeeRate queries LND's on-chain fee estimator for confTarget blocks.
+func (a LNDAdapter) EstimateFeeRate(ctx context.Context, confTarget int) (int64, error) {
+	if a.Client == nil {
+		return 0, fmt.Errorf("LND client is not configured")
+	}
+	return a.Client.EstimateFeeRate(ctx, confTarget)
 }
 
 // SendOnChainWithLabel includes the persisted relay reference in wallet history.

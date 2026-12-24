@@ -208,44 +208,54 @@ func TestHandleAppSettingsPutRejects(t *testing.T) {
 	}
 }
 
-func TestHandleAppSettingsPutDBKeysWithoutMount(t *testing.T) {
-	// Db-stored keys persist without any file mount: the read-only panel
-	// becomes editable for them.
+func TestHandleAppSettingsCrossServiceKeysRequireMount(t *testing.T) {
+	// Cross-service settings owned by taker-controller, fiat-controller,
+	// unified-api, or unified-snapshot must not be silently written only to
+	// Postgres while those services continue reading .env. Without a writable
+	// SETTINGS_ENV_FILE they are reported in fileKeys and rejected with 501.
 	t.Setenv("SETTINGS_ENV_FILE", "")
 	store := newFakeSettingsStore()
 	useFakeSettingsStore(t, store)
 
+	getRec := httptest.NewRecorder()
+	handleAppSettings(getRec, httptest.NewRequest(http.MethodGet, "/api/app-settings", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d", getRec.Code)
+	}
+	decoded := decodeAppSettingsBody(t, getRec.Body.Bytes())
+	fileKeys, _ := decoded["fileKeys"].([]any)
+	fileKeySet := map[string]bool{}
+	for _, k := range fileKeys {
+		if s, ok := k.(string); ok {
+			fileKeySet[s] = true
+		}
+	}
+	for _, key := range []string{
+		"ENABLE_AUTOMATED_TRADEFLOW_WORKERS",
+		"PUSHPUSH_NOTIFY_SECRET",
+		"PUSHPUSH_DEX_RELEASE_TOKEN",
+		"TELEGRAM_WEBHOOK_SECRET",
+		"SCRAPING_ENABLED",
+		"SNAPSHOT_INTERVAL_MIN",
+	} {
+		if !fileKeySet[key] {
+			t.Errorf("expected cross-service key %q to be file-backed", key)
+		}
+	}
+
 	req := httptest.NewRequest(http.MethodPut, "/api/app-settings",
-		strings.NewReader(`{"values":{"SCRAPING_ENABLED":"true","SNAPSHOT_INTERVAL_MIN":"3"}}`))
+		strings.NewReader(`{"values":{"ENABLE_AUTOMATED_TRADEFLOW_WORKERS":"true","SCRAPING_ENABLED":"true"}}`))
 	recorder := httptest.NewRecorder()
 	handleAppSettings(recorder, req)
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, body %s", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusNotImplemented {
+		t.Fatalf("PUT status = %d, want 501 (body: %s)", recorder.Code, recorder.Body.String())
 	}
-	decoded := decodeAppSettingsBody(t, recorder.Body.Bytes())
-	updated, _ := decoded["updated"].([]any)
-	if len(updated) != 2 {
-		t.Errorf("updated = %v, want 2 keys", decoded["updated"])
-	}
-	if decoded["fileSynced"] != false {
-		t.Errorf("fileSynced = %v, want false without mount", decoded["fileSynced"])
-	}
-	if store.rows["SCRAPING_ENABLED"].Value != "true" {
-		t.Errorf("SCRAPING_ENABLED not stored: %+v", store.rows["SCRAPING_ENABLED"])
-	}
-	if store.rows["SNAPSHOT_INTERVAL_MIN"].Value != "3" {
-		t.Errorf("SNAPSHOT_INTERVAL_MIN not stored: %+v", store.rows["SNAPSHOT_INTERVAL_MIN"])
-	}
-	values, _ := decoded["values"].(map[string]any)
-	if values["SCRAPING_ENABLED"] != "true" {
-		t.Errorf("response values not refreshed from db: %v", values["SCRAPING_ENABLED"])
+	if len(store.rows) != 0 {
+		t.Errorf("db written despite missing env mount: %v", store.rows)
 	}
 }
 
 func TestHandleAppSettingsPutMixedWithoutMountLeavesDBUntouched(t *testing.T) {
-	// File-backed keys without a mount reject the whole request before any
-	// database write, so a mixed payload is all-or-nothing.
 	t.Setenv("SETTINGS_ENV_FILE", "")
 	store := newFakeSettingsStore()
 	useFakeSettingsStore(t, store)
@@ -263,11 +273,13 @@ func TestHandleAppSettingsPutMixedWithoutMountLeavesDBUntouched(t *testing.T) {
 	}
 }
 
-func TestHandleAppSettingsPutDBSecret(t *testing.T) {
-	t.Setenv("SETTINGS_ENV_FILE", "")
-	store := newFakeSettingsStore()
-	store.rows["TELEGRAM_BOT_TOKEN"] = appsettings.Setting{Value: "old", Encrypted: true}
-	useFakeSettingsStore(t, store)
+func TestHandleAppSettingsPutSecretWithMount(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	if err := os.WriteFile(path, []byte("TELEGRAM_BOT_TOKEN=old-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SETTINGS_ENV_FILE", path)
 
 	// Masked sentinel leaves the stored secret unchanged.
 	req := httptest.NewRequest(http.MethodPut, "/api/app-settings",
@@ -277,11 +289,15 @@ func TestHandleAppSettingsPutDBSecret(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", recorder.Code, recorder.Body.String())
 	}
-	if store.rows["TELEGRAM_BOT_TOKEN"].Value != "old" {
-		t.Errorf("masked save overwrote secret: %+v", store.rows["TELEGRAM_BOT_TOKEN"])
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "TELEGRAM_BOT_TOKEN=old-secret") {
+		t.Errorf("masked save overwrote secret: %s", raw)
 	}
 
-	// A real value is stored encrypted.
+	// A real value updates the mounted env file.
 	req = httptest.NewRequest(http.MethodPut, "/api/app-settings",
 		strings.NewReader(`{"values":{"TELEGRAM_BOT_TOKEN":"new-secret"}}`))
 	recorder = httptest.NewRecorder()
@@ -289,75 +305,28 @@ func TestHandleAppSettingsPutDBSecret(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", recorder.Code, recorder.Body.String())
 	}
-	got := store.rows["TELEGRAM_BOT_TOKEN"]
-	if got.Value != "enc:new-secret" || !got.Encrypted {
-		t.Errorf("secret not stored encrypted: %+v", got)
+	raw, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "TELEGRAM_BOT_TOKEN=new-secret") {
+		t.Errorf("secret not updated in env file: %s", raw)
 	}
 }
 
-func TestHandleAppSettingsPutDBKeysWithoutStore(t *testing.T) {
-	// No database configured: db-key writes fail closed, not silently.
-	t.Setenv("SETTINGS_ENV_FILE", "")
-	req := httptest.NewRequest(http.MethodPut, "/api/app-settings",
-		strings.NewReader(`{"values":{"SCRAPING_ENABLED":"true"}}`))
-	recorder := httptest.NewRecorder()
-	handleAppSettings(recorder, req)
-	if recorder.Code != http.StatusInternalServerError {
-		t.Errorf("status = %d, want 500", recorder.Code)
-	}
-}
-
-func TestHandleAppSettingsGetShowsDBValues(t *testing.T) {
-	t.Setenv("SETTINGS_ENV_FILE", "")
+func TestLoadDBBackedRuntimeConfigUsesEnvForFileBackedKeys(t *testing.T) {
 	store := newFakeSettingsStore()
-	store.rows["SCRAPING_ENABLED"] = appsettings.Setting{Value: "true"}
-	store.rows["TELEGRAM_BOT_TOKEN"] = appsettings.Setting{Value: "enc:shh", Encrypted: true}
+	// Stale DB rows for file-backed cross-service keys must NOT override env.
+	store.rows["SNAPSHOT_INTERVAL_MIN"] = appsettings.Setting{Value: "99"}
+	store.rows["PUSHPUSH_NOTIFY_SECRET"] = appsettings.Setting{Value: "stale-db-secret", Encrypted: true}
+	store.rows["PUSHPUSH_HEARTBEAT_MAX_AGE"] = appsettings.Setting{Value: "99m"}
+	store.rows["MM_CEX_CAPABILITY_MAX_AGE"] = appsettings.Setting{Value: "99m"}
 	useFakeSettingsStore(t, store)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/app-settings", nil)
-	recorder := httptest.NewRecorder()
-	handleAppSettings(recorder, req)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d", recorder.Code)
-	}
-	decoded := decodeAppSettingsBody(t, recorder.Body.Bytes())
-	if decoded["db"] != true {
-		t.Errorf("db = %v, want true with store", decoded["db"])
-	}
-	values, _ := decoded["values"].(map[string]any)
-	if values["SCRAPING_ENABLED"] != "true" {
-		t.Errorf("db value not shown: %v", values["SCRAPING_ENABLED"])
-	}
-	if values["TELEGRAM_BOT_TOKEN"] != "***" {
-		t.Errorf("db secret not masked: %v", values["TELEGRAM_BOT_TOKEN"])
-	}
-}
-
-func TestHandleAppSettingsRevealDBSecret(t *testing.T) {
-	store := newFakeSettingsStore()
-	store.rows["TELEGRAM_BOT_TOKEN"] = appsettings.Setting{Value: "real-secret", Encrypted: true}
-	useFakeSettingsStore(t, store)
-
-	req := httptest.NewRequest(http.MethodPost, "/api/app-settings/reveal",
-		strings.NewReader(`{"key":"TELEGRAM_BOT_TOKEN"}`))
-	recorder := httptest.NewRecorder()
-	handleAppSettingsReveal(recorder, req)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d", recorder.Code)
-	}
-	decoded := decodeAppSettingsBody(t, recorder.Body.Bytes())
-	if decoded["value"] != "real-secret" {
-		t.Errorf("value = %v", decoded["value"])
-	}
-}
-
-func TestLoadDBBackedRuntimeConfig(t *testing.T) {
-	store := newFakeSettingsStore()
-	store.rows["SNAPSHOT_INTERVAL_MIN"] = appsettings.Setting{Value: "7"}
-	store.rows["PUSHPUSH_NOTIFY_SECRET"] = appsettings.Setting{Value: "enc:sekret", Encrypted: true}
-	store.rows["PUSHPUSH_HEARTBEAT_MAX_AGE"] = appsettings.Setting{Value: "20m"}
-	store.rows["MM_CEX_CAPABILITY_MAX_AGE"] = appsettings.Setting{Value: "45m"}
-	useFakeSettingsStore(t, store)
+	t.Setenv("SNAPSHOT_INTERVAL_MIN", "7")
+	t.Setenv("PUSHPUSH_NOTIFY_SECRET", "env-sekret")
+	t.Setenv("PUSHPUSH_HEARTBEAT_MAX_AGE", "20m")
+	t.Setenv("MM_CEX_CAPABILITY_MAX_AGE", "45m")
 
 	oldInterval, oldSecret, oldHeartbeat, oldCap := snapshotIntervalMin, pushpushNotifySecret, pushpushHeartbeatMaxAge, capabilityMaxAge
 	defer func() {
@@ -371,8 +340,8 @@ func TestLoadDBBackedRuntimeConfig(t *testing.T) {
 	if snapshotIntervalMin != 7 {
 		t.Errorf("snapshotIntervalMin = %d, want 7", snapshotIntervalMin)
 	}
-	if pushpushNotifySecret != "enc:sekret" {
-		t.Errorf("pushpushNotifySecret = %q", pushpushNotifySecret)
+	if pushpushNotifySecret != "env-sekret" {
+		t.Errorf("pushpushNotifySecret = %q, want env-sekret", pushpushNotifySecret)
 	}
 	if pushpushHeartbeatMaxAge.String() != "20m0s" {
 		t.Errorf("pushpushHeartbeatMaxAge = %v", pushpushHeartbeatMaxAge)

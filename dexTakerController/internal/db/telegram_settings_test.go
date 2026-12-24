@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"encoding/base64"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -14,6 +16,7 @@ func TestTelegramSettingsUpdatePersistsAndBumpsVersion(t *testing.T) {
 	if dsn == "" {
 		t.Skip("set DEXTAKER_TEST_DB to run the Postgres integration test")
 	}
+	t.Setenv("APP_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
 	gormDB, err := InitDB(dsn)
 	if err != nil {
 		t.Fatalf("InitDB: %v", err)
@@ -59,6 +62,14 @@ CREATE TABLE IF NOT EXISTS telegram_settings (
 	if updated.BotToken != "tok" || updated.ChatID != "123" {
 		t.Errorf("row = %+v", updated)
 	}
+	// Stored column must be encrypted at rest, never plaintext.
+	var storedRaw string
+	if err := gormDB.Raw(`SELECT bot_token FROM telegram_settings WHERE id = 1`).Scan(&storedRaw).Error; err != nil {
+		t.Fatalf("read raw bot_token: %v", err)
+	}
+	if !strings.HasPrefix(storedRaw, "enc:v1:") || strings.Contains(storedRaw, "tok") {
+		t.Fatalf("stored bot_token is not encrypted at rest: %q", storedRaw)
+	}
 
 	// Second update bumps the version.
 	pushpush := "https://h/pp"
@@ -80,6 +91,27 @@ CREATE TABLE IF NOT EXISTS telegram_settings (
 	// ConfigVersion read primitive agrees.
 	if v, err := repo.ConfigVersion(ctx); err != nil || v != 2 {
 		t.Fatalf("ConfigVersion = %v err=%v, want 2", v, err)
+	}
+
+	// Legacy plaintext migration upgrades in place without bumping config_version.
+	if err := gormDB.Exec(`UPDATE telegram_settings SET bot_token = 'legacy-plain' WHERE id = 1`).Error; err != nil {
+		t.Fatalf("seed legacy plaintext: %v", err)
+	}
+	if err := repo.EncryptLegacyBotToken(ctx); err != nil {
+		t.Fatalf("EncryptLegacyBotToken: %v", err)
+	}
+	if err := gormDB.Raw(`SELECT bot_token FROM telegram_settings WHERE id = 1`).Scan(&storedRaw).Error; err != nil {
+		t.Fatalf("read migrated bot_token: %v", err)
+	}
+	if !strings.HasPrefix(storedRaw, "enc:v1:") {
+		t.Fatalf("migrated bot_token not encrypted: %q", storedRaw)
+	}
+	gotAfter, err := repo.Get(ctx)
+	if err != nil {
+		t.Fatalf("Get after migration: %v", err)
+	}
+	if gotAfter.BotToken != "legacy-plain" || gotAfter.ConfigVersion != 2 {
+		t.Fatalf("after migration: got=%+v", gotAfter)
 	}
 }
 

@@ -828,6 +828,48 @@ finalize_release() {
   mv -f .deployed_sha.tmp .deployed_sha || return 1
 }
 
+# Refuse to start a candidate deploy while any live trade or hedgeless pool
+# refill is in progress so a container recreation cannot interrupt an in-flight
+# financial operation. Rollbacks bypass this check; operators can explicitly
+# override with ALLOW_DEPLOY_WITH_ACTIVE_TRADES=true.
+guard_active_trades() {
+  if [[ "${ALLOW_DEPLOY_WITH_ACTIVE_TRADES:-false}" == "true" ]]; then
+    echo "ALLOW_DEPLOY_WITH_ACTIVE_TRADES=true; skipping active-trade deploy guard"
+    return 0
+  fi
+  local pg_id active
+  pg_id="$(docker compose -f "$base_compose_file" ps -q --status running postgres 2>/dev/null || true)"
+  if [[ -z "$pg_id" ]]; then
+    return 0
+  fi
+  active="$(docker compose -f "$base_compose_file" exec -T postgres sh -c '
+    psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-dexarb}" -tAc "
+      SELECT CASE
+        WHEN to_regclass('\''public.transactions'\'') IS NULL THEN '\'''\''
+        ELSE COALESCE((
+          SELECT string_agg(id::text || '\'':'\'' || COALESCE(status, '\''unknown'\''), '\'', '\'' ORDER BY id)
+          FROM transactions
+          WHERE deleted_at IS NULL
+            AND (
+              transaction_complete = FALSE
+              OR (trade_mode = '\''hedgeless_double_collateral'\'' AND btc_pool_refill_status IS DISTINCT FROM '\''restored'\'')
+            )
+        ), '\'''\'')
+      END;
+    "
+  ' 2>/dev/null || true)"
+  active="$(printf '%s' "$active" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  if [[ -n "$active" ]]; then
+    echo "active trades in progress ($active); aborting candidate deploy before mutating the stack (set ALLOW_DEPLOY_WITH_ACTIVE_TRADES=true to override)" >&2
+    return 1
+  fi
+  return 0
+}
+
+if ! guard_active_trades; then
+  exit 1
+fi
+
 if start_release \
   "$new_sha" "$env_bundle" "$candidate_manifest" true "$prev_sha" && finalize_release; then
   find "$release_root" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' |

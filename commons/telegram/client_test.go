@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -57,5 +58,38 @@ func TestInteractiveMessageReturnsIdentityAndEditRemovesKeyboard(t *testing.T) {
 	}
 	if keyboard, ok := replyMarkup["inline_keyboard"].([]any); !ok || len(keyboard) != 0 {
 		t.Fatalf("edit keyboard=%#v", replyMarkup["inline_keyboard"])
+	}
+}
+
+func TestTransportErrorRedactsBotTokenAndPreservesCause(t *testing.T) {
+	const secretToken = "123456789:SUPER_SECRET_TELEGRAM_TOKEN"
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return nil, context.DeadlineExceeded
+	})}
+
+	tg := NewClient(secretToken, "123", client)
+	err := tg.Notify(context.Background(), "hello")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), secretToken) {
+		t.Fatalf("Notify error leaked bot token: %v", err)
+	}
+	if !strings.Contains(err.Error(), "/bot<REDACTED>/sendMessage") {
+		t.Fatalf("Notify error missing redacted marker: %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Notify error lost DeadlineExceeded cause: %v", err)
+	}
+
+	_, err = GetBotInfo(context.Background(), secretToken, client)
+	if err == nil {
+		t.Fatal("expected GetBotInfo error")
+	}
+	if strings.Contains(err.Error(), secretToken) {
+		t.Fatalf("GetBotInfo error leaked bot token: %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("GetBotInfo error lost DeadlineExceeded cause: %v", err)
 	}
 }

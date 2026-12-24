@@ -206,12 +206,14 @@ func (s *SQLStore) SeedMissing(ctx context.Context, fields map[string]Field, get
 	return seeded, nil
 }
 
-// EffectiveValue resolves the runtime value for a field: the DB row first,
-// then the process environment. Empty DB values count as unset so clearing a
-// row falls back exactly like an empty environment variable does.
+// EffectiveValue resolves the runtime value for a field: the DB row first for
+// db-stored fields, then the process environment. Non-DB fields always read
+// from the process environment so stale DB rows can never cause split-brain.
 func EffectiveValue(field Field, rows map[string]Setting, getenv func(string) string) string {
-	if row, ok := rows[field.Key]; ok && strings.TrimSpace(row.Value) != "" {
-		return row.Value
+	if field.StoredInDB() {
+		if row, ok := rows[field.Key]; ok && strings.TrimSpace(row.Value) != "" {
+			return row.Value
+		}
 	}
 	return strings.TrimSpace(getenv(field.Key))
 }
@@ -240,11 +242,13 @@ func DisplayValuesWithRow(fields map[string]Field, rows map[string]Setting, gete
 	return values
 }
 
-// SecretSetWithRow reports whether a secret has a DB value or a non-empty
-// process env value.
+// SecretSetWithRow reports whether a secret has a DB value (for db-stored
+// fields) or a non-empty process env value.
 func SecretSetWithRow(key string, fields map[string]Field, rows map[string]Setting, getenv func(string) string) bool {
-	if row, ok := rows[key]; ok && strings.TrimSpace(row.Value) != "" {
-		return true
+	if field, ok := fields[key]; ok && field.StoredInDB() {
+		if row, ok := rows[key]; ok && strings.TrimSpace(row.Value) != "" {
+			return true
+		}
 	}
 	return SecretSet(key, getenv)
 }

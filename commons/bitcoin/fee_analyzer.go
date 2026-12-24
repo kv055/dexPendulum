@@ -37,32 +37,30 @@ func (fa *FeeAnalyzer) AnalyzeFeeDistribution(data *MempoolData) error {
 
 // CalculateVirtualSize calculates transaction virtual size (vB) accounting for SegWit.
 // Supported txType values: "P2PKH", "P2SH", "P2WPKH", "P2WSH", "P2TR".
+// Input sizes are already expressed in virtual bytes (vB), so no extra discount is applied.
 func (fa *FeeAnalyzer) CalculateVirtualSize(inputCount int, outputCount int, txType string) int64 {
 	// Base overhead: version(4) + input count varint(1) + output count varint(1) + locktime(4)
-	baseSize := int64(10)
+	// plus ~0.5 vB witness marker/flag for SegWit transactions.
+	virtualSize := int64(10)
+	outputSize := int64(34)
 
 	switch txType {
 	case "P2PKH", "P2SH":
-		baseSize += int64(inputCount) * 150
+		virtualSize += int64(inputCount) * 150
 	case "P2WPKH":
-		baseSize += int64(inputCount) * 68
+		virtualSize += 1 + int64(inputCount)*68
+		outputSize = 31
 	case "P2WSH":
-		baseSize += int64(inputCount) * 70
+		virtualSize += 1 + int64(inputCount)*70
+		outputSize = 43
 	case "P2TR":
-		baseSize += int64(inputCount) * 65
+		virtualSize += 1 + int64(inputCount)*58
+		outputSize = 43
 	default:
-		baseSize += int64(inputCount) * 150
+		virtualSize += int64(inputCount) * 150
 	}
 
-	// Each output: value(8) + script pubkey length + script (~25 bytes average)
-	baseSize += int64(outputCount) * 34
-
-	virtualSize := baseSize
-	if txType == "P2WPKH" || txType == "P2WSH" || txType == "P2TR" {
-		// SegWit discount: 3:1 weight ratio → ~25% reduction
-		virtualSize = baseSize * 3 / 4
-	}
-
+	virtualSize += int64(outputCount) * outputSize
 	return virtualSize
 }
 
@@ -288,9 +286,6 @@ func (fa *FeeAnalyzer) AnalyzeAndPredictWithConfirmations(feeEstimate *FeeEstima
 	costEstimate := fa.CalculateTransactionFees(txVirtualSize, blendedEstimate)
 
 	if costEstimate != nil {
-		fa.feeEstimate = blendedEstimate
-		fa.networkStats = stats
-
 		economicInclusion, economicFull := fa.estimateTierConfirmationTime(blendedEstimate.EconomicFee, stats, fa.mempoolData, 6, requiredConfirmations)
 		standardInclusion, standardFull := fa.estimateTierConfirmationTime(blendedEstimate.StandardFee, stats, fa.mempoolData, 3, requiredConfirmations)
 		fastInclusion, fastFull := fa.estimateTierConfirmationTime(blendedEstimate.FastFee, stats, fa.mempoolData, 2, requiredConfirmations)

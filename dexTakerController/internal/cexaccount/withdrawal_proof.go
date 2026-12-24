@@ -23,6 +23,10 @@ func withdrawalSats(amount float64) (uint64, error) {
 	return uint64(math.Round(sats)), nil
 }
 
+// ErrWithdrawalFailed reports a terminal failed/cancelled/rejected CEX
+// withdrawal so downstream workers park and alert instead of retrying forever.
+var ErrWithdrawalFailed = errors.New("cex withdrawal failed")
+
 // VerifyWithdrawal binds the exchange receipt to an independently decoded
 // output. A pending transfer returns no proof. A wallet balance is never proof.
 func VerifyWithdrawal(ctx context.Context, source FundingSource, status *WithdrawalStatus, provider, id, hash, address string, amount float64) (*bitcoin.FundingProof, error) {
@@ -33,7 +37,7 @@ func VerifyWithdrawal(ctx context.Context, source FundingSource, status *Withdra
 	switch strings.ToLower(status.CexStatus) {
 	case "completed", "settled":
 	case "failed", "cancelled", "rejected":
-		return nil, fmt.Errorf("withdrawal %s is %s", id, status.CexStatus)
+		return nil, fmt.Errorf("%w: withdrawal %s is %s", ErrWithdrawalFailed, id, status.CexStatus)
 	default:
 		return nil, nil
 	}

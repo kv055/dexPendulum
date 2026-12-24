@@ -149,27 +149,40 @@ func main() {
 	startupState.RegisterMetrics(metricsReg.Registry)
 	// Start the listener before any network dependency. This keeps liveness,
 	// readiness and startup diagnostics available during daemon restarts.
+	var workerWG sync.WaitGroup
+	startWorker := func(fn func()) {
+		workerWG.Add(1)
+		go func() {
+			defer workerWG.Done()
+			fn()
+		}()
+	}
+
 	apiServer := api.NewServer(apiAddr, nil).
 		WithInternalSecret(internalAPISecret).
 		WithMetrics(metricsReg).
 		WithStartupState(startupState)
-	go func() {
+	startWorker(func() {
 		if err := apiServer.Run(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("api server failed: %v", err)
 			stop()
 		}
-	}()
+	})
 
 	// ── Database ──────────────────────────────────────────────────────────────
 	database, err := connectDatabaseWithRetry(ctx, databaseURL, startupState)
 	if err != nil {
 		log.Printf("database bootstrap stopped: %v", err)
+		stop()
+		waitForWorkers(&workerWG, 30*time.Second)
 		return
 	}
-	defer db.Close(database)
 	rawDatabase, err := database.DB()
 	if err != nil {
 		log.Printf("MM capability database handle: %v", err)
+		stop()
+		waitForWorkers(&workerWG, 30*time.Second)
+		db.Close(database)
 		return
 	}
 	capabilityStore := mmcapabilities.NewStore(rawDatabase, mmcapabilities.ParseMaxAge(os.Getenv("MM_CEX_CAPABILITY_MAX_AGE")))
@@ -212,7 +225,11 @@ func main() {
 	// or on demand from the UI via POST /api/lnd/wallet/init.
 
 	// ── Bitcoin ───────────────────────────────────────────────────────────────
+	coreRPC := bitcoin.NewCoreRPCClient(bitcoindRPCURL, bitcoindRPCUser, bitcoindRPCPass)
 	btc := bitcoin.NewNetworkDataFetcher()
+	if strings.TrimSpace(bitcoindRPCURL) != "" {
+		btc = btc.WithCoreRPC(coreRPC)
+	}
 
 	// ── HodlHodl ─────────────────────────────────────────────────────────────
 	hh, err := hodlHodlClientFromDB(ctx, repo, hhBaseURL)
@@ -240,6 +257,9 @@ func main() {
 	// store is the hot-reloadable runtime holder; the poller below keeps it in
 	// sync with the DB row so the UI can change credentials without a restart.
 	telegramSettingsRepo := db.NewTelegramSettingsRepository(database)
+	if err := telegramSettingsRepo.EncryptLegacyBotToken(ctx); err != nil {
+		log.Printf("warning: encrypt legacy telegram bot_token: %v", err)
+	}
 	seedCfg := telegramCfg
 	var pushpushWebhookURL atomic.Value // string; a set PUSHPUSH webhook owns the bot's updates
 	pushpushWebhookURL.Store("")
@@ -281,15 +301,17 @@ func main() {
 		pushpushWebhookURL.Store(strings.TrimSpace(row.PushpushWebhookURL))
 		telegramUpdatePoller.Reload()
 	}
-	go chatRelay.Run(ctx)
-	go startTelegramSettingsPoller(ctx, telegramSettingsRepo, telegramStore, chatRelay, anomalyNotifier, onTelegramSettingsChange)
+	startWorker(func() { chatRelay.Run(ctx) })
+	startWorker(func() {
+		startTelegramSettingsPoller(ctx, telegramSettingsRepo, telegramStore, chatRelay, anomalyNotifier, onTelegramSettingsChange)
+	})
 
 	// The bisq wallet must stay unencrypted: encryption only adds failure modes for
 	// automated trading (locked-wallet errors on balance/withdrawal calls), and the
 	// headless daemon has no UI to re-enter a forgotten password. Probe once the
 	// daemon is up and strip any encryption found; the API password doubles as the
 	// candidate wallet password in deployments where they are configured together.
-	go func() {
+	startWorker(func() {
 		const attempts = 60
 		const interval = 15 * time.Second
 		for i := 1; ; i++ {
@@ -317,7 +339,7 @@ func main() {
 			case <-time.After(interval):
 			}
 		}
-	}()
+	})
 
 	var mostroManager *mostro.Manager
 	if strings.TrimSpace(mostroMnemonic) != "" || strings.EqualFold(envOr("MOSTRO_ENABLED", "false"), "true") {
@@ -557,9 +579,10 @@ func main() {
 	preTradeChecker.SetDexConnections(dexConnections)
 	preTradeChecker.SetPaymentNotificationPolicy(preTradeSettingsRepo)
 	cexAccountService.WithPreTradeChecker(preTradeChecker)
-	dexRelayWorker := dexrelay.NewWorker(repo, cexAccountService, btc, dexTaker, dexPaymentResolver)
+	dexRelayWorker := dexrelay.NewWorker(repo, cexAccountService, btc, dexTaker, dexPaymentResolver).
+		WithAnomalyNotifier(anomalyNotifier)
 	lndHealthChecker := lndhealth.NewChecker(repo, nil).
-		WithChainBackend(bitcoin.NewCoreRPCClient(bitcoindRPCURL, bitcoindRPCUser, bitcoindRPCPass))
+		WithChainBackend(coreRPC)
 	// hedgeStreamManager multiplexes each futures venue's live position feed to any
 	// number of WebSocket subscribers. Each lazy source resolves the active database
 	// credential when the first subscriber starts it.
@@ -577,7 +600,8 @@ func main() {
 	tradeFlow := tradeflow.New(cexAccountService, repo).
 		WithDirectDestinationResolver(dexaccount.NewDirectResolver(bq)).
 		WithChainConfirmationSource(btc).
-		WithCapabilities(capabilityStore)
+		WithCapabilities(capabilityStore).
+		WithAnomalyNotifier(anomalyNotifier)
 	tradeFlow.WithRoboSats(robosatsCoord, limits.Enabled, dexRelayWorker.ProcessRoboSats, func(ctx context.Context, tx *db.Transaction) error {
 		meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
 		if err != nil {
@@ -599,7 +623,8 @@ func main() {
 	})
 	bisqExec := bisqexec.New(bq, repo, whitelistFetcher, tradeFlow).
 		WithRouteQuoter(bisqexec.HTTPRouteQuoter{BaseURL: envOr("UNIFIED_API_INTERNAL_URL", "http://unified-api:5010"), Secret: internalAPISecret}).
-		WithEnabled(limits.Enabled)
+		WithEnabled(limits.Enabled).
+		WithWorkerEnabled(limits.WorkersEnabled)
 	hc := healthcheck.NewHealthChecker(repo, btc, hh, tradeFlow).
 		WithRecoveryGracePeriod(parseAccountHealthInterval(envOr("TRADEFLOW_RECOVERY_GRACE", "3m"))).
 		WithBisqFiatEscalationDelay(bisqFiatEscalationDelay).
@@ -609,10 +634,11 @@ func main() {
 		WithTelegramRelay(telegramSvc, anomalyNotifier).
 		WithBisq(bq).
 		WithHedgeCloser(cexAccountService)
-	if limits.Enabled {
+	if limits.WorkersEnabled {
 		apiServer = apiServer.WithDexRelease(dexReleaseWorker, dexReleaseToken)
 	}
 	apiServer = apiServer.WithRepository(repo).
+		WithVenuePolicy(venuePolicyFromEnv()).
 		WithAccountHealth(exchangeAccountHealth).
 		WithCapabilities(capabilityStore).
 		WithCexAccount(cexAccountService).
@@ -670,7 +696,7 @@ func main() {
 		WithLSPChannelConfig(lspChannelConfigRepo).
 		WithSubmarineSwapHistory(submarineSwapRepo).
 		WithMagmaLSP(magmaCoordinator)
-	go telegramUpdatePoller.Run(ctx)
+	startWorker(func() { telegramUpdatePoller.Run(ctx) })
 
 	// lndInit creates (or restores) the LND wallet, auto-generating and storing an
 	// encrypted password when the operator has not configured one. It persists the
@@ -728,7 +754,16 @@ func main() {
 			log.Println("LND fresh-wallet initialization requested; skipping stored seed and channel backup")
 			cfg = lnd.InitConfig{}
 		} else {
-			cfg.ChannelBackupRestore = loadLNDChannelBackupRestore(reqCtx, repo, int64(lndAccount.ID))
+			cfg.ChannelBackupRestore, cfg.ChannelBackupRestoreCount = loadLNDChannelBackupRestoreInfo(reqCtx, repo, int64(lndAccount.ID))
+		}
+		// Persist any newly generated aezeed into Postgres BEFORE /v1/initwallet
+		// creates wallet.db on disk.
+		cfg.PersistGeneratedSeed = func(seedCtx context.Context, mnemonic string) error {
+			if err := repo.EnsureLNDSeed(seedCtx, int64(lndAccount.ID), mnemonic); err != nil {
+				return err
+			}
+			log.Println("LND aezeed generated and stored in database before wallet initialization")
+			return nil
 		}
 
 		primaryAddress, lndClient, err := ensurePrimaryDepositAddress(
@@ -743,16 +778,22 @@ func main() {
 
 		if mnemonic := lndClient.GeneratedCipherSeedMnemonic(); mnemonic != "" {
 			if err := repo.EnsureLNDSeed(reqCtx, int64(lndAccount.ID), mnemonic); err != nil {
-				log.Printf("warning: failed to persist generated LND aezeed: %v", err)
-			} else {
-				log.Println("LND aezeed generated and stored in database")
+				return api.LNDInitResult{}, fmt.Errorf("persist generated LND aezeed: %w", err)
 			}
 		}
 		if err := persistLNDChannelBackup(reqCtx, repo, lndClient, int64(lndAccount.ID)); err != nil {
 			return api.LNDInitResult{}, fmt.Errorf("persist LND channel backup: %w", err)
 		}
 
-		apiServer.WithLNDWallet(lndClient)
+		apiServer.WithLNDWallet(lndClient).WithLNDChannelBackupHook(func(hookCtx context.Context) {
+			if err := lndClient.ExportChannelBackup(hookCtx); err != nil {
+				log.Printf("warning: post-channel-change SCB export failed: %v", err)
+				return
+			}
+			if err := persistLNDChannelBackup(hookCtx, repo, lndClient, int64(lndAccount.ID)); err != nil {
+				log.Printf("warning: post-channel-change SCB persist failed: %v", err)
+			}
+		})
 		magmaCoordinator.Wallet = func(context.Context) magma.LNDWallet { return lndClient }
 		lndHealthChecker.SetClient(lndClient)
 		takermetrics.SetLNDStatsSource(lndStatsFetcher(lndClient))
@@ -840,7 +881,21 @@ func main() {
 		})
 		preTradeChecker.SetLSPStatus(lspStatusSource)
 		preTradeChecker.SetLNDOnline(pretrade.LNDOnlineSourceFunc(func(ctx context.Context) error {
-			return lndClient.HealthCheck(ctx)
+			if err := lndClient.HealthCheck(ctx); err != nil {
+				return err
+			}
+			info, err := lndClient.NodeInfo(ctx)
+			if err != nil {
+				return fmt.Errorf("LND node info unavailable: %w", err)
+			}
+			if info == nil || !info.SyncedToChain {
+				height := uint32(0)
+				if info != nil {
+					height = info.BlockHeight
+				}
+				return fmt.Errorf("LND is not synced to chain (block_height=%d)", height)
+			}
+			return nil
 		}))
 		cexAccountService.WithLND(lndClient)
 		if mostroManager != nil {
@@ -918,24 +973,25 @@ func main() {
 		liquidityExecutor := tradeflow.SwapExecutor{Coordinator: coordinator, Balance: walletRuntime, Status: lspStatusSource}
 		tradeFlow.WithLiquidityExecutor(liquidityExecutor)
 		dexRelayWorker.SetLiquidityExecutor(liquidityExecutor)
-		if limits.Enabled {
+		if limits.WorkersEnabled {
 			tradeFlow.WithHedgelessExecution(dexTaker, dexrelay.LNDAdapter{Client: lndClient})
 		}
-		// Periodic backup must outlive the request, so use the long-lived app context.
+		// Event-driven SCB subscription + periodic backstop must outlive the request.
 		lndBackupOnce.Do(func() {
-			go runPeriodicLNDChannelBackup(ctx, lndBackupInterval, repo, lndClient, int64(lndAccount.ID))
+			startWorker(func() { runLNDChannelBackupSubscription(ctx, repo, lndClient, int64(lndAccount.ID)) })
+			startWorker(func() { runPeriodicLNDChannelBackup(ctx, lndBackupInterval, repo, lndClient, int64(lndAccount.ID)) })
 		})
 		lndWorkersOnce.Do(func() {
-			if limits.Enabled {
-				go tradeFlow.RunRoboSatsWorker(ctx, 5*time.Second)
+			if limits.WorkersEnabled {
+				startWorker(func() { tradeFlow.RunRoboSatsWorker(ctx, 5*time.Second) })
 			}
 			lndHealthChecker.RunAndLog(ctx)
-			go lndHealthChecker.RunPeriodic(ctx, accountHealthInterval)
-			go magmaCoordinator.RunPoller(ctx)
+			startWorker(func() { lndHealthChecker.RunPeriodic(ctx, accountHealthInterval) })
+			startWorker(func() { magmaCoordinator.RunPoller(ctx) })
 			if boltzAPI != nil {
 				// Re-checks unfinished swaps every 2 minutes: settles, retries
 				// refunds and alerts on swaps stuck for over an hour.
-				go coordinator.RunRecovery(ctx, 2*time.Minute)
+				startWorker(func() { coordinator.RunRecovery(ctx, 2*time.Minute) })
 			}
 		})
 
@@ -965,24 +1021,46 @@ func main() {
 	// The supervisor provisions credentials (generating a wallet password when the
 	// operator has not set one), then creates or restores the wallet. It retries
 	// transient failures forever and stops on permanent misconfigurations.
-	go retryLNDInitialization(ctx, apiServer, startupState)
+	startWorker(func() { retryLNDInitialization(ctx, apiServer, startupState) })
 
 	// ── Periodic healthcheck + dexrelay ─────────────────────────────────────────
-	// Money-moving recovery remains an explicit deployment opt-in. Hedgeless
-	// execution is rejected until the LND wallet is wired, and its refill worker
-	// shares this gate with the existing hedgefull recovery/relay workers.
-	if limits.Enabled {
-		go dexReleaseWorker.Run(ctx)
-		go hc.RunPeriodic(ctx, healthcheckInterval)
-		go dexRelayWorker.RunPeriodic(ctx, healthcheckInterval)
-		go tradeFlow.RunRefillWorker(ctx, healthcheckInterval)
-		go bisqExec.RunPeriodic(ctx, healthcheckInterval)
+	// Settlement/recovery workers stay active whenever ENABLE_AUTOMATED_TRADEFLOW_WORKERS
+	// is true so operators can flip ENABLE_LIVE_TRADING=false (drain mode) to halt new
+	// trades without stranding open positions, paid releases, or hedges.
+	if limits.WorkersEnabled {
+		startWorker(func() { dexReleaseWorker.Run(ctx) })
+		startWorker(func() { hc.RunPeriodic(ctx, healthcheckInterval) })
+		startWorker(func() { dexRelayWorker.RunPeriodic(ctx, healthcheckInterval) })
+		startWorker(func() { tradeFlow.RunRefillWorker(ctx, healthcheckInterval) })
+		startWorker(func() { bisqExec.RunPeriodic(ctx, healthcheckInterval) })
+		if !limits.Enabled {
+			log.Println("new live trades paused (ENABLE_LIVE_TRADING=false); settlement and recovery workers remain active for drain mode")
+		}
 	} else {
-		log.Println("live trading and execution workers disabled; check both opt-ins and exposure limits")
+		log.Println("live trading and execution workers disabled; check ENABLE_AUTOMATED_TRADEFLOW_WORKERS, ENABLE_LIVE_TRADING, and exposure limits")
 	}
 
-	go exchangeAccountHealth.RunPeriodic(ctx, accountHealthInterval)
+	startWorker(func() { exchangeAccountHealth.RunPeriodic(ctx, accountHealthInterval) })
 	<-ctx.Done()
+	log.Println("shutdown signal received; draining HTTP server and background workers")
+	waitForWorkers(&workerWG, 100*time.Second)
+	db.Close(database)
+}
+
+func waitForWorkers(wg *sync.WaitGroup, timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		log.Println("all HTTP handlers and background workers drained cleanly")
+	case <-timer.C:
+		log.Printf("warning: shutdown drain timed out after %s; closing database", timeout)
+	}
 }
 
 // lndStatsFetcher adapts the live wallet client to the metrics LND collector. Wired
@@ -1366,10 +1444,40 @@ func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsR
 	}
 }
 
+func venuePolicyFromEnv() api.VenuePolicy {
+	enabled := func(key string) bool { return strings.EqualFold(strings.TrimSpace(os.Getenv(key)), "true") }
+	return api.VenuePolicy{
+		Enforce: true,
+		AllowedDEX: map[string]bool{
+			string(db.DexBisq):     true,
+			string(db.DexRoboSats): true,
+			string(db.DexHodlHodl): enabled("ENABLE_HODLHODL_EXECUTION"),
+			string(db.DexMostro):   enabled("ENABLE_MOSTRO_EXECUTION"),
+			string(db.DexBisq2):    enabled("ENABLE_BISQ2_EXECUTION"),
+		},
+		AllowedSpot: map[string]bool{
+			"binance":  true,
+			"kraken":   true,
+			"coinbase": enabled("ENABLE_COINBASE_EXECUTION"),
+		},
+		AllowedHedge: map[string]bool{
+			"binance_futures":  true,
+			"kraken_futures":   true,
+			"coinbase_futures": enabled("ENABLE_COINBASE_FUTURES_EXECUTION"),
+		},
+	}
+}
+
 func tradeLimits() db.TradeLimits {
 	enabled := func(key string) bool { return strings.EqualFold(strings.TrimSpace(os.Getenv(key)), "true") }
 	cap, err := strconv.ParseFloat(envOr("MAX_TRADE_BTC", "0.001"), 64)
 	count, countErr := strconv.Atoi(envOr("MAX_TRADES_24H", "3"))
 	valid := err == nil && countErr == nil && cap > 0 && !math.IsInf(cap, 0) && count > 0
-	return db.TradeLimits{Enabled: valid && enabled("ENABLE_LIVE_TRADING") && enabled("ENABLE_AUTOMATED_TRADEFLOW_WORKERS"), MaxBTC: cap, MaxTrades24h: count}
+	workers := valid && enabled("ENABLE_AUTOMATED_TRADEFLOW_WORKERS")
+	return db.TradeLimits{
+		Enabled:        workers && enabled("ENABLE_LIVE_TRADING"),
+		WorkersEnabled: workers,
+		MaxBTC:         cap,
+		MaxTrades24h:   count,
+	}
 }

@@ -10,11 +10,13 @@ import (
 	"time"
 )
 
-// NetworkDataFetcher handles Bitcoin network data API calls via mempool.space.
+// NetworkDataFetcher handles Bitcoin network data API calls via local Bitcoin
+// Core RPC (when configured) with mempool.space fallback.
 type NetworkDataFetcher struct {
 	client    *http.Client
 	userAgent string
 	baseURL   string
+	coreRPC   *CoreRPCClient
 }
 
 // NewNetworkDataFetcher creates a new fetcher with mempool.space as the default source.
@@ -23,6 +25,13 @@ func NewNetworkDataFetcher() *NetworkDataFetcher {
 		client:    &http.Client{Timeout: 10 * time.Second},
 		userAgent: "dexTakerController/1.0",
 	}
+}
+
+// WithCoreRPC attaches an optional local Bitcoin Core RPC client that
+// ProveFunding consults before falling back to mempool.space.
+func (ndf *NetworkDataFetcher) WithCoreRPC(rpc *CoreRPCClient) *NetworkDataFetcher {
+	ndf.coreRPC = rpc
+	return ndf
 }
 
 func (ndf *NetworkDataFetcher) apiBase() string {
@@ -136,15 +145,12 @@ func (ndf *NetworkDataFetcher) FetchTransaction(ctx context.Context, txid string
 
 	tip, err := ndf.fetchTipHeight(ctx)
 	if err != nil {
-		status.StatusLabel = "confirmed"
-		status.Confirmations = 1
-		return status, nil
+		return nil, fmt.Errorf("bitcoin: fetch tip height for %s: %w", status.TxID, err)
 	}
-	if tip >= status.BlockHeight {
-		status.Confirmations = int(tip-status.BlockHeight) + 1
-	} else {
-		status.Confirmations = 1
+	if tip < status.BlockHeight {
+		return nil, fmt.Errorf("bitcoin: tip height %d behind tx block height %d", tip, status.BlockHeight)
 	}
+	status.Confirmations = int(tip-status.BlockHeight) + 1
 	status.StatusLabel = "confirmed"
 	return status, nil
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,10 +57,11 @@ type Server struct {
 
 	// LND on-demand management hooks, set by main via WithLNDManagement.
 	lndInit          func(ctx context.Context) (LNDInitResult, error)
-	lndStateProbe    func(ctx context.Context) (string, error)
-	lndLastInitError func() string
-	serviceVersions  func(context.Context) ServiceVersions
-	lndInitMu        sync.Mutex
+	lndStateProbe        func(ctx context.Context) (string, error)
+	lndLastInitError     func() string
+	lndChannelBackupHook func(ctx context.Context)
+	serviceVersions      func(context.Context) ServiceVersions
+	lndInitMu            sync.Mutex
 
 	// Stage-6 release webhook (fiat-controller → release worker), set via WithDexRelease.
 	dexRelease      dexReleaseEnqueuer
@@ -115,6 +117,25 @@ type Server struct {
 	// X-Internal-Secret. Empty means the gate is disabled; main refuses to
 	// start that way unless ALLOW_INSECURE_INTERNAL=true.
 	internalSecret string
+
+	// venuePolicy restricts which DEX, spot CEX, and futures hedge venues may
+	// execute live trades. When Enforce is false (unit tests/tradesim), all
+	// structurally supported venues remain allowed.
+	venuePolicy VenuePolicy
+}
+
+// VenuePolicy controls which venues are permitted to execute trades.
+type VenuePolicy struct {
+	Enforce      bool
+	AllowedDEX   map[string]bool
+	AllowedSpot  map[string]bool
+	AllowedHedge map[string]bool
+}
+
+// WithVenuePolicy installs an explicit venue allowlist for trade execution.
+func (s *Server) WithVenuePolicy(policy VenuePolicy) *Server {
+	s.venuePolicy = policy
+	return s
 }
 
 // LNDInitResult is returned by the on-demand wallet creation hook.
@@ -310,7 +331,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		return server.Shutdown(shutdownCtx)
 	case err := <-errCh:
@@ -500,13 +521,42 @@ func (s *Server) handleLivez(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	snapshot := s.startup.Snapshot()
+	if snapshot.LNDReady && s.lndStateProbe != nil {
+		probeCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		state, err := s.lndStateProbe(probeCtx)
+		if err != nil {
+			snapshot.LNDReady = false
+			snapshot.Phase = "lnd_unavailable"
+			snapshot.LastError = sanitizeStartupError(err.Error())
+		} else if !isLNDStateReady(state) {
+			snapshot.LNDReady = false
+			normalized := strings.ToLower(strings.TrimSpace(state))
+			if normalized == "" {
+				snapshot.Phase = "lnd_not_ready"
+				snapshot.LastError = "LND wallet state is unknown"
+			} else {
+				snapshot.Phase = "lnd_" + normalized
+				snapshot.LastError = fmt.Sprintf("LND wallet state is %s", strings.TrimSpace(state))
+			}
+		}
+	}
 	status := http.StatusServiceUnavailable
 	if snapshot.DatabaseReady && snapshot.LNDReady {
 		status = http.StatusOK
 	}
 	writeJSON(w, status, snapshot)
+}
+
+func isLNDStateReady(state string) bool {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "RPC_ACTIVE", "SERVER_ACTIVE":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) handleTransactions(w http.ResponseWriter, r *http.Request) {
@@ -687,15 +737,32 @@ func queryBool(r *http.Request, key string) bool {
 }
 
 // errorOptions phrase errors that carry no operator message. The Taker
-// Controller is operator-only, so unexpected causes stay visible in the message.
+// Controller is operator-only, so unexpected causes stay visible in the message,
+// while writeError redacts embedded secrets (bot tokens, query passphrases,
+// bearer tokens) from both responses and logs.
 var errorOptions = apierror.Options{Service: "the Taker Controller", ExposeUnexpected: true}
+
+var (
+	secretBotTokenRE   = regexp.MustCompile(`/bot[^/\s"']+`)
+	secretQueryParamRE = regexp.MustCompile(`(?i)(aezeed_passphrase|api_key|api_secret|password|passphrase|secret|token)=([^&\s"']+)`)
+	secretBearerRE     = regexp.MustCompile(`(?i)(bearer\s+)([^\s"']+)`)
+)
+
+func redactErrorText(s string) string {
+	s = secretBotTokenRE.ReplaceAllString(s, "/bot<REDACTED>")
+	s = secretQueryParamRE.ReplaceAllString(s, "$1=<REDACTED>")
+	s = secretBearerRE.ReplaceAllString(s, "$1<REDACTED>")
+	return s
+}
 
 // writeError answers with {"error","code","detail","leg","ref"}: an operator
 // message (see commons/apierror) plus the technical cause kept separately.
 func writeError(w http.ResponseWriter, status int, err error) {
 	status, body, ref := apierror.Describe(err, status, errorOptions)
+	body.Error = redactErrorText(body.Error)
+	body.Detail = redactErrorText(body.Detail)
 	if ref != "" || status >= http.StatusInternalServerError {
-		log.Printf("api error %d (ref %s, code %s): %v", status, ref, body.Code, err)
+		log.Printf("api error %d (ref %s, code %s): %s", status, ref, body.Code, redactErrorText(err.Error()))
 	}
 	writeJSON(w, status, body)
 }

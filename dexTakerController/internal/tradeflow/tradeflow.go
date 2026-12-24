@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"commons/apierror"
@@ -233,6 +234,10 @@ type capabilityStore interface {
 	State(context.Context, string) (mmcapabilities.ProviderState, error)
 }
 
+type anomalyAlerter interface {
+	NotifyAnomaly(ctx context.Context, exchange, tradeID, reason, detail string) error
+}
+
 // TradeFlow orchestrates the CEX trade leg of a DEX arbitrage cycle.
 type TradeFlow struct {
 	svc               Service
@@ -248,6 +253,42 @@ type TradeFlow struct {
 	roboRelay         func(context.Context, *db.Transaction) error
 	roboChat          func(context.Context, *db.Transaction) error
 	bisqDriver        BisqStepDriver
+	anomaly           anomalyAlerter
+	alertMu           sync.Mutex
+	alerted           map[string]struct{}
+}
+
+// WithAnomalyNotifier wires operator alerts whenever a tradeflow or recovery
+// step parks a transaction in a *NeedsReview state.
+func (tf *TradeFlow) WithAnomalyNotifier(a anomalyAlerter) *TradeFlow {
+	tf.anomaly = a
+	return tf
+}
+
+func (tf *TradeFlow) notifyNeedsReview(txID uint, venue, status, reason, detail string) {
+	if tf == nil || tf.anomaly == nil || txID == 0 {
+		return
+	}
+	key := fmt.Sprintf("%d:%s", txID, status)
+	tf.alertMu.Lock()
+	if tf.alerted == nil {
+		tf.alerted = make(map[string]struct{})
+	}
+	if _, seen := tf.alerted[key]; seen {
+		tf.alertMu.Unlock()
+		return
+	}
+	tf.alerted[key] = struct{}{}
+	tf.alertMu.Unlock()
+
+	if strings.TrimSpace(venue) == "" {
+		venue = "tradeflow"
+	}
+	alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := tf.anomaly.NotifyAnomaly(alertCtx, venue, fmt.Sprint(txID), reason, detail); err != nil {
+		slog.Warn("tradeflow: anomaly alert failed", "transaction_id", txID, "status", status, "err", err)
+	}
 }
 
 // WithLiquidityExecutor wires trade-triggered submarine swaps. It is invoked
@@ -680,6 +721,7 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 				_ = mutateRow(tf.store, txID, func(t *db.Transaction) {
 					t.SetStatus(db.StatusCexTradeflowNeedsReview, err.Error())
 				})
+				tf.notifyNeedsReview(txID, order.Dex, string(db.StatusCexTradeflowNeedsReview), "Tradeflow execution binding failed", err.Error())
 				return nil, &IdempotencyConflict{TransactionID: txID, Reason: err.Error()}
 			}
 			keyBound = true
@@ -687,8 +729,14 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		slog.Info("tradeflow: transaction row created", "transaction_id", txID, "status", "CexTradeflowStarted")
 	}
 
+	// Detach irreversible exchange legs from the inbound HTTP request context so
+	// a browser disconnect or reverse-proxy timeout cannot cancel hedging right
+	// after MarketBuyBTC fills.
+	execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
+	defer cancelExec()
+
 	spotStart := time.Now()
-	spot, err := tf.svc.MarketBuyBTC(ctx, spotAmountBTC, preTrade)
+	spot, err := tf.svc.MarketBuyBTC(execCtx, spotAmountBTC, preTrade)
 	metrics.OrderDuration.WithLabelValues(order.Provider, "spot").Observe(time.Since(spotStart).Seconds())
 	metrics.OrdersPlaced.WithLabelValues(order.Provider, "spot", metrics.Result(err)).Inc()
 	if err != nil {
@@ -699,6 +747,7 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 			if err := parkUnconfirmedSpot(tf.store, txID, spot); err != nil {
 				return nil, apierror.Wrap(err, CodeBookkeepingFailed, "The spot order is unconfirmed and its receipt could not be saved. Reconcile it on the exchange before continuing.").WithStatus(http.StatusInternalServerError).WithLeg(LegSpot)
 			}
+			tf.notifyNeedsReview(txID, order.Provider, string(db.StatusCexTradeflowNeedsReview), "Spot buy unconfirmed — manual review required", fmt.Sprintf("spot order on %s has no confirmed final fill matching %.8f BTC", order.Provider, spotAmountBTC))
 		}
 		return nil, apierror.Newf(CodeNeedsReconcile,
 			"The spot buy on %s has no confirmed final fill matching the requested amount. Check the order on the exchange and reconcile it in the Transactions panel before retrying.", order.Provider).
@@ -723,6 +772,7 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 			if saveErr := mutateRow(tf.store, txID, func(tx *db.Transaction) { tx.SetStatus(db.StatusCexTradeflowNeedsReview, err.Error()) }); saveErr != nil {
 				return nil, fmt.Errorf("%v; persist review: %w", err, saveErr)
 			}
+			tf.notifyNeedsReview(txID, order.Provider, string(db.StatusCexTradeflowNeedsReview), "Spot fill withdrawal check failed — manual review required", err.Error())
 		}
 		return nil, apierror.New(CodeNeedsReconcile, err.Error()).WithStatus(http.StatusBadGateway).WithLeg(LegSpot)
 	}
@@ -730,13 +780,14 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 	// hard failure means we hold unhedged BTC — recorded as HedgeFailedNeedsReview.
 	// The transaction id seeds durable per-attempt client order ids (0 when the
 	// flow runs unpersisted, in which case attempt keys are ephemeral).
-	hedge, err := tf.openHedgeWithRetry(ctx, order, txID)
+	hedge, err := tf.openHedgeWithRetry(execCtx, order, txID)
 	if err != nil {
 		metrics.HedgeFailures.WithLabelValues(order.HedgeVenue).Inc()
 		if persist {
 			if perr := markHedgeFailed(tf.store, txID, spot, err); perr != nil {
 				slog.Error("tradeflow: failed to persist HedgeFailedNeedsReview", "transaction_id", txID, "err", perr)
 			}
+			tf.notifyNeedsReview(txID, order.HedgeVenue, string(db.StatusHedgeFailedNeedsReview), "CRITICAL: Hedge failed after spot buy — unhedged BTC", fmt.Sprintf("spot order %s filled %.8f BTC on %s; hedge on %s failed: %v", spot.OrderID, filledBTC, order.Provider, order.HedgeVenue, err))
 		}
 		slog.Error("tradeflow: HEDGE FAILED after spot fill — account holds unhedged BTC, manual review required",
 			"transaction_id", txID,
@@ -769,7 +820,7 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		clientReqID = fmt.Sprintf("tradeflow-%d", txID)
 	}
 	wdStart := time.Now()
-	wd, err := tf.svc.WithdrawSpotToLND(ctx, order.Provider, withdrawAmountBTC, target, clientReqID)
+	wd, err := tf.svc.WithdrawSpotToLND(execCtx, order.Provider, withdrawAmountBTC, target, clientReqID)
 	if err == nil && (wd == nil || strings.TrimSpace(wd.WithdrawalID) == "") {
 		err = fmt.Errorf("missing withdrawal receipt")
 	}

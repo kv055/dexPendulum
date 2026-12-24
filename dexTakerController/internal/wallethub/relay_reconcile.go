@@ -1,7 +1,6 @@
 package lnd
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -45,11 +44,12 @@ type OnChainTransaction struct {
 }
 
 // ListOnChainTransactions returns the LND wallet's on-chain transaction history.
+// Uses a 32 MiB response cap because active wallets exceed the default 1 MiB REST limit.
 func (c *Client) ListOnChainTransactions(ctx context.Context) ([]OnChainTransaction, error) {
 	var resp struct {
 		Transactions []OnChainTransaction `json:"transactions"`
 	}
-	if err := c.get(ctx, "/v1/transactions", &resp); err != nil {
+	if err := c.getWithLimit(ctx, "/v1/transactions", 32<<20, &resp); err != nil {
 		return nil, err
 	}
 	return resp.Transactions, nil
@@ -106,32 +106,23 @@ func (c *Client) findOnChainSend(ctx context.Context, address string, amountSat 
 }
 
 // LookupLightningPayment returns the LND status (SUCCEEDED, FAILED, IN_FLIGHT,
-// …) of the outgoing payment for paymentHash, or found=false when history has
-// no such payment. The hash may be hex (as returned by DecodeInvoice) or
-// base64 (as returned inside ListPayments); both are normalized before the
-// comparison. Read-only: it never pays.
+// …) of the outgoing payment for paymentHash, or found=false when router
+// history has no such payment. Uses GET /v2/router/track/{hash} so active
+// nodes with large payment histories cannot hit response size caps. Read-only:
+// it never pays.
 func (c *Client) LookupLightningPayment(ctx context.Context, paymentHash string) (string, bool, error) {
 	want, ok := paymentHashBytes(paymentHash)
 	if !ok {
 		return "", false, fmt.Errorf("invalid payment hash")
 	}
-	payments, err := c.ListPayments(ctx, true)
+	status, err := c.TrackHoldPayment(ctx, hex.EncodeToString(want))
 	if err != nil {
 		return "", false, err
 	}
-	for _, p := range payments {
-		got, ok := paymentHashBytes(p.PaymentHash)
-		if !ok {
-			if strings.EqualFold(strings.TrimSpace(p.PaymentHash), strings.TrimSpace(paymentHash)) {
-				return p.Status, true, nil
-			}
-			continue
-		}
-		if bytes.Equal(got, want) {
-			return p.Status, true, nil
-		}
+	if status == "NOT_FOUND" {
+		return "", false, nil
 	}
-	return "", false, nil
+	return status, true, nil
 }
 
 // paymentHashBytes decodes a 32-byte payment hash from hex or base64.

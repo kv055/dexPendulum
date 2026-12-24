@@ -64,7 +64,7 @@ func acceptedRow(q *db.BisqExecutionQuote, key string, now time.Time) (*db.Trans
 func (s *Service) executeDurable(parent context.Context, id uint) {
 	store, ok := s.store.(DurableStore)
 	driver, ready := s.runner.(StepRunner)
-	if !s.enabled || !ok || !ready || id == 0 {
+	if !s.workersEnabled || !ok || !ready || id == 0 {
 		return
 	}
 	run, _, err := store.GetBisqRun(parent, id)

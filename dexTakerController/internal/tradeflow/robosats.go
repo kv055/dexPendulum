@@ -198,7 +198,11 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 		if err := mutateRow(tf.store, tx.ID, func(t *db.Transaction) { t.SetStatus(db.StatusTransactionNeedsReview, reason) }); err != nil {
 			return err
 		}
-		return repo.SetRoboSatsJob(ctx, tx.ID, "needs_review", reason)
+		if err := repo.SetRoboSatsJob(ctx, tx.ID, "needs_review", reason); err != nil {
+			return err
+		}
+		tf.notifyNeedsReview(tx.ID, "robosats", string(db.StatusTransactionNeedsReview), "RoboSats job parked for manual review", reason)
+		return nil
 	}
 	if job.State == "queued" {
 		if err := repo.SetRoboSatsJob(ctx, tx.ID, "running", ""); err != nil {
@@ -247,6 +251,7 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 		if e := mutateRow(tf.store, tx.ID, func(t *db.Transaction) { t.SetStatus(db.StatusDexTakenFundingNeedsReview, s.LastError) }); e != nil {
 			return e
 		}
+		tf.notifyNeedsReview(tx.ID, "robosats", string(db.StatusDexTakenFundingNeedsReview), "RoboSats escrow/funding parked for manual review", s.LastError)
 	}
 	if err != nil && s.Phase != robosats.PhaseNeedsReview {
 		_ = repo.SetRoboSatsJob(cleanup, tx.ID, "running", err.Error())

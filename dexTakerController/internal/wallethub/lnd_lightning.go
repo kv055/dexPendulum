@@ -2,32 +2,44 @@ package lnd
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
 )
 
 // ── types ─────────────────────────────────────────────────────────────────────
 
 // OpenChannelRequest contains the LND fields for opening a Lightning channel.
 type OpenChannelRequest struct {
-	// NodePubkey is the node pubkey value for the open channel request.
-	NodePubkey string `json:"node_pubkey"`
+	// NodePubkeyString is the hex-encoded remote node pubkey for POST /v1/channels.
+	// LND's REST gateway expects node_pubkey as base64 bytes, whereas
+	// node_pubkey_string accepts the hex string directly.
+	NodePubkeyString string `json:"node_pubkey_string"`
 	// LocalFundingAmount is the local funding amount value for the open channel request.
 	LocalFundingAmount int64 `json:"local_funding_amount"`
 	// PushSat records the relevant time for the open channel request.
 	PushSat int64 `json:"push_sat"`
 	// SatPerVbyte is the sat per vbyte value for the open channel request.
-	SatPerVbyte int64 `json:"sat_per_vbyte"`
+	SatPerVbyte int64 `json:"sat_per_vbyte,omitempty"`
 	// TargetConf is the desired number of blocks for the funding transaction.
 	// LND uses it when no explicit SatPerVbyte is supplied.
-	TargetConf int64 `json:"target_conf"`
+	TargetConf int64 `json:"target_conf,omitempty"`
 	// Private reports whether the open channel request condition is true.
 	Private bool `json:"private"`
 }
 
 // OpenChannelResponse contains the funding transaction returned by LND.
 type OpenChannelResponse struct {
-	// FundingTxid is the funding txid value for the open channel response.
+	// FundingTxid is the display-order hex funding txid.
 	FundingTxid string `json:"funding_txid_str"`
+	// FundingTxidBytes is the base64 wire-order txid returned by LND REST when
+	// funding_txid_str is omitted.
+	FundingTxidBytes string `json:"funding_txid_bytes,omitempty"`
 	// OutputIndex identifies the funding output in the transaction.
 	OutputIndex uint32 `json:"output_index"`
 }
@@ -238,7 +250,7 @@ func (c *Client) OpenChannel(
 	private bool,
 ) (*OpenChannelResponse, error) {
 	req := OpenChannelRequest{
-		NodePubkey:         nodePubkey,
+		NodePubkeyString:   strings.TrimSpace(nodePubkey),
 		LocalFundingAmount: localFundingAmount,
 		PushSat:            pushSat,
 		SatPerVbyte:        satPerVbyte,
@@ -249,32 +261,103 @@ func (c *Client) OpenChannel(
 	if err := c.post(ctx, "/v1/channels", req, &resp); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(resp.FundingTxid) == "" && strings.TrimSpace(resp.FundingTxidBytes) != "" {
+		decoded, err := decodeLNDTxidBytes(resp.FundingTxidBytes)
+		if err != nil {
+			return nil, fmt.Errorf("decode funding_txid_bytes: %w", err)
+		}
+		resp.FundingTxid = decoded
+	}
 	return &resp, nil
 }
 
 // CloseChannel closes an existing channel.
 // channelPoint is in the format "txid:output_index" from ListChannels().
+// LND's DELETE /v1/channels/{txid}/{index} endpoint streams NDJSON updates
+// until on-chain confirmation; we return as soon as the closing txid is
+// broadcast (close_pending or chan_close) and close the stream.
 func (c *Client) CloseChannel(
 	ctx context.Context,
 	channelPoint string,
 	force bool,
 	satPerVbyte int64,
 ) (*CloseChannelResponse, error) {
+	if c == nil || c.httpClient == nil {
+		return nil, fmt.Errorf("LND client is not configured")
+	}
 	txid, outputIndex, err := parseChannelPoint(channelPoint)
 	if err != nil {
 		return nil, err
 	}
 
-	path := fmt.Sprintf(
-		"/v1/channels/%s/%d?force=%t&sat_per_vbyte=%d",
-		txid, outputIndex, force, satPerVbyte,
-	)
+	path := fmt.Sprintf("/v1/channels/%s/%d?force=%t", txid, outputIndex, force)
+	if satPerVbyte > 0 {
+		path += fmt.Sprintf("&sat_per_vbyte=%d", satPerVbyte)
+	}
 
-	var resp CloseChannelResponse
-	if err := c.delete(ctx, path, &resp); err != nil {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, strings.TrimRight(c.host, "/")+path, nil)
+	if err != nil {
 		return nil, err
 	}
-	return &resp, nil
+	if c.macaroon != "" {
+		req.Header.Set("Grpc-Metadata-macaroon", c.macaroon)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return nil, newLNDAPIError(http.MethodDelete, path, resp.StatusCode, body)
+	}
+
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
+	for {
+		var frame struct {
+			ClosingTxid string `json:"closing_txid"`
+			Result      *struct {
+				ClosePending *struct {
+					Txid string `json:"txid"`
+				} `json:"close_pending"`
+				ChanClose *struct {
+					ClosingTxid string `json:"closing_txid"`
+				} `json:"chan_close"`
+			} `json:"result"`
+			Error json.RawMessage `json:"error"`
+		}
+		if err := dec.Decode(&frame); err != nil {
+			return nil, fmt.Errorf("read close channel stream: %w", err)
+		}
+		if len(frame.Error) > 0 && string(frame.Error) != "null" {
+			return nil, newLNDAPIError(http.MethodDelete, path, resp.StatusCode, frame.Error)
+		}
+		if frame.Result != nil {
+			if frame.Result.ClosePending != nil && strings.TrimSpace(frame.Result.ClosePending.Txid) != "" {
+				txHex, err := decodeLNDTxidBytes(frame.Result.ClosePending.Txid)
+				if err != nil {
+					return nil, fmt.Errorf("decode close_pending txid: %w", err)
+				}
+				return &CloseChannelResponse{ClosingTxid: txHex}, nil
+			}
+			if frame.Result.ChanClose != nil && strings.TrimSpace(frame.Result.ChanClose.ClosingTxid) != "" {
+				txHex, err := decodeLNDTxidBytes(frame.Result.ChanClose.ClosingTxid)
+				if err != nil {
+					return nil, fmt.Errorf("decode chan_close txid: %w", err)
+				}
+				return &CloseChannelResponse{ClosingTxid: txHex}, nil
+			}
+		}
+		if strings.TrimSpace(frame.ClosingTxid) != "" {
+			txHex, err := decodeLNDTxidBytes(frame.ClosingTxid)
+			if err != nil {
+				return &CloseChannelResponse{ClosingTxid: strings.TrimSpace(frame.ClosingTxid)}, nil
+			}
+			return &CloseChannelResponse{ClosingTxid: txHex}, nil
+		}
+	}
 }
 
 // ListChannels returns all open channels.
@@ -339,14 +422,39 @@ func (c *Client) ListPayments(
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 func parseChannelPoint(channelPoint string) (string, int, error) {
-	var txid string
-	var outputIndex int
-	_, err := fmt.Sscanf(channelPoint, "%s:%d", &txid, &outputIndex)
-	if err != nil {
-		return "", 0, fmt.Errorf(
-			"invalid channel point %q, expected txid:index",
-			channelPoint,
-		)
+	parts := strings.Split(strings.TrimSpace(channelPoint), ":")
+	if len(parts) != 2 {
+		return "", 0, fmt.Errorf("invalid channel point %q, expected txid:index", channelPoint)
+	}
+	txid := strings.TrimSpace(parts[0])
+	if txid == "" || strings.ContainsAny(txid, "/? \t\r\n") {
+		return "", 0, fmt.Errorf("invalid channel point %q, expected txid:index", channelPoint)
+	}
+	outputIndex, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil || outputIndex < 0 {
+		return "", 0, fmt.Errorf("invalid channel point %q, expected txid:index", channelPoint)
 	}
 	return txid, outputIndex, nil
+}
+
+// decodeLNDTxidBytes converts LND's base64 little-endian 32-byte txid into
+// standard big-endian display hex (or passes through an existing 64-char hex txid).
+func decodeLNDTxidBytes(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) == 64 {
+		if _, err := hex.DecodeString(raw); err == nil {
+			return strings.ToLower(raw), nil
+		}
+	}
+	b, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return "", err
+	}
+	if len(b) != 32 {
+		return "", fmt.Errorf("expected 32-byte txid, got %d bytes", len(b))
+	}
+	for i, j := 0, len(b)-1; i < j; i, j = i+1, j-1 {
+		b[i], b[j] = b[j], b[i]
+	}
+	return hex.EncodeToString(b), nil
 }

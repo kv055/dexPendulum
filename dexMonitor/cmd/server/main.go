@@ -339,8 +339,10 @@ func main() {
 	// auth.Protected). RouteNamer stays innermost so spans are named by the matched route.
 	handler := tracing.WrapHandler(
 		metricsReg.Middleware(
-			authSvc.LoadAndSave(
-				authSvc.Gate(gatePredicate())(tracing.RouteNamer(limitRequestBody(mux))),
+			sameOriginMutationGuard(
+				authSvc.LoadAndSave(
+					authSvc.Gate(gatePredicate())(tracing.RouteNamer(limitRequestBody(mux))),
+				),
 			),
 		),
 		serviceName,
@@ -2607,7 +2609,7 @@ func handleTakerControllerServiceVersions(w http.ResponseWriter, r *http.Request
 }
 
 func handleTakerControllerLNDWalletInit(w http.ResponseWriter, r *http.Request) {
-	forwardTakerControllerJSON(w, r, "/api/lnd/wallet/init")
+	forwardTakerControllerLongJSON(w, r, "/api/lnd/wallet/init")
 }
 
 func handleTakerControllerLNDCreateAddress(w http.ResponseWriter, r *http.Request) {
@@ -2619,11 +2621,11 @@ func handleTakerControllerLNDChannelPresets(w http.ResponseWriter, r *http.Reque
 }
 
 func handleTakerControllerLNDOpenChannel(w http.ResponseWriter, r *http.Request) {
-	forwardTakerControllerJSON(w, r, "/api/lnd/channels/open")
+	forwardTakerControllerLongJSON(w, r, "/api/lnd/channels/open")
 }
 
 func handleTakerControllerLNDCloseChannel(w http.ResponseWriter, r *http.Request) {
-	forwardTakerControllerJSON(w, r, "/api/lnd/channels/close")
+	forwardTakerControllerLongJSON(w, r, "/api/lnd/channels/close")
 }
 
 func handleTakerControllerLSPChannel(w http.ResponseWriter, r *http.Request) {
@@ -2637,19 +2639,11 @@ func handleTakerControllerLSPChannelCandidates(w http.ResponseWriter, r *http.Re
 }
 
 func handleTakerControllerMagmaLSPInfo(w http.ResponseWriter, r *http.Request) {
-	path := "/api/lnd/lsp-channel/magma/info"
-	if r.URL.RawQuery != "" {
-		path += "?" + r.URL.RawQuery
-	}
-	forwardTakerControllerJSON(w, r, path)
+	forwardTakerControllerJSON(w, r, "/api/lnd/lsp-channel/magma/info")
 }
 
 func handleTakerControllerMagmaOffers(w http.ResponseWriter, r *http.Request) {
-	path := "/api/lnd/lsp-channel/magma/offers"
-	if r.URL.RawQuery != "" {
-		path += "?" + r.URL.RawQuery
-	}
-	forwardTakerControllerJSON(w, r, path)
+	forwardTakerControllerJSON(w, r, "/api/lnd/lsp-channel/magma/offers")
 }
 
 func handleTakerControllerMagmaLSPOrders(w http.ResponseWriter, r *http.Request) {
@@ -2671,19 +2665,15 @@ func handleTakerControllerMagmaLSPOrderPay(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "missing order id", http.StatusBadRequest)
 		return
 	}
-	forwardTakerControllerJSON(w, r, "/api/lnd/lsp-channel/magma/orders/"+url.PathEscape(id)+"/pay")
+	forwardTakerControllerLongJSON(w, r, "/api/lnd/lsp-channel/magma/orders/"+url.PathEscape(id)+"/pay")
 }
 
 func handleTakerControllerSubmarineSwaps(w http.ResponseWriter, r *http.Request) {
-	path := "/api/lnd/submarine-swaps"
-	if r.URL.RawQuery != "" {
-		path += "?" + r.URL.RawQuery
-	}
-	forwardTakerControllerJSON(w, r, path)
+	forwardTakerControllerJSON(w, r, "/api/lnd/submarine-swaps")
 }
 
 func handleTakerControllerCexPreTradeCheck(w http.ResponseWriter, r *http.Request) {
-	forwardTakerControllerJSON(w, r, "/api/cex/pre-trade-check")
+	forwardTakerControllerLongJSON(w, r, "/api/cex/pre-trade-check")
 }
 
 // handleTakerControllerBisqPaymentAccounts proxies GET (list) and POST (create) of the bisq1
@@ -2718,11 +2708,11 @@ func handleTakerControllerBisqPaymentAccountByID(w http.ResponseWriter, r *http.
 }
 
 func handleTakerControllerBisqExecutionQuote(w http.ResponseWriter, r *http.Request) {
-	forwardTakerControllerJSON(w, r, "/api/bisq/execution/quote")
+	forwardTakerControllerLongJSON(w, r, "/api/bisq/execution/quote")
 }
 
 func handleTakerControllerBisqExecutionAccept(w http.ResponseWriter, r *http.Request) {
-	forwardTakerControllerJSON(w, r, "/api/bisq/execution/accept")
+	forwardTakerControllerLongJSON(w, r, "/api/bisq/execution/accept")
 }
 
 func handleTakerControllerBisqPaymentAccountMappings(w http.ResponseWriter, r *http.Request) {
@@ -2762,7 +2752,7 @@ func handleTakerControllerBisqWalletTransactions(w http.ResponseWriter, r *http.
 
 // handleTakerControllerBisqWalletWithdraw proxies bisq1 wallet BTC withdrawals.
 func handleTakerControllerBisqWalletWithdraw(w http.ResponseWriter, r *http.Request) {
-	forwardTakerControllerJSON(w, r, "/api/bisq/wallet/withdraw")
+	forwardTakerControllerLongJSON(w, r, "/api/bisq/wallet/withdraw")
 }
 
 // handleTakerControllerBisqWalletUnlock proxies unlocking an encrypted bisq1 wallet.
@@ -2964,8 +2954,17 @@ func handlePhonePushSetupReveal(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const takerLongRequestTimeout = 120 * time.Second
+
+func forwardTakerControllerLongJSON(w http.ResponseWriter, r *http.Request, path string) {
+	if takerProxy == nil {
+		takerProxy = takerproxy.New(takerControllerAPIURL).WithInternalSecret(takerInternalSecret)
+	}
+	takerProxy.ForwardJSONWithTimeout(w, r, path, takerLongRequestTimeout)
+}
+
 func handleTakerControllerCexTradeflow(w http.ResponseWriter, r *http.Request) {
-	forwardTakerControllerJSON(w, r, "/api/cex/tradeflow")
+	forwardTakerControllerLongJSON(w, r, "/api/cex/tradeflow")
 }
 
 func handleTakerControllerCexWithdrawalTrack(w http.ResponseWriter, r *http.Request) {

@@ -40,7 +40,13 @@ func (p *Proxy) WithInternalSecret(secret string) *Proxy {
 
 // ForwardJSON proxies a JSON request to the market-maker controller.
 func (p *Proxy) ForwardJSON(w http.ResponseWriter, r *http.Request, path string) {
-	p.ForwardJSONWithHeaders(w, r, path, nil)
+	p.forwardJSON(w, r, path, nil, 0)
+}
+
+// ForwardJSONWithTimeout proxies a JSON request with an explicit upstream
+// timeout (for long-running tradeflow, wallet init, or channel operations).
+func (p *Proxy) ForwardJSONWithTimeout(w http.ResponseWriter, r *http.Request, path string, timeout time.Duration) {
+	p.forwardJSON(w, r, path, nil, timeout)
 }
 
 // ForwardJSONWithHeaders proxies like ForwardJSON and also sets the given
@@ -48,6 +54,10 @@ func (p *Proxy) ForwardJSON(w http.ResponseWriter, r *http.Request, path string)
 // taken from the dashboard session). Browser-supplied headers are never
 // passed through, so a client cannot spoof them.
 func (p *Proxy) ForwardJSONWithHeaders(w http.ResponseWriter, r *http.Request, path string, extra http.Header) {
+	p.forwardJSON(w, r, path, extra, 0)
+}
+
+func (p *Proxy) forwardJSON(w http.ResponseWriter, r *http.Request, path string, extra http.Header, timeoutOverride time.Duration) {
 	baseURL, err := url.Parse(p.BaseURL)
 	if err != nil {
 		writeProxyError(w, http.StatusInternalServerError, "taker_controller_misconfigured", "The dashboard server's Taker Controller address (TAKER_CONTROLLER_API_URL) is invalid, so requests can't be forwarded. Fix it and restart dexMonitor.", err)
@@ -87,6 +97,9 @@ func (p *Proxy) ForwardJSONWithHeaders(w http.ResponseWriter, r *http.Request, p
 	if contentType := r.Header.Get("Content-Type"); contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
+	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" {
+		req.Header.Set("Idempotency-Key", idemKey)
+	}
 	for key, values := range extra {
 		for _, value := range values {
 			req.Header.Add(key, value)
@@ -99,6 +112,11 @@ func (p *Proxy) ForwardJSONWithHeaders(w http.ResponseWriter, r *http.Request, p
 	client := p.Client
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	if timeoutOverride > 0 && client.Timeout != timeoutOverride {
+		cloned := *client
+		cloned.Timeout = timeoutOverride
+		client = &cloned
 	}
 	resp, err := client.Do(req)
 	if err != nil {

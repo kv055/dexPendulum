@@ -74,11 +74,10 @@ services:
       context: .
       dockerfile: dexFiatController/Dockerfile
 
-  # Re-enable together with the commented service in docker-compose.yml.
-  # postgres-backup:
-  #   build:
-  #     context: .
-  #     dockerfile: dexUnifiedApi/Dockerfile.backup
+  postgres-backup:
+    build:
+      context: .
+      dockerfile: dexUnifiedApi/Dockerfile.backup
 
   # totp-api:
   #   build:

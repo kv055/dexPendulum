@@ -70,9 +70,10 @@ func WithLockedTrade(ctx context.Context, repo ExecutionStore, snapshot *Transac
 }
 
 type TradeLimits struct {
-	Enabled      bool
-	MaxBTC       float64
-	MaxTrades24h int
+	Enabled        bool
+	WorkersEnabled bool
+	MaxBTC         float64
+	MaxTrades24h   int
 }
 
 func (r *TransactionRepository) WithTradeLimits(limits TradeLimits) *TransactionRepository {
@@ -96,7 +97,7 @@ func (r *TransactionRepository) BeginTrade(ctx context.Context, btc float64) (fu
 	var counts struct{ Active, Recent int64 }
 	err = r.db.WithContext(ctx).Raw(`SELECT count(*) FILTER (WHERE transaction_complete IS NOT TRUE OR
  (trade_mode='hedgeless_double_collateral' AND btc_pool_refill_status IS DISTINCT FROM 'restored')) AS active,
- count(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') AS recent FROM transactions`).Scan(&counts).Error
+ count(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') AS recent FROM transactions WHERE deleted_at IS NULL`).Scan(&counts).Error
 	if err == nil && counts.Active > 0 {
 		err = fmt.Errorf("another trade or refill is unresolved")
 	}

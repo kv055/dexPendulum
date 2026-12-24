@@ -29,8 +29,10 @@ type FundingProof struct {
 
 // ProveFunding checks the transaction hash and actual output scripts locally.
 // A withdrawal status, wallet balance, or txid alone is not proof of payment.
-// Confirmation information still trusts the configured chain data source.
+// When a local Bitcoin Core RPC client is configured, ProveFunding prefers it
+// and falls back to mempool.space if the pruned node does not hold the tx.
 func (ndf *NetworkDataFetcher) ProveFunding(ctx context.Context, txid, address string, minimumSats uint64, confirmations int64) (*FundingProof, error) {
+	txid = strings.ToLower(strings.TrimSpace(txid))
 	if len(txid) != 64 || minimumSats == 0 || minimumSats > 21_000_000*100_000_000 || confirmations < 1 {
 		return nil, errors.New("invalid funding proof request")
 	}
@@ -45,6 +47,52 @@ func (ndf *NetworkDataFetcher) ProveFunding(ctx context.Context, txid, address s
 	if err != nil {
 		return nil, err
 	}
+
+	verifyRawTx := func(rawHex string) (uint64, error) {
+		decoded, err := hex.DecodeString(strings.TrimSpace(rawHex))
+		if err != nil || len(decoded) > 4_000_000 {
+			return 0, errors.New("invalid funding transaction encoding")
+		}
+		var tx wire.MsgTx
+		reader := bytes.NewReader(decoded)
+		if err := tx.Deserialize(reader); err != nil {
+			return 0, err
+		}
+		if reader.Len() != 0 || tx.TxHash().String() != txid {
+			return 0, errors.New("funding transaction hash mismatch")
+		}
+		var paid, total uint64
+		for _, out := range tx.TxOut {
+			if out.Value < 0 || out.Value > 21_000_000*100_000_000 {
+				return 0, errors.New("invalid transaction output amount")
+			}
+			total += uint64(out.Value)
+			if total > 21_000_000*100_000_000 {
+				return 0, errors.New("transaction output sum out of range")
+			}
+			if bytes.Equal(out.PkScript, script) {
+				paid += uint64(out.Value)
+			}
+		}
+		if paid < minimumSats {
+			return 0, fmt.Errorf("funding output pays %d sats; need %d", paid, minimumSats)
+		}
+		return paid, nil
+	}
+
+	if ndf.coreRPC != nil {
+		if rawHex, confs, found, rpcErr := ndf.coreRPC.GetRawTransaction(ctx, txid); rpcErr == nil && found {
+			paid, err := verifyRawTx(rawHex)
+			if err != nil {
+				return nil, err
+			}
+			if confs < confirmations {
+				return nil, ErrFundingUnconfirmed
+			}
+			return &FundingProof{TxID: txid, Address: address, AmountSats: paid, Confirmations: confs}, nil
+		}
+	}
+
 	get := func(path string) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ndf.apiBase()+path, nil)
 		if err != nil {
@@ -68,33 +116,9 @@ func (ndf *NetworkDataFetcher) ProveFunding(ctx context.Context, txid, address s
 	if err != nil {
 		return nil, err
 	}
-	decoded, err := hex.DecodeString(strings.TrimSpace(string(raw)))
-	if err != nil || len(decoded) > 4_000_000 {
-		return nil, errors.New("invalid funding transaction encoding")
-	}
-	var tx wire.MsgTx
-	reader := bytes.NewReader(decoded)
-	if err := tx.Deserialize(reader); err != nil {
+	paid, err := verifyRawTx(string(raw))
+	if err != nil {
 		return nil, err
-	}
-	if reader.Len() != 0 || tx.TxHash().String() != txid {
-		return nil, errors.New("funding transaction hash mismatch")
-	}
-	var paid, total uint64
-	for _, out := range tx.TxOut {
-		if out.Value < 0 || out.Value > 21_000_000*100_000_000 {
-			return nil, errors.New("invalid transaction output amount")
-		}
-		total += uint64(out.Value)
-		if total > 21_000_000*100_000_000 {
-			return nil, errors.New("transaction output sum out of range")
-		}
-		if bytes.Equal(out.PkScript, script) {
-			paid += uint64(out.Value)
-		}
-	}
-	if paid < minimumSats {
-		return nil, fmt.Errorf("funding output pays %d sats; need %d", paid, minimumSats)
 	}
 	raw, err = get("/api/tx/" + txid + "/status")
 	if err != nil {
