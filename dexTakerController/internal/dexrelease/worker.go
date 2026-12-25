@@ -210,6 +210,9 @@ func (w *Worker) process(ctx context.Context, txID uint) {
 	}
 	log.Printf("dexrelease: tx %d release failed after retries (%d/%d): %v", txID, failures, w.maxFailures, err)
 	if errors.Is(err, errReleaseUncertain) || failures >= w.maxFailures {
+		if depositErr := w.markDepositReturnNeedsReview(ctx, txID, failures, err); depositErr != nil {
+			log.Printf("dexrelease: tx %d mark deposit return needs review: %v", txID, depositErr)
+		}
 		w.giveUp(ctx, txID, failures, err)
 		w.mu.Lock()
 		delete(w.failures, txID)
@@ -274,9 +277,6 @@ func (w *Worker) releaseWithRetry(ctx context.Context, txID uint) error {
 		}
 		return nil
 	}
-	if err := w.markDepositReturnNeedsReview(txID, lastErr); err != nil {
-		return fmt.Errorf("%v; persist security-deposit review state: %w", lastErr, err)
-	}
 	return lastErr
 }
 
@@ -318,6 +318,17 @@ func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db
 	}
 	result, err := w.releaser.Release(ctx, in)
 	if err != nil || result == nil {
+		// If Bisq or Peach explicitly reported the buyer has not marked payment
+		// made/started yet, no confirm/release call was sent: clear the intent
+		// so the periodic sweep can retry cleanly once the buyer confirms.
+		if errors.Is(err, dexaccount.ErrBisqAwaitingBuyerPaymentStarted) || errors.Is(err, dexaccount.ErrPeachAwaitingBuyerPaymentMade) {
+			meta.ReleaseIntent = nil
+			if cleared, mErr := db.MarshalDexOfferCreation(*meta); mErr == nil {
+				tx.DexOfferCreation = cleared
+				_ = w.repo.UpdateTransaction(tx)
+			}
+			return nil, err
+		}
 		// A lost response may hide a completed payout. Read once before
 		// parking. Never submit the release a second time.
 		if reader, ok := w.releaser.(releaseReader); ok {
@@ -538,7 +549,7 @@ func (w *Worker) returnSecurityDeposit(ctx context.Context, tx *db.Transaction, 
 	return nil
 }
 
-func (w *Worker) markDepositReturnNeedsReview(txID uint, cause error) error {
+func (w *Worker) markDepositReturnNeedsReview(ctx context.Context, txID uint, failures int, cause error) error {
 	tx, err := w.repo.GetTransaction(txID)
 	if err != nil || tx == nil || tx.TradeMode != "hedgeless_double_collateral" || tx.DexBtcRelease.IsZero() {
 		return err
@@ -553,7 +564,22 @@ func (w *Worker) markDepositReturnNeedsReview(txID uint, cause error) error {
 		return err
 	}
 	tx.BTCPoolRefillStatus = "needs_review"
-	return w.repo.UpdateTransaction(tx)
+	if err := w.repo.UpdateTransaction(tx); err != nil {
+		return err
+	}
+	if w.notifier != nil {
+		meta, _ := db.ParseDexOfferCreation(tx.DexOfferCreation)
+		exchange := deriveExchange(tx, meta)
+		tradeID := meta.ContractID()
+		if tradeID == "" {
+			tradeID = fmt.Sprintf("tx %d", txID)
+		}
+		detail := fmt.Sprintf("Transaction %d on %s. BTC release completed, but security-deposit return failed %d times and was parked for review: %v", txID, exchange, failures, cause)
+		if alertErr := w.notifier.NotifyAnomaly(ctx, exchange, tradeID, "Security-deposit return stuck", detail); alertErr != nil {
+			log.Printf("dexrelease: tx %d deposit return alert: %v", txID, alertErr)
+		}
+	}
+	return nil
 }
 
 // deriveExchange resolves the DEX venue slug from offer metadata, falling back to the
@@ -571,6 +597,8 @@ func deriveExchange(tx *db.Transaction, meta db.DexOfferMeta) string {
 		return "bisq2"
 	case db.DexRoboSats:
 		return "robosats"
+	case db.DexPeachBitcoin:
+		return "peachbitcoin"
 	default:
 		return strings.ToLower(string(tx.Dex))
 	}

@@ -395,9 +395,9 @@ func (tf *TradeFlow) fundHedgelessDEX(ctx context.Context, txID uint, order Orde
 		return funding, taken.Execution, nil
 	}
 
-	// HodlHodl, RoboSats, and Bisq Easy create their deposit destination while
+	// HodlHodl, Peach, RoboSats, and Bisq Easy create their deposit destination while
 	// taking the offer, so their ordering is take offer -> resolve address/invoice -> fund.
-	if exchange == "hodlhodl" {
+	if exchange == "hodlhodl" || exchange == "peachbitcoin" {
 		if err := recordTakeIntent(tf.store, txID, order); err != nil {
 			return nil, nil, err
 		}

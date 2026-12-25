@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"commons/paymentmethods"
+	"commons/peach"
 
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
@@ -61,11 +62,22 @@ type hodlhodlData struct {
 // error when no HodlHodl API key is configured.
 type HodlHodlFactory func(ctx context.Context) (HodlHodlInstructions, error)
 
+// PeachFactory reports whether a Peach trading identity is configured and ready.
+type PeachFactory func(ctx context.Context) (*peach.Client, error)
+
+// PeachPayoutStore resolves decrypted receiving-account payout details for a
+// payment method so Peach connections can verify required fields (IBAN, handle,
+// email, phone, etc.) without duplicating bank details.
+type PeachPayoutStore interface {
+	GetPeachAccountPayoutInfo(ctx context.Context, paymentMethodName string) (*peach.AccountPayoutInfo, error)
+}
+
 // Service computes connection status.
 type Service struct {
 	store    Store
 	bisq     BisqAccounts
 	hodlhodl HodlHodlFactory
+	peach    PeachFactory
 }
 
 // New creates a Service. bisq and hodlhodl may be nil when not configured.
@@ -73,10 +85,19 @@ func New(store Store, bisqAccounts BisqAccounts, hodlhodlFactory HodlHodlFactory
 	return &Service{store: store, bisq: bisqAccounts, hodlhodl: hodlhodlFactory}
 }
 
+// WithPeach attaches the Peach Bitcoin client factory used to check Peach
+// trading readiness and payment-method compatibility.
+func (s *Service) WithPeach(factory PeachFactory) *Service {
+	if s != nil {
+		s.peach = factory
+	}
+	return s
+}
+
 // Venue describes one DEX in display order.
 type venue struct {
 	slug, label string
-	kind        string // bisq, chat, hodlhodl, unsupported
+	kind        string // bisq, chat, hodlhodl, peach, unsupported
 }
 
 var venues = []venue{
@@ -85,7 +106,7 @@ var venues = []venue{
 	{"robosats", "RoboSats", "chat"},
 	{"mostro", "Mostro", "chat"},
 	{"hodlhodl", "HodlHodl", "hodlhodl"},
-	{"peachbitcoin", "Peach", "unsupported"},
+	{"peachbitcoin", "Peach", "peach"},
 }
 
 // Report is the full connection overview.
@@ -234,6 +255,10 @@ func (s *Service) Report(ctx context.Context) (*Report, error) {
 	if hhErr != nil {
 		report.Errors["hodlhodl"] = hhErr.Error()
 	}
+	peachStatus, peachErr := s.loadPeach(ctx)
+	if peachErr != nil {
+		report.Errors["peachbitcoin"] = peachErr.Error()
+	}
 
 	for _, method := range methods {
 		entry := MethodConnections{
@@ -250,6 +275,8 @@ func (s *Service) Report(ctx context.Context) (*Report, error) {
 				chatVenue(&conn, method, v.slug, templates)
 			case "hodlhodl":
 				hodlhodlVenue(&conn, method, hhMappings, hh, hhStatus, hhErr)
+			case "peach":
+				s.peachVenue(ctx, &conn, method, peachStatus, peachErr)
 			default:
 				conn.Status = StatusUnsupported
 				conn.Summary = "Monitoring only: taking " + v.label + " offers isn't built yet."
@@ -307,6 +334,55 @@ func (s *Service) loadHodlHodl(ctx context.Context) (hodlhodlData, string, error
 		}
 	}
 	return hodlhodlData{client: client, instructions: instructions, methods: methods}, "", nil
+}
+
+func (s *Service) loadPeach(ctx context.Context) (string, error) {
+	if s.peach == nil {
+		return StatusNeedsSetup, fmt.Errorf("Peach Bitcoin is not configured on this Taker Controller")
+	}
+	client, err := s.peach(ctx)
+	if err != nil || client == nil || client.Identity() == nil {
+		return StatusNeedsSetup, fmt.Errorf("no Peach seed phrase is saved; add one under Trading Accounts → Peach Bitcoin (Seeds) or PEACH_MNEMONIC")
+	}
+	return "", nil
+}
+
+func (s *Service) peachVenue(ctx context.Context, conn *VenueConnection, method db.LinkedPaymentMethod, loadStatus string, loadErr error) {
+	if loadErr != nil {
+		conn.Status = loadStatus
+		conn.Summary = loadErr.Error()
+		return
+	}
+	peachMethods := peach.CatalogMethodToPeachMethods(method.Name)
+	if len(peachMethods) == 0 {
+		conn.Status = StatusMissing
+		conn.Summary = fmt.Sprintf("%s has no Peach payment method mapping.", method.Name)
+		return
+	}
+	payoutStore, ok := s.store.(PeachPayoutStore)
+	if !ok {
+		conn.Status = StatusConnected
+		conn.Summary = fmt.Sprintf("Sends PGP-encrypted %s details from the linked %s account.", peachMethods[0], method.AccountProvider)
+		return
+	}
+	info, err := payoutStore.GetPeachAccountPayoutInfo(ctx, method.Name)
+	if err != nil {
+		conn.Status = StatusUnavailable
+		conn.Summary = fmt.Sprintf("Couldn't read linked account details: %v", err)
+		return
+	}
+	if info == nil {
+		conn.Status = StatusMissing
+		conn.Summary = "Link an active receiving account to this payment method to trade on Peach."
+		return
+	}
+	if _, err := peach.BuildPaymentDataFromAccount(peachMethods[0], *info); err != nil {
+		conn.Status = StatusMissing
+		conn.Summary = err.Error()
+		return
+	}
+	conn.Status = StatusConnected
+	conn.Summary = fmt.Sprintf("Sends PGP-encrypted %s payout details from the linked %s account.", peachMethods[0], method.AccountProvider)
 }
 
 func bisqVenue(conn *VenueConnection, method db.LinkedPaymentMethod, mappings []db.BisqPaymentAccountMapping, accounts []bisq.PaymentAccount, daemonErr error) {
@@ -578,7 +654,25 @@ func (s *Service) CheckConnection(ctx context.Context, dex, method, currency str
 			return fmt.Errorf("%s", problem)
 		}
 	case db.DexPeachBitcoin:
-		return fmt.Errorf("taking Peach offers isn't supported yet")
+		if _, err := s.loadPeach(ctx); err != nil {
+			return err
+		}
+		peachMethods := peach.CatalogMethodToPeachMethods(method)
+		if len(peachMethods) == 0 {
+			return fmt.Errorf("%s is not mapped to a Peach payment method", method)
+		}
+		if payoutStore, ok := s.store.(PeachPayoutStore); ok {
+			info, err := payoutStore.GetPeachAccountPayoutInfo(ctx, method)
+			if err != nil {
+				return err
+			}
+			if info == nil {
+				return fmt.Errorf("payment method %q is not linked to an active receiving account", method)
+			}
+			if _, err := peach.BuildPaymentDataFromAccount(peachMethods[0], *info); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

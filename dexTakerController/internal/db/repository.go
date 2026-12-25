@@ -10,6 +10,7 @@ import (
 
 	"commons/credentialcrypto"
 	"commons/paymentmethods"
+	"commons/peach"
 	"commons/robosats"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -267,6 +268,92 @@ func (r *TransactionRepository) GetAccountByProvider(ctx context.Context, provid
 		return nil, fmt.Errorf("load account %s: %w", provider, err)
 	}
 	return &account, nil
+}
+
+// GetLatestSeedForProvider returns the newest decrypted BIP39 seed stored for
+// any account matching provider (case-insensitive), or "" when none exists.
+func (r *TransactionRepository) GetLatestSeedForProvider(ctx context.Context, provider string) (string, error) {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		return "", nil
+	}
+	var seedPhrase string
+	err := r.db.WithContext(ctx).Raw(`
+		SELECT s.seed_phrase
+		FROM seeds s
+		JOIN accounts a ON a.id = s.account_id
+		WHERE lower(a.provider) = lower(?)
+		ORDER BY s.created_at DESC, s.id DESC
+		LIMIT 1
+	`, provider).Scan(&seedPhrase).Error
+	if err != nil {
+		return "", fmt.Errorf("load seed for %s: %w", provider, err)
+	}
+	if strings.TrimSpace(seedPhrase) == "" {
+		return "", nil
+	}
+	plain, err := credentialcrypto.Decrypt(strings.TrimSpace(seedPhrase))
+	if err != nil {
+		return "", fmt.Errorf("decrypt seed for %s: %w", provider, err)
+	}
+	return strings.TrimSpace(plain), nil
+}
+
+// GetPeachAccountPayoutInfo resolves the decrypted local receiving account and
+// bank-account payout fields for an active, linked catalog payment method so
+// Peach can encrypt and hash them for a trade.
+func (r *TransactionRepository) GetPeachAccountPayoutInfo(ctx context.Context, paymentMethodName string) (*peach.AccountPayoutInfo, error) {
+	method, err := r.GetPaymentMethodByName(ctx, paymentMethodName)
+	if err != nil {
+		return nil, err
+	}
+	if method == nil || !method.IsActive || method.AccountID == nil {
+		return nil, nil
+	}
+	account, err := r.GetAccountByID(ctx, *method.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	if account == nil {
+		return nil, nil
+	}
+	info := &peach.AccountPayoutInfo{
+		Provider:    account.Provider,
+		Email:       account.Email,
+		Phone:       account.Phone,
+		PaymentTag:  account.PaymentTag,
+		BankDetails: map[string]string{},
+	}
+	bank, err := r.GetBankAccountForAccount(ctx, *method.AccountID)
+	if err != nil {
+		return nil, err
+	}
+	if bank != nil {
+		info.BankCurrency = bank.Currency
+		if strings.TrimSpace(bank.OwnerName) != "" {
+			owner, err := credentialcrypto.Decrypt(bank.OwnerName)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt bank account owner name: %w", err)
+			}
+			info.OwnerName = strings.TrimSpace(owner)
+		}
+		if strings.TrimSpace(bank.DetailsEncrypted) != "" {
+			plain, err := credentialcrypto.Decrypt(bank.DetailsEncrypted)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt bank details: %w", err)
+			}
+			var raw map[string]any
+			if err := json.Unmarshal([]byte(plain), &raw); err == nil {
+				for k, v := range raw {
+					if v == nil {
+						continue
+					}
+					info.BankDetails[k] = strings.TrimSpace(fmt.Sprint(v))
+				}
+			}
+		}
+	}
+	return info, nil
 }
 
 // EnsureAccount creates a provider account row if it does not already exist.

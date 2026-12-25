@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"reflect"
 	"strings"
 	"time"
@@ -13,6 +14,8 @@ import (
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/tradeflow"
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type DurableStore interface {
@@ -176,6 +179,13 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				break
 			}
 		}
+		takeConfirmed := false
+		for i := range actions {
+			if actions[i].Kind == "take" && actions[i].State == "confirmed" {
+				takeConfirmed = true
+				break
+			}
+		}
 		if previous != nil {
 			if !sameRequest(previous.Request, step.Request) {
 				park("immutable action request changed: " + step.Kind)
@@ -210,17 +220,14 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				return
 			}
 			if lockErr != nil {
+				if isTransientReconcileErr(lockErr) && (takeConfirmed || s.now().Before(run.DeadlineAt)) {
+					slog.Warn("bisq: transient reconcile error; will retry on next tick", "transaction_id", id, "kind", step.Kind, "error", lockErr)
+					return
+				}
 				park("reconcile " + step.Kind + ": " + lockErr.Error())
 				return
 			}
 			continue
-		}
-		takeConfirmed := false
-		for i := range actions {
-			if actions[i].Kind == "take" && actions[i].State == "confirmed" {
-				takeConfirmed = true
-				break
-			}
 		}
 		if !takeConfirmed && !s.now().Before(run.DeadlineAt) {
 			park("accepted Bisq execution deadline expired")
@@ -283,4 +290,29 @@ func sameRequest(a, b json.RawMessage) bool {
 		return decoder.Decode(dst)
 	}
 	return decode(a, &left) == nil && decode(b, &right) == nil && reflect.DeepEqual(left, right)
+}
+
+func isTransientReconcileErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	if st, ok := status.FromError(err); ok {
+		switch st.Code() {
+		case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Aborted:
+			return true
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "502 bad gateway") ||
+		strings.Contains(lower, "503 service unavailable") ||
+		strings.Contains(lower, "504 gateway timeout") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "connection reset")
 }

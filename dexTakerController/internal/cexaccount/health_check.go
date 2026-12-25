@@ -40,6 +40,8 @@ type Config struct {
 	CoinbaseBaseURL       string
 	CoinbaseINTXBaseURL   string
 	RobosatsBaseURL       string
+	PeachBaseURL          string
+	PeachNetwork          string
 	TorProxyURL           string
 }
 
@@ -53,6 +55,8 @@ func CanonicalProvider(raw string) (string, error) {
 		return "HodlHodl", nil
 	case "robosats", "robo sats":
 		return "Robosats", nil
+	case "peach", "peach bitcoin", "peachbitcoin":
+		return "Peach", nil
 	default:
 		return "", ErrUnsupportedProvider
 	}
@@ -60,7 +64,7 @@ func CanonicalProvider(raw string) (string, error) {
 
 // SupportedProviders returns all provider names (DEX + CEX).
 func SupportedProviders() []string {
-	return []string{"HodlHodl", "Robosats", "Binance", "Kraken", "Coinbase"}
+	return []string{"HodlHodl", "Robosats", "Peach", "Binance", "Kraken", "Coinbase"}
 }
 
 // SupportedCEXProviders returns the centralized exchange providers.

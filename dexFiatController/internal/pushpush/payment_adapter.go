@@ -3,6 +3,7 @@ package pushpush
 import (
 	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,9 +67,22 @@ func providerFromNotification(n Notification) string {
 
 func parseNotificationTime(value string) time.Time {
 	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}
+	}
 	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02 15:04:05"} {
 		if parsed, err := time.Parse(layout, value); err == nil {
 			return parsed.UTC()
+		}
+	}
+	// MacroDroid and Android notification forwarders commonly send Unix epoch
+	// seconds (10 digits) or milliseconds (13 digits).
+	if epoch, err := strconv.ParseInt(value, 10, 64); err == nil && epoch > 0 {
+		if len(value) >= 13 {
+			return time.UnixMilli(epoch).UTC()
+		}
+		if len(value) >= 9 {
+			return time.Unix(epoch, 0).UTC()
 		}
 	}
 	return time.Time{}

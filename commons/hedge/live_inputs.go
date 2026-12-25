@@ -305,7 +305,9 @@ func fetchCoinbasePerpTakerRate(apiKey, apiSecret, passphrase string) (float64, 
 	if err != nil {
 		return 0, err
 	}
-	signCoinbaseINTXRequest(req, apiKey, apiSecret, passphrase, path, "")
+	if err := signCoinbaseINTXRequest(req, apiKey, apiSecret, passphrase, path, ""); err != nil {
+		return 0, err
+	}
 
 	var out coinbasePortfolioFeeRatesResponse
 	if err := doJSON(req, &out); err != nil {
@@ -358,9 +360,12 @@ func fetchCoinbaseInstrumentFunding(instrument string) (float64, time.Duration, 
 	return fundingRate / 100, time.Duration(intervalNS), nil
 }
 
-func signCoinbaseINTXRequest(req *http.Request, apiKey, apiSecret, passphrase, path, body string) {
+func signCoinbaseINTXRequest(req *http.Request, apiKey, apiSecret, passphrase, path, body string) error {
 	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
-	secretBytes, _ := base64.StdEncoding.DecodeString(apiSecret)
+	secretBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(apiSecret))
+	if err != nil {
+		return fmt.Errorf("decode coinbase futures api secret: %w", err)
+	}
 	mac := hmac.New(sha256.New, secretBytes)
 	mac.Write([]byte(timestamp + req.Method + path + body))
 
@@ -368,6 +373,7 @@ func signCoinbaseINTXRequest(req *http.Request, apiKey, apiSecret, passphrase, p
 	req.Header.Set("CB-ACCESS-PASSPHRASE", passphrase)
 	req.Header.Set("CB-ACCESS-TIMESTAMP", timestamp)
 	req.Header.Set("CB-ACCESS-SIGN", base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	return nil
 }
 
 func doJSON(req *http.Request, target any) error {
@@ -437,7 +443,23 @@ func fetchBinancePremiumIndex(symbol string) (float64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("binance futures premium index: %w", err)
 	}
-	rate, err := strconv.ParseFloat(resp.Data.MarkPriceResponse1.GetLastFundingRate(), 64)
+	rawRate := ""
+	if resp != nil {
+		if resp.Data.MarkPriceResponse1 != nil {
+			rawRate = strings.TrimSpace(resp.Data.MarkPriceResponse1.GetLastFundingRate())
+		} else if resp.Data.MarkPriceResponse2 != nil {
+			for _, item := range resp.Data.MarkPriceResponse2.Items {
+				if strings.EqualFold(strings.TrimSpace(item.GetSymbol()), symbol) {
+					rawRate = strings.TrimSpace(item.GetLastFundingRate())
+					break
+				}
+			}
+		}
+	}
+	if rawRate == "" {
+		return 0, fmt.Errorf("binance futures premium index: missing last funding rate for %s", symbol)
+	}
+	rate, err := strconv.ParseFloat(rawRate, 64)
 	if err != nil {
 		return 0, fmt.Errorf("binance futures funding rate parse: %w", err)
 	}

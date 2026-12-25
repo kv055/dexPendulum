@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	commons v0.0.0
-	github.com/chromedp/cdproto v0.162.2
+	github.com/chromedp/cdproto v0.162.4
 	github.com/chromedp/chromedp v0.24.8
 	github.com/emersion/go-imap v1.2.1
 	github.com/emersion/go-message v0.18.2

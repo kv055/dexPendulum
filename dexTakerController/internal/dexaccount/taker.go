@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"commons/peach"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq2"
@@ -34,13 +35,17 @@ type LNDRelay interface {
 
 // Taker accepts DEX offers and resolves per-offer deposit destinations.
 type Taker struct {
-	repo         *db.TransactionRepository
-	bisq         *bisq.Client
-	bisq2        *bisq2.Client
-	hodlhodl     *hodlhodl.Client
-	robosats     *robosats.Client
-	robosatsExec *robosats.Coordinator
-	mostro       MostroTaker
+	repo            *db.TransactionRepository
+	bisq            *bisq.Client
+	bisq2           *bisq2.Client
+	hodlhodl        *hodlhodl.Client
+	robosats        *robosats.Client
+	robosatsExec    *robosats.Coordinator
+	mostro          MostroTaker
+	peach           *peach.Client
+	peachFactory    PeachFactory
+	peachPayout     PeachPayoutInfoLoader
+	peachReturnAddr PeachReturnAddressFunc
 }
 
 type MostroTaker interface {
@@ -76,6 +81,38 @@ func (t *Taker) WithBisq2(client *bisq2.Client) *Taker {
 func (t *Taker) WithRoboSats(c *robosats.Coordinator) *Taker {
 	if t != nil {
 		t.robosatsExec = c
+	}
+	return t
+}
+
+// WithPeach attaches a static Peach Bitcoin API client (convenient for tests).
+func (t *Taker) WithPeach(client *peach.Client) *Taker {
+	if t != nil {
+		t.peach = client
+	}
+	return t
+}
+
+// WithPeachFactory attaches a hot-reloading Peach Bitcoin client factory.
+func (t *Taker) WithPeachFactory(factory PeachFactory) *Taker {
+	if t != nil {
+		t.peachFactory = factory
+	}
+	return t
+}
+
+// WithPeachPayoutLoader overrides the local payout-account loader for Peach (used in tests).
+func (t *Taker) WithPeachPayoutLoader(loader PeachPayoutInfoLoader) *Taker {
+	if t != nil {
+		t.peachPayout = loader
+	}
+	return t
+}
+
+// WithPeachReturnAddress attaches the on-chain return-address source for Peach Escrow V4 refunds.
+func (t *Taker) WithPeachReturnAddress(fn PeachReturnAddressFunc) *Taker {
+	if t != nil {
+		t.peachReturnAddr = fn
 	}
 	return t
 }
@@ -131,6 +168,8 @@ func (t *Taker) Take(ctx context.Context, in OfferInput) (*TakeResult, error) {
 		return t.takeRoboSats(ctx, in)
 	case db.DexMostro:
 		return t.takeMostro(ctx, in)
+	case db.DexPeachBitcoin:
+		return t.takePeach(ctx, in)
 	default:
 		return nil, fmt.Errorf("dexaccount: unsupported exchange %q", in.Exchange)
 	}
@@ -196,6 +235,9 @@ func (t *Taker) ResolveDeposit(ctx context.Context, exchange string, execution m
 	}
 	if platform == db.DexBisq2 {
 		return t.pollBisq2Deposit(ctx, execution)
+	}
+	if platform == db.DexPeachBitcoin {
+		return t.pollPeachDeposit(ctx, execution)
 	}
 	if platform != db.DexRoboSats {
 		return "", "", nil

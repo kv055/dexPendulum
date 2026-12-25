@@ -180,6 +180,63 @@ type WalletBalances struct {
 	BSQ *BsqBalance
 }
 
+// NetworkStatus reports the Bisq daemon's live P2P, Bitcoin chain, and DAO sync
+// state from the patched Wallets.GetNetworkStatus RPC.
+type NetworkStatus struct {
+	P2PPeers               int32
+	P2PBootstrapped        bool
+	P2PLastMessageAgeMs    int64
+	BTCPeers               int32
+	BTCChainHeight         int32
+	BTCChainSynced         bool
+	DAOStateReadyAndInSync bool
+}
+
+const maxP2PMessageAge = 15 * time.Minute
+
+// GetNetworkStatus queries the patched Wallets.GetNetworkStatus RPC.
+func (c *Client) GetNetworkStatus(ctx context.Context) (*NetworkStatus, error) {
+	req := newMessage("GetNetworkStatusRequest")
+	resp := newMessage("GetNetworkStatusReply")
+	if err := c.invoke(ctx, "/io.bisq.protobuffer.Wallets/GetNetworkStatus", req, resp); err != nil {
+		return nil, err
+	}
+	return &NetworkStatus{
+		P2PPeers:               int32(int64Field(resp, "p2p_peers")),
+		P2PBootstrapped:        boolField(resp, "p2p_bootstrapped"),
+		P2PLastMessageAgeMs:    int64Field(resp, "p2p_last_message_age_ms"),
+		BTCPeers:               int32(int64Field(resp, "btc_peers")),
+		BTCChainHeight:         int32(int64Field(resp, "btc_chain_height")),
+		BTCChainSynced:         boolField(resp, "btc_chain_synced"),
+		DAOStateReadyAndInSync: boolField(resp, "dao_state_ready_and_in_sync"),
+	}, nil
+}
+
+// RequireNetworkReady verifies the Bisq daemon is bootstrapped on P2P with
+// live peers, synced to the Bitcoin chain, and DAO-synced before moving funds.
+func (c *Client) RequireNetworkReady(ctx context.Context) error {
+	st, err := c.GetNetworkStatus(ctx)
+	if err != nil {
+		return fmt.Errorf("bisq network status check failed: %w", err)
+	}
+	if !st.P2PBootstrapped {
+		return errors.New("bisq daemon is not P2P bootstrapped")
+	}
+	if st.P2PPeers < 1 {
+		return errors.New("bisq daemon has 0 P2P peers")
+	}
+	if st.P2PLastMessageAgeMs > maxP2PMessageAge.Milliseconds() {
+		return fmt.Errorf("bisq P2P network appears stale (last message %ds ago)", st.P2PLastMessageAgeMs/1000)
+	}
+	if !st.BTCChainSynced || st.BTCChainHeight <= 0 {
+		return fmt.Errorf("bisq Bitcoin wallet is not synced (height=%d)", st.BTCChainHeight)
+	}
+	if !st.DAOStateReadyAndInSync {
+		return errors.New("bisq DAO state is not ready and in sync")
+	}
+	return nil
+}
+
 // WalletTransaction is a normalized bisq wallet bitcoin transaction summary.
 type WalletTransaction struct {
 	// TxID is the bitcoin transaction id.
@@ -1481,6 +1538,16 @@ func buildFileDescriptor() *descriptorpb.FileDescriptorProto {
 			message("GetBalancesRequest", []*descriptorpb.FieldDescriptorProto{
 				field("currency_code", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
 			}),
+			message("GetNetworkStatusRequest", nil),
+			message("GetNetworkStatusReply", []*descriptorpb.FieldDescriptorProto{
+				field("p2p_peers", 1, descriptorpb.FieldDescriptorProto_TYPE_INT32),
+				field("p2p_bootstrapped", 2, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
+				field("p2p_last_message_age_ms", 3, descriptorpb.FieldDescriptorProto_TYPE_INT64),
+				field("btc_peers", 4, descriptorpb.FieldDescriptorProto_TYPE_INT32),
+				field("btc_chain_height", 5, descriptorpb.FieldDescriptorProto_TYPE_INT32),
+				field("btc_chain_synced", 6, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
+				field("dao_state_ready_and_in_sync", 7, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
+			}),
 			message("GetBalancesReply", []*descriptorpb.FieldDescriptorProto{
 				messageField("balances", 1, ".io.bisq.protobuffer.BalancesInfo"),
 			}),
@@ -1566,6 +1633,7 @@ func buildFileDescriptor() *descriptorpb.FileDescriptorProto {
 			{
 				Name: strptr("Wallets"),
 				Method: []*descriptorpb.MethodDescriptorProto{
+					method("GetNetworkStatus", ".io.bisq.protobuffer.GetNetworkStatusRequest", ".io.bisq.protobuffer.GetNetworkStatusReply"),
 					method("GetBalances", ".io.bisq.protobuffer.GetBalancesRequest", ".io.bisq.protobuffer.GetBalancesReply"),
 					method("GetTransactions", ".io.bisq.protobuffer.GetTransactionsRequest", ".io.bisq.protobuffer.GetTransactionsReply"),
 					method("SendBtc", ".io.bisq.protobuffer.SendBtcRequest", ".io.bisq.protobuffer.SendBtcReply"),

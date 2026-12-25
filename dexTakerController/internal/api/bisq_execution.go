@@ -66,6 +66,25 @@ func (s *Server) handleBisqExecutionQuote(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid request body: %w", err))
 		return
 	}
+	spotProvider := strings.TrimSpace(req.Provider)
+	tradeMode := strings.TrimSpace(req.TradeMode)
+	hedgeVenue := ""
+	if req.ResolvedRoute != nil {
+		if spotProvider == "" {
+			spotProvider = strings.TrimSpace(req.ResolvedRoute.Provider)
+		}
+		if tradeMode == "" {
+			tradeMode = strings.TrimSpace(req.ResolvedRoute.TradeMode)
+		}
+		hedgeVenue = strings.TrimSpace(req.ResolvedRoute.HedgeVenue)
+	}
+	if strings.EqualFold(tradeMode, "hedgeless_double_collateral") {
+		hedgeVenue = ""
+	}
+	if err := s.checkVenueAllowed("bisq", spotProvider, hedgeVenue); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
 	if req.BTCAmountSats == 0 && req.BTCAmount > 0 {
 		req.BTCAmountSats = uint64(dexaccount.BTCToSats(req.BTCAmount))
 	}

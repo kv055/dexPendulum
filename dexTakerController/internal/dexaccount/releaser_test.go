@@ -31,7 +31,7 @@ func TestReleaseDispatchErrors(t *testing.T) {
 	}{
 		{"empty contract id", ReleaseInput{Exchange: "hodlhodl"}, "contract_id is required"},
 		{"bisq2 nil client", ReleaseInput{Exchange: "bisq2", ContractID: "x"}, "not configured"},
-		{"unsupported peach", ReleaseInput{Exchange: "peachbitcoin", ContractID: "x"}, "not supported"},
+		{"peach nil client", ReleaseInput{Exchange: "peachbitcoin", ContractID: "x"}, "not configured"},
 		{"unknown venue", ReleaseInput{Exchange: "nope", ContractID: "x"}, "not supported"},
 		{"hodlhodl nil client", ReleaseInput{Exchange: "hodlhodl", ContractID: "x"}, "not configured"},
 		{"bisq nil client", ReleaseInput{Exchange: "bisq", ContractID: "x"}, "not configured"},
@@ -72,6 +72,10 @@ func TestSecurityDepositReturnVenueSemantics(t *testing.T) {
 	hodl, err := r.ReturnSecurityDeposit(ctx, SecurityDepositReturnInput{Exchange: "hodlhodl", ContractID: "H1"})
 	if err != nil || hodl.Method != "not_required" {
 		t.Fatalf("HodlHodl return = %+v, %v", hodl, err)
+	}
+	peachRet, err := r.ReturnSecurityDeposit(ctx, SecurityDepositReturnInput{Exchange: "peachbitcoin", ContractID: "P1"})
+	if err != nil || peachRet.Method != "not_required" {
+		t.Fatalf("Peach return = %+v, %v", peachRet, err)
 	}
 	if _, err := r.ReturnSecurityDeposit(ctx, SecurityDepositReturnInput{Exchange: "bisq", ContractID: "B1", PoolAddress: "bc1qpool", Memo: "memo"}); err == nil || !strings.Contains(err.Error(), "not configured") {
 		t.Fatalf("Bisq without client error = %v", err)

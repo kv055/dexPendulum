@@ -134,8 +134,8 @@ func TestHoldPaymentIncludesCLTVLimit(t *testing.T) {
 	if err != nil || status != "IN_FLIGHT" {
 		t.Fatalf("status=%q err=%v", status, err)
 	}
-	if int(gotCLTV) != 144 {
-		t.Fatalf("cltv_limit = %v, want 144", gotCLTV)
+	if int(gotCLTV) != 2016 {
+		t.Fatalf("cltv_limit = %v, want 2016", gotCLTV)
 	}
 }
 

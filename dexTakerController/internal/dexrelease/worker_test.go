@@ -215,18 +215,61 @@ func TestHedgelessDepositReturnFailureNeedsReview(t *testing.T) {
 	tx := hedgelessBisqFiatArrivedTx()
 	store := newFakeStore(tx)
 	rel := &fakeReleaser{result: &dexaccount.ReleaseResult{}, returnErr: fmt.Errorf("withdraw unavailable")}
-	w := NewWorker(store, rel)
+	notifier := &recordingNotifier{}
+	w := NewWorker(store, rel).WithAnomalyNotifier(notifier).WithMaxFailures(2)
 	w.maxRetries = 1
 
-	if err := w.releaseWithRetry(context.Background(), tx.ID); err == nil {
-		t.Fatal("expected return failure")
-	}
+	// First failed sweep must NOT prematurely park deposit return (gives Bisq time to confirm/sync).
+	w.process(context.Background(), tx.ID)
 	got := store.snapshot()
+	if got.Status != db.StatusDexPositionReleased || got.BTCPoolRefillStatus != "withdrawal_initiated" {
+		t.Fatalf("first failed sweep parked prematurely: %+v", got)
+	}
+	if notifier.count() != 0 {
+		t.Fatalf("unexpected early alert count=%d", notifier.count())
+	}
+
+	// Reaching maxFailures parks the deposit return and alerts the operator.
+	w.process(context.Background(), tx.ID)
+	got = store.snapshot()
 	if got.Status != db.StatusDexPositionReleased || got.BTCPoolRefillStatus != "needs_review" {
 		t.Fatalf("failed return row = %+v", got)
 	}
 	if audit := readDepositReturnAudit(got); audit.Status != "needs_review" || audit.LastError == "" {
 		t.Fatalf("deposit return audit = %+v", audit)
+	}
+	if notifier.count() != 1 {
+		t.Fatalf("deposit return park alerts = %d, want 1", notifier.count())
+	}
+}
+
+func TestBisqAwaitingBuyerPaymentStartedRetriesWithoutParking(t *testing.T) {
+	meta := db.DexOfferMeta{Execution: map[string]any{"exchange": "bisq", "trade_id": "B999"}}
+	raw, _ := db.MarshalDexOfferCreation(meta)
+	tx := &db.Transaction{ID: 99, Dex: db.DexBisq, Status: db.StatusDexFiatHasArrived, DexOfferCreation: raw}
+	store := newFakeStore(tx)
+	rel := &fakeReleaser{err: fmt.Errorf("%w (phase=DEPOSIT_CONFIRMED)", dexaccount.ErrBisqAwaitingBuyerPaymentStarted)}
+	w := NewWorker(store, rel).WithMaxFailures(3)
+	w.maxRetries = 1
+
+	// First attempt returns awaiting-buyer-payment-started: must NOT park or retain ReleaseIntent.
+	w.process(context.Background(), tx.ID)
+	got := store.snapshot()
+	if got.Status != db.StatusDexFiatHasArrived {
+		t.Fatalf("status = %q, want DexFiatHasArrived (should retry, not park)", got.Status)
+	}
+	parsed, _ := db.ParseDexOfferCreation(got.DexOfferCreation)
+	if parsed.ReleaseIntent != nil {
+		t.Fatalf("ReleaseIntent was not cleared when ConfirmPaymentReceived was never called: %+v", parsed.ReleaseIntent)
+	}
+
+	// Buyer clicks Payment Started -> next sweep releases cleanly.
+	rel.err = nil
+	rel.result = &dexaccount.ReleaseResult{ReleaseTxID: "bisq-payout-1"}
+	w.process(context.Background(), tx.ID)
+	got = store.snapshot()
+	if got.Status != db.StatusDexPositionReleased {
+		t.Fatalf("status after buyer marked payment started = %q, want DexPositionReleased", got.Status)
 	}
 }
 

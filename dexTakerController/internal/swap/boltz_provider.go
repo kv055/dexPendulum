@@ -56,6 +56,27 @@ func (p OfficialBoltzProvider) Create(ctx context.Context, q Quote) (Prepared, e
 	if int64(response.ExpectedAmount) != q.LockupAmountSat {
 		return Prepared{}, fmt.Errorf("boltz expected lockup changed from quote: quoted %d, actual %d", q.LockupAmountSat, response.ExpectedAmount)
 	}
+	if response.SwapTree == nil || len(response.ClaimPublicKey) == 0 || response.TimeoutBlockHeight == 0 {
+		return Prepared{}, fmt.Errorf("boltz swap %s response missing Taproot swap tree, claim key, or timeout", response.Id)
+	}
+	claimKey, err := btcec.ParsePubKey(response.ClaimPublicKey)
+	if err != nil {
+		return Prepared{}, fmt.Errorf("boltz swap %s invalid claim public key: %w", response.Id, err)
+	}
+	paymentHashBytes, err := hex.DecodeString(invoice.PaymentHash)
+	if err != nil || len(paymentHashBytes) != 32 {
+		return Prepared{}, fmt.Errorf("boltz swap %s invalid invoice payment hash", response.Id)
+	}
+	tree := response.SwapTree.Deserialize()
+	if err := tree.Init(boltz.CurrencyBtc, false, key, claimKey); err != nil {
+		return Prepared{}, fmt.Errorf("boltz swap %s init Taproot tree: %w", response.Id, err)
+	}
+	if err := tree.Check(boltz.NormalSwap, response.TimeoutBlockHeight, paymentHashBytes); err != nil {
+		return Prepared{}, fmt.Errorf("boltz swap %s Taproot tree verification failed: %w", response.Id, err)
+	}
+	if err := tree.CheckAddress(response.Address, boltz.MainNet, nil); err != nil {
+		return Prepared{}, fmt.Errorf("boltz swap %s lockup address verification failed: %w", response.Id, err)
+	}
 	rescue, err := json.Marshal(struct {
 		PrivateKey     string                `json:"private_key"`
 		SwapTree       *boltz.SerializedTree `json:"swap_tree"`

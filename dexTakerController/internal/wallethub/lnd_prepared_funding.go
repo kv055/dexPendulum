@@ -180,6 +180,10 @@ func validateFundedPSBT(p *psbt.Packet, script []byte, amount, maxFee uint64, ch
 }
 
 func (c *Client) PublishPreparedFunding(ctx context.Context, p PreparedFunding, deadline time.Time) error {
+	return c.PublishPreparedFundingWithLabel(ctx, p, "bisq-funding", deadline)
+}
+
+func (c *Client) PublishPreparedFundingWithLabel(ctx context.Context, p PreparedFunding, label string, deadline time.Time) error {
 	if !time.Now().Before(deadline) {
 		return errors.New("funding deadline expired before broadcast")
 	}
@@ -195,10 +199,13 @@ func (c *Client) PublishPreparedFunding(ctx context.Context, p PreparedFunding, 
 	if reader.Len() != 0 || tx.TxHash().String() != p.TxID {
 		return errors.New("prepared funding hash mismatch")
 	}
+	if label == "" {
+		label = "bisq-funding"
+	}
 	var reply struct {
 		PublishError string `json:"publish_error"`
 	}
-	if err := c.post(ctx, "/v2/wallet/tx", map[string]string{"tx_hex": p.RawTx, "label": "bisq-funding"}, &reply); err != nil {
+	if err := c.post(ctx, "/v2/wallet/tx", map[string]string{"tx_hex": p.RawTx, "label": label}, &reply); err != nil {
 		return err
 	}
 	if reply.PublishError != "" {

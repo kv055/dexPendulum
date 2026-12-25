@@ -145,6 +145,14 @@ func postWithToken(ctx context.Context, token, method string, body map[string]an
 	return raw, resp.StatusCode, nil
 }
 
+// ChatID returns the configured operator chat ID, or empty when unset.
+func (c *Client) ChatID() string {
+	if c == nil {
+		return ""
+	}
+	return c.chatID
+}
+
 // NewClient creates a Telegram client. Returns nil when token or chatID is empty.
 func NewClient(token, chatID string, client *http.Client) *Client {
 	token = strings.TrimSpace(token)

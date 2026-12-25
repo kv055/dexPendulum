@@ -100,6 +100,19 @@ describe('DexConnectionsPanel', () => {
     }));
   });
 
+  it('renders Peach status without an editor toggle when payout details derive from the linked account', () => {
+    const withPeach: DexConnectionMethod = {
+      ...method,
+      venues: method.venues.map(venue => venue.dex === 'peachbitcoin'
+        ? { ...venue, status: 'connected', summary: 'Sends PGP-encrypted revolut payout details from the linked Revolut account.' }
+        : venue),
+    };
+    render(<DexConnectionsPanel method={withPeach} venueErrors={{}} onChanged={() => {}} />);
+    expect(screen.getByText('Sends PGP-encrypted revolut payout details from the linked Revolut account.')).toBeTruthy();
+    expect(connectionCounts(withPeach)).toEqual({ connected: 2, total: 4, problems: 0 });
+    expect(screen.getAllByRole('button', { name: 'Change' })).toHaveLength(1);
+  });
+
   it('saves a chat message as an active bid template', async () => {
     mocks.updatePaymentMethodChatTemplate.mockResolvedValue({ chat_templates: [] });
     render(<DexConnectionsPanel method={method} venueErrors={{}} onChanged={() => {}} />);

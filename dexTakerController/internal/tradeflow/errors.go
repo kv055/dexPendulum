@@ -91,7 +91,7 @@ func ErrHedgelessAskSide() error {
 
 // ErrHedgelessDEX explains that hedgeless mode does not support a venue.
 func ErrHedgelessDEX(dex string) error {
-	return apierror.Newf(CodeUnsupportedRoute, "Hedgeless mode can't take %s offers; it supports Bisq, HodlHodl and RoboSats. Switch the liquidity target to hedgefull mode to take this offer.", displayVenue(dex)).
+	return apierror.Newf(CodeUnsupportedRoute, "Hedgeless mode can't take %s offers; it supports Bisq, HodlHodl, Peach and RoboSats. Switch the liquidity target to hedgefull mode to take this offer.", displayVenue(dex)).
 		WithStatus(http.StatusBadRequest)
 }
 
@@ -120,7 +120,7 @@ func displayVenue(name string) string {
 		return "Bisq"
 	case "mostro":
 		return "Mostro"
-	case "peach":
+	case "peach", "peachbitcoin":
 		return "Peach"
 	}
 	return strings.ToUpper(name[:1]) + name[1:]

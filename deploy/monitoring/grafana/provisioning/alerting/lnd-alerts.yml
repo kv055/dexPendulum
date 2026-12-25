@@ -15,19 +15,19 @@ groups:
       - uid: dexarb-lnd-unsynced
         title: LND not synced to chain
         condition: C
-        for: 6h
+        for: 30m
         noDataState: OK
         execErrState: Error
         isPaused: false
         labels:
-          severity: warning
+          severity: critical
         annotations:
-          summary: "LND wallet is up but synced_to_chain has been 0 for 6h"
-          description: "Neutrino headers can be at tip while the LNWL wallet rescan is still unfinished. Check `docker compose logs lnd` for Started/Finished rescan and Chain backend is fully synced. Do not docker compose down -v."
+          summary: "LND wallet is up but synced_to_chain has been 0 for 30m"
+          description: "LND has not caught up to the Bitcoin chain tip for 30 minutes. Check `docker compose logs lnd` and bitcoind RPC connectivity. Do not run docker compose down -v."
         data:
           - refId: A
             relativeTimeRange:
-              from: 21600
+              from: 1800
               to: 0
             datasourceUid: prometheus
             model:
@@ -36,6 +36,59 @@ groups:
                 uid: prometheus
               editorMode: code
               expr: dex_lnd_wallet_up == 1 and dex_lnd_synced_to_chain == 0
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              conditions:
+                - type: query
+                  evaluator:
+                    type: gt
+                    params: [0]
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                    params: []
+              refId: C
+      - uid: dexarb-lnd-down-or-locked
+        title: LND wallet down or locked
+        condition: C
+        for: 5m
+        noDataState: Alerting
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: critical
+        annotations:
+          summary: "LND wallet is unreachable or locked"
+          description: "LND is not serving RPC (dex_lnd_wallet_up == 0) or is stuck in LOCKED state. Live Lightning/on-chain trades and channel monitoring are degraded."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: 'max(1 - dex_lnd_wallet_up) or max(dex_lnd_wallet_state{state="LOCKED"})'
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200

@@ -134,6 +134,7 @@ services:
       - BISQ_ACCOUNT_FILE_PATH=${BISQ_ACCOUNT_FILE_PATH:-}
       - BISQ_BACKUP_DATABASE_URL=postgres://dex_unified_api:${POSTGRES_UNIFIED_API_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
       - BISQ_SEED_BACKUP_DATABASE_URL=postgres://dex_unified_api:${POSTGRES_UNIFIED_API_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+      - APP_ENCRYPTION_KEY=${APP_ENCRYPTION_KEY:-}
       - BISQ_WALLET_PASSWORD=${BISQ_WALLET_PASSWORD:-}
       # gRPC --apiPassword for :9998; must match the BISQ_API_PASSWORD the
       # client services (unified-api, snapshot, dexmonitor, taker-controller) send.
@@ -354,8 +355,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    env_file:
-      - ./.env
     environment:
       - POSTGRES_DB=${POSTGRES_DB}
       - POSTGRES_ADMIN_USER=${POSTGRES_ADMIN_USER}
@@ -371,6 +370,12 @@ services:
       - PG_BACKUP_UPLOAD_REQUIRED=${PG_BACKUP_UPLOAD_REQUIRED:-false}
       - PG_BACKUP_RCLONE_REMOTE=${PG_BACKUP_RCLONE_REMOTE:-proton:postgres-backups/dexarb}
       - PG_BACKUP_COMMAND_TIMEOUT=${PG_BACKUP_COMMAND_TIMEOUT:-2h}
+      - RCLONE_CONFIG_PROTON_TYPE=${RCLONE_CONFIG_PROTON_TYPE:-}
+      - RCLONE_CONFIG_PROTON_USERNAME=${RCLONE_CONFIG_PROTON_USERNAME:-}
+      - RCLONE_CONFIG_PROTON_PASSWORD=${RCLONE_CONFIG_PROTON_PASSWORD:-}
+      - RCLONE_CONFIG_PROTON_2FA=${RCLONE_CONFIG_PROTON_2FA:-}
+      - RCLONE_CONFIG_DROPBOX_TYPE=${RCLONE_CONFIG_DROPBOX_TYPE:-}
+      - RCLONE_CONFIG_DROPBOX_TOKEN=${RCLONE_CONFIG_DROPBOX_TOKEN:-}
     volumes:
       - postgres-backups:/backups
     security_opt:
@@ -644,6 +649,10 @@ services:
       - ROBOSATS_ENABLED=${ROBOSATS_ENABLED:-false}
       - ROBOSATS_COORDINATORS=${ROBOSATS_COORDINATORS:-}
       - ROBOSATS_FEDERATION_URL=${ROBOSATS_FEDERATION_URL:-https://raw.githubusercontent.com/RoboSats/robosats/main/frontend/static/federation.json}
+      - PEACH_API_URL=${PEACH_API_URL:-https://api.peachbitcoin.com}
+      - PEACH_NETWORK=${PEACH_NETWORK:-mainnet}
+      - PEACH_MNEMONIC=${PEACH_MNEMONIC:-}
+      - PEACH_RETURN_ADDRESS=${PEACH_RETURN_ADDRESS:-}
       # OpenTelemetry: traces -> Alloy -> Tempo; structured logs scraped from stdout.
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-alloy:4317}
       - OTEL_SERVICE_NAME=taker-controller

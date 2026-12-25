@@ -120,11 +120,8 @@ func runTelegramSettingsPoller(ctx context.Context, db *sql.DB, tg *TelegramClie
 			}
 			lastVersion = row.ConfigVersion
 			tg.SetClient(telegram.NewClient(row.BotToken, row.ChatID, httpClient))
-			if inner := tg.client(); inner != nil && strings.TrimSpace(row.PushpushWebhookURL) != "" {
-				if err := inner.SetWebhook(ctx, row.PushpushWebhookURL); err != nil {
-					log.Printf("pushpush: telegram poller: setWebhook: %v", err)
-				}
-			}
+			// taker-controller owns SetWebhook for the shared bot; reloading here
+			// only refreshes bot token and chat ID without clobbering the webhook.
 			log.Printf("pushpush: telegram settings reloaded (version=%d)", row.ConfigVersion)
 		}
 	}

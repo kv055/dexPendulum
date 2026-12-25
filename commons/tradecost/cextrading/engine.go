@@ -315,14 +315,25 @@ func (e *Engine) bestEnabledHedge(in Input, spotCEX, side string, excluded map[s
 			if _, disabled := excluded[spotCEX]; disabled {
 				return hedgeCostDetails{}, false
 			}
-			return e.hedgeCost(spotCEX, in.BTCAmount, in.RefPriceEUR, in.TransferMinutes, true, side), true
+			candidate := e.hedgeCost(spotCEX, in.BTCAmount, in.RefPriceEUR, in.TransferMinutes, true, side)
+			if strings.TrimSpace(candidate.venue) == "" {
+				return hedgeCostDetails{}, false
+			}
+			return candidate, true
 		}
 	}
 	if len(excluded) == 0 {
-		return e.hedgeCost(spotCEX, in.BTCAmount, in.RefPriceEUR, in.TransferMinutes, false, side), true
+		candidate := e.hedgeCost(spotCEX, in.BTCAmount, in.RefPriceEUR, in.TransferMinutes, false, side)
+		if strings.TrimSpace(candidate.venue) == "" {
+			return hedgeCostDetails{}, false
+		}
+		return candidate, true
 	}
 	if e.hedgeOptions == nil {
 		candidate := e.hedgeCost(spotCEX, in.BTCAmount, in.RefPriceEUR, in.TransferMinutes, false, side)
+		if strings.TrimSpace(candidate.venue) == "" {
+			return hedgeCostDetails{}, false
+		}
 		if exchange := hedgeExchange(candidate.venue); exchange != "" {
 			if _, disabled := excluded[exchange]; disabled {
 				return hedgeCostDetails{}, false

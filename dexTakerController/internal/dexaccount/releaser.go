@@ -3,11 +3,13 @@ package dexaccount
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
 	"time"
 
+	"commons/peach"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq2"
@@ -25,17 +27,33 @@ type HodlHodlEscrowConfig struct {
 	PaymentPassword string
 }
 
+// ErrBisqAwaitingBuyerPaymentStarted is returned before ConfirmPaymentReceived
+// is called when Bisq explicitly reports the trade is still in an earlier phase
+// (before the buyer marked fiat sent), so the worker can retry safely without
+// parking the trade as an uncertain release.
+var ErrBisqAwaitingBuyerPaymentStarted = errors.New("bisq: buyer has not marked payment started yet")
+
+const (
+	// Bisq's GrpcWalletsService rate-limits GetTransactions to 1 req/s.
+	defaultBisqDepositPollInterval = 1200 * time.Millisecond
+	bisqDepositPollAttempts        = 5
+)
+
 // Releaser performs the Stage-6 BTC release on a DEX, dispatching per venue. It mirrors
 // Taker: HodlHodl signs a multisig release locally, while Bisq and RoboSats issue a single
 // confirm call (their daemon/coordinator holds the keys and settles).
 type Releaser struct {
-	repo     *db.TransactionRepository
-	bisq     *bisq.Client
-	bisq2    *bisq2.Client
-	hodlhodl *hodlhodl.Client
-	robosats *robosats.Coordinator
-	mostro   *mostro.Manager
-	hhEscrow HodlHodlEscrowConfig
+	repo             *db.TransactionRepository
+	bisq             *bisq.Client
+	bisq2            *bisq2.Client
+	hodlhodl         *hodlhodl.Client
+	robosats         *robosats.Coordinator
+	mostro           *mostro.Manager
+	peach            *peach.Client
+	peachFactory     PeachFactory
+	rawTxFetcher     PeachRawTxFetcher
+	hhEscrow         HodlHodlEscrowConfig
+	bisqPollInterval time.Duration
 }
 
 // NewReleaser creates a Releaser backed by the configured DEX clients and HodlHodl escrow
@@ -59,6 +77,12 @@ func NewReleaser(
 func (r *Releaser) WithMostro(m *mostro.Manager) *Releaser { r.mostro = m; return r }
 
 func (r *Releaser) WithBisq2(c *bisq2.Client) *Releaser { r.bisq2 = c; return r }
+
+func (r *Releaser) WithPeach(c *peach.Client) *Releaser { r.peach = c; return r }
+
+func (r *Releaser) WithPeachFactory(f PeachFactory) *Releaser { r.peachFactory = f; return r }
+
+func (r *Releaser) WithRawTxFetcher(f PeachRawTxFetcher) *Releaser { r.rawTxFetcher = f; return r }
 
 // ReleaseInput identifies the trade to release.
 type ReleaseInput struct {
@@ -146,6 +170,8 @@ func (r *Releaser) ReconcileRelease(ctx context.Context, in ReleaseInput) (*Rele
 				}, nil
 			}
 		}
+	case db.DexPeachBitcoin:
+		return r.reconcilePeachRelease(ctx, in.ContractID)
 	}
 	return nil, fmt.Errorf("no verified payout for %s contract %s", in.Exchange, in.ContractID)
 }
@@ -159,6 +185,9 @@ func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult
 
 	switch db.DexPlatformFromSlug(in.Exchange) {
 	case db.DexMostro:
+		if r.mostro == nil {
+			return nil, fmt.Errorf("mostro client is not configured")
+		}
 		if err := r.mostro.Release(ctx, in.RequestID, contractID); err != nil {
 			return nil, err
 		}
@@ -171,6 +200,8 @@ func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult
 		return r.releaseBisq2(ctx, contractID)
 	case db.DexRoboSats:
 		return r.releaseRoboSats(ctx, in.RequestID, contractID)
+	case db.DexPeachBitcoin:
+		return r.releasePeach(ctx, contractID)
 	default:
 		return nil, fmt.Errorf("dexaccount: release not supported for exchange %q", in.Exchange)
 	}
@@ -205,19 +236,26 @@ func (r *Releaser) ReturnSecurityDeposit(ctx context.Context, in SecurityDeposit
 			}
 			return nil, fmt.Errorf("withdraw Bisq trade funds: %w", err)
 		}
-		for attempt := 0; attempt < 10; attempt++ {
+		pollInterval := r.bisqPollInterval
+		if pollInterval <= 0 {
+			pollInterval = defaultBisqDepositPollInterval
+		}
+		for attempt := 0; attempt < bisqDepositPollAttempts; attempt++ {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(pollInterval):
+			}
 			existing, err := r.bisq.TransactionByMemo(ctx, memo)
 			if err == nil && existing != nil {
 				return &SecurityDepositReturnResult{Method: "bisq_withdraw_funds", TxID: existing.TxID}, nil
 			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(250 * time.Millisecond):
-			}
 		}
 		return nil, fmt.Errorf("bisq deposit-return transaction was not observable by memo %q", memo)
 	case db.DexMostro:
+		if r.mostro == nil {
+			return nil, fmt.Errorf("mostro client is not configured")
+		}
 		if err := r.mostro.Release(ctx, in.RequestID, contractID); err != nil {
 			return nil, err
 		}
@@ -227,6 +265,8 @@ func (r *Releaser) ReturnSecurityDeposit(ctx context.Context, in SecurityDeposit
 	case db.DexHodlHodl:
 		return &SecurityDepositReturnResult{Method: "not_required"}, nil
 	case db.DexBisq2:
+		return &SecurityDepositReturnResult{Method: "not_required"}, nil
+	case db.DexPeachBitcoin:
 		return &SecurityDepositReturnResult{Method: "not_required"}, nil
 	default:
 		return nil, fmt.Errorf("dexaccount: security-deposit return not supported for exchange %q", in.Exchange)
@@ -327,6 +367,9 @@ func (r *Releaser) releaseBisq(ctx context.Context, tradeID string) (*ReleaseRes
 				"phase":    existing.Phase,
 			},
 		}, nil
+	}
+	if strings.TrimSpace(existing.Phase) != "" && !existing.FiatSent() {
+		return nil, fmt.Errorf("%w (trade %s phase=%s)", ErrBisqAwaitingBuyerPaymentStarted, tradeID, existing.Phase)
 	}
 	if err := r.bisq.ConfirmPaymentReceived(ctx, tradeID); err != nil {
 		return nil, fmt.Errorf("confirm payment received: %w", err)

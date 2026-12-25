@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,20 +24,24 @@ import (
 )
 
 const (
-	quoteTTL            = 60 * time.Second
-	acceptedDeadline    = 30 * time.Minute
-	hedgelessOnChainFee = int64(400) // reserved LND miner fee, not Bisq protocol funds
+	quoteTTL                   = 60 * time.Second
+	acceptedDeadline           = db.DefaultBisqAcceptedDeadline
+	hedgelessOnChainFeeFloor   = int64(400)  // minimum reserved LND miner fee
+	hedgelessDefaultOnChainFee = int64(2500) // conservative fallback when fee estimator is unavailable
+	hedgelessEstimatedTxVBytes = int64(250)  // 2-in/2-out P2WPKH upper bound for LND send
+	hedgelessFeeConfTarget     = 2
+	hedgelessMaxFeeSatPerVB    = int64(500)
 )
 
-var (
-	ErrAutomatedDisabled = errors.New("automated Bisq execution is not ready")
-	ErrQuoteExpired      = errors.New("bisq quote has expired")
-	ErrIdempotencyReuse  = errors.New("idempotency key was reused with different parameters")
-)
+// FeeRateEstimator estimates LND on-chain sat/vB rates for hedgeless funding fee caps.
+type FeeRateEstimator interface {
+	EstimateFeeRate(ctx context.Context, confTarget int) (int64, error)
+}
 
 // Daemon is the Bisq v1 connector subset used for quoting and preflight.
 type Daemon interface {
 	RequireGuardVersion(context.Context) error
+	RequireNetworkReady(context.Context) error
 	QuoteTakeOffer(context.Context, string, bisq.QuoteTakeOfferParams) (*bisq.TakeOfferQuote, error)
 	GetPaymentAccounts(context.Context) ([]bisq.PaymentAccount, error)
 	RequireFundingAddress(context.Context, string) error
@@ -120,6 +125,8 @@ type Service struct {
 	store          Store
 	whitelist      WhitelistFetcher
 	runner         Runner
+	feeMu          sync.RWMutex
+	feeEstimator   FeeRateEstimator
 	anomaly        anomalyNotifier
 	now            func() time.Time
 	enqueue        func(uint)
@@ -127,6 +134,12 @@ type Service struct {
 	workersEnabled bool
 	routeQuoter    RouteQuoter
 }
+
+var (
+	ErrAutomatedDisabled = errors.New("automated Bisq execution is not ready")
+	ErrQuoteExpired      = errors.New("bisq quote has expired")
+	ErrIdempotencyReuse  = errors.New("idempotency key was reused with different parameters")
+)
 
 func New(daemon Daemon, store Store, whitelist WhitelistFetcher, runner Runner) *Service {
 	svc := &Service{daemon: daemon, store: store, whitelist: whitelist, runner: runner, now: time.Now}
@@ -166,6 +179,68 @@ func (s *Service) WithAnomalyNotifier(n anomalyNotifier) *Service {
 	return s
 }
 
+// WithFeeEstimator attaches a live on-chain fee estimator used to size
+// hedgeless LND->Bisq funding fee caps dynamically instead of using a static cap.
+func (s *Service) WithFeeEstimator(est FeeRateEstimator) *Service {
+	s.SetFeeEstimator(est)
+	return s
+}
+
+// SetFeeEstimator updates the live on-chain fee estimator safely after startup
+// (e.g. once async LND initialization finishes).
+func (s *Service) SetFeeEstimator(est FeeRateEstimator) {
+	s.feeMu.Lock()
+	s.feeEstimator = est
+	s.feeMu.Unlock()
+}
+
+// QuoteVenues returns the authoritative spot provider, trade mode, and hedge
+// venue recorded on a stored Bisq execution quote so HTTP boundaries can
+// enforce VenuePolicy before accepting execution.
+func (s *Service) QuoteVenues(ctx context.Context, quoteID string) (provider, tradeMode, hedgeVenue string, alreadyAccepted bool, err error) {
+	if s.store == nil {
+		return "", "", "", false, ErrAutomatedDisabled
+	}
+	q, err := s.store.GetBisqExecutionQuote(ctx, strings.TrimSpace(quoteID))
+	if err != nil {
+		return "", "", "", false, err
+	}
+	var route db.ResolvedRoute
+	if err := json.Unmarshal(q.ResolvedRoute, &route); err != nil {
+		return "", "", "", q.TransactionID != nil, fmt.Errorf("parse stored resolved_route: %w", err)
+	}
+	hedge := route.HedgeVenue
+	if strings.EqualFold(strings.TrimSpace(q.TradeMode), "hedgeless_double_collateral") {
+		hedge = ""
+	}
+	return route.Provider, q.TradeMode, hedge, q.TransactionID != nil, nil
+}
+
+func (s *Service) hedgelessFundingFeeCapSats(ctx context.Context) (int64, error) {
+	s.feeMu.RLock()
+	est := s.feeEstimator
+	s.feeMu.RUnlock()
+	if est == nil {
+		return hedgelessDefaultOnChainFee, nil
+	}
+	rate, err := est.EstimateFeeRate(ctx, hedgelessFeeConfTarget)
+	if err != nil {
+		return 0, fmt.Errorf("estimate LND on-chain fee rate for Bisq funding: %w", err)
+	}
+	if rate < 1 {
+		rate = 1
+	}
+	if rate > hedgelessMaxFeeSatPerVB {
+		return 0, fmt.Errorf("estimated on-chain fee rate %d sat/vB exceeds safety cap %d sat/vB", rate, hedgelessMaxFeeSatPerVB)
+	}
+	// 1.5x safety headroom over an estimated 2-in/2-out P2WPKH tx (250 vB).
+	capSats := int64(math.Ceil(float64(rate*hedgelessEstimatedTxVBytes) * 1.5))
+	if capSats < hedgelessOnChainFeeFloor {
+		capSats = hedgelessOnChainFeeFloor
+	}
+	return capSats, nil
+}
+
 func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*QuoteResult, error) {
 	if s.daemon == nil || s.store == nil {
 		return nil, setupProblem("daemon or store missing",
@@ -174,6 +249,10 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*QuoteResult, er
 	if err := s.daemon.RequireGuardVersion(ctx); err != nil {
 		return nil, setupProblem(err.Error(),
 			"The Bisq daemon isn't running the guarded build this bot requires, so Bisq offers can't be taken: %s. Update or restart the Bisq daemon.", err.Error())
+	}
+	if err := s.daemon.RequireNetworkReady(ctx); err != nil {
+		return nil, setupProblem(err.Error(),
+			"The Bisq daemon is not synced to the P2P, Bitcoin, or DAO network yet: %s. Wait for Bisq to sync before trading.", err.Error())
 	}
 	if req.ResolvedRoute == nil {
 		return nil, tradeflow.RouteProblem("resolved_route is required")
@@ -268,7 +347,12 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*QuoteResult, er
 	}
 	fundingFeeCap := uint64(0)
 	if req.TradeMode == "hedgeless_double_collateral" {
-		fundingFeeCap = uint64(hedgelessOnChainFee)
+		capSats, feeErr := s.hedgelessFundingFeeCapSats(ctx)
+		if feeErr != nil {
+			return nil, setupProblem(feeErr.Error(),
+				"Could not estimate a safe Bitcoin fee cap for hedgeless Bisq funding: %s.", feeErr.Error())
+		}
+		fundingFeeCap = uint64(capSats)
 	}
 	route, err := s.routeQuoter.RequoteBisq(ctx, bisqroute.Request{
 		OfferID: req.OfferID, Provider: req.Provider, TradeMode: req.TradeMode, FiatCurrency: currency,
@@ -302,8 +386,8 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*QuoteResult, er
 		return nil, limitExceeded(fmt.Errorf("total to pay %d exceeds max wallet debit %d", daemonQuote.TotalToPaySats, limits.MaxWalletDebitSats),
 			"This Bisq trade would take %d sats from the wallet, more than the %d sats limit. Lower the amount or raise the limit.", daemonQuote.TotalToPaySats, limits.MaxWalletDebitSats)
 	}
-	if fiat+1e-9 < limits.MinFiatProceeds {
-		return nil, limitExceeded(fmt.Errorf("rounded fiat volume %.2f is below minimum proceeds %.2f", fiat, limits.MinFiatProceeds),
+	if fiat+1e-9 < limits.MinFiatProceeds || (req.MinFiatProceeds > 0 && int64(math.Round(req.MinFiatProceeds*1e4)) > daemonQuote.VolumeAsLong) {
+		return nil, limitExceeded(fmt.Errorf("quoted fiat volume %.4f (rounded %.2f) is below minimum proceeds %.2f", float64(daemonQuote.VolumeAsLong)/1e4, fiat, limits.MinFiatProceeds),
 			"This Bisq trade would pay %.2f %s, below the %.2f %s minimum you set. Raise the amount or lower the minimum.", fiat, currency, limits.MinFiatProceeds, currency)
 	}
 	if route.RequiredCapital-1e-9 > limits.MaxCexFiatSpend {
@@ -349,7 +433,7 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*QuoteResult, er
 		MissingSats:         daemonQuote.MissingSats,
 	}
 	if strings.EqualFold(row.TradeMode, "hedgeless_double_collateral") {
-		result.HedgelessFeeSats = hedgelessOnChainFee
+		result.HedgelessFeeSats = int64(fundingFeeCap)
 	}
 	return result, nil
 }
@@ -487,7 +571,7 @@ func planFromQuote(quote *db.BisqExecutionQuote) (*db.BisqExecutionPlan, tradefl
 		MaxCexFiatSpend:     limits.MaxCexFiatSpend,
 		MaxFundingFeeSats:   limits.MaxFundingFeeSats,
 		MinFiatProceeds:     limits.MinFiatProceeds,
-		MinVolumeAsLong:     int64(math.Ceil(limits.MinFiatProceeds * 1e4)),
+		MinVolumeAsLong:     minVolumeAsLong(limits.MinFiatProceeds, daemonQuote.VolumeAsLong),
 	}
 	if quote.LocalAccountID != nil {
 		plan.LocalAccountID = *quote.LocalAccountID
@@ -544,4 +628,23 @@ func displayMethod(method string) string {
 		return "the selected payment method"
 	}
 	return method
+}
+
+// minVolumeAsLong converts a major-unit fiat minimum to Bisq's 4-decimal
+// VolumeAsLong integer without IEEE-754 Ceil overshoot (e.g. 113.28*1e4 =
+// 1132800.0000000002 -> Ceil = 1132801) and clamps default 2-decimal rounded
+// minimums (e.g. 5000051 -> 500.01 -> 5000100) to the quoted VolumeAsLong so an
+// unchanged offer is never rejected by its own rounding.
+func minVolumeAsLong(minFiatProceeds float64, quotedVolumeAsLong int64) int64 {
+	if minFiatProceeds <= 0 {
+		return 0
+	}
+	computed := int64(math.Round(minFiatProceeds * 1e4))
+	if quotedVolumeAsLong > 0 {
+		roundedQuoteFiat := bisq.FiatAmountFromVolumeAsLong(quotedVolumeAsLong)
+		if math.Abs(minFiatProceeds-roundedQuoteFiat) <= 1e-9 && computed > quotedVolumeAsLong {
+			return quotedVolumeAsLong
+		}
+	}
+	return computed
 }

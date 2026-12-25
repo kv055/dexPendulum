@@ -88,7 +88,7 @@ func TestBestPicksCheapestCombo(t *testing.T) {
 	withdraw := map[string]float64{"kraken": 0.0001, "binance": 0.0002, "bitstamp": 0.0003, "coinbase": 0.0}
 	eng := testEngine(taker, withdraw, nil)
 
-	sel, ok := eng.Best(Input{BTCAmount: 1.0, Direction: "bid"})
+	sel, ok := eng.Best(Input{BTCAmount: 1.0, Direction: "bid", AllowNoHedge: true})
 	if !ok {
 		t.Fatal("expected a selection")
 	}
@@ -106,7 +106,7 @@ func TestBestSkipsExcludedCEXes(t *testing.T) {
 	withdraw := map[string]float64{"kraken": 0.0001, "binance": 0.0002, "bitstamp": 0.0003, "coinbase": 0.0}
 	eng := testEngine(taker, withdraw, nil)
 
-	sel, ok := eng.Best(Input{BTCAmount: 1.0, Direction: "bid", ExcludedCEXes: []string{"binance"}})
+	sel, ok := eng.Best(Input{BTCAmount: 1.0, Direction: "bid", AllowNoHedge: true, ExcludedCEXes: []string{"binance"}})
 	if !ok {
 		t.Fatal("expected a selection")
 	}
@@ -124,12 +124,34 @@ func TestBestReturnsFalseWhenAllExcluded(t *testing.T) {
 	}
 }
 
+func TestBestRejectsEmptyStaleHedgeWhenHedgeRequired(t *testing.T) {
+	taker := map[string]float64{"binance": 0.001, "kraken": 0.002}
+	withdraw := map[string]float64{"binance": 0.0001, "kraken": 0.0001}
+	// Empty hedgeCostDetails{} simulates missing/stale (>24h) persisted futures fees.
+	eng := testEngine(taker, withdraw, nil)
+	if sel, ok := eng.Best(Input{BTCAmount: 0.01, Direction: "bid", CoupledHedge: true}); ok {
+		t.Fatalf("coupled mode accepted empty stale hedge with 0 cost: %+v", sel)
+	}
+	if sel, ok := eng.Best(Input{BTCAmount: 0.01, Direction: "bid"}); ok {
+		t.Fatalf("uncoupled mode accepted empty stale hedge with 0 cost: %+v", sel)
+	}
+}
+
+func TestNonNegativeFundingCostRateSign(t *testing.T) {
+	// Positive funding: longs pay shorts -> short pays 0, long pays +rate.
+	eq(t, nonNegativeFundingCostRate(0.0001, "short"), 0)
+	eq(t, nonNegativeFundingCostRate(0.0001, "long"), 0.0001)
+	// Negative funding: shorts pay longs -> short pays +|rate|, long pays 0.
+	eq(t, nonNegativeFundingCostRate(-0.0002, "short"), 0.0002)
+	eq(t, nonNegativeFundingCostRate(-0.0002, "long"), 0)
+}
+
 func TestBestAskSideHasNoWithdrawalFee(t *testing.T) {
 	taker := map[string]float64{"kraken": 0.002, "binance": 0.001, "bitstamp": 0.005, "coinbase": 0.006}
 	withdraw := map[string]float64{"kraken": 0.0001, "binance": 0.0002, "bitstamp": 0.0003, "coinbase": 0.0}
 	eng := testEngine(taker, withdraw, nil)
 
-	sel, ok := eng.Best(Input{BTCAmount: 1.0, Direction: "ask"})
+	sel, ok := eng.Best(Input{BTCAmount: 1.0, Direction: "ask", AllowNoHedge: true})
 	if !ok {
 		t.Fatal("expected a selection")
 	}

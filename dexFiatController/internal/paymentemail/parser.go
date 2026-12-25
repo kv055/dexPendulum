@@ -316,13 +316,13 @@ func parseTemplateMail(message decodedMail, received time.Time) (paymentevents.P
 			continue
 		}
 		signingDomain, ok := authenticatedSigningDomain(message.AuthResults, tmpl.SigningDomains)
-		if !ok {
+		if !ok || !fromHeaderMatchesDomains(message.Header.Get("From"), tmpl.SigningDomains) {
 			return paymentevents.PaymentEvent{
 				Source: paymentevents.SourceEmail, Provider: tmpl.Provider,
 				SourceEventID: sourceIDForMail(message), ReceivedTimestamp: received,
 				RawMessageHash: message.RawHash, TemplateVersion: tmpl.Version,
 				AuthenticationOutcome: "dkim_fail_or_unapproved_domain",
-			}, fmt.Errorf("message lacks passing DKIM from an approved %s signing domain", tmpl.Provider)
+			}, fmt.Errorf("message lacks passing DKIM and aligned From domain from an approved %s signing domain", tmpl.Provider)
 		}
 		values := namedMatches(tmpl.Body, match)
 		amountMinor, err := parseMinorAmount(values["amount"])
@@ -367,21 +367,27 @@ func namedMatches(pattern *regexp.Regexp, match []string) map[string]string {
 	return result
 }
 
+// authenticatedSigningDomain inspects ONLY the topmost Authentication-Results
+// header (index 0, prepended by our local Maddy ingress) so an external sender
+// cannot forge a lower Authentication-Results header claiming dkim=pass for an
+// approved provider domain.
 func authenticatedSigningDomain(results, allowed []string) (string, bool) {
-	for _, header := range results {
-		// Authentication-Results mechanisms are semicolon-delimited. Require
-		// dkim=pass and header.d to occur in the same result clause so a passing
-		// attacker signature cannot be paired with a failing provider signature.
-		for _, clause := range strings.Split(strings.ToLower(header), ";") {
-			if !regexp.MustCompile(`\bdkim\s*=\s*pass\b`).MatchString(clause) {
-				continue
-			}
-			domainMatches := regexp.MustCompile(`\bheader\.d\s*=\s*([a-z0-9._-]+)`).FindAllStringSubmatch(clause, -1)
-			for _, match := range domainMatches {
-				for _, domain := range allowed {
-					if strings.EqualFold(match[1], domain) {
-						return match[1], true
-					}
+	if len(results) == 0 {
+		return "", false
+	}
+	header := results[0]
+	// Authentication-Results mechanisms are semicolon-delimited. Require
+	// dkim=pass and header.d to occur in the same result clause so a passing
+	// attacker signature cannot be paired with a failing provider signature.
+	for _, clause := range strings.Split(strings.ToLower(header), ";") {
+		if !regexp.MustCompile(`\bdkim\s*=\s*pass\b`).MatchString(clause) {
+			continue
+		}
+		domainMatches := regexp.MustCompile(`\bheader\.d\s*=\s*([a-z0-9._-]+)`).FindAllStringSubmatch(clause, -1)
+		for _, match := range domainMatches {
+			for _, domain := range allowed {
+				if strings.EqualFold(match[1], domain) {
+					return match[1], true
 				}
 			}
 		}
@@ -389,6 +395,27 @@ func authenticatedSigningDomain(results, allowed []string) (string, bool) {
 	return "", false
 }
 
+func fromHeaderMatchesDomains(fromHeader string, allowed []string) bool {
+	addr, err := mail.ParseAddress(strings.TrimSpace(fromHeader))
+	if err != nil || addr == nil {
+		return false
+	}
+	at := strings.LastIndex(addr.Address, "@")
+	if at < 0 || at == len(addr.Address)-1 {
+		return false
+	}
+	senderDomain := strings.ToLower(strings.TrimSpace(addr.Address[at+1:]))
+	for _, domain := range allowed {
+		d := strings.ToLower(strings.TrimSpace(domain))
+		if d != "" && (senderDomain == d || strings.HasSuffix(senderDomain, "."+d)) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseMinorAmount parses major-unit currency strings into exact integer minor
+// units (cents) without floating-point rounding or 1-decimal 10x inflation.
 func parseMinorAmount(value string) (int64, error) {
 	value = strings.ReplaceAll(strings.TrimSpace(value), " ", "")
 	if value == "" {
@@ -400,19 +427,36 @@ func parseMinorAmount(value string) (int64, error) {
 	if lastDot > decimalAt {
 		decimalAt = lastDot
 	}
-	normalized := value
+	wholeStr := value
+	fracStr := "00"
 	if decimalAt >= 0 {
-		fractionLen := len(value) - decimalAt - 1
-		if fractionLen == 2 {
-			whole := strings.NewReplacer(",", "", ".", "").Replace(value[:decimalAt])
-			normalized = whole + "." + value[decimalAt+1:]
-		} else {
-			normalized = strings.NewReplacer(",", "", ".", "").Replace(value)
+		frac := value[decimalAt+1:]
+		sepChar := value[decimalAt]
+		otherCount := strings.Count(value[:decimalAt], string(sepChar))
+		if (len(frac) == 1 || len(frac) == 2) && otherCount == 0 {
+			wholeStr = value[:decimalAt]
+			if len(frac) == 1 {
+				fracStr = frac + "0"
+			} else {
+				fracStr = frac
+			}
 		}
 	}
-	amount, err := strconv.ParseFloat(normalized, 64)
-	if err != nil || amount <= 0 {
+	wholeDigits := strings.NewReplacer(",", "", ".", "").Replace(wholeStr)
+	if wholeDigits == "" {
+		wholeDigits = "0"
+	}
+	whole, err := strconv.ParseInt(wholeDigits, 10, 64)
+	if err != nil || whole < 0 {
 		return 0, fmt.Errorf("invalid amount %q", value)
 	}
-	return int64(amount*100 + 0.5), nil
+	cents, err := strconv.ParseInt(fracStr, 10, 64)
+	if err != nil || cents < 0 || cents > 99 {
+		return 0, fmt.Errorf("invalid fractional amount %q", value)
+	}
+	total := whole*100 + cents
+	if total <= 0 {
+		return 0, fmt.Errorf("invalid amount %q", value)
+	}
+	return total, nil
 }

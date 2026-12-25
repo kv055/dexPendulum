@@ -164,7 +164,7 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 			return false, err
 		}
 		if !hedgeLiveFlat(live) {
-			return false, nil
+			return false, h.parkHedgeClose(ctx, tx, "hedge_close_live_residual", fmt.Sprintf("close orders filled %.8f BTC, but live %s position is still %s %.8f BTC; reconcile manually", closed, leg.venue, live.Side, live.SizeBTC))
 		}
 		h.recordCloseProof(tx, leg, closed, "order_fills", live)
 		return true, h.repo.UpdateTransaction(tx)
@@ -224,7 +224,7 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 			return false, err
 		}
 		if !hedgeLiveFlat(live) {
-			return false, nil
+			return false, h.parkHedgeClose(ctx, tx, "hedge_close_live_residual", fmt.Sprintf("close orders filled %.8f BTC, but live %s position is still %s %.8f BTC; reconcile manually", closed, leg.venue, live.Side, live.SizeBTC))
 		}
 		h.recordCloseProof(tx, leg, closed, "order_fills", live)
 		return true, h.repo.UpdateTransaction(tx)

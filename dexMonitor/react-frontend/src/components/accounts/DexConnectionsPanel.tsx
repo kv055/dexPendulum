@@ -67,7 +67,7 @@ function VenueRow({
   onChanged: PanelProps['onChanged'];
 }) {
   const [open, setOpen] = useState(false);
-  const canEdit = venue.status !== 'unsupported';
+  const canEdit = venue.status !== 'unsupported' && Boolean(venue.bisq || venue.chat || venue.hodlhodl);
   return (
     <div className="grid gap-1 border-b border-border/60 pb-1.5 last:border-b-0 last:pb-0">
       <div className="flex items-start gap-2 text-xs">

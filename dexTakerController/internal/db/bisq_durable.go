@@ -55,6 +55,13 @@ func (BisqLease) TableName() string { return "bisq_execution_leases" }
 
 // AcceptBisqQuote commits the quote, transaction and financial reservations together.
 // The callback is pure: it must not call a venue or write any database state.
+const (
+	// DefaultBisqAcceptedDeadline bounds how long an accepted Bisq v1 execution
+	// may wait for CEX withdrawal batching, 1 mainnet confirmation, and Bisq
+	// wallet sync before taking the offer.
+	DefaultBisqAcceptedDeadline = 4 * time.Hour
+)
+
 func (r *TransactionRepository) AcceptBisqQuote(ctx context.Context, quoteID, key string, build func(*BisqExecutionQuote, time.Time) (*Transaction, error)) (*Transaction, error) {
 	var result Transaction
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -135,7 +142,11 @@ func (r *TransactionRepository) AcceptBisqQuote(ctx context.Context, quoteID, ke
 		if err := insert.Create(row).Error; err != nil {
 			return err
 		}
-		run = BisqExecutionRun{TransactionID: row.ID, QuoteID: quote.ID, RequestKey: key, Version: 2, Stage: BisqStageAccepted, DeadlineAt: now.Add(30 * time.Minute)}
+		deadline := now.Add(DefaultBisqAcceptedDeadline)
+		if meta, parseErr := ParseDexOfferCreation(row.DexOfferCreation); parseErr == nil && meta.BisqExecution != nil && !meta.BisqExecution.DeadlineAt.IsZero() && meta.BisqExecution.DeadlineAt.After(now) {
+			deadline = meta.BisqExecution.DeadlineAt
+		}
+		run = BisqExecutionRun{TransactionID: row.ID, QuoteID: quote.ID, RequestKey: key, Version: 2, Stage: BisqStageAccepted, DeadlineAt: deadline}
 		if err := tx.Create(&run).Error; err != nil {
 			return err
 		}

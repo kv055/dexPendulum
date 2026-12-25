@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"commons/peach"
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
@@ -25,9 +26,31 @@ func CheckDEXKey(ctx context.Context, cfg cexaccount.Config, provider string, ke
 		return checkRobosatsKey(ctx, cfg, apiKey)
 	case "HodlHodl":
 		return checkHodlHodlKey(ctx, cfg, key)
+	case "Peach":
+		return checkPeachKey(ctx, cfg, key)
 	default:
 		return nil, cexaccount.ErrUnsupportedProvider
 	}
+}
+
+func checkPeachKey(ctx context.Context, cfg cexaccount.Config, key db.APIKey) (map[string]string, error) {
+	net, err := peach.ParseNetwork(cfg.PeachNetwork)
+	if err != nil {
+		return nil, err
+	}
+	id, err := peach.NewIdentityFromMnemonic(strings.TrimSpace(key.APIKey), peach.IdentityOptions{
+		Network:              net,
+		ArmoredPGPPrivateKey: strings.TrimSpace(key.APISecret),
+		PGPPassphrase:        strings.TrimSpace(key.Passphrase),
+	})
+	if err != nil {
+		return nil, err
+	}
+	client := peach.NewClient(id, peach.ClientConfig{BaseURL: cfg.PeachBaseURL})
+	if _, err := client.GetSelfUser(ctx); err != nil {
+		return nil, err
+	}
+	return map[string]string{"peach_auth": cexaccount.PermGranted}, nil
 }
 
 func checkRobosatsKey(ctx context.Context, cfg cexaccount.Config, apiKey string) (map[string]string, error) {

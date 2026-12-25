@@ -738,6 +738,11 @@ start_release() {
   # per-service tags, Compose keeps its existing container unless its image or
   # service configuration actually changed.
   wait_for_running_dependencies
+  if [[ "$is_candidate" == true ]]; then
+    # Re-check immediately before container recreation to close the TOCTOU
+    # window across image pulls and migrations.
+    guard_active_trades || return 1
+  fi
   docker compose up -d --remove-orphans \
     --wait --wait-timeout "$STACK_WAIT_SEC" --no-build || return 1
   mapfile -t restart_services < <(
@@ -842,25 +847,35 @@ guard_active_trades() {
   if [[ -z "$pg_id" ]]; then
     return 0
   fi
-  active="$(docker compose -f "$base_compose_file" exec -T postgres sh -c '
-    psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-dexarb}" -tAc "
-      SELECT CASE
-        WHEN to_regclass('\''public.transactions'\'') IS NULL THEN '\'''\''
-        ELSE COALESCE((
-          SELECT string_agg(id::text || '\'':'\'' || COALESCE(status, '\''unknown'\''), '\'', '\'' ORDER BY id)
-          FROM transactions
-          WHERE deleted_at IS NULL
-            AND (
-              transaction_complete = FALSE
-              OR (trade_mode = '\''hedgeless_double_collateral'\'' AND btc_pool_refill_status IS DISTINCT FROM '\''restored'\'')
-            )
-        ), '\'''\'')
-      END;
+  if ! active="$(docker compose -f "$base_compose_file" exec -T postgres sh -c '
+    psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-dexarb}" -tAc "
+      SELECT string_agg(item, '\'', '\'') FROM (
+        SELECT '\''tx:'\'' || id::text || '\'':'\'' || COALESCE(status, '\''unknown'\'') AS item
+        FROM transactions
+        WHERE to_regclass('\''public.transactions'\'') IS NOT NULL
+          AND deleted_at IS NULL
+          AND (
+            transaction_complete = FALSE
+            OR (trade_mode = '\''hedgeless_double_collateral'\'' AND btc_pool_refill_status IS DISTINCT FROM '\''restored'\'')
+          )
+        UNION ALL
+        SELECT '\''swap:'\'' || id || '\'':'\'' || state AS item
+        FROM submarine_swaps
+        WHERE to_regclass('\''public.submarine_swaps'\'') IS NOT NULL
+          AND state NOT IN ('\''settled'\'', '\''refunded'\'', '\''failed'\'')
+        UNION ALL
+        SELECT '\''bisq_res:'\'' || resource || '\'':'\'' || transaction_id::text AS item
+        FROM bisq_execution_reservations
+        WHERE to_regclass('\''public.bisq_execution_reservations'\'') IS NOT NULL
+      ) active_ops;
     "
-  ' 2>/dev/null || true)"
+  ')"; then
+    echo "active-trade deploy guard failed to query Postgres; failing closed (set ALLOW_DEPLOY_WITH_ACTIVE_TRADES=true to override)" >&2
+    return 1
+  fi
   active="$(printf '%s' "$active" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
   if [[ -n "$active" ]]; then
-    echo "active trades in progress ($active); aborting candidate deploy before mutating the stack (set ALLOW_DEPLOY_WITH_ACTIVE_TRADES=true to override)" >&2
+    echo "active trades/swaps in progress ($active); aborting candidate deploy before mutating the stack (set ALLOW_DEPLOY_WITH_ACTIVE_TRADES=true to override)" >&2
     return 1
   fi
   return 0
