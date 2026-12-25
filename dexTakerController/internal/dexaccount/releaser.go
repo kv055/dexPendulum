@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"commons/peach"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq2"
@@ -48,6 +49,9 @@ type Releaser struct {
 	hodlhodl         *hodlhodl.Client
 	robosats         *robosats.Coordinator
 	mostro           *mostro.Manager
+	peach            *peach.Client
+	peachFactory     PeachFactory
+	rawTxFetcher     PeachRawTxFetcher
 	hhEscrow         HodlHodlEscrowConfig
 	bisqPollInterval time.Duration
 }
@@ -73,6 +77,12 @@ func NewReleaser(
 func (r *Releaser) WithMostro(m *mostro.Manager) *Releaser { r.mostro = m; return r }
 
 func (r *Releaser) WithBisq2(c *bisq2.Client) *Releaser { r.bisq2 = c; return r }
+
+func (r *Releaser) WithPeach(c *peach.Client) *Releaser { r.peach = c; return r }
+
+func (r *Releaser) WithPeachFactory(f PeachFactory) *Releaser { r.peachFactory = f; return r }
+
+func (r *Releaser) WithRawTxFetcher(f PeachRawTxFetcher) *Releaser { r.rawTxFetcher = f; return r }
 
 // ReleaseInput identifies the trade to release.
 type ReleaseInput struct {
@@ -160,6 +170,8 @@ func (r *Releaser) ReconcileRelease(ctx context.Context, in ReleaseInput) (*Rele
 				}, nil
 			}
 		}
+	case db.DexPeachBitcoin:
+		return r.reconcilePeachRelease(ctx, in.ContractID)
 	}
 	return nil, fmt.Errorf("no verified payout for %s contract %s", in.Exchange, in.ContractID)
 }
@@ -188,6 +200,8 @@ func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult
 		return r.releaseBisq2(ctx, contractID)
 	case db.DexRoboSats:
 		return r.releaseRoboSats(ctx, in.RequestID, contractID)
+	case db.DexPeachBitcoin:
+		return r.releasePeach(ctx, contractID)
 	default:
 		return nil, fmt.Errorf("dexaccount: release not supported for exchange %q", in.Exchange)
 	}
@@ -251,6 +265,8 @@ func (r *Releaser) ReturnSecurityDeposit(ctx context.Context, in SecurityDeposit
 	case db.DexHodlHodl:
 		return &SecurityDepositReturnResult{Method: "not_required"}, nil
 	case db.DexBisq2:
+		return &SecurityDepositReturnResult{Method: "not_required"}, nil
+	case db.DexPeachBitcoin:
 		return &SecurityDepositReturnResult{Method: "not_required"}, nil
 	default:
 		return nil, fmt.Errorf("dexaccount: security-deposit return not supported for exchange %q", in.Exchange)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -163,6 +164,40 @@ func (ndf *NetworkDataFetcher) TransactionConfirmations(ctx context.Context, txi
 		return 0, err
 	}
 	return status.Confirmations, nil
+}
+
+// FetchTransactionHex returns the raw consensus-serialized hex of txid,
+// preferring local Bitcoin Core RPC when configured and falling back to
+// mempool.space's /api/tx/:txid/hex endpoint.
+func (ndf *NetworkDataFetcher) FetchTransactionHex(ctx context.Context, txid string) (string, error) {
+	txid = strings.TrimSpace(txid)
+	if txid == "" {
+		return "", fmt.Errorf("bitcoin: txid is required")
+	}
+	if ndf.coreRPC != nil {
+		if rawHex, _, found, err := ndf.coreRPC.GetRawTransaction(ctx, txid); err == nil && found && strings.TrimSpace(rawHex) != "" {
+			return strings.TrimSpace(rawHex), nil
+		}
+	}
+	reqURL := ndf.apiBase() + "/api/tx/" + txid + "/hex"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("bitcoin: create raw tx request: %w", err)
+	}
+	req.Header.Set("User-Agent", ndf.userAgent)
+	resp, err := ndf.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("bitcoin: raw tx request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("bitcoin: raw tx %s: %w", txid, apierror.FromResponse(resp, "mempool.space"))
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", fmt.Errorf("bitcoin: read raw tx %s: %w", txid, err)
+	}
+	return strings.TrimSpace(string(raw)), nil
 }
 
 func (ndf *NetworkDataFetcher) fetchTipHeight(ctx context.Context) (int64, error) {

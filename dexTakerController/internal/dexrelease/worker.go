@@ -318,10 +318,10 @@ func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db
 	}
 	result, err := w.releaser.Release(ctx, in)
 	if err != nil || result == nil {
-		// If Bisq explicitly reported the buyer has not marked payment started
-		// yet, ConfirmPaymentReceived was never sent: clear the intent so the
-		// periodic sweep can retry cleanly once the buyer clicks Payment Started.
-		if errors.Is(err, dexaccount.ErrBisqAwaitingBuyerPaymentStarted) {
+		// If Bisq or Peach explicitly reported the buyer has not marked payment
+		// made/started yet, no confirm/release call was sent: clear the intent
+		// so the periodic sweep can retry cleanly once the buyer confirms.
+		if errors.Is(err, dexaccount.ErrBisqAwaitingBuyerPaymentStarted) || errors.Is(err, dexaccount.ErrPeachAwaitingBuyerPaymentMade) {
 			meta.ReleaseIntent = nil
 			if cleared, mErr := db.MarshalDexOfferCreation(*meta); mErr == nil {
 				tx.DexOfferCreation = cleared
@@ -597,6 +597,8 @@ func deriveExchange(tx *db.Transaction, meta db.DexOfferMeta) string {
 		return "bisq2"
 	case db.DexRoboSats:
 		return "robosats"
+	case db.DexPeachBitcoin:
+		return "peachbitcoin"
 	default:
 		return strings.ToLower(string(tx.Dex))
 	}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"commons/peach"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
@@ -17,6 +18,7 @@ type fakeStore struct {
 	hodlhodl  []db.HodlHodlInstructionMapping
 	templates []db.ActiveChatTemplate
 	upserted  *db.HodlHodlInstructionMapping
+	payouts   map[string]*peach.AccountPayoutInfo
 }
 
 func (f *fakeStore) ListLinkedPaymentMethods(context.Context) ([]db.LinkedPaymentMethod, error) {
@@ -50,6 +52,22 @@ func (f *fakeStore) GetHodlHodlInstructionMapping(_ context.Context, method stri
 func (f *fakeStore) UpsertHodlHodlInstructionMapping(_ context.Context, m db.HodlHodlInstructionMapping) (*db.HodlHodlInstructionMapping, error) {
 	f.upserted = &m
 	return &m, nil
+}
+func (f *fakeStore) GetPeachAccountPayoutInfo(_ context.Context, method string) (*peach.AccountPayoutInfo, error) {
+	if f.payouts == nil {
+		return nil, nil
+	}
+	return f.payouts[strings.ToLower(method)], nil
+}
+
+func configuredPeachFactory(t *testing.T) PeachFactory {
+	t.Helper()
+	id, err := peach.NewIdentityFromMnemonic("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", peach.IdentityOptions{Network: peach.NetworkRegtest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := peach.NewClient(id, peach.ClientConfig{})
+	return func(context.Context) (*peach.Client, error) { return client, nil }
 }
 
 type fakeBisq struct {
@@ -151,8 +169,8 @@ func TestReportUnlinkedBisqAccountIsCandidateNotConnected(t *testing.T) {
 	if hh := venueByDex(t, report.Methods[0], "hodlhodl"); hh.Status != StatusNeedsSetup {
 		t.Fatalf("hodlhodl status = %s, want needs_setup without an API key", hh.Status)
 	}
-	if peach := venueByDex(t, report.Methods[0], "peachbitcoin"); peach.Status != StatusUnsupported {
-		t.Fatalf("peach status = %s, want unsupported", peach.Status)
+	if peach := venueByDex(t, report.Methods[0], "peachbitcoin"); peach.Status != StatusNeedsSetup {
+		t.Fatalf("peach status = %s, want needs_setup without Peach seed", peach.Status)
 	}
 }
 
@@ -250,7 +268,17 @@ func TestCheckConnection(t *testing.T) {
 		t.Fatalf("chat venues are covered by the template check: %v", err)
 	}
 	if err := svc.CheckConnection(ctx, "peachbitcoin", "Revolut", "EUR"); err == nil {
-		t.Fatal("peach passed although taking Peach offers is unsupported")
+		t.Fatal("peach passed without Peach seed configured")
+	}
+	svc.WithPeach(configuredPeachFactory(t))
+	if err := svc.CheckConnection(ctx, "peachbitcoin", "Revolut", "EUR"); err == nil {
+		t.Fatal("peach passed without linked payout info")
+	}
+	store.payouts = map[string]*peach.AccountPayoutInfo{
+		"revolut": {Provider: "Revolut", PaymentTag: "@ada"},
+	}
+	if err := svc.CheckConnection(ctx, "peachbitcoin", "Revolut", "EUR"); err != nil {
+		t.Fatalf("peach with valid Revolut payout info: %v", err)
 	}
 }
 

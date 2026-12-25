@@ -471,7 +471,7 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		return w.parkTakenFundingReview(tx, fmt.Errorf("mostro: legacy execution needs manual recovery"))
 	}
 	if meta.Execution == nil || strings.EqualFold(exchange, "mostro") || (strings.EqualFold(exchange, "robosats") && meta.Execution["robosats_funded"] != true) {
-		if strings.EqualFold(exchange, "hodlhodl") || strings.EqualFold(exchange, "bisq") {
+		if strings.EqualFold(exchange, "hodlhodl") || strings.EqualFold(exchange, "bisq") || strings.EqualFold(exchange, "peachbitcoin") {
 			meta.TakeIntent = &db.VenueIntent{Exchange: exchange, Reference: offerID, StartedAt: time.Now().UTC()}
 			raw, err := db.MarshalDexOfferCreation(meta)
 			if err != nil {
@@ -690,8 +690,8 @@ func relayLightningBudget(tx *db.Transaction, meta db.DexOfferMeta) (paymentSat,
 		}
 	}
 	// A withdrawal reserve or a lower actual network fee must never
-	// increase the principal sent to a HodlHodl contract.
-	if meta.ResolvedRoute != nil && strings.EqualFold(meta.Exchange(), "hodlhodl") {
+	// increase the principal sent to a HodlHodl or Peach contract.
+	if meta.ResolvedRoute != nil && (strings.EqualFold(meta.Exchange(), "hodlhodl") || strings.EqualFold(meta.Exchange(), "peachbitcoin")) {
 		amountBTC = meta.ResolvedRoute.BTCAmount
 	}
 	return dexaccount.BTCToSats(amountBTC), routingFeeSat
@@ -1049,6 +1049,8 @@ func deriveExchange(tx *db.Transaction, meta db.DexOfferMeta) string {
 		return "bisq2"
 	case db.DexRoboSats:
 		return "robosats"
+	case db.DexPeachBitcoin:
+		return "peachbitcoin"
 	default:
 		return strings.ToLower(string(tx.Dex))
 	}

@@ -50,6 +50,7 @@ import (
 	"commons/logging"
 	"commons/metrics"
 	"commons/mmcapabilities"
+	"commons/peach"
 	"commons/telegram"
 	"commons/tracing"
 	boltzlib "github.com/BoltzExchange/boltz-client/v2/pkg/boltz"
@@ -103,6 +104,10 @@ func main() {
 	boltzURL := strings.TrimRight(envOr("BOLTZ_URL", ""), "/")
 	bisq2RESTHost := envOr("BISQ2_REST_HOST", "")
 	bisq2APIPassword := envOr("BISQ2_API_PASSWORD", "")
+	peachBaseURL := envOr("PEACH_API_URL", "")
+	peachNetwork := envOr("PEACH_NETWORK", "mainnet")
+	peachMnemonic := envOr("PEACH_MNEMONIC", "")
+	peachReturnAddress := strings.TrimSpace(envOr("PEACH_RETURN_ADDRESS", ""))
 	telegramCfg := telegram.LoadConfig("DEXTAKER")
 	torProxyURL := envOr("TOR_PROXY_URL", "")
 	// The same secret gates every inbound API/WS route (except health, metrics
@@ -356,6 +361,23 @@ func main() {
 		mostroTaker = mostroManager
 	}
 	dexTaker := dexaccount.NewTaker(repo, bq, hh, rs, mostroTaker).WithBisq2(b2)
+	peachCache := newPeachClientCache(repo, peachBaseURL, peachNetwork, peachMnemonic)
+	peachFactory := peachCache.Client
+	var liveLNDClient atomic.Pointer[lnd.Client]
+	peachReturnAddrFn := func(addrCtx context.Context) (string, error) {
+		if peachReturnAddress != "" {
+			return peachReturnAddress, nil
+		}
+		if client := liveLNDClient.Load(); client != nil {
+			return client.NewAddress(addrCtx)
+		}
+		if primary, err := repo.GetPrimaryWalletAddress(); err == nil && primary != nil && strings.TrimSpace(primary.Address) != "" {
+			return strings.TrimSpace(primary.Address), nil
+		}
+		return "", fmt.Errorf("LND wallet is not initialized and PEACH_RETURN_ADDRESS is not set")
+	}
+	dexTaker.WithPeachFactory(peachFactory).WithPeachReturnAddress(peachReturnAddrFn)
+	dexPaymentResolver.WithPeachFactory(peachFactory)
 	robosatsRegistry := robosats.RegistryFromOnions(robosats.DefaultCoordinatorURLs)
 	if registry, err := robosats.LoadFederation(ctx, &http.Client{Timeout: 10 * time.Second}, robosatsRegistry, envOr("ROBOSATS_FEDERATION_URL", robosats.DefaultFederationURL)); err != nil {
 		log.Printf("RoboSats federation unavailable; only configured coordinator IDs can be used: %v", err)
@@ -418,7 +440,7 @@ func main() {
 		EncryptedSeed:   hhEscrowSeed,
 		PaymentPassword: hhEscrowPaymentPassword,
 	})
-	dexReleaser.WithMostro(mostroManager).WithBisq2(b2)
+	dexReleaser.WithMostro(mostroManager).WithBisq2(b2).WithPeachFactory(peachFactory).WithRawTxFetcher(btc)
 	if mostroManager != nil {
 		dexPaymentResolver.WithMostro(mostroManager)
 	}
@@ -439,6 +461,8 @@ func main() {
 		CoinbaseBaseURL:       coinbaseBaseURL,
 		CoinbaseINTXBaseURL:   envOr("COINBASE_INTX_API_BASE_URL", ""),
 		RobosatsBaseURL:       robosatsURL,
+		PeachBaseURL:          peachBaseURL,
+		PeachNetwork:          peachNetwork,
 		TorProxyURL:           torProxyURL,
 	})
 	cexAccountService := cexaccount.NewService(repo, cexaccount.Config{
@@ -450,6 +474,8 @@ func main() {
 		CoinbaseBaseURL:       coinbaseBaseURL,
 		CoinbaseINTXBaseURL:   envOr("COINBASE_INTX_API_BASE_URL", ""),
 		RobosatsBaseURL:       robosatsURL,
+		PeachBaseURL:          peachBaseURL,
+		PeachNetwork:          peachNetwork,
 		TorProxyURL:           torProxyURL,
 	}).WithCapabilities(capabilityStore)
 	whitelistFetcher := pretrade.WhitelistFetcherFunc(func(ctx context.Context, provider string) ([]string, error) {
@@ -585,7 +611,7 @@ func main() {
 			return nil, err
 		}
 		return client, nil
-	})
+	}).WithPeach(peachFactory)
 	preTradeChecker.SetDexConnections(dexConnections)
 	preTradeChecker.SetPaymentNotificationPolicy(preTradeSettingsRepo)
 	preTradeChecker.SetHedgeMargin(pretrade.HedgeMarginCheckerFunc(cexAccountService.CheckHedgeMargin))
@@ -672,6 +698,7 @@ func main() {
 		WithMostro(mostroManager).
 		WithTelegramRelay(telegramSvc, anomalyNotifier).
 		WithBisq(bq).
+		WithPeachFactory(peachFactory).
 		WithHedgeCloser(cexAccountService)
 	if limits.WorkersEnabled {
 		apiServer = apiServer.WithDexRelease(dexReleaseWorker, dexReleaseToken)
@@ -921,6 +948,7 @@ func main() {
 			return nil
 		}))
 		cexAccountService.WithLND(lndClient)
+		liveLNDClient.Store(lndClient)
 		bisqExec.SetFeeEstimator(lndClient)
 		if mostroManager != nil {
 			mostroManager.Wallet = lndClient
@@ -1326,6 +1354,80 @@ func robosatsAuthTokenFromDB(ctx context.Context, repo exchangeAPIKeyRepo) (stri
 		}
 	}
 	return "", nil
+}
+
+type peachCredRepo interface {
+	GetLatestSeedForProvider(ctx context.Context, provider string) (string, error)
+	GetActiveAPIKeysForProvider(ctx context.Context, provider string) ([]db.APIKey, error)
+}
+
+type peachClientCache struct {
+	repo        peachCredRepo
+	baseURL     string
+	network     string
+	envMnemonic string
+
+	mu          sync.Mutex
+	fingerprint string
+	client      *peach.Client
+}
+
+func newPeachClientCache(repo peachCredRepo, baseURL, network, envMnemonic string) *peachClientCache {
+	return &peachClientCache{
+		repo:        repo,
+		baseURL:     strings.TrimSpace(baseURL),
+		network:     strings.TrimSpace(network),
+		envMnemonic: strings.TrimSpace(envMnemonic),
+	}
+}
+
+func (p *peachClientCache) Client(ctx context.Context) (*peach.Client, error) {
+	var mnemonic, pgpPriv, pgpPass string
+	if p.repo != nil {
+		if seed, err := p.repo.GetLatestSeedForProvider(ctx, "Peach"); err == nil && strings.TrimSpace(seed) != "" {
+			mnemonic = strings.TrimSpace(seed)
+		}
+		if mnemonic == "" {
+			if keys, err := p.repo.GetActiveAPIKeysForProvider(ctx, "Peach"); err == nil {
+				for _, k := range keys {
+					if m := strings.TrimSpace(k.APIKey); m != "" {
+						mnemonic = m
+						pgpPriv = strings.TrimSpace(k.APISecret)
+						pgpPass = strings.TrimSpace(k.Passphrase)
+						break
+					}
+				}
+			}
+		}
+	}
+	if mnemonic == "" {
+		mnemonic = p.envMnemonic
+	}
+	if mnemonic == "" {
+		return nil, fmt.Errorf("no Peach seed phrase is configured; add one under Trading Accounts → Peach Bitcoin (Seeds) or PEACH_MNEMONIC")
+	}
+
+	fp := p.baseURL + "\x00" + p.network + "\x00" + mnemonic + "\x00" + pgpPriv + "\x00" + pgpPass
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.client != nil && p.fingerprint == fp {
+		return p.client, nil
+	}
+	net, err := peach.ParseNetwork(p.network)
+	if err != nil {
+		return nil, err
+	}
+	id, err := peach.NewIdentityFromMnemonic(mnemonic, peach.IdentityOptions{
+		Network:              net,
+		ArmoredPGPPrivateKey: pgpPriv,
+		PGPPassphrase:        pgpPass,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize Peach identity: %w", err)
+	}
+	p.client = peach.NewClient(id, peach.ClientConfig{BaseURL: p.baseURL})
+	p.fingerprint = fp
+	return p.client, nil
 }
 
 func ensurePrimaryDepositAddress(

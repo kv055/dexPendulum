@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"commons/peach"
 	"commons/telegram"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
@@ -37,6 +38,9 @@ func styleFor(exchange string) paymentStyle {
 	case db.DexHodlHodl:
 		// HodlHodl payment details live in the contract; chat is for operator relay only.
 		return styleStructured
+	case db.DexPeachBitcoin:
+		// Peach payment details are PGP-encrypted in the contract; chat is for operator relay only.
+		return styleStructured
 	default:
 		return styleUnknown
 	}
@@ -60,6 +64,8 @@ type PaymentResolver struct {
 	robosats        *robosats.Client
 	roboCoordinator *robosats.Coordinator
 	robosatsDial    func(coordinatorID, token string) (*robosats.Client, error)
+	peach           *peach.Client
+	peachFactory    PeachFactory
 }
 
 // NewPaymentResolver creates a PaymentResolver backed by the configured DEX clients.
@@ -92,6 +98,16 @@ func (p *PaymentResolver) WithRoboSatsDial(dial func(coordinatorID, token string
 	return p
 }
 
+func (p *PaymentResolver) WithPeach(c *peach.Client) *PaymentResolver {
+	p.peach = c
+	return p
+}
+
+func (p *PaymentResolver) WithPeachFactory(f PeachFactory) *PaymentResolver {
+	p.peachFactory = f
+	return p
+}
+
 // IsStructuredVenue reports whether a venue exposes details in the trade object (so the
 // one-shot FetchCounterparty applies) rather than via chat.
 func (p *PaymentResolver) IsStructuredVenue(exchange string) bool {
@@ -117,6 +133,9 @@ type counterpartyEnvelope struct {
 func (p *PaymentResolver) FetchCounterparty(ctx context.Context, exchange string, execution map[string]any) (json.RawMessage, error) {
 	switch styleFor(exchange) {
 	case styleStructured:
+		if db.DexPlatformFromSlug(exchange) == db.DexPeachBitcoin {
+			return p.fetchPeach(ctx, exchange, execution)
+		}
 		return p.fetchBisq(ctx, exchange, execution)
 	case styleChat:
 		return nil, fmt.Errorf("dexaccount: %q uses the chat flow; call CaptureChatPayment", exchange)
@@ -269,6 +288,11 @@ func (p *PaymentResolver) tradeChat(ctx context.Context, exchange string) (Trade
 			return nil, fmt.Errorf("hodlhodl client is not configured")
 		}
 		return hodlhodlChat{client: p.hodlhodl}, nil
+	case db.DexPeachBitcoin:
+		if p.peach == nil && p.peachFactory == nil {
+			return nil, fmt.Errorf("peach client is not configured")
+		}
+		return peachChat{resolve: p.peachClient}, nil
 	case db.DexBisq:
 		return nil, fmt.Errorf("%w: Bisq1 daemon API exposes no trade-chat transport", tradechat.ErrTradeChatUnavailable)
 	default:

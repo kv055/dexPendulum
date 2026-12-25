@@ -279,5 +279,10 @@ func requiresPaymentRequest(exchange string) bool {
 }
 
 func relayOnlyVenue(exchange string) bool {
-	return db.DexPlatformFromSlug(exchange) == db.DexHodlHodl
+	switch db.DexPlatformFromSlug(exchange) {
+	case db.DexHodlHodl, db.DexPeachBitcoin:
+		return true
+	default:
+		return false
+	}
 }

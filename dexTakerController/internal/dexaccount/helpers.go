@@ -53,5 +53,6 @@ func StringField(m map[string]any, key string) string {
 // LooksLikeOnChainAddress returns true if addr looks like a Bitcoin on-chain address.
 func LooksLikeOnChainAddress(addr string) bool {
 	addr = strings.TrimSpace(addr)
-	return strings.HasPrefix(addr, "bc1") || strings.HasPrefix(addr, "1") || strings.HasPrefix(addr, "3") || strings.HasPrefix(addr, "tb1")
+	lower := strings.ToLower(addr)
+	return strings.HasPrefix(lower, "bc1") || strings.HasPrefix(lower, "tb1") || strings.HasPrefix(lower, "bcrt1") || strings.HasPrefix(addr, "1") || strings.HasPrefix(addr, "3")
 }

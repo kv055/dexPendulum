@@ -109,8 +109,20 @@ func TestAfterFundedBisq1Unavailable(t *testing.T) {
 	}
 }
 
+func TestAfterFundedPeachRegistersOnly(t *testing.T) {
+	chat := &fakeChat{}
+	templates := &fakeTemplates{}
+	relay := &fakeRelay{}
+	if err := New(fakeFactory{chat: chat}, templates, relay).AfterFunded(context.Background(), tradeTx(t, "peachbitcoin")); err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.sent) != 0 || templates.called != 0 || relay.called != 1 {
+		t.Fatalf("sent=%v templates=%d relay=%d", chat.sent, templates.called, relay.called)
+	}
+}
+
 func TestAfterFundedRejectsUnknownExchange(t *testing.T) {
-	err := New(fakeFactory{}, nil, &fakeRelay{}).AfterFunded(context.Background(), tradeTx(t, "peachbitcoin"))
+	err := New(fakeFactory{}, nil, &fakeRelay{}).AfterFunded(context.Background(), tradeTx(t, "unknownvenue"))
 	if !errors.Is(err, ErrUnsupportedExchange) {
 		t.Fatalf("err = %v", err)
 	}

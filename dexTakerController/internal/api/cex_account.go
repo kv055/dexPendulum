@@ -194,7 +194,7 @@ func (s *Server) handleCexTradeflow(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch strings.ToLower(strings.TrimSpace(req.Dex)) {
-		case "bisq", "hodlhodl", "robosats":
+		case "bisq", "hodlhodl", "robosats", "peachbitcoin":
 		default:
 			writeError(w, http.StatusBadRequest, tradeflow.ErrHedgelessDEX(req.Dex))
 			return

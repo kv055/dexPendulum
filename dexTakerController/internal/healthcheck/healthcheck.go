@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"commons/peach"
 	"dexTakerController/internal/bitcoin"
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
@@ -57,6 +58,12 @@ type hodlPositionSource interface {
 	GetContract(ctx context.Context, contractID string) (*hodlhodl.Contract, error)
 	IsContractCompleted(ctx context.Context, contractID string) (bool, error)
 }
+
+type peachPositionSource interface {
+	GetContract(ctx context.Context, contractID string) (*peach.Contract, error)
+}
+
+type peachClientResolver func(ctx context.Context) (*peach.Client, error)
 
 // reviewFlagger records an operator-facing review reason without changing the
 // row's status, so the workers that own it keep running.
@@ -114,6 +121,8 @@ type HealthChecker struct {
 	btc                     bitcoinTransactionSource
 	hodlhodl                hodlPositionSource
 	bisq                    bisqPositionSource
+	peach                   peachPositionSource
+	peachFactory            peachClientResolver
 	resolver                paymentResolver
 	robosats                roboSatsOrderSource
 	hedge                   hedgeCloseSource
@@ -221,6 +230,28 @@ func (h *HealthChecker) WithBisq(bq *bisq.Client) *HealthChecker {
 		h.bisq = bq
 	}
 	return h
+}
+
+// WithPeach wires a static Peach client for contract monitoring & release verification.
+func (h *HealthChecker) WithPeach(p peachPositionSource) *HealthChecker {
+	h.peach = p
+	return h
+}
+
+// WithPeachFactory wires a hot-reloading Peach client factory for contract monitoring.
+func (h *HealthChecker) WithPeachFactory(f func(ctx context.Context) (*peach.Client, error)) *HealthChecker {
+	h.peachFactory = f
+	return h
+}
+
+func (h *HealthChecker) resolvePeach(ctx context.Context) (peachPositionSource, error) {
+	if h.peachFactory != nil {
+		return h.peachFactory(ctx)
+	}
+	if h.peach != nil {
+		return h.peach, nil
+	}
+	return nil, fmt.Errorf("peach client is not configured")
 }
 
 // WithHedgeCloser wires the futures hedge closer used to unwind the
@@ -611,6 +642,8 @@ func (h *HealthChecker) verifyDexPositionTaken(ctx context.Context, tx *db.Trans
 		return h.verifyRoboSatsPositionTaken(ctx, tx)
 	case db.DexBisq2:
 		return h.captureChatPayment(ctx, tx)
+	case db.DexPeachBitcoin:
+		return h.verifyPeachPositionTaken(ctx, tx)
 	default:
 		return fmt.Errorf("verifyDexPositionTaken: unknown DEX %q", tx.Dex)
 	}
@@ -655,6 +688,8 @@ func (h *HealthChecker) verifyDexPositionReleased(ctx context.Context, tx *db.Tr
 		}
 	case db.DexRoboSats:
 		return h.verifyRoboSatsPositionReleased(ctx, tx)
+	case db.DexPeachBitcoin:
+		return h.verifyPeachPositionReleased(ctx, tx)
 	default:
 		return fmt.Errorf("verifyDexPositionReleased: unknown DEX %q", tx.Dex)
 	}
@@ -1083,4 +1118,86 @@ func (h *HealthChecker) verifyRoboSatsPositionReleased(ctx context.Context, tx *
 		h.flagForReview(ctx, tx, review),
 		h.notifyAnomalyOnce(ctx, tx, ref, fmt.Sprintf("robosats_status:%d", pos.Status), reason, detail),
 	)
+}
+
+func (h *HealthChecker) verifyPeachPositionTaken(ctx context.Context, tx *db.Transaction) error {
+	if err := h.captureStructuredPayment(ctx, tx); err != nil {
+		return err
+	}
+	client, err := h.resolvePeach(ctx)
+	if err != nil {
+		return fmt.Errorf("verifyPeachPositionTaken: %w", err)
+	}
+	contractID, err := dexContractID(tx)
+	if err != nil {
+		return fmt.Errorf("verifyPeachPositionTaken: %w", err)
+	}
+	contract, err := client.GetContract(ctx, contractID)
+	if err != nil {
+		return fmt.Errorf("verifyPeachPositionTaken: %w", err)
+	}
+	if contract == nil {
+		return nil
+	}
+	switch {
+	case contract.DisputeActive || strings.EqualFold(contract.TradeStatus, "dispute"):
+		detail := fmt.Sprintf("tx=%d status=%s dispute_reason=%s", tx.ID, contract.TradeStatus, strings.TrimSpace(contract.DisputeReason))
+		return errors.Join(
+			h.flagForReview(ctx, tx, "Peach dispute: "+valueOr(contract.DisputeReason, contract.TradeStatus)),
+			h.notifyAnomalyOnce(ctx, tx, contractID, "peach_dispute", "peach contract in dispute; handle mediation in Peach", detail),
+		)
+	case contract.Canceled || strings.EqualFold(contract.TradeStatus, "tradeCanceled") || strings.EqualFold(contract.TradeStatus, "confirmCancelation"):
+		detail := fmt.Sprintf("tx=%d status=%s canceled_by=%s", tx.ID, contract.TradeStatus, strings.TrimSpace(contract.CanceledBy))
+		return errors.Join(
+			h.flagForReview(ctx, tx, "Peach contract canceled: "+contract.TradeStatus),
+			h.notifyAnomalyOnce(ctx, tx, contractID, "peach_canceled:"+contract.TradeStatus, "peach contract canceled or cancellation requested", detail),
+		)
+	case strings.EqualFold(contract.TradeStatus, "fundingAmountDifferent") || strings.EqualFold(contract.TradeStatus, "wrongAmountFundedOnContractRefundWaiting"):
+		detail := fmt.Sprintf("tx=%d status=%s amount=%d", tx.ID, contract.TradeStatus, contract.Amount)
+		return errors.Join(
+			h.flagForReview(ctx, tx, "Peach funding mismatch: "+contract.TradeStatus),
+			h.notifyAnomalyOnce(ctx, tx, contractID, "peach_funding:"+contract.TradeStatus, "peach escrow funded with wrong amount", detail),
+		)
+	case strings.EqualFold(contract.TradeStatus, "paymentTooLate"):
+		detail := fmt.Sprintf("tx=%d status=%s fiat=%.2f %s", tx.ID, contract.TradeStatus, tx.FiatAmount, tx.FiatCurrency)
+		return errors.Join(
+			h.flagForReview(ctx, tx, "Peach buyer payment overdue"),
+			h.notifyAnomalyOnce(ctx, tx, contractID, "peach_payment_too_late", "peach buyer payment window expired", detail),
+		)
+	}
+	return nil
+}
+
+func (h *HealthChecker) verifyPeachPositionReleased(ctx context.Context, tx *db.Transaction) error {
+	if tx.TransactionComplete {
+		return nil
+	}
+	client, err := h.resolvePeach(ctx)
+	if err != nil {
+		return fmt.Errorf("verifyPeachPositionReleased: %w", err)
+	}
+	contractID, err := dexContractID(tx)
+	if err != nil {
+		return fmt.Errorf("verifyPeachPositionReleased: %w", err)
+	}
+	contract, err := client.GetContract(ctx, contractID)
+	if err != nil {
+		return fmt.Errorf("verifyPeachPositionReleased: %w", err)
+	}
+	if contract == nil {
+		return nil
+	}
+	if contract.DisputeActive || strings.EqualFold(contract.TradeStatus, "dispute") {
+		return errors.Join(
+			h.flagForReview(ctx, tx, "Peach dispute after release"),
+			h.notifyAnomalyOnce(ctx, tx, contractID, "peach_release_dispute", "peach contract entered dispute after release", fmt.Sprintf("tx=%d status=%s", tx.ID, contract.TradeStatus)),
+		)
+	}
+	if contract.TradeStatus == "tradeCompleted" || contract.TradeStatus == "rateUser" ||
+		(contract.PaymentConfirmed != nil && strings.TrimSpace(contract.ReleaseTxID) != "") {
+		if err := h.completeReleasedTransaction(ctx, tx); err != nil {
+			return fmt.Errorf("verifyPeachPositionReleased: %w", err)
+		}
+	}
+	return nil
 }

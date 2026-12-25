@@ -1472,7 +1472,7 @@ func validate(o Order) error {
 			return RouteProblem("tradeflow: fiat_amount must be greater than zero in hedgeless mode")
 		}
 		switch strings.ToLower(strings.TrimSpace(o.Dex)) {
-		case "bisq", "hodlhodl", "robosats":
+		case "bisq", "hodlhodl", "robosats", "peachbitcoin":
 		default:
 			return ErrHedgelessDEX(o.Dex)
 		}
