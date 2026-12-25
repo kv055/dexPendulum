@@ -17,6 +17,7 @@ import (
 	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/pretrade"
+	lnd "dexTakerController/internal/wallethub"
 )
 
 const (
@@ -33,6 +34,7 @@ const (
 // durable step driver.
 type BisqDaemonAdapter interface {
 	RequireGuardVersion(ctx context.Context) error
+	RequireNetworkReady(ctx context.Context) error
 	RequireFundingAddress(ctx context.Context, address string) error
 	FundingAddressConfirmedSats(ctx context.Context, address string) (int64, error)
 	GuardedTakeOffer(ctx context.Context, offerID string, params bisq.GuardedTakeOfferParams) (*bisq.Trade, error)
@@ -52,6 +54,13 @@ type labeledOnChainSender interface {
 	SendOnChainWithLabel(ctx context.Context, address string, amountSat, satPerVbyte int64, label string) (string, error)
 	FindLabeledSend(ctx context.Context, address string, amountSat int64, label string) (string, bool, error)
 }
+
+type preparedFundingSender interface {
+	PrepareFunding(ctx context.Context, address string, amount, maxFee, satPerVByte uint64, deadline time.Time) (*lnd.PreparedFunding, error)
+	PublishPreparedFundingWithLabel(ctx context.Context, p lnd.PreparedFunding, label string, deadline time.Time) error
+}
+
+const bisqEstimatedLNDTxVBytes = uint64(250)
 
 // ProductionBisqStepDriver binds bisqexec's durable action ledger to real
 // Binance/CEX, LND, Bitcoin Core, and guarded Bisq v1 daemon adapters.
@@ -123,6 +132,9 @@ func (d *ProductionBisqStepDriver) Ready(ctx context.Context, order Order) error
 		return errors.New("bisq: valid v2 execution plan is required")
 	}
 	if err := d.Bisq.RequireGuardVersion(ctx); err != nil {
+		return err
+	}
+	if err := d.Bisq.RequireNetworkReady(ctx); err != nil {
 		return err
 	}
 	if err := d.Bisq.RequireFundingAddress(ctx, plan.FundingAddress); err != nil {
@@ -302,6 +314,9 @@ func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.B
 		if err := d.Bisq.RequireGuardVersion(ctx); err != nil {
 			return nil, err
 		}
+		if err := d.Bisq.RequireNetworkReady(ctx); err != nil {
+			return nil, err
+		}
 		if err := d.Bisq.RequireFundingAddress(ctx, plan.FundingAddress); err != nil {
 			return nil, err
 		}
@@ -335,7 +350,20 @@ func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.B
 		if paymentMethod == "" {
 			paymentMethod = strings.TrimSpace(report.ResolvedPaymentMethod)
 		}
-		plannedBuy := math.Max(order.BTCAmount, order.RequiredBTCLiquidity-order.SecurityDepositBTC) + order.CEXWithdrawalFeeBTC
+		// Budget both the LND->Bisq send miner fee and Bisq's WithdrawFunds
+		// deposit-return miner fee so the LND pool reliably returns to
+		// BTCPoolTargetBTC after refill + deposit return instead of parking
+		// needs_review on every trade.
+		onChainFeeReserveSats := plan.MaxFundingFeeSats
+		if plan.SecurityDepositSats > 0 {
+			depositReturnReserve := plan.MiningFeeSats
+			if plan.MaxFundingFeeSats > depositReturnReserve {
+				depositReturnReserve = plan.MaxFundingFeeSats
+			}
+			onChainFeeReserveSats += depositReturnReserve
+		}
+		plannedBuy := math.Max(order.BTCAmount, order.RequiredBTCLiquidity-order.SecurityDepositBTC) +
+			dexaccount.SatsToBTC(int64(onChainFeeReserveSats)) + order.CEXWithdrawalFeeBTC
 		plannedBuy += spotFeeReserveBTC(order, plannedBuy)
 		if normalizer, ok := d.TF.svc.(spotSizeNormalizer); ok {
 			normalized, normErr := normalizer.NormalizeSpotSize(ctx, order.Provider, order.FiatCurrency, plannedBuy)
@@ -407,6 +435,9 @@ func (d *ProductionBisqStepDriver) hedgefullPreTradeStep(order Order, plan *db.B
 	}
 	runCheck := func(ctx context.Context) (json.RawMessage, error) {
 		if err := d.Bisq.RequireGuardVersion(ctx); err != nil {
+			return nil, err
+		}
+		if err := d.Bisq.RequireNetworkReady(ctx); err != nil {
 			return nil, err
 		}
 		if err := d.Bisq.RequireFundingAddress(ctx, plan.FundingAddress); err != nil {
@@ -517,9 +548,30 @@ func (d *ProductionBisqStepDriver) lndFundBisqStep(order Order, plan *db.BisqExe
 			if err := markHedgelessFundingInitiated(d.TF.store, order.TransactionID, plan.FundingAddress); err != nil {
 				return nil, err
 			}
-			txid, err := sender.SendOnChainWithLabel(ctx, plan.FundingAddress, int64(plan.TotalToPaySats), feeRate, externalKey)
-			if err != nil {
-				return nil, fmt.Errorf("LND to Bisq wallet: %w", err)
+			var txid string
+			if prep, ok := d.TF.hedgelessWallet.(preparedFundingSender); ok && plan.MaxFundingFeeSats > 0 {
+				deadline := plan.DeadlineAt
+				if deadline.IsZero() {
+					deadline = time.Now().Add(3 * time.Minute)
+				}
+				prepared, prepErr := prep.PrepareFunding(ctx, plan.FundingAddress, plan.TotalToPaySats, plan.MaxFundingFeeSats, uint64(feeRate), deadline)
+				if prepErr != nil {
+					return nil, fmt.Errorf("prepare fee-capped LND funding to Bisq wallet: %w", prepErr)
+				}
+				if pubErr := prep.PublishPreparedFundingWithLabel(ctx, *prepared, externalKey, deadline); pubErr != nil {
+					return nil, fmt.Errorf("publish LND funding to Bisq wallet: %w", pubErr)
+				}
+				txid = prepared.TxID
+			} else {
+				if plan.MaxFundingFeeSats > 0 && uint64(feeRate)*bisqEstimatedLNDTxVBytes > plan.MaxFundingFeeSats {
+					return nil, fmt.Errorf("estimated LND funding fee (%d sat/vB * %d vB = %d sats) exceeds max_funding_fee_sats (%d)",
+						feeRate, bisqEstimatedLNDTxVBytes, uint64(feeRate)*bisqEstimatedLNDTxVBytes, plan.MaxFundingFeeSats)
+				}
+				var sendErr error
+				txid, sendErr = sender.SendOnChainWithLabel(ctx, plan.FundingAddress, int64(plan.TotalToPaySats), feeRate, externalKey)
+				if sendErr != nil {
+					return nil, fmt.Errorf("LND to Bisq wallet: %w", sendErr)
+				}
 			}
 			if strings.TrimSpace(txid) == "" {
 				return nil, errors.New("LND send returned an empty txid")
@@ -707,6 +759,13 @@ func (d *ProductionBisqStepDriver) openHedgeStep(order Order, spot bisqSpotRecei
 				}
 				return nil, fmt.Errorf("hedge order %s on %s is not confirmed filled (status=%s filled=%.8f)", clientID, order.HedgeVenue, deadStatus(status), filled)
 			}
+			live, liveErr := d.TF.svc.LiveHedgePosition(ctx, order.HedgeVenue)
+			if liveErr != nil {
+				return nil, fmt.Errorf("verify live hedge position on %s after order %s filled: %w", order.HedgeVenue, status.OrderID, liveErr)
+			}
+			if live == nil || live.Side != side || !sameBTC(live.SizeBTC, status.FilledBTC) {
+				return nil, fmt.Errorf("hedge order %s on %s filled %.8f BTC, but live position disagrees (%+v)", status.OrderID, order.HedgeVenue, status.FilledBTC, live)
+			}
 			hedge := &cexaccount.HedgeOpenResult{
 				Venue:         order.HedgeVenue,
 				Side:          order.HedgeSide,
@@ -821,6 +880,10 @@ func (d *ProductionBisqStepDriver) verifyOnChainFundingConfirmed(ctx context.Con
 		// Bitcoin Core confirmed the tx, but the Bisq daemon wallet has not synced the block yet.
 		return false, nil
 	}
+	if netErr := d.Bisq.RequireNetworkReady(ctx); netErr != nil {
+		slog.Warn("bisq: waiting for daemon P2P/BTC/DAO sync before taking offer", "address", address, "err", netErr)
+		return false, nil
+	}
 	return true, nil
 }
 
@@ -852,6 +915,10 @@ func (d *ProductionBisqStepDriver) verifyCexWithdrawalConfirmed(ctx context.Cont
 		return false, fmt.Errorf("check Bisq wallet sync for %s: %w", plan.FundingAddress, err)
 	}
 	if uint64(walletSats) < plan.TotalToPaySats {
+		return false, nil
+	}
+	if netErr := d.Bisq.RequireNetworkReady(ctx); netErr != nil {
+		slog.Warn("bisq: waiting for daemon P2P/BTC/DAO sync before taking offer", "transaction_id", order.TransactionID, "err", netErr)
 		return false, nil
 	}
 	_ = mutateRow(d.TF.store, order.TransactionID, func(tx *db.Transaction) {

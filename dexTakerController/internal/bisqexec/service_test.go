@@ -16,6 +16,7 @@ import (
 
 type fakeDaemon struct {
 	capable    bool
+	networkErr error
 	quote      *bisq.TakeOfferQuote
 	accounts   []bisq.PaymentAccount
 	addrErr    error
@@ -28,11 +29,19 @@ func (d *fakeDaemon) RequireGuardVersion(context.Context) error {
 	}
 	return nil
 }
+func (d *fakeDaemon) RequireNetworkReady(context.Context) error { return d.networkErr }
 
 type fakeRouteQuoter struct{}
 
 func (fakeRouteQuoter) RequoteBisq(_ context.Context, q bisqroute.Request) (*db.ResolvedRoute, error) {
 	r := testRoute()
+	r.TradeMode = q.TradeMode
+	if q.TradeMode == "hedgeless_double_collateral" {
+		r.HedgeVenue = ""
+		r.HedgeSide = ""
+		r.HedgeNotional = 0
+		r.Leverage = 0
+	}
 	r.BTCAmount = float64(q.TradeAmountSats) / 1e8
 	r.FiatAmount = float64(q.VolumeAsLong) / 1e4
 	r.RequiredBTCLiquidity = float64(q.TotalToPaySats) / 1e8
@@ -279,3 +288,74 @@ func TestQuoteRejectsUnapprovedDestination(t *testing.T) {
 
 func (*fakeStore) LockExecution(context.Context) (func(), error)       { return func() {}, nil }
 func (*fakeStore) BeginTrade(context.Context, float64) (func(), error) { return func() {}, nil }
+
+type fakeFeeEstimator struct {
+	rate int64
+	err  error
+}
+
+func (f fakeFeeEstimator) EstimateFeeRate(context.Context, int) (int64, error) {
+	return f.rate, f.err
+}
+
+func TestMinVolumeAsLongPrecisionAndSubCentRounding(t *testing.T) {
+	// 113.28 * 1e4 == 1132800.0000000002 in IEEE-754 float64; Ceil used to produce 1132801.
+	if got := minVolumeAsLong(113.28, 1_132_800); got != 1_132_800 {
+		t.Fatalf("minVolumeAsLong(113.28, 1132800) = %d, want 1132800", got)
+	}
+	// Sub-cent tail 5000051 rounds up to 500.01 EUR; default min proceeds must clamp to 5000051.
+	if got := minVolumeAsLong(bisq.FiatAmountFromVolumeAsLong(5_000_051), 5_000_051); got != 5_000_051 {
+		t.Fatalf("minVolumeAsLong(500.01, 5000051) = %d, want 5000051", got)
+	}
+	// Explicit caller floor below quote is preserved exactly.
+	if got := minVolumeAsLong(500.00, 5_000_051); got != 5_000_000 {
+		t.Fatalf("minVolumeAsLong(500.00, 5000051) = %d, want 5000000", got)
+	}
+}
+
+func TestQuoteRejectsUnsyncedDaemonAndSizesDynamicHedgelessFee(t *testing.T) {
+	store := newFakeStore()
+	store.mapping = &db.BisqPaymentAccountMapping{LocalAccountID: 7, BisqPaymentAccountID: "acct-9", PaymentMethodName: "SEPA", Currency: "EUR"}
+	store.dest = &db.BisqFundingDestination{Address: "bc1qdesignated", IsActive: true}
+	daemon := &fakeDaemon{
+		capable:    true,
+		networkErr: errors.New("bisq daemon has 0 P2P peers"),
+		accounts:   []bisq.PaymentAccount{{ID: "acct-9", PaymentMethodID: "SEPA", TradeCurrency: "EUR"}},
+		quote: &bisq.TakeOfferQuote{
+			OfferID: "offer-1", PaymentAccountID: "acct-9", CurrencyCode: "EUR", IsBuyOffer: true, IsCurrencyForTakerFeeBtc: true,
+			TradeAmountSats: 1_000_000, SecurityDepositSats: 150_000, TakerFeeSats: 8_000,
+			MiningFeeSats: 2_000, TotalToPaySats: 1_160_000, VolumeAsLong: 1_132_800, Volume: "113.28 EUR",
+		},
+	}
+	route := testRoute()
+	route.TradeMode = "hedgeless_double_collateral"
+	route.RequiredBTCLiquidity = 0.0116
+	route.SecurityDepositBTC = 0.0015
+	route.HedgeVenue = ""
+	route.HedgeSide = ""
+	route.HedgeNotional = 0
+	route.Leverage = 0
+	svc := New(daemon, store, fakeWhitelist{}, &recordingRunner{}).
+		WithRouteQuoter(fakeRouteQuoter{}).
+		WithFeeEstimator(fakeFeeEstimator{rate: 20})
+
+	if _, err := svc.Quote(context.Background(), QuoteRequest{
+		OfferID: "offer-1", BTCAmountSats: 1_000_000, TradeMode: "hedgeless_double_collateral",
+		PaymentMethod: "SEPA", FiatCurrency: "EUR", Provider: "binance", ResolvedRoute: route,
+	}); err == nil || !strings.Contains(err.Error(), "0 P2P peers") {
+		t.Fatalf("unsynced daemon quote err = %v", err)
+	}
+
+	daemon.networkErr = nil
+	q, err := svc.Quote(context.Background(), QuoteRequest{
+		OfferID: "offer-1", BTCAmountSats: 1_000_000, TradeMode: "hedgeless_double_collateral",
+		PaymentMethod: "SEPA", FiatCurrency: "EUR", Provider: "binance", ResolvedRoute: route,
+	})
+	if err != nil {
+		t.Fatalf("hedgeless Quote: %v", err)
+	}
+	// 20 sat/vB * 250 vB * 1.5 = 7500 sats (not hardcoded 400 sats).
+	if q.HedgelessFeeSats != 7500 || q.Limits.MaxFundingFeeSats != 7500 {
+		t.Fatalf("dynamic hedgeless fee = %d / %d, want 7500", q.HedgelessFeeSats, q.Limits.MaxFundingFeeSats)
+	}
+}

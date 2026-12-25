@@ -33,7 +33,7 @@ func TestHoldPaymentTracksBeforeSendingAndReturnsInFlight(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Fatal(err)
 		}
-		if req["fee_limit_sat"] != "25" || req["no_inflight_updates"] != false || req["payment_request"] != "invoice" {
+		if req["fee_limit_sat"] != "25" || req["no_inflight_updates"] != false || req["payment_request"] != "invoice" || req["cltv_limit"] != float64(2016) {
 			t.Fatalf("wrong router request: %v", req)
 		}
 		// Reader supplies a status but never EOF. Waiting for the complete HTTP body

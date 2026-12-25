@@ -413,3 +413,59 @@ func TestExecuteDurableLocksFinancialStepsYieldsWhenBusyAndAllowsPostTakeRefill(
 		t.Fatalf("park alert: stage=%s alerts=%d", base.runs[id2].Stage, alerts.calls)
 	}
 }
+
+type transientReconcileDriver struct {
+	*recordingRunner
+	reconcileCalls int
+	reconcileErr   error
+}
+
+func (d *transientReconcileDriver) NextBisqStep(_ context.Context, _ tradeflow.Order, actions []db.BisqAction) (*tradeflow.BisqStep, error) {
+	for _, a := range actions {
+		if a.Kind == "spot_buy" && a.State == "confirmed" {
+			return nil, nil
+		}
+	}
+	return &tradeflow.BisqStep{
+		Kind:    "spot_buy",
+		Request: json.RawMessage(`{"amount":0.01}`),
+		Perform: func(context.Context, string) (json.RawMessage, error) {
+			return nil, errors.New("timeout")
+		},
+		Reconcile: func(context.Context, db.BisqAction) (json.RawMessage, error) {
+			d.reconcileCalls++
+			if d.reconcileErr != nil {
+				return nil, d.reconcileErr
+			}
+			return json.RawMessage(`{"order_id":"ord-1"}`), nil
+		},
+	}, nil
+}
+
+func TestExecuteDurableRetriesTransientReconcileErrorWithoutParking(t *testing.T) {
+	base := newDurableFake()
+	id := seededRun(t, base)
+	base.actions[id] = []db.BisqAction{{
+		TransactionID: id, Kind: "spot_buy", State: "intent",
+		Request: json.RawMessage(`{"amount":0.01}`),
+	}}
+	driver := &transientReconcileDriver{
+		recordingRunner: &recordingRunner{},
+		reconcileErr:    context.DeadlineExceeded,
+	}
+	alerts := &fakeBisqAnomaly{}
+	svc := New(nil, base, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts)
+
+	// Transient timeout before deadline must NOT park the run.
+	svc.Execute(context.Background(), id)
+	if driver.reconcileCalls != 1 || base.runs[id].Stage != db.BisqStageAccepted || alerts.calls != 0 {
+		t.Fatalf("transient reconcile parked run: calls=%d stage=%s alerts=%d", driver.reconcileCalls, base.runs[id].Stage, alerts.calls)
+	}
+
+	// Next tick succeeds cleanly and completes the run.
+	driver.reconcileErr = nil
+	svc.Execute(context.Background(), id)
+	if driver.reconcileCalls != 2 || base.runs[id].Stage != db.BisqStageTaken {
+		t.Fatalf("follow-up reconcile failed: calls=%d stage=%s", driver.reconcileCalls, base.runs[id].Stage)
+	}
+}

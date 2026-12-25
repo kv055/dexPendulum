@@ -145,7 +145,10 @@ func (s *Server) handleCexTradeflow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	hedgeCheck := req.HedgeVenue
+	hedgeCheck := strings.TrimSpace(req.HedgeVenue)
+	if req.ResolvedRoute != nil && strings.TrimSpace(req.ResolvedRoute.HedgeVenue) != "" {
+		hedgeCheck = strings.TrimSpace(req.ResolvedRoute.HedgeVenue)
+	}
 	if tradeMode == pretrade.TradeModeHedgelessDoubleCollateral {
 		hedgeCheck = ""
 	}
@@ -438,6 +441,10 @@ func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.
 }
 
 func (s *Server) acceptBisqTradeflow(w http.ResponseWriter, r *http.Request, req tradeflowRequest) {
+	if err := s.checkVenueAllowed("bisq", "", ""); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
 	quoteID := strings.TrimSpace(req.QuoteID)
 	if quoteID == "" {
 		writeError(w, http.StatusBadRequest, apierror.New(CodeQuoteMissing, "Bisq trades need a fresh Bisq quote, and this request had none. Close the confirmation, wait for the Bisq quote to load, then confirm again."))
@@ -446,6 +453,12 @@ func (s *Server) acceptBisqTradeflow(w http.ResponseWriter, r *http.Request, req
 	if s.bisqExec == nil {
 		writeError(w, http.StatusServiceUnavailable, apierror.New(CodeBisqDisabled, "Automated Bisq trading is not set up on this Taker Controller, so Bisq offers can't be taken. Check the Bisq settings in its configuration and restart it."))
 		return
+	}
+	if provider, _, hedgeVenue, alreadyAccepted, err := s.bisqExec.QuoteVenues(r.Context(), quoteID); err == nil && !alreadyAccepted {
+		if err := s.checkVenueAllowed("bisq", provider, hedgeVenue); err != nil {
+			writeError(w, http.StatusForbidden, err)
+			return
+		}
 	}
 	key := strings.TrimSpace(req.IdempotencyKey)
 	if key == "" {

@@ -919,6 +919,7 @@ func main() {
 			return nil
 		}))
 		cexAccountService.WithLND(lndClient)
+		bisqExec.SetFeeEstimator(lndClient)
 		if mostroManager != nil {
 			mostroManager.Wallet = lndClient
 		}

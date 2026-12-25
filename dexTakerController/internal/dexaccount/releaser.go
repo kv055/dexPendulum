@@ -3,6 +3,7 @@ package dexaccount
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -25,17 +26,30 @@ type HodlHodlEscrowConfig struct {
 	PaymentPassword string
 }
 
+// ErrBisqAwaitingBuyerPaymentStarted is returned before ConfirmPaymentReceived
+// is called when Bisq explicitly reports the trade is still in an earlier phase
+// (before the buyer marked fiat sent), so the worker can retry safely without
+// parking the trade as an uncertain release.
+var ErrBisqAwaitingBuyerPaymentStarted = errors.New("bisq: buyer has not marked payment started yet")
+
+const (
+	// Bisq's GrpcWalletsService rate-limits GetTransactions to 1 req/s.
+	defaultBisqDepositPollInterval = 1200 * time.Millisecond
+	bisqDepositPollAttempts        = 5
+)
+
 // Releaser performs the Stage-6 BTC release on a DEX, dispatching per venue. It mirrors
 // Taker: HodlHodl signs a multisig release locally, while Bisq and RoboSats issue a single
 // confirm call (their daemon/coordinator holds the keys and settles).
 type Releaser struct {
-	repo     *db.TransactionRepository
-	bisq     *bisq.Client
-	bisq2    *bisq2.Client
-	hodlhodl *hodlhodl.Client
-	robosats *robosats.Coordinator
-	mostro   *mostro.Manager
-	hhEscrow HodlHodlEscrowConfig
+	repo             *db.TransactionRepository
+	bisq             *bisq.Client
+	bisq2            *bisq2.Client
+	hodlhodl         *hodlhodl.Client
+	robosats         *robosats.Coordinator
+	mostro           *mostro.Manager
+	hhEscrow         HodlHodlEscrowConfig
+	bisqPollInterval time.Duration
 }
 
 // NewReleaser creates a Releaser backed by the configured DEX clients and HodlHodl escrow
@@ -205,15 +219,19 @@ func (r *Releaser) ReturnSecurityDeposit(ctx context.Context, in SecurityDeposit
 			}
 			return nil, fmt.Errorf("withdraw Bisq trade funds: %w", err)
 		}
-		for attempt := 0; attempt < 10; attempt++ {
-			existing, err := r.bisq.TransactionByMemo(ctx, memo)
-			if err == nil && existing != nil {
-				return &SecurityDepositReturnResult{Method: "bisq_withdraw_funds", TxID: existing.TxID}, nil
-			}
+		pollInterval := r.bisqPollInterval
+		if pollInterval <= 0 {
+			pollInterval = defaultBisqDepositPollInterval
+		}
+		for attempt := 0; attempt < bisqDepositPollAttempts; attempt++ {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(250 * time.Millisecond):
+			case <-time.After(pollInterval):
+			}
+			existing, err := r.bisq.TransactionByMemo(ctx, memo)
+			if err == nil && existing != nil {
+				return &SecurityDepositReturnResult{Method: "bisq_withdraw_funds", TxID: existing.TxID}, nil
 			}
 		}
 		return nil, fmt.Errorf("bisq deposit-return transaction was not observable by memo %q", memo)
@@ -327,6 +345,9 @@ func (r *Releaser) releaseBisq(ctx context.Context, tradeID string) (*ReleaseRes
 				"phase":    existing.Phase,
 			},
 		}, nil
+	}
+	if strings.TrimSpace(existing.Phase) != "" && !existing.FiatSent() {
+		return nil, fmt.Errorf("%w (trade %s phase=%s)", ErrBisqAwaitingBuyerPaymentStarted, tradeID, existing.Phase)
 	}
 	if err := r.bisq.ConfirmPaymentReceived(ctx, tradeID); err != nil {
 		return nil, fmt.Errorf("confirm payment received: %w", err)

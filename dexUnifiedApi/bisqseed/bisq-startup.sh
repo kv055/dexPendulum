@@ -158,8 +158,7 @@ if [ -d "$DB_DIR" ]; then
         "$DB_DIR/BlindVoteStore" \
         "$DB_DIR/ProposalStore" "$DB_DIR/TempProposalStore" \
         "$DB_DIR/BallotList" "$DB_DIR/BurningManAccountingStore_v3" \
-        "$DB_DIR/RemovedPayloadsMap" "$DB_DIR/IgnoredMailboxMap" \
-        "$DB_DIR/MailboxMessageList"
+        "$DB_DIR/RemovedPayloadsMap" "$DB_DIR/IgnoredMailboxMap"
   rm -rf "$DB_DIR"/backup/backups_TradeStatistics3Store* \
          "$DB_DIR"/backup/backups_AccountAgeWitnessStore* \
          "$DB_DIR"/backup/backups_SignedWitnessStore* \
@@ -167,7 +166,6 @@ if [ -d "$DB_DIR" ]; then
          "$DB_DIR"/backup/backups_BlindVoteStore* \
          "$DB_DIR"/backup/backups_ProposalStore* \
          "$DB_DIR"/backup/backups_BallotList* \
-         "$DB_DIR"/backup/backups_MailboxMessageList* \
          "$DB_DIR"/backup/backups_IgnoredMailboxMap*
   echo "[startup] Done. DB size: $(du -sh "$DB_DIR" | cut -f1)"
 fi

@@ -183,3 +183,13 @@ func TestBisqSeedBackupSkipsDuplicateAfterEncryption(t *testing.T) {
 		t.Fatalf("after new wallet: count=%d, want 2", count)
 	}
 }
+
+func TestBisqStartupPreservesMailboxMessages(t *testing.T) {
+	b, err := os.ReadFile("bisq-startup.sh")
+	if err != nil {
+		t.Fatalf("read bisq-startup.sh: %v", err)
+	}
+	if strings.Contains(string(b), "MailboxMessageList") {
+		t.Fatal("bisq-startup.sh must not delete MailboxMessageList or its backups on restart")
+	}
+}

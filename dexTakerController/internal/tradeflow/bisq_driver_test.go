@@ -11,12 +11,14 @@ import (
 	"dexTakerController/internal/bitcoin"
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
+	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/pretrade"
 )
 
 type fakeBisqDaemon struct {
 	guardErr       error
+	networkErr     error
 	addrErr        error
 	walletSats     int64
 	takeCalls      int
@@ -28,6 +30,7 @@ type fakeBisqDaemon struct {
 }
 
 func (f *fakeBisqDaemon) RequireGuardVersion(context.Context) error { return f.guardErr }
+func (f *fakeBisqDaemon) RequireNetworkReady(context.Context) error { return f.networkErr }
 func (f *fakeBisqDaemon) RequireFundingAddress(context.Context, string) error {
 	return f.addrErr
 }
@@ -179,6 +182,7 @@ func sampleBisqPlan() *db.BisqExecutionPlan {
 func TestProductionBisqDriverHedgefullFullCycleAndReconciliation(t *testing.T) {
 	store := newFakeStore()
 	plan := sampleBisqPlan()
+	plan.MaxFundingFeeSats = 2_500
 	order := Order{
 		Provider:             "binance",
 		MarketSide:           "bid",
@@ -318,6 +322,7 @@ func TestProductionBisqDriverHedgefullFullCycleAndReconciliation(t *testing.T) {
 func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T) {
 	store := &poolReleaseFakeStore{fakeStore: newFakeStore()}
 	plan := sampleBisqPlan()
+	plan.MaxFundingFeeSats = 2_500
 	order := Order{
 		Provider:             "binance",
 		MarketSide:           "bid",
@@ -385,6 +390,15 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 	}
 
 	runStep(bisqActionPreTradeCheck)
+	// Verify hedgeless plannedBuy budgets both LND send fee and Bisq deposit-return fee.
+	var preRec bisqPreTradeReceipt
+	if err := json.Unmarshal(actions[0].Receipt, &preRec); err != nil {
+		t.Fatalf("unmarshal pretrade receipt: %v", err)
+	}
+	wantMinPlanned := (order.RequiredBTCLiquidity - order.SecurityDepositBTC) + dexaccount.SatsToBTC(int64(plan.MaxFundingFeeSats+plan.MiningFeeSats))
+	if preRec.PlannedBuyBTC+1e-12 < wantMinPlanned {
+		t.Fatalf("plannedBuy %.8f BTC omitted on-chain fee reserves (want >= %.8f)", preRec.PlannedBuyBTC, wantMinPlanned)
+	}
 	runStep(bisqActionLNDFundBisq)
 	if wallet.lastLabel != "bisq-1-lnd_fund_bisq" || wallet.lastAmount != 1_160_000 {
 		t.Fatalf("labeled LND send = (%q, %d)", wallet.lastLabel, wallet.lastAmount)

@@ -1,9 +1,14 @@
 package bisq
 
 import (
+	"context"
+	"fmt"
+	"net"
 	"strings"
 	"testing"
 
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
@@ -16,6 +21,92 @@ func TestVersionDescriptor(t *testing.T) {
 		t.Fatal("descriptor missing GetVersionReply.version")
 	}
 }
+
+func TestNetworkStatusDescriptorAndRequireNetworkReady(t *testing.T) {
+	for _, name := range []string{"GetNetworkStatusRequest", "GetNetworkStatusReply"} {
+		if msg := newMessage(name); msg == nil {
+			t.Fatalf("descriptor missing message %s", name)
+		}
+	}
+	var st NetworkStatus
+	type rawCodec struct{}
+	encode := func(s NetworkStatus) []byte {
+		var b []byte
+		if s.P2PPeers != 0 {
+			b = protowire.AppendTag(b, 1, protowire.VarintType)
+			b = protowire.AppendVarint(b, uint64(s.P2PPeers))
+		}
+		if s.P2PBootstrapped {
+			b = protowire.AppendTag(b, 2, protowire.VarintType)
+			b = protowire.AppendVarint(b, 1)
+		}
+		if s.P2PLastMessageAgeMs != 0 {
+			b = protowire.AppendTag(b, 3, protowire.VarintType)
+			b = protowire.AppendVarint(b, uint64(s.P2PLastMessageAgeMs))
+		}
+		if s.BTCPeers != 0 {
+			b = protowire.AppendTag(b, 4, protowire.VarintType)
+			b = protowire.AppendVarint(b, uint64(s.BTCPeers))
+		}
+		if s.BTCChainHeight != 0 {
+			b = protowire.AppendTag(b, 5, protowire.VarintType)
+			b = protowire.AppendVarint(b, uint64(s.BTCChainHeight))
+		}
+		if s.BTCChainSynced {
+			b = protowire.AppendTag(b, 6, protowire.VarintType)
+			b = protowire.AppendVarint(b, 1)
+		}
+		if s.DAOStateReadyAndInSync {
+			b = protowire.AppendTag(b, 7, protowire.VarintType)
+			b = protowire.AppendVarint(b, 1)
+		}
+		return b
+	}
+	_ = rawCodec{}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer(grpc.ForceServerCodec(testRawCodec{}), grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		method, _ := grpc.MethodFromServerStream(stream)
+		var req []byte
+		if err := stream.RecvMsg(&req); err != nil {
+			return err
+		}
+		if method != "/io.bisq.protobuffer.Wallets/GetNetworkStatus" {
+			return fmt.Errorf("unexpected method %s", method)
+		}
+		return stream.SendMsg(encode(st))
+	}))
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	client := NewClient(lis.Addr().String(), "pw")
+	st = NetworkStatus{P2PPeers: 8, P2PBootstrapped: true, P2PLastMessageAgeMs: 5000, BTCPeers: 6, BTCChainHeight: 900000, BTCChainSynced: true, DAOStateReadyAndInSync: true}
+	if err := client.RequireNetworkReady(context.Background()); err != nil {
+		t.Fatalf("healthy daemon rejected: %v", err)
+	}
+	st.P2PPeers = 0
+	if err := client.RequireNetworkReady(context.Background()); err == nil || !strings.Contains(err.Error(), "0 P2P peers") {
+		t.Fatalf("0 P2P peers err = %v", err)
+	}
+	st.P2PPeers = 8
+	st.BTCChainSynced = false
+	if err := client.RequireNetworkReady(context.Background()); err == nil || !strings.Contains(err.Error(), "not synced") {
+		t.Fatalf("unsynced BTC err = %v", err)
+	}
+	st.BTCChainSynced = true
+	st.DAOStateReadyAndInSync = false
+	if err := client.RequireNetworkReady(context.Background()); err == nil || !strings.Contains(err.Error(), "DAO") {
+		t.Fatalf("unsynced DAO err = %v", err)
+	}
+}
+
+type testRawCodec struct{}
+
+func (testRawCodec) Marshal(v any) ([]byte, error)   { return v.([]byte), nil }
+func (testRawCodec) Unmarshal(b []byte, v any) error { *(v.(*[]byte)) = append([]byte(nil), b...); return nil }
+func (testRawCodec) Name() string                    { return "proto" }
 
 // TestFundingAddressDescriptor builds the proto descriptor (protodesc.NewFile panics on
 // a malformed set) and verifies the new Wallets/GetFundingAddresses messages resolve.

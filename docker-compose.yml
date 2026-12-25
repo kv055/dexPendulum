@@ -134,6 +134,7 @@ services:
       - BISQ_ACCOUNT_FILE_PATH=${BISQ_ACCOUNT_FILE_PATH:-}
       - BISQ_BACKUP_DATABASE_URL=postgres://dex_unified_api:${POSTGRES_UNIFIED_API_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
       - BISQ_SEED_BACKUP_DATABASE_URL=postgres://dex_unified_api:${POSTGRES_UNIFIED_API_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+      - APP_ENCRYPTION_KEY=${APP_ENCRYPTION_KEY:-}
       - BISQ_WALLET_PASSWORD=${BISQ_WALLET_PASSWORD:-}
       # gRPC --apiPassword for :9998; must match the BISQ_API_PASSWORD the
       # client services (unified-api, snapshot, dexmonitor, taker-controller) send.

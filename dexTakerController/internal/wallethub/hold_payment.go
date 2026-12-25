@@ -43,11 +43,14 @@ func (c *Client) HoldPayment(ctx context.Context, invoice, hash string, feeSat i
 	if feeSat < 0 {
 		return "", fmt.Errorf("negative routing fee limit")
 	}
+	// Mainnet RoboSats and Mostro hold invoices require 288-720+ CLTV blocks
+	// plus multi-hop routing deltas; 2016 blocks (14 days, LND's standard
+	// mainnet ceiling) accommodates them while still bounding locktime.
 	raw, err := json.Marshal(map[string]any{
 		"payment_request":     invoice,
 		"fee_limit_sat":       strconv.FormatInt(feeSat, 10),
 		"timeout_seconds":     60,
-		"cltv_limit":          144,
+		"cltv_limit":          2016,
 		"no_inflight_updates": false,
 	})
 	if err != nil {
@@ -59,7 +62,9 @@ func (c *Client) routerPayment(ctx context.Context, method, path string, body []
 	if c == nil || c.httpClient == nil {
 		return "", fmt.Errorf("LND client is not configured")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	// Exceed LND's 60s router timeout_seconds so LND finishes cleanly instead
+	// of an early client cancel leaving an ambiguous payment attempt.
+	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.host, "/")+path, bytes.NewReader(body))
 	if err != nil {
