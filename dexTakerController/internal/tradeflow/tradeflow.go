@@ -234,6 +234,14 @@ type capabilityStore interface {
 	State(context.Context, string) (mmcapabilities.ProviderState, error)
 }
 
+type spotSizeNormalizer interface {
+	NormalizeSpotSize(ctx context.Context, rawProvider, fiatCurrency string, btcAmount float64) (float64, error)
+}
+
+type spotOrderQuerier interface {
+	QuerySpotOrder(ctx context.Context, rawProvider, fiatCurrency, orderID, clientOrderID string) (*cexaccount.SpotOrderResult, error)
+}
+
 type anomalyAlerter interface {
 	NotifyAnomaly(ctx context.Context, exchange, tradeID, reason, detail string) error
 }
@@ -569,9 +577,51 @@ func spotMatchesOrder(spot *cexaccount.SpotOrderResult, requested float64) bool 
 	return confirmedSpotFill(spot) && sameBTC(spot.Execution.FilledBTC, requested)
 }
 
-// spotWithdrawal derives spendable BTC from the exchange receipt. The
-// approved buy contains no allowance for an additional BTC commission.
-// A smaller withdrawal would leave the confirmed escrow underfunded.
+// spotClientOrderID derives the deterministic idempotency key for a persisted
+// hedgefull spot market buy so ambiguous timeouts can be reconciled by id.
+func spotClientOrderID(txID uint) string {
+	return fmt.Sprintf("tf-%d-s1", txID)
+}
+
+// refillSpotClientOrderID derives the deterministic idempotency key for a
+// hedgeless replacement spot market buy.
+func refillSpotClientOrderID(txID uint, attempt int) string {
+	return fmt.Sprintf("rf-%d-s%d", txID, attempt)
+}
+
+func quotedReferencePrice(order Order) float64 {
+	if order.ResolvedRoute == nil {
+		return 0
+	}
+	return order.ResolvedRoute.CostInputs.ReferencePrice
+}
+
+// spotFeeReserveBTC computes the extra BTC to gross up a Binance spot market
+// buy when Binance deducts taker commission in the received base asset (BTC)
+// rather than BNB/fiat. It returns 0 unless the order carries an explicit
+// Binance quote with SpotTakerFeeBTC > 0, so unbudgeted BTC commissions always
+// stay fail-closed.
+func spotFeeReserveBTC(order Order, netRequiredBTC float64) float64 {
+	if !strings.EqualFold(strings.TrimSpace(order.Provider), "binance") || order.ResolvedRoute == nil {
+		return 0
+	}
+	feeBTC := order.ResolvedRoute.CostInputs.SpotTakerFeeBTC
+	if feeBTC <= 0 || order.BTCAmount <= 0 || netRequiredBTC <= 0 {
+		return 0
+	}
+	rate := feeBTC / order.BTCAmount
+	if rate <= 0 || rate >= 0.1 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return 0
+	}
+	reserve := netRequiredBTC * rate / (1.0 - rate)
+	return math.Ceil(reserve*1e8) / 1e8
+}
+
+// spotWithdrawal derives spendable BTC from the exchange receipt. Unbudgeted
+// BTC commissions park the trade so confirmed escrow is never underfunded;
+// when a Binance order was explicitly grossed up for its quoted BTC spot fee
+// (spotFeeReserveBTC > 0), BTC commission up to that budgeted reserve is
+// netted out before withdrawal.
 func spotWithdrawal(spot *cexaccount.SpotOrderResult, order Order) (float64, error) {
 	if !confirmedSpotFill(spot) {
 		return 0, fmt.Errorf("missing final spot fill")
@@ -582,9 +632,13 @@ func spotWithdrawal(spot *cexaccount.SpotOrderResult, order Order) (float64, err
 		}
 	}
 	gross := spot.Execution.FilledBTC
-	net := gross - spot.FeeInCurrency("BTC")
-	if net < gross {
-		return 0, fmt.Errorf("BTC commission leaves %.8f BTC from %.8f BTC. Reconcile the shortfall before continuing", net, gross)
+	btcCommission := spot.FeeInCurrency("BTC")
+	net := gross - btcCommission
+	if btcCommission > 0 {
+		allowed := spotFeeReserveBTC(order, gross)
+		if allowed <= 0 || btcCommission > allowed+1e-8 {
+			return 0, fmt.Errorf("BTC commission leaves %.8f BTC from %.8f BTC. Reconcile the shortfall before continuing", net, gross)
+		}
 	}
 	if strings.EqualFold(order.Provider, "coinbase") {
 		net -= order.CEXWithdrawalFeeBTC
@@ -659,6 +713,9 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		HedgeVenue:               order.HedgeVenue,
 		RoutingFeeAllowanceSat:   routingFeeLimit(order),
 		LightningLiquiditySource: order.LightningLiquiditySource,
+		QuotedReferencePrice:     quotedReferencePrice(order),
+		HedgeNotionalBTC:         order.HedgeNotionalBTC,
+		HedgeLeverage:            order.Leverage,
 	}
 
 	// Step 1: pre-trade checks (read-only; result logged for observability).
@@ -705,6 +762,14 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		spotAmountBTC += swapOverhead + order.SwapSafetyHeadroomBTC
 	}
 	spotAmountBTC += order.CEXWithdrawalFeeBTC
+	spotAmountBTC += spotFeeReserveBTC(order, spotAmountBTC)
+	if normalizer, ok := tf.svc.(spotSizeNormalizer); ok {
+		normalized, normErr := normalizer.NormalizeSpotSize(ctx, order.Provider, order.FiatCurrency, spotAmountBTC)
+		if normErr != nil {
+			return nil, normErr
+		}
+		spotAmountBTC = normalized
+	}
 	if err := tf.svc.CheckSpotSize(spotAmountBTC); err != nil {
 		return nil, err
 	}
@@ -726,6 +791,7 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 			}
 			keyBound = true
 		}
+		preTrade.SpotClientOrderID = spotClientOrderID(txID)
 		slog.Info("tradeflow: transaction row created", "transaction_id", txID, "status", "CexTradeflowStarted")
 	}
 

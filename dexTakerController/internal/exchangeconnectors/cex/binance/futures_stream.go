@@ -31,6 +31,7 @@ func (c *FuturesClient) StreamPositions(ctx context.Context) (<-chan cex.HedgePo
 		return nil, fmt.Errorf("binance futures: active database API key is missing")
 	}
 	out := make(chan cex.HedgePositionUpdate, 8)
+	sym := c.activeSymbol()
 	go func() {
 		defer close(out)
 		backoff := time.Second
@@ -39,7 +40,7 @@ func (c *FuturesClient) StreamPositions(ctx context.Context) (<-chan cex.HedgePo
 			if ctx.Err() != nil {
 				return
 			}
-			emitDisconnected(ctx, out, err)
+			emitDisconnectedForSymbol(ctx, out, sym, err)
 			metrics.WSReconnects.WithLabelValues("binance_futures_positions").Inc()
 			log.Printf("binance futures position stream disconnected: %v; reconnecting in %s", err, backoff)
 			select {
@@ -56,6 +57,7 @@ func (c *FuturesClient) StreamPositions(ctx context.Context) (<-chan cex.HedgePo
 }
 
 func (c *FuturesClient) streamSession(ctx context.Context, out chan<- cex.HedgePositionUpdate) error {
+	sym := c.activeSymbol()
 	listenKey, err := c.createListenKey(ctx)
 	if err != nil {
 		return fmt.Errorf("binance futures: create listenKey: %w", err)
@@ -69,7 +71,8 @@ func (c *FuturesClient) streamSession(ctx context.Context, out chan<- cex.HedgeP
 	if err != nil {
 		return err
 	}
-	streamNames := []string{listenKey, strings.ToLower(hedgeSymbol) + "@markPrice@1s"}
+	markStream := strings.ToLower(sym) + "@markPrice@1s"
+	streamNames := []string{listenKey, markStream}
 	if err := streams.Connect("binance-futures-connector", streamNames); err != nil {
 		return err
 	}
@@ -97,8 +100,8 @@ func (c *FuturesClient) streamSession(ctx context.Context, out chan<- cex.HedgeP
 			return
 		}
 		snapMu.Lock()
-		changed := applyAccountUpdate(data, &snap)
-		update := updateFromSnapshot(snap)
+		changed := applyAccountUpdateForSymbol(sym, data, &snap)
+		update := updateFromSnapshotForSymbol(sym, snap)
 		snapMu.Unlock()
 		if changed {
 			select {
@@ -109,15 +112,14 @@ func (c *FuturesClient) streamSession(ctx context.Context, out chan<- cex.HedgeP
 	}); err != nil {
 		return err
 	}
-	markStream := strings.ToLower(hedgeSymbol) + "@markPrice@1s"
 	if err := streams.On(markStream, func(frame map[string]interface{}) {
 		data, _ := frame["data"].(map[string]interface{})
 		if data == nil {
 			data = frame
 		}
 		snapMu.Lock()
-		applyMarkPrice(data, &snap)
-		update := updateFromSnapshot(snap)
+		applyMarkPriceForSymbol(sym, data, &snap)
+		update := updateFromSnapshotForSymbol(sym, snap)
 		snapMu.Unlock()
 		select {
 		case out <- update:
@@ -207,9 +209,13 @@ func signalStreamError(ch chan<- error, err error) {
 	}
 }
 
-// applyAccountUpdate merges an ACCOUNT_UPDATE event's BTCUSDT position into snap.
-// Returns true if a BTCUSDT position was present.
+// applyAccountUpdate merges an ACCOUNT_UPDATE event's default BTCUSDT position into snap.
 func applyAccountUpdate(data map[string]any, snap *snapshot) bool {
+	return applyAccountUpdateForSymbol(hedgeSymbol, data, snap)
+}
+
+// applyAccountUpdateForSymbol merges an ACCOUNT_UPDATE event's matching symbol position into snap.
+func applyAccountUpdateForSymbol(symbol string, data map[string]any, snap *snapshot) bool {
 	account, ok := data["a"].(map[string]any)
 	if !ok {
 		return false
@@ -223,7 +229,7 @@ func applyAccountUpdate(data map[string]any, snap *snapshot) bool {
 		if !ok {
 			continue
 		}
-		if sym, _ := pos["s"].(string); !strings.EqualFold(sym, hedgeSymbol) {
+		if sym, _ := pos["s"].(string); !strings.EqualFold(sym, symbol) {
 			continue
 		}
 		amount := parseStringFloat(pos["pa"])
@@ -238,9 +244,13 @@ func applyAccountUpdate(data map[string]any, snap *snapshot) bool {
 	return false
 }
 
-// applyMarkPrice merges a markPriceUpdate event into snap.
+// applyMarkPrice merges a markPriceUpdate event for the default symbol into snap.
 func applyMarkPrice(data map[string]any, snap *snapshot) {
-	if sym, _ := data["s"].(string); !strings.EqualFold(sym, hedgeSymbol) {
+	applyMarkPriceForSymbol(hedgeSymbol, data, snap)
+}
+
+func applyMarkPriceForSymbol(symbol string, data map[string]any, snap *snapshot) {
+	if sym, _ := data["s"].(string); !strings.EqualFold(sym, symbol) {
 		return
 	}
 	snap.markPrice = parseStringFloat(data["p"])
@@ -248,13 +258,17 @@ func applyMarkPrice(data map[string]any, snap *snapshot) {
 }
 
 func updateFromSnapshot(snap snapshot) cex.HedgePositionUpdate {
+	return updateFromSnapshotForSymbol(hedgeSymbol, snap)
+}
+
+func updateFromSnapshotForSymbol(symbol string, snap snapshot) cex.HedgePositionUpdate {
 	side := snap.side
 	if side == "" {
 		side = "flat"
 	}
 	return cex.HedgePositionUpdate{
 		Venue:         "binance_futures",
-		Instrument:    hedgeSymbol,
+		Instrument:    symbol,
 		Side:          side,
 		SizeBTC:       snap.sizeBTC,
 		EntryPrice:    snap.entryPrice,
@@ -262,7 +276,7 @@ func updateFromSnapshot(snap snapshot) cex.HedgePositionUpdate {
 		UnrealizedPnL: snap.unrealized,
 		Margin:        snap.margin,
 		FundingRate:   snap.fundingRate,
-		Currency:      "USDT",
+		Currency:      quoteAssetForSymbol(symbol),
 		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
 		Connected:     true,
 	}
@@ -299,15 +313,19 @@ func absFloat(v float64) float64 {
 }
 
 func emitDisconnected(ctx context.Context, out chan<- cex.HedgePositionUpdate, cause error) {
+	emitDisconnectedForSymbol(ctx, out, hedgeSymbol, cause)
+}
+
+func emitDisconnectedForSymbol(ctx context.Context, out chan<- cex.HedgePositionUpdate, symbol string, cause error) {
 	msg := ""
 	if cause != nil {
 		msg = cause.Error()
 	}
 	update := cex.HedgePositionUpdate{
 		Venue:      "binance_futures",
-		Instrument: hedgeSymbol,
+		Instrument: symbol,
 		Side:       "flat",
-		Currency:   "USDT",
+		Currency:   quoteAssetForSymbol(symbol),
 		UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
 		Connected:  false,
 		Error:      msg,

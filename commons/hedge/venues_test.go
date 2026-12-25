@@ -55,3 +55,37 @@ func TestDefaultVenueProfileByNameAcceptsBinance(t *testing.T) {
 		}
 	}
 }
+
+func TestSupportedAndNormalizeInstruments(t *testing.T) {
+	if got := DefaultInstrument(VenueBinanceFutures); got != "BTCUSDT" {
+		t.Fatalf("binance default = %q, want BTCUSDT", got)
+	}
+	if got := DefaultInstrument(VenueKrakenFutures); got != "PF_XBTUSD" {
+		t.Fatalf("kraken default = %q, want PF_XBTUSD", got)
+	}
+	if got := DefaultInstrument(VenueCoinbaseFutures); got != "BTC-PERP" {
+		t.Fatalf("coinbase default = %q, want BTC-PERP", got)
+	}
+
+	opt, err := NormalizeInstrument(VenueBinanceFutures, "")
+	if err != nil || opt.Symbol != "BTCUSDT" || !opt.IsDefault {
+		t.Fatalf("blank binance instrument = %+v, err=%v", opt, err)
+	}
+	opt, err = NormalizeInstrument(VenueBinanceFutures, "btcusdc")
+	if err != nil || opt.Symbol != "BTCUSDC" || opt.QuoteAsset != "USDC" {
+		t.Fatalf("btcusdc = %+v, err=%v", opt, err)
+	}
+	opt, err = NormalizeInstrument(VenueKrakenFutures, "pf_xbteur")
+	if err != nil || opt.Symbol != "PF_XBTEUR" || opt.QuoteAsset != "EUR" {
+		t.Fatalf("pf_xbteur = %+v, err=%v", opt, err)
+	}
+	if _, err := NormalizeInstrument(VenueBinanceFutures, "ETHUSDT"); err == nil {
+		t.Fatal("expected unsupported instrument error for ETHUSDT")
+	}
+	if _, err := NormalizeInstrument(Venue("bitstamp_futures"), "BTCUSD"); err == nil {
+		t.Fatal("expected unsupported venue error")
+	}
+	if v, ok := VenueForProvider("Binance"); !ok || v != VenueBinanceFutures {
+		t.Fatalf("VenueForProvider(Binance) = %q, %v", v, ok)
+	}
+}

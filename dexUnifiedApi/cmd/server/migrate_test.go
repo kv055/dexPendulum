@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"commons/mmcapabilities"
 	dbutil "dexunifiedapi/db"
 
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -98,6 +99,28 @@ func TestMigrateDatabaseLifecycle(t *testing.T) {
 	defer monitor.Close()
 	if _, err := monitor.Exec(`SELECT * FROM app_settings LIMIT 0`); err != nil {
 		t.Fatalf("monitor cannot access migrated app_settings: %v", err)
+	}
+	if _, err := monitor.Exec(`SELECT hedge_instrument FROM mm_cex_provider_policies LIMIT 0`); err != nil {
+		t.Fatalf("monitor cannot access migrated mm_cex_provider_policies.hedge_instrument: %v", err)
+	}
+	capStore := mmcapabilities.NewStore(app, mmcapabilities.DefaultMaxAge)
+	updated, err := capStore.UpdatePolicy(ctx, "binance", mmcapabilities.Policy{
+		SpotEnabled: true, HedgeEnabled: true, HedgeInstrument: "BTCUSDC",
+	})
+	if err != nil {
+		t.Fatalf("UpdatePolicy(BTCUSDC): %v", err)
+	}
+	if updated.ActiveHedgeInstrument != "BTCUSDC" || updated.Policy.HedgeInstrument != "BTCUSDC" {
+		t.Fatalf("updated binance instrument = %q/%q, want BTCUSDC", updated.ActiveHedgeInstrument, updated.Policy.HedgeInstrument)
+	}
+	reset, err := capStore.UpdatePolicy(ctx, "binance", mmcapabilities.Policy{
+		SpotEnabled: true, HedgeEnabled: true, HedgeInstrument: "",
+	})
+	if err != nil {
+		t.Fatalf("UpdatePolicy(reset): %v", err)
+	}
+	if reset.ActiveHedgeInstrument != "BTCUSDT" || reset.Policy.HedgeInstrument != "" {
+		t.Fatalf("reset binance instrument = %q/%q, want BTCUSDT/empty", reset.ActiveHedgeInstrument, reset.Policy.HedgeInstrument)
 	}
 
 	// Readiness must use SELECTs only, and allow newer migration records during

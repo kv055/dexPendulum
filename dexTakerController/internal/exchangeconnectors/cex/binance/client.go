@@ -2,9 +2,12 @@ package binance
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sharedbinance "commons/cexclient/binance"
@@ -14,12 +17,37 @@ import (
 	walletmodels "github.com/binance/binance-connector-go/clients/wallet/src/restapi/models"
 )
 
-const defaultBaseURL = "https://api.binance.com"
+const (
+	defaultBaseURL       = "https://api.binance.com"
+	symbolFilterCacheTTL = 15 * time.Minute
+)
+
+// ErrSpotOrderNotFound is returned by QueryOrder when Binance explicitly
+// confirms the order does not exist (code -2013).
+var ErrSpotOrderNotFound = errors.New("binance spot order not found")
+
+// SymbolFilter holds the trading status and quantity/notional rules for a
+// Binance spot trading pair from GET /api/v3/exchangeInfo.
+type SymbolFilter struct {
+	Symbol      string
+	Status      string
+	MinQty      float64
+	MaxQty      float64
+	StepSize    float64
+	MinNotional float64
+}
+
+type cachedSymbolFilter struct {
+	filter    SymbolFilter
+	fetchedAt time.Time
+}
 
 // Client represents a client.
 type Client struct {
-	spot   *spot.BinanceSpotClient
-	wallet *wallet.BinanceWalletClient
+	spot     *spot.BinanceSpotClient
+	wallet   *wallet.BinanceWalletClient
+	filterMu sync.Mutex
+	filters  map[string]cachedSymbolFilter
 }
 
 // DepositAddressResponse represents a deposit address response.
@@ -226,6 +254,8 @@ type OrderResponse struct {
 	Symbol string `json:"symbol"`
 	// OrderID is the exchange-assigned order id.
 	OrderID int64 `json:"orderId"`
+	// ClientOrderID is the client-supplied idempotency key echoed by Binance.
+	ClientOrderID string `json:"clientOrderId,omitempty"`
 	// Status is the current order status (e.g. FILLED).
 	Status string `json:"status"`
 	// ExecutedQty is the filled base-asset quantity.
@@ -244,8 +274,9 @@ func NewClient(baseURL, apiKey, secretKey string) *Client {
 	}
 	opts := sharedbinance.Options{BaseURL: strings.TrimRight(baseURL, "/")}
 	return &Client{
-		spot:   sharedbinance.NewSpot(apiKey, secretKey, opts),
-		wallet: sharedbinance.NewWallet(apiKey, secretKey, opts),
+		spot:    sharedbinance.NewSpot(apiKey, secretKey, opts),
+		wallet:  sharedbinance.NewWallet(apiKey, secretKey, opts),
+		filters: make(map[string]cachedSymbolFilter),
 	}
 }
 
@@ -377,19 +408,203 @@ func (c *Client) ApplyWithdraw(ctx context.Context, req WithdrawRequest) (*Withd
 	return &WithdrawResponse{ID: resp.Data.GetId()}, nil
 }
 
+// GetSymbolFilter fetches (and caches for 15 minutes) trading status, LOT_SIZE,
+// MARKET_LOT_SIZE, and MIN_NOTIONAL/NOTIONAL filters for symbol.
+func (c *Client) GetSymbolFilter(ctx context.Context, symbol string) (SymbolFilter, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		return SymbolFilter{}, fmt.Errorf("binance: symbol is required")
+	}
+	c.filterMu.Lock()
+	if cached, ok := c.filters[sym]; ok && time.Since(cached.fetchedAt) < symbolFilterCacheTTL {
+		c.filterMu.Unlock()
+		return cached.filter, nil
+	}
+	c.filterMu.Unlock()
+
+	resp, err := c.spot.RestApi.GeneralAPI.ExchangeInfo(ctx).Symbol(sym).Execute()
+	if err != nil {
+		return SymbolFilter{}, sharedbinance.WrapError("exchange info", false, err)
+	}
+	for _, entry := range resp.Data.Symbols {
+		if !strings.EqualFold(entry.GetSymbol(), sym) {
+			continue
+		}
+		f := SymbolFilter{
+			Symbol: entry.GetSymbol(),
+			Status: entry.GetStatus(),
+		}
+		for _, rawFilter := range entry.Filters {
+			if rawFilter.LotSizeFilter != nil {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(rawFilter.LotSizeFilter.GetMinQty()), 64); err == nil && v > f.MinQty {
+					f.MinQty = v
+				}
+				if v, err := strconv.ParseFloat(strings.TrimSpace(rawFilter.LotSizeFilter.GetMaxQty()), 64); err == nil && v > 0 && (f.MaxQty == 0 || v < f.MaxQty) {
+					f.MaxQty = v
+				}
+				if v, err := strconv.ParseFloat(strings.TrimSpace(rawFilter.LotSizeFilter.GetStepSize()), 64); err == nil && v > 0 {
+					f.StepSize = v
+				}
+			}
+			if rawFilter.MarketLotSizeFilter != nil {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(rawFilter.MarketLotSizeFilter.GetMinQty()), 64); err == nil && v > f.MinQty {
+					f.MinQty = v
+				}
+				if v, err := strconv.ParseFloat(strings.TrimSpace(rawFilter.MarketLotSizeFilter.GetMaxQty()), 64); err == nil && v > 0 && (f.MaxQty == 0 || v < f.MaxQty) {
+					f.MaxQty = v
+				}
+				if v, err := strconv.ParseFloat(strings.TrimSpace(rawFilter.MarketLotSizeFilter.GetStepSize()), 64); err == nil && v > f.StepSize {
+					f.StepSize = v
+				}
+			}
+			if rawFilter.NotionalFilter != nil {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(rawFilter.NotionalFilter.GetMinNotional()), 64); err == nil && v > f.MinNotional {
+					f.MinNotional = v
+				}
+			}
+			if rawFilter.MinNotionalFilter != nil {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(rawFilter.MinNotionalFilter.GetMinNotional()), 64); err == nil && v > f.MinNotional {
+					f.MinNotional = v
+				}
+			}
+		}
+		c.filterMu.Lock()
+		if c.filters == nil {
+			c.filters = make(map[string]cachedSymbolFilter)
+		}
+		c.filters[sym] = cachedSymbolFilter{filter: f, fetchedAt: time.Now()}
+		c.filterMu.Unlock()
+		return f, nil
+	}
+	return SymbolFilter{}, fmt.Errorf("binance: symbol %s not found in exchangeInfo", sym)
+}
+
+// NormalizeOrderQty validates symbol trading status and rounds qty UP to the
+// symbol's LOT_SIZE stepSize so a downstream escrow/refill is never underfunded.
+func NormalizeOrderQty(qty float64, f SymbolFilter) (float64, error) {
+	if !(qty > 0) || math.IsNaN(qty) || math.IsInf(qty, 0) {
+		return 0, fmt.Errorf("binance: order quantity must be positive")
+	}
+	if f.Status != "" && !strings.EqualFold(strings.TrimSpace(f.Status), "TRADING") {
+		return 0, fmt.Errorf("binance: symbol %s is not TRADING (status=%s)", f.Symbol, f.Status)
+	}
+	normalized := qty
+	if f.StepSize > 0 {
+		steps := math.Ceil((qty - 1e-12) / f.StepSize)
+		if steps < 1 {
+			steps = 1
+		}
+		normalized = math.Round(steps*f.StepSize*1e8) / 1e8
+	}
+	if f.MinQty > 0 && normalized+1e-12 < f.MinQty {
+		return 0, fmt.Errorf("binance: quantity %.8f BTC is below %s minQty %.8f", normalized, f.Symbol, f.MinQty)
+	}
+	if f.MaxQty > 0 && normalized-1e-12 > f.MaxQty {
+		return 0, fmt.Errorf("binance: quantity %.8f BTC exceeds %s maxQty %.8f", normalized, f.Symbol, f.MaxQty)
+	}
+	return normalized, nil
+}
+
+// BookTickerAsk returns the current best ask price for symbol from GET /api/v3/ticker/bookTicker.
+func (c *Client) BookTickerAsk(ctx context.Context, symbol string) (float64, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	resp, err := c.spot.RestApi.MarketAPI.TickerBookTicker(ctx).Symbol(sym).Execute()
+	if err != nil {
+		return 0, sharedbinance.WrapError("book ticker", false, err)
+	}
+	var askRaw string
+	if resp.Data.TickerBookTickerResponse1 != nil {
+		askRaw = resp.Data.TickerBookTickerResponse1.GetAskPrice()
+	} else if resp.Data.TickerBookTickerResponse2 != nil {
+		for _, item := range resp.Data.TickerBookTickerResponse2.Items {
+			if strings.EqualFold(item.GetSymbol(), sym) {
+				askRaw = item.GetAskPrice()
+				break
+			}
+		}
+	}
+	ask, err := strconv.ParseFloat(strings.TrimSpace(askRaw), 64)
+	if err != nil || !(ask > 0) {
+		return 0, fmt.Errorf("binance: invalid book ticker ask price %q for %s", askRaw, sym)
+	}
+	return ask, nil
+}
+
 // MarketBuy places a market buy order for quantityBTC of the base asset on symbol (e.g. "BTCEUR").
 func (c *Client) MarketBuy(ctx context.Context, symbol string, quantityBTC float64) (*OrderResponse, error) {
-	resp, err := c.spot.RestApi.TradeAPI.NewOrder(ctx).
+	return c.MarketBuyWithClientID(ctx, symbol, quantityBTC, "")
+}
+
+// MarketBuyWithClientID places a market buy order carrying an optional
+// client-supplied idempotency key so timed-out requests can be reconciled by id.
+func (c *Client) MarketBuyWithClientID(ctx context.Context, symbol string, quantityBTC float64, clientOrderID string) (*OrderResponse, error) {
+	call := c.spot.RestApi.TradeAPI.NewOrder(ctx).
 		Symbol(symbol).
 		Side(spotmodels.NewOrderSideParameterBuy).
 		Type(spotmodels.NewOrderTypeParameterMarket).
 		Quantity(quantityBTC).
-		NewOrderRespType(spotmodels.NewOrderNewOrderRespTypeParameterFull).
-		Execute()
+		NewOrderRespType(spotmodels.NewOrderNewOrderRespTypeParameterFull)
+	if id := strings.TrimSpace(clientOrderID); id != "" {
+		call = call.NewClientOrderId(id)
+	}
+	resp, err := call.Execute()
 	if err != nil {
 		return nil, sharedbinance.WrapError("market buy", true, err)
 	}
 	return mapOrderResponse(resp.Data), nil
+}
+
+// QueryOrder retrieves a spot order by exchange orderId or origClientOrderId
+// (GET /api/v3/order) and enriches filled orders with per-fill commission data
+// from GET /api/v3/myTrades so BTC commissions are visible during recovery.
+func (c *Client) QueryOrder(ctx context.Context, symbol, orderID, origClientOrderID string) (*OrderResponse, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	orderID = strings.TrimSpace(orderID)
+	origClientOrderID = strings.TrimSpace(origClientOrderID)
+	if orderID == "" && origClientOrderID == "" {
+		return nil, fmt.Errorf("binance: order id or client order id is required")
+	}
+	call := c.spot.RestApi.AccountAPI.GetOrder(ctx).Symbol(sym)
+	if orderID != "" {
+		parsed, err := strconv.ParseInt(orderID, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("binance: invalid spot order id %q: %w", orderID, err)
+		}
+		call = call.OrderId(parsed)
+	} else {
+		call = call.OrigClientOrderId(origClientOrderID)
+	}
+	resp, err := call.Execute()
+	if err != nil {
+		if isBinanceOrderNotFound(err) {
+			return nil, fmt.Errorf("binance: spot order %q: %w", firstNonEmpty(orderID, origClientOrderID), ErrSpotOrderNotFound)
+		}
+		return nil, sharedbinance.WrapError("query order", false, err)
+	}
+	out := &OrderResponse{
+		Symbol:              resp.Data.GetSymbol(),
+		OrderID:             resp.Data.GetOrderId(),
+		ClientOrderID:       resp.Data.GetClientOrderId(),
+		Status:              resp.Data.GetStatus(),
+		ExecutedQty:         resp.Data.GetExecutedQty(),
+		CummulativeQuoteQty: resp.Data.GetCummulativeQuoteQty(),
+	}
+	if out.OrderID > 0 && strings.EqualFold(out.Status, "FILLED") {
+		if tradesResp, tradesErr := c.spot.RestApi.AccountAPI.MyTrades(ctx).Symbol(sym).OrderId(out.OrderID).Execute(); tradesErr == nil {
+			fills := make([]OrderFill, 0, len(tradesResp.Data.Items))
+			for _, tr := range tradesResp.Data.Items {
+				fills = append(fills, OrderFill{
+					Price:           tr.GetPrice(),
+					Qty:             tr.GetQty(),
+					Commission:      tr.GetCommission(),
+					CommissionAsset: tr.GetCommissionAsset(),
+					TradeID:         tr.GetId(),
+				})
+			}
+			out.Fills = fills
+		}
+	}
+	return out, nil
 }
 
 // GetDepositHistory retrieves a deposit history.
@@ -508,6 +723,7 @@ func mapOrderResponse(data spotmodels.NewOrderResponse) *OrderResponse {
 	return &OrderResponse{
 		Symbol:              data.GetSymbol(),
 		OrderID:             data.GetOrderId(),
+		ClientOrderID:       data.GetClientOrderId(),
 		Status:              data.GetStatus(),
 		ExecutedQty:         data.GetExecutedQty(),
 		CummulativeQuoteQty: data.GetCummulativeQuoteQty(),

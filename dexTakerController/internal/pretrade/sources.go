@@ -248,3 +248,16 @@ func (f PaymentSetupFetcherFuncs) BankAccountForAccount(ctx context.Context, acc
 type DexConnectionChecker interface {
 	CheckConnection(ctx context.Context, dex, paymentMethod, currency string) error
 }
+
+// HedgeMarginChecker verifies that the futures hedge wallet has enough free
+// margin (including maintenance/funding cushion) before spot capital is spent.
+type HedgeMarginChecker interface {
+	CheckHedgeMargin(ctx context.Context, hedgeVenue string, notionalBTC, leverage, refPrice float64) error
+}
+
+// HedgeMarginCheckerFunc implements HedgeMarginChecker as a plain function.
+type HedgeMarginCheckerFunc func(ctx context.Context, hedgeVenue string, notionalBTC, leverage, refPrice float64) error
+
+func (f HedgeMarginCheckerFunc) CheckHedgeMargin(ctx context.Context, hedgeVenue string, notionalBTC, leverage, refPrice float64) error {
+	return f(ctx, hedgeVenue, notionalBTC, leverage, refPrice)
+}

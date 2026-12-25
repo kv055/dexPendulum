@@ -1,6 +1,7 @@
 package mmcapabilities
 
 import (
+	"commons/hedge"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -16,6 +17,18 @@ func evaluate(provider Provider, account accountResult, policy Policy, now time.
 		ExecutionSupported: provider.ExecutionSupported,
 		ActiveKeyCount:     len(account.keys),
 		Policy:             policy,
+	}
+	if venue, ok := hedge.VenueForProvider(provider.ID); ok {
+		state.SupportedHedgeInstruments = hedge.SupportedInstruments(venue)
+		state.DefaultHedgeInstrument = hedge.DefaultInstrument(venue)
+		if opt, err := hedge.NormalizeInstrument(venue, policy.HedgeInstrument); err == nil {
+			state.ActiveHedgeInstrument = opt.Symbol
+			if strings.TrimSpace(policy.HedgeInstrument) != "" {
+				state.Policy.HedgeInstrument = opt.Symbol
+			}
+		} else {
+			state.ActiveHedgeInstrument = state.DefaultHedgeInstrument
+		}
 	}
 	for _, key := range account.keys {
 		if key.checkedAt != nil && (state.PermissionsCheckedAt == nil || key.checkedAt.After(*state.PermissionsCheckedAt)) {

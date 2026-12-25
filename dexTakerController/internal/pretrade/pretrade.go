@@ -40,6 +40,18 @@ type Params struct {
 	// for the current check. It is relevant only to Lightning routes; an empty
 	// value retains the safe own-channel default for legacy callers.
 	LightningLiquiditySource string
+	// SpotClientOrderID is an optional per-trade/per-refill idempotency key sent
+	// to spot venues that support client order ids (e.g. Binance) so ambiguous
+	// responses can be reconciled instead of double-buying.
+	SpotClientOrderID string
+	// QuotedReferencePrice is the fiat-per-BTC reference price from the resolved
+	// route quote, used for live slippage checks before placing market spot buys
+	// and for futures initial-margin checks.
+	QuotedReferencePrice float64
+	// HedgeNotionalBTC and HedgeLeverage carry the hedge leg sizing for
+	// hedgefull pre-trade margin checks before committing spot capital.
+	HedgeNotionalBTC float64
+	HedgeLeverage    float64
 }
 
 // CheckResult is the outcome of one named check.

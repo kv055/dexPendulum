@@ -52,12 +52,16 @@ export function CEXPermissionsProvider({ children }: Props) {
     setUpdating(exchange);
     setError(null);
     try {
+      const payload: Record<string, unknown> = {
+        spot_enabled: policy.spot_enabled,
+        hedge_enabled: policy.hedge_enabled,
+      };
+      if (policy.hedge_instrument !== undefined) {
+        payload.hedge_instrument = policy.hedge_instrument;
+      }
       const updated = await apiFetch<CEXPermissionExchange>(`/api/cex_permissions/${encodeURIComponent(exchange)}`, {
         method: 'PUT',
-        body: JSON.stringify({
-          spot_enabled: policy.spot_enabled,
-          hedge_enabled: policy.hedge_enabled,
-        }),
+        body: JSON.stringify(payload),
       });
       setExchanges(current => current.map(item => item.exchange === exchange ? updated : item));
       setRevision(value => value + 1);

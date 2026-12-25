@@ -118,18 +118,24 @@ func FetchCoinbaseFuturesInputs(instrument string, credentials exchangecredentia
 // FetchDefaultVenueInputs fetches live derivatives inputs for the venue's hardcoded
 // standard BTC perpetual instrument.
 func FetchDefaultVenueInputs(venue Venue, credentials exchangecredentials.Credentials) (LivePerpInputs, error) {
-	profile, err := DefaultVenueProfile(venue)
+	return FetchVenueInputs(venue, "", credentials)
+}
+
+// FetchVenueInputs fetches live derivatives inputs for the requested futures
+// instrument (or the venue's default when instrument is blank).
+func FetchVenueInputs(venue Venue, instrument string, credentials exchangecredentials.Credentials) (LivePerpInputs, error) {
+	opt, err := NormalizeInstrument(venue, instrument)
 	if err != nil {
 		return LivePerpInputs{}, err
 	}
 
 	switch venue {
 	case VenueKrakenFutures:
-		return FetchKrakenPerpInputs(profile.Instrument, credentials)
+		return FetchKrakenPerpInputs(opt.Symbol, credentials)
 	case VenueCoinbaseFutures:
-		return FetchCoinbaseFuturesInputs(profile.Instrument, credentials)
+		return FetchCoinbaseFuturesInputs(opt.Symbol, credentials)
 	case VenueBinanceFutures:
-		return FetchBinanceFuturesInputs(profile.Instrument, credentials)
+		return FetchBinanceFuturesInputs(opt.Symbol, credentials)
 	default:
 		return LivePerpInputs{}, fmt.Errorf("unsupported hedge venue %q", venue)
 	}

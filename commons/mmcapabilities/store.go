@@ -69,11 +69,22 @@ func (s *Store) loadAccounts(ctx context.Context) (map[string]accountResult, err
 
 func (s *Store) loadPolicies(ctx context.Context) (map[string]Policy, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT provider, spot_enabled, hedge_enabled, updated_at
+		SELECT provider, spot_enabled, hedge_enabled, COALESCE(hedge_instrument, ''), updated_at
 		FROM mm_cex_provider_policies
 	`)
+	hasInstrumentCol := true
 	if err != nil {
-		return nil, fmt.Errorf("query MM CEX provider policies: %w", err)
+		// Tolerate pre-migration schemas/tests that do not yet have hedge_instrument.
+		if strings.Contains(strings.ToLower(err.Error()), "hedge_instrument") {
+			hasInstrumentCol = false
+			rows, err = s.db.QueryContext(ctx, `
+				SELECT provider, spot_enabled, hedge_enabled, updated_at
+				FROM mm_cex_provider_policies
+			`)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("query MM CEX provider policies: %w", err)
+		}
 	}
 	defer rows.Close()
 	policies := make(map[string]Policy)
@@ -81,8 +92,15 @@ func (s *Store) loadPolicies(ctx context.Context) (map[string]Policy, error) {
 		var provider string
 		var policy Policy
 		var updatedAt sql.NullTime
-		if err := rows.Scan(&provider, &policy.SpotEnabled, &policy.HedgeEnabled, &updatedAt); err != nil {
-			return nil, fmt.Errorf("scan MM CEX provider policy: %w", err)
+		if hasInstrumentCol {
+			if err := rows.Scan(&provider, &policy.SpotEnabled, &policy.HedgeEnabled, &policy.HedgeInstrument, &updatedAt); err != nil {
+				return nil, fmt.Errorf("scan MM CEX provider policy: %w", err)
+			}
+			policy.HedgeInstrument = strings.TrimSpace(policy.HedgeInstrument)
+		} else {
+			if err := rows.Scan(&provider, &policy.SpotEnabled, &policy.HedgeEnabled, &updatedAt); err != nil {
+				return nil, fmt.Errorf("scan MM CEX provider policy: %w", err)
+			}
 		}
 		if updatedAt.Valid {
 			updated := updatedAt.Time.UTC()

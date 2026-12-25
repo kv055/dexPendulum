@@ -3,6 +3,7 @@ package binance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -159,5 +160,105 @@ func TestKeyRestrictionsParsesFutures(t *testing.T) {
 	}
 	if !restrictions.EnableFutures {
 		t.Fatalf("EnableFutures = false, want true (restrictions = %+v)", restrictions)
+	}
+}
+
+func TestMarketBuyWithClientIDAndQueryOrder(t *testing.T) {
+	var gotClientID string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/order":
+			if r.Method == http.MethodPost {
+				gotClientID = r.URL.Query().Get("newClientOrderId")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"symbol": "BTCEUR", "orderId": 4242, "clientOrderId": gotClientID,
+					"status": "FILLED", "executedQty": "0.00100000", "cummulativeQuoteQty": "60.00",
+				})
+				return
+			}
+			if r.URL.Query().Get("origClientOrderId") == "missing-id" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":-2013,"msg":"Order does not exist."}`))
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"symbol": "BTCEUR", "orderId": 4242, "clientOrderId": "tf-7-s1",
+				"status": "FILLED", "executedQty": "0.00100000", "cummulativeQuoteQty": "60.00",
+			})
+		case "/api/v3/myTrades":
+			writeJSON(w, http.StatusOK, []map[string]any{{
+				"id": 99, "orderId": 4242, "price": "60000.00", "qty": "0.00100000",
+				"commission": "0.00000100", "commissionAsset": "BTC",
+			}})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "k", "s")
+	placed, err := client.MarketBuyWithClientID(context.Background(), "BTCEUR", 0.001, "tf-7-s1")
+	if err != nil {
+		t.Fatalf("MarketBuyWithClientID: %v", err)
+	}
+	if gotClientID != "tf-7-s1" || placed.ClientOrderID != "tf-7-s1" {
+		t.Fatalf("clientOrderId = %q / %q, want tf-7-s1", gotClientID, placed.ClientOrderID)
+	}
+
+	queried, err := client.QueryOrder(context.Background(), "BTCEUR", "", "tf-7-s1")
+	if err != nil {
+		t.Fatalf("QueryOrder: %v", err)
+	}
+	if len(queried.Fills) != 1 || queried.Fills[0].CommissionAsset != "BTC" || queried.Fills[0].Commission != "0.00000100" {
+		t.Fatalf("expected enriched BTC fill commission, got %+v", queried.Fills)
+	}
+
+	if _, err := client.QueryOrder(context.Background(), "BTCEUR", "", "missing-id"); !errors.Is(err, ErrSpotOrderNotFound) {
+		t.Fatalf("missing order err = %v, want ErrSpotOrderNotFound", err)
+	}
+}
+
+func TestGetSymbolFilterNormalizeAndBookTickerAsk(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/exchangeInfo":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"symbols": []map[string]any{{
+					"symbol": "BTCEUR", "status": "TRADING",
+					"filters": []map[string]any{
+						{"filterType": "LOT_SIZE", "minQty": "0.00001000", "maxQty": "100.00000000", "stepSize": "0.00001000"},
+						{"filterType": "NOTIONAL", "minNotional": "5.00000000"},
+					},
+				}},
+			})
+		case "/api/v3/ticker/bookTicker":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"symbol": "BTCEUR", "bidPrice": "64990.00", "askPrice": "65010.50",
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "k", "s")
+	f, err := client.GetSymbolFilter(context.Background(), "BTCEUR")
+	if err != nil {
+		t.Fatalf("GetSymbolFilter: %v", err)
+	}
+	if f.StepSize != 0.00001 || f.MinNotional != 5 {
+		t.Fatalf("unexpected filter: %+v", f)
+	}
+	qty, err := NormalizeOrderQty(0.00123456, f)
+	if err != nil || qty != 0.00124 {
+		t.Fatalf("NormalizeOrderQty = %.8f, err=%v; want 0.00124000", qty, err)
+	}
+	if _, err := NormalizeOrderQty(0.001, SymbolFilter{Symbol: "BTCEUR", Status: "BREAK"}); err == nil {
+		t.Fatal("expected halted symbol to be rejected")
+	}
+	ask, err := client.BookTickerAsk(context.Background(), "BTCEUR")
+	if err != nil || ask != 65010.50 {
+		t.Fatalf("BookTickerAsk = %v, err=%v; want 65010.50", ask, err)
 	}
 }

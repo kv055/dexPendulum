@@ -52,3 +52,23 @@ func TestPersistedFeesDirectionAvailabilityUsesIndependentComponents(t *testing.
 		t.Fatal("bid should be ready with spot and withdrawal components")
 	}
 }
+
+func TestPersistedFeesHardMaxAgeRejectsMultiDaySnapshots(t *testing.T) {
+	now := time.Now()
+	expired := now.Add(-FeeSnapshotHardMaxAge - time.Minute)
+	fees := PersistedFees{
+		SpotTakerFeeRate:       sql.NullFloat64{Float64: 0.001, Valid: true},
+		BTCWithdrawalFeeBTC:    sql.NullFloat64{Float64: 0.00001, Valid: true},
+		FuturesOpenTakerRate:   sql.NullFloat64{Float64: 0.0004, Valid: true},
+		FuturesCloseTakerRate:  sql.NullFloat64{Float64: 0.0004, Valid: true},
+		FuturesFundingRate:     sql.NullFloat64{Float64: 0.0001, Valid: true},
+		FundingIntervalSeconds: sql.NullInt64{Int64: 28800, Valid: true},
+		FetchedAt:              sql.NullTime{Time: expired, Valid: true},
+	}
+	if fees.spotAvailable(now, true) {
+		t.Fatal("spot fee snapshot older than hard max age must be rejected")
+	}
+	if fees.hedgeAvailable(now) {
+		t.Fatal("hedge fee snapshot older than hard max age must be rejected")
+	}
+}

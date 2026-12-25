@@ -4,6 +4,7 @@ package mmcapabilities
 
 import (
 	"commons/apierror"
+	"commons/hedge"
 	"context"
 	"database/sql"
 	"errors"
@@ -108,9 +109,10 @@ func ProviderForHedgeVenue(raw string) (Provider, bool) {
 // Policy is the operator-controlled provider eligibility. Missing rows use the
 // enabled defaults so deployment preserves the historical opt-out behavior.
 type Policy struct {
-	SpotEnabled  bool       `json:"spot_enabled"`
-	HedgeEnabled bool       `json:"hedge_enabled"`
-	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
+	SpotEnabled     bool       `json:"spot_enabled"`
+	HedgeEnabled    bool       `json:"hedge_enabled"`
+	HedgeInstrument string     `json:"hedge_instrument,omitempty"`
+	UpdatedAt       *time.Time `json:"updated_at,omitempty"`
 }
 
 func DefaultPolicy() Policy { return Policy{SpotEnabled: true, HedgeEnabled: true} }
@@ -135,16 +137,19 @@ type LegState struct {
 
 // ProviderState is the complete central state consumed by APIs and execution.
 type ProviderState struct {
-	AccountID            int64      `json:"account_id,omitempty"`
-	Provider             string     `json:"provider"`
-	Exchange             string     `json:"exchange"`
-	CostSupported        bool       `json:"cost_supported"`
-	ExecutionSupported   bool       `json:"execution_supported"`
-	ActiveKeyCount       int        `json:"active_key_count"`
-	PermissionsCheckedAt *time.Time `json:"permissions_checked_at,omitempty"`
-	Policy               Policy     `json:"policy"`
-	Spot                 LegState   `json:"spot"`
-	Hedge                LegState   `json:"hedge"`
+	AccountID                 int64                    `json:"account_id,omitempty"`
+	Provider                  string                   `json:"provider"`
+	Exchange                  string                   `json:"exchange"`
+	CostSupported             bool                     `json:"cost_supported"`
+	ExecutionSupported        bool                     `json:"execution_supported"`
+	ActiveKeyCount            int                      `json:"active_key_count"`
+	PermissionsCheckedAt      *time.Time               `json:"permissions_checked_at,omitempty"`
+	Policy                    Policy                   `json:"policy"`
+	DefaultHedgeInstrument    string                   `json:"default_hedge_instrument,omitempty"`
+	ActiveHedgeInstrument     string                   `json:"active_hedge_instrument,omitempty"`
+	SupportedHedgeInstruments []hedge.InstrumentOption `json:"supported_hedge_instruments,omitempty"`
+	Spot                      LegState                 `json:"spot"`
+	Hedge                     LegState                 `json:"hedge"`
 }
 
 type keyResult struct {
@@ -228,14 +233,28 @@ func (s *Store) UpdatePolicy(ctx context.Context, raw string, policy Policy) (Pr
 	if !ok {
 		return ProviderState{}, fmt.Errorf("unknown CEX provider %q", raw)
 	}
+	var instrumentArg any
+	trimmedInstrument := strings.TrimSpace(policy.HedgeInstrument)
+	if trimmedInstrument != "" {
+		venue, hasVenue := hedge.VenueForProvider(provider.ID)
+		if !hasVenue {
+			return ProviderState{}, fmt.Errorf("provider %q does not support futures hedge instruments", provider.ID)
+		}
+		opt, err := hedge.NormalizeInstrument(venue, trimmedInstrument)
+		if err != nil {
+			return ProviderState{}, err
+		}
+		instrumentArg = opt.Symbol
+	}
 	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO mm_cex_provider_policies (provider, spot_enabled, hedge_enabled, updated_at)
-		VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+		INSERT INTO mm_cex_provider_policies (provider, spot_enabled, hedge_enabled, hedge_instrument, updated_at)
+		VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
 		ON CONFLICT (provider) DO UPDATE SET
 			spot_enabled = EXCLUDED.spot_enabled,
 			hedge_enabled = EXCLUDED.hedge_enabled,
+			hedge_instrument = EXCLUDED.hedge_instrument,
 			updated_at = CURRENT_TIMESTAMP
-	`, provider.ID, policy.SpotEnabled, policy.HedgeEnabled); err != nil {
+	`, provider.ID, policy.SpotEnabled, policy.HedgeEnabled, instrumentArg); err != nil {
 		return ProviderState{}, fmt.Errorf("update MM CEX provider policy: %w", err)
 	}
 	return s.State(ctx, provider.ID)

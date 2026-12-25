@@ -181,6 +181,7 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 		TradeMode:                order.TradeMode,
 		RoutingFeeAllowanceSat:   routingFeeLimit(order),
 		LightningLiquiditySource: order.LightningLiquiditySource,
+		QuotedReferencePrice:     quotedReferencePrice(order),
 	}
 	report, err := tf.svc.PreTradeCheck(ctx, preTrade)
 	if err != nil {
@@ -203,6 +204,14 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	plannedBuy := math.Max(order.BTCAmount, order.RequiredBTCLiquidity-order.SecurityDepositBTC) + order.CEXWithdrawalFeeBTC
 	if report.SwapRequired {
 		plannedBuy += math.Max(0, float64(report.ExpectedLockupSat+report.EstimatedFundingFeeSat-report.SwapShortfallSat)/1e8)
+	}
+	plannedBuy += spotFeeReserveBTC(order, plannedBuy)
+	if normalizer, ok := tf.svc.(spotSizeNormalizer); ok {
+		normalized, normErr := normalizer.NormalizeSpotSize(ctx, order.Provider, order.FiatCurrency, plannedBuy)
+		if normErr != nil {
+			return nil, normErr
+		}
+		plannedBuy = normalized
 	}
 	if err := tf.svc.CheckSpotSize(plannedBuy); err != nil {
 		return nil, err
@@ -264,21 +273,36 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	var spot *cexaccount.SpotOrderResult
 	var withdrawal *WithdrawalResult
 	var current float64
+	refillStatus := refillWithdrawalInitiated
 	// This callback runs immediately after LND accepts the on-chain send or
 	// Lightning payment. Refill begins without waiting for Bisq confirmations or
 	// later DEX settlement, minimizing the time the shared pool stays depleted.
+	// Refill failures are isolated so an already-funded DEX trade still advances
+	// through settlement while only the pool refill reservation is parked.
 	onPoolSpent := func(funding *DEXFundingResult) error {
 		if err := recordHedgelessFundingReceipt(tf.store, txID, funding); err != nil {
 			return err
 		}
-		var err error
-		current, err = hc.LNDPoolBalanceBTC(execCtx, order.Dex)
-		if err != nil {
-			return err
+		var curErr error
+		current, curErr = hc.LNDPoolBalanceBTC(execCtx, order.Dex)
+		if curErr != nil {
+			slog.Warn("tradeflow: post-spend LND pool balance read failed; continuing refill attempt", "transaction_id", txID, "err", curErr)
 		}
+		var refillErr error
 		// Unconfirmed change and unrelated pool movements never authorize a buy.
-		spot, withdrawal, err = tf.startRefill(execCtx, txID, order, preTrade, report.LNDWithdrawAddress, plannedBuy, 1)
-		return err
+		spot, withdrawal, refillErr = tf.startRefill(execCtx, txID, order, preTrade, report.LNDWithdrawAddress, plannedBuy, 1)
+		if refillErr != nil {
+			refillStatus = refillNeedsReview
+			slog.Error("tradeflow: hedgeless pool refill failed after LND funding; keeping DEX trade active and parking refill for review",
+				"transaction_id", txID, "provider", order.Provider, "err", refillErr)
+			if markErr := markHedgelessNeedsReview(tf.store, txID, false); markErr != nil {
+				slog.Error("tradeflow: failed to park refill status after refill error", "transaction_id", txID, "err", markErr)
+			}
+			tf.notifyNeedsReview(txID, order.Provider, "refill:"+refillNeedsReview,
+				"Hedgeless BTC pool refill failed after DEX funding",
+				fmt.Sprintf("DEX funding succeeded (%s), but replacement spot/withdrawal on %s failed: %v", funding.Method, order.Provider, refillErr))
+		}
+		return nil
 	}
 	funding, execution, err := tf.fundHedgelessDEX(execCtx, txID, order, onPoolSpent)
 	if err != nil {
@@ -300,7 +324,7 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 		SpotBuy:       spot,
 		Withdrawal:    withdrawal,
 		DEXFunding:    funding,
-		PoolRefill:    &PoolRefillResult{TargetBTC: poolTarget, CurrentBTC: current, Status: refillWithdrawalInitiated, Attempt: 1},
+		PoolRefill:    &PoolRefillResult{TargetBTC: poolTarget, CurrentBTC: current, Status: refillStatus, Attempt: 1},
 		TransactionID: txID,
 	}, nil
 }
@@ -641,6 +665,12 @@ func (tf *TradeFlow) startRefill(ctx context.Context, txID uint, order Order, pr
 	// rather than retried and potentially doubled.
 	if err := appendRefillAttempt(tf.store, txID, lndAddress, entry, refillSpotBuyPending); err != nil {
 		return nil, nil, err
+	}
+	if strings.TrimSpace(preTrade.SpotClientOrderID) == "" && txID > 0 {
+		preTrade.SpotClientOrderID = refillSpotClientOrderID(txID, attempt)
+	}
+	if preTrade.QuotedReferencePrice <= 0 {
+		preTrade.QuotedReferencePrice = quotedReferencePrice(order)
 	}
 	spot, err := hc.MarketBuyBTCForRefill(ctx, amountBTC, preTrade)
 	if err != nil {
@@ -1051,8 +1081,19 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 		return parkRefillReview(fmt.Sprintf("pool balance %.8f BTC remained below target %.8f BTC after security deposit return", current, tx.BTCPoolTargetBTC))
 	}
 	if tx.BTCPoolRefillStatus == refillSpotBuyPending {
-		// Unlike withdrawals, the supported spot market-buy APIs cannot be
-		// reconciled by our stable client id. Do not retry an unknown outcome.
+		// Reconcile by deterministic client order id on venues that support it
+		// (e.g. Binance) before parking; never issue a second market buy.
+		if len(details.Attempts) > 0 {
+			last := details.Attempts[len(details.Attempts)-1]
+			if querier, ok := tf.svc.(spotOrderQuerier); ok {
+				if queried, qerr := querier.QuerySpotOrder(ctx, rc.order.Provider, rc.order.FiatCurrency, "", refillSpotClientOrderID(tx.ID, last.Attempt)); qerr == nil && spotMatchesOrder(queried, last.RequestedBTC) {
+					if _, werr := spotWithdrawal(queried, rc.order); werr == nil {
+						last.Spot = queried
+						return replaceLastRefillAttempt(tf.store, tx.ID, details.LNDAddress, last, refillSpotBought)
+					}
+				}
+			}
+		}
 		if time.Since(tx.UpdatedAt) >= refillRecoveryGrace {
 			return parkRefillReview("refill spot-buy outcome remained ambiguous after recovery grace period")
 		}
@@ -1091,6 +1132,14 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 			deficit = float64(escrow+fees) / 1e8
 		}
 		deficit += rc.order.CEXWithdrawalFeeBTC
+		deficit += spotFeeReserveBTC(rc.order, deficit)
+		if normalizer, ok := tf.svc.(spotSizeNormalizer); ok {
+			normalized, normErr := normalizer.NormalizeSpotSize(ctx, rc.order.Provider, rc.order.FiatCurrency, deficit)
+			if normErr != nil {
+				return parkRefillReview(fmt.Sprintf("normalize refill spot size: %v", normErr))
+			}
+			deficit = normalized
+		}
 		if details.LNDAddress == "" {
 			details.LNDAddress = rc.lndAddr
 		}
@@ -1100,6 +1149,7 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 		_, _, err := tf.startRefill(ctx, tx.ID, rc.order, pretrade.Params{
 			Provider: rc.order.Provider, FiatCurrency: rc.order.FiatCurrency, RequiredCapital: rc.order.RequiredCapital,
 			TradeMode: rc.order.TradeMode, Dex: rc.order.Dex, PaymentMethod: rc.order.PaymentMethod,
+			QuotedReferencePrice: quotedReferencePrice(rc.order),
 		}, details.LNDAddress, deficit, 1)
 		return err
 	}

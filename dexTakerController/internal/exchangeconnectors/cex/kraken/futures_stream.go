@@ -25,6 +25,7 @@ func (c *FuturesClient) StreamPositions(ctx context.Context) (<-chan cex.HedgePo
 		return nil, fmt.Errorf("kraken futures: active database API credentials are missing")
 	}
 	out := make(chan cex.HedgePositionUpdate, 8)
+	inst := c.activeInstrument()
 	go func() {
 		defer close(out)
 		backoff := time.Second
@@ -33,7 +34,7 @@ func (c *FuturesClient) StreamPositions(ctx context.Context) (<-chan cex.HedgePo
 			if ctx.Err() != nil {
 				return
 			}
-			emitDisconnected(ctx, out, "kraken_futures", hedgeInstrument, err)
+			emitDisconnected(ctx, out, "kraken_futures", inst, err)
 			metrics.WSReconnects.WithLabelValues("kraken_futures_positions").Inc()
 			log.Printf("kraken futures position stream disconnected: %v; reconnecting in %s", err, backoff)
 			select {
@@ -50,6 +51,7 @@ func (c *FuturesClient) StreamPositions(ctx context.Context) (<-chan cex.HedgePo
 }
 
 func (c *FuturesClient) streamSession(ctx context.Context, out chan<- cex.HedgePositionUpdate) error {
+	inst := c.activeInstrument()
 	ws := derivatives.NewWebSocket()
 	ws.PublicKey, ws.PrivateKey = c.apiKey, c.apiSecret
 	funding := 0.0
@@ -77,7 +79,7 @@ func (c *FuturesClient) streamSession(ctx context.Context, out chan<- cex.HedgeP
 		if frame["feed"] != "open_positions" && frame["feed"] != "open_positions_snapshot" {
 			return
 		}
-		if update, ok := positionUpdateFromKrakenFrame(frame, funding); ok {
+		if update, ok := positionUpdateFromKrakenFrameForInstrument(inst, frame, funding); ok {
 			select {
 			case out <- update:
 			case <-ctx.Done():
@@ -97,7 +99,7 @@ func (c *FuturesClient) streamSession(ctx context.Context, out chan<- cex.HedgeP
 	if err := ws.SubPrivate("open_positions"); err != nil {
 		return fmt.Errorf("kraken futures subscribe open positions: %w", err)
 	}
-	if err := ws.SubTicker(hedgeInstrument); err != nil {
+	if err := ws.SubTicker(inst); err != nil {
 		return fmt.Errorf("kraken futures subscribe ticker: %w", err)
 	}
 	select {
@@ -192,18 +194,26 @@ func signalKrakenStreamError(ch chan<- error, err error) {
 }
 
 func positionUpdateFromKrakenFrame(frame map[string]any, funding float64) (cex.HedgePositionUpdate, bool) {
+	return positionUpdateFromKrakenFrameForInstrument(hedgeInstrument, frame, funding)
+}
+
+func positionUpdateFromKrakenFrameForInstrument(targetInstrument string, frame map[string]any, funding float64) (cex.HedgePositionUpdate, bool) {
 	positions, ok := frame["positions"].([]any)
 	if !ok {
 		return cex.HedgePositionUpdate{}, false
 	}
-	update := cex.HedgePositionUpdate{Venue: "kraken_futures", Instrument: hedgeInstrument, Side: "flat", FundingRate: funding, Currency: "USD", UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
+	currency := "USD"
+	if strings.HasSuffix(strings.ToUpper(strings.TrimSpace(targetInstrument)), "EUR") {
+		currency = "EUR"
+	}
+	update := cex.HedgePositionUpdate{Venue: "kraken_futures", Instrument: targetInstrument, Side: "flat", FundingRate: funding, Currency: currency, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
 	for _, p := range positions {
 		pos, ok := p.(map[string]any)
 		if !ok {
 			continue
 		}
 		instrument, _ := pos["instrument"].(string)
-		if !strings.EqualFold(instrument, hedgeInstrument) {
+		if !strings.EqualFold(instrument, targetInstrument) {
 			continue
 		}
 		balance, _ := floatFromAny(pos["balance"])
@@ -213,8 +223,8 @@ func positionUpdateFromKrakenFrame(frame map[string]any, funding float64) (cex.H
 		update.LiquidationPrice, _ = floatFromAny(pos["liquidation_threshold"])
 		update.UnrealizedPnL, _ = floatFromAny(pos["pnl"])
 		update.Margin, _ = floatFromAny(pos["initial_margin"])
-		if currency, ok := pos["pnl_currency"].(string); ok && currency != "" {
-			update.Currency = currency
+		if pnlCurrency, ok := pos["pnl_currency"].(string); ok && pnlCurrency != "" {
+			update.Currency = pnlCurrency
 		}
 		return update, true
 	}
@@ -257,7 +267,11 @@ func emitDisconnected(ctx context.Context, out chan<- cex.HedgePositionUpdate, v
 	if cause != nil {
 		msg = cause.Error()
 	}
-	update := cex.HedgePositionUpdate{Venue: venue, Instrument: instrument, Side: "flat", Currency: "USD", UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: false, Error: msg}
+	currency := "USD"
+	if strings.HasSuffix(strings.ToUpper(strings.TrimSpace(instrument)), "EUR") {
+		currency = "EUR"
+	}
+	update := cex.HedgePositionUpdate{Venue: venue, Instrument: instrument, Side: "flat", Currency: currency, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: false, Error: msg}
 	select {
 	case out <- update:
 	case <-ctx.Done():

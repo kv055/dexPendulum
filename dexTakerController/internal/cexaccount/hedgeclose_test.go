@@ -21,7 +21,9 @@ func TestCloseHedgeRejectsInvalidRequests(t *testing.T) {
 		{name: "unsupported venue", venue: "bybit_futures", side: "long", btcNotional: 0.01, want: "unsupported hedge venue"},
 		{name: "bad side", venue: "binance_futures", side: "sideways", btcNotional: 0.01, want: "side must be"},
 		{name: "zero notional", venue: "binance_futures", side: "long", btcNotional: 0, want: "btc_notional must be greater than zero"},
-		{name: "over cap", venue: "binance_futures", side: "long", btcNotional: 5, want: "exceeds the configured per-order cap"},
+		// Reduce-only close must not be blocked by MAX_HEDGE_BTC: lowering a risk
+		// cap must never strand an already-open short. It should proceed to key lookup.
+		{name: "over open cap proceeds to key lookup", venue: "binance_futures", side: "long", btcNotional: 5, want: "no active API keys"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

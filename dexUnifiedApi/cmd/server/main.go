@@ -77,6 +77,7 @@ var (
 	capabilityMaxAge      time.Duration
 	db                    *dbutil.DB
 	capabilityStore       *mmcapabilities.Store
+	exchangeCredStore     *exchangecredentials.Store
 	priceManager          *prices.Manager
 	lifecycleRepo         lifecycle.Repository
 	paymentNotifications  *paymentnotifications.Service
@@ -280,6 +281,7 @@ func runServer() {
 	tradeRouteOptimizer = tradecost.NewTradeRouteOptimizer(tradeCostEstimators)
 
 	credentialStore := exchangecredentials.NewStore(db.DB)
+	exchangeCredStore = credentialStore
 
 	// Dashboard login session: unified-api only VALIDATES the shared dex_session
 	// cookie (stored in the same Postgres `sessions` table dexMonitor creates);
@@ -858,8 +860,9 @@ func handleCEXPermissions(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPut {
 		var input struct {
-			SpotEnabled  *bool `json:"spot_enabled"`
-			HedgeEnabled *bool `json:"hedge_enabled"`
+			SpotEnabled     *bool   `json:"spot_enabled"`
+			HedgeEnabled    *bool   `json:"hedge_enabled"`
+			HedgeInstrument *string `json:"hedge_instrument"`
 		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
 		decoder.DisallowUnknownFields()
@@ -871,11 +874,33 @@ func handleCEXPermissions(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "spot_enabled and hedge_enabled are required", http.StatusBadRequest)
 			return
 		}
-		policy := mmcapabilities.Policy{SpotEnabled: *input.SpotEnabled, HedgeEnabled: *input.HedgeEnabled}
-		state, err := store.UpdatePolicy(r.Context(), r.PathValue("provider"), policy)
+		providerParam := r.PathValue("provider")
+		prevInstrument := ""
+		if currentState, stateErr := store.State(r.Context(), providerParam); stateErr == nil {
+			prevInstrument = currentState.Policy.HedgeInstrument
+		}
+		policy := mmcapabilities.Policy{
+			SpotEnabled:     *input.SpotEnabled,
+			HedgeEnabled:    *input.HedgeEnabled,
+			HedgeInstrument: prevInstrument,
+		}
+		instrumentChanged := false
+		if input.HedgeInstrument != nil {
+			nextInstrument := strings.TrimSpace(*input.HedgeInstrument)
+			instrumentChanged = !strings.EqualFold(nextInstrument, prevInstrument)
+			policy.HedgeInstrument = nextInstrument
+		}
+		state, err := store.UpdatePolicy(r.Context(), providerParam, policy)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+		if instrumentChanged && db != nil && exchangeCredStore != nil {
+			refreshCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			if feeErr := refreshProviderFees(refreshCtx, db.DB, exchangeCredStore, state.Exchange); feeErr != nil {
+				slog.WarnContext(r.Context(), "refresh CEX fees after hedge instrument update", "exchange", state.Exchange, "instrument", state.ActiveHedgeInstrument, "err", feeErr)
+			}
+			cancel()
 		}
 		if err := refreshLiveCapabilityPolicy(r.Context()); err != nil {
 			slog.ErrorContext(r.Context(), "refresh MM CEX policy after update; routing fail-closed", "err", err)

@@ -1244,10 +1244,26 @@ export function LiquidityWorkspace() {
                     ))}
                   </div>
                   {cexInventoryPane === 'balances'
-                    ? <div id="cex-inventory-panel-balances" role="tabpanel" aria-labelledby="cex-inventory-tab-balances">
-                      <div className="liquidity-cex-inventory__location"><div className="liquidity-cex-inventory__location-title"><span>Spot</span><small>{selectedCexInventory.spotAssets.length} asset{selectedCexInventory.spotAssets.length === 1 ? '' : 's'}</small></div>{selectedCexInventory.spotAssets.length > 0 ? <div className="liquidity-cex-inventory__assets">{selectedCexInventory.spotAssets.map(balance => <div key={`${balance.asset}-${balance.total}`}><span>{balance.asset}</span><span className="mono-nums">{formatAssetAmount(balance.available)} available</span><span className="mono-nums text-muted">{formatAssetAmount(balance.total)} total</span></div>)}</div> : <p>No spot balances returned.</p>}</div>
-                      <div className="liquidity-cex-inventory__location"><div className="liquidity-cex-inventory__location-title"><span>Futures</span><small>{selectedCexInventory.activeHedges.length} active hedge{selectedCexInventory.activeHedges.length === 1 ? '' : 's'}</small></div>{selectedCexInventory.activeHedges.length > 0 ? <div className="liquidity-cex-inventory__assets">{selectedCexInventory.activeHedges.map((hedge, index) => <div key={`${hedge.transaction_id ?? index}-${hedge.instrument ?? hedge.venue ?? 'hedge'}`}><span>{hedge.instrument || hedge.venue || 'BTC perpetual'}</span><span>{hedge.direction || 'Hedge'}</span><span className="mono-nums text-muted">{formatBTC(Math.abs(hedge.size_btc ?? 0))}</span></div>)}</div> : <p>No active futures positions.</p>}</div>
-                    </div>
+                    ? (() => {
+                      const selectedPolicy = cexPolicies.find(item =>
+                        item.account_id === selectedCexInventory.accountID ||
+                        item.exchange.trim().toLowerCase() === selectedCexInventory.provider.trim().toLowerCase(),
+                      );
+                      const activeInstrument = selectedPolicy?.active_hedge_instrument;
+                      const isDefaultInstrument = !selectedPolicy?.policy?.hedge_instrument || selectedPolicy.policy.hedge_instrument === selectedPolicy.default_hedge_instrument;
+                      return (
+                        <div id="cex-inventory-panel-balances" role="tabpanel" aria-labelledby="cex-inventory-tab-balances">
+                          <div className="liquidity-cex-inventory__location"><div className="liquidity-cex-inventory__location-title"><span>Spot</span><small>{selectedCexInventory.spotAssets.length} asset{selectedCexInventory.spotAssets.length === 1 ? '' : 's'}</small></div>{selectedCexInventory.spotAssets.length > 0 ? <div className="liquidity-cex-inventory__assets">{selectedCexInventory.spotAssets.map(balance => <div key={`${balance.asset}-${balance.total}`}><span>{balance.asset}</span><span className="mono-nums">{formatAssetAmount(balance.available)} available</span><span className="mono-nums text-muted">{formatAssetAmount(balance.total)} total</span></div>)}</div> : <p>No spot balances returned.</p>}</div>
+                          <div className="liquidity-cex-inventory__location">
+                            <div className="liquidity-cex-inventory__location-title">
+                              <span>Futures{activeInstrument ? ` · ${activeInstrument}${isDefaultInstrument ? ' (default)' : ''}` : ''}</span>
+                              <small>{selectedCexInventory.activeHedges.length} active hedge{selectedCexInventory.activeHedges.length === 1 ? '' : 's'}</small>
+                            </div>
+                            {selectedCexInventory.activeHedges.length > 0 ? <div className="liquidity-cex-inventory__assets">{selectedCexInventory.activeHedges.map((hedge, index) => <div key={`${hedge.transaction_id ?? index}-${hedge.instrument ?? hedge.venue ?? 'hedge'}`}><span>{hedge.instrument || hedge.venue || 'BTC perpetual'}</span><span>{hedge.direction || 'Hedge'}</span><span className="mono-nums text-muted">{formatBTC(Math.abs(hedge.size_btc ?? 0))}</span></div>)}</div> : <p>No active futures positions.</p>}
+                          </div>
+                        </div>
+                      );
+                    })()
                     : <div id={`cex-inventory-panel-${cexInventoryPane}`} role="tabpanel" aria-labelledby={`cex-inventory-tab-${cexInventoryPane}`}>
                       <CexInventoryComingSoon detail={CEX_INVENTORY_PANES.find(pane => pane.id === cexInventoryPane)?.soon ?? ''} />
                     </div>}

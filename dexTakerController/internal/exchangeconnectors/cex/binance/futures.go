@@ -3,6 +3,7 @@ package binance
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,30 @@ type FuturesClient struct {
 	apiKey    string
 	secretKey string
 	options   sharedbinance.Options
+	symbol    string
+}
+
+// WithSymbol configures the default USDⓈ-M Futures perpetual symbol used by
+// CurrentPosition, StreamPositions, and CheckInstrument when none is passed.
+func (c *FuturesClient) WithSymbol(symbol string) *FuturesClient {
+	if sym := strings.ToUpper(strings.TrimSpace(symbol)); sym != "" {
+		c.symbol = sym
+	}
+	return c
+}
+
+func (c *FuturesClient) activeSymbol() string {
+	if sym := strings.ToUpper(strings.TrimSpace(c.symbol)); sym != "" {
+		return sym
+	}
+	return hedgeSymbol
+}
+
+func quoteAssetForSymbol(symbol string) string {
+	if strings.HasSuffix(strings.ToUpper(strings.TrimSpace(symbol)), "USDC") {
+		return "USDC"
+	}
+	return "USDT"
 }
 
 func NewFuturesClient(apiKey, apiSecret string) *FuturesClient {
@@ -70,11 +95,9 @@ func (c *FuturesClient) CloseOrder(ctx context.Context, symbol, side string, btc
 }
 
 func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btcQty float64, leverage int, clientOrderID string, reduceOnly bool) (*cex.FuturesOrderResult, error) {
-	if leverage > 0 {
-		if err := c.setLeverage(ctx, symbol, leverage); err != nil {
-			// Leverage may already be set; reconciliation still makes a placement
-			// attempt safe to continue.
-			fmt.Printf("binance futures: set leverage warning: %v\n", err)
+	if !reduceOnly && leverage > 0 {
+		if err := c.setLeverage(ctx, symbol, leverage); err != nil && !isBinanceNoNeedToChange(err) {
+			return nil, fmt.Errorf("binance futures set leverage (%s %dx): %w", symbol, leverage, err)
 		}
 	}
 
@@ -182,22 +205,199 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+// isBinanceNoNeedToChange matches Binance's idempotent -4046 error ("No need
+// to change margin type." / "No need to change leverage.").
+func isBinanceNoNeedToChange(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "-4046") || strings.Contains(msg, "no need to change")
+}
+
+// CheckPositionMode verifies the Binance Futures account is in One-Way Mode
+// (dualSidePosition=false). Hedge Mode rejects orders without positionSide and
+// causes silent mis-reads if left enabled.
+func (c *FuturesClient) CheckPositionMode(ctx context.Context) error {
+	resp, err := c.client.RestApi.AccountAPI.GetCurrentPositionMode(ctx).Execute()
+	if err != nil {
+		return fmt.Errorf("binance futures position mode check: %w", err)
+	}
+	if resp.Data.GetDualSidePosition() {
+		return fmt.Errorf("binance futures: Hedge Mode (dual-side position) is enabled; switch to One-Way Mode before automated hedging")
+	}
+	return nil
+}
+
+// EnsureIsolatedMargin switches symbol to ISOLATED margin mode so an adverse
+// move on one perp hedge cannot liquidate unrelated futures collateral.
+func (c *FuturesClient) EnsureIsolatedMargin(ctx context.Context, symbol string) error {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		sym = c.activeSymbol()
+	}
+	_, err := c.client.RestApi.TradeAPI.ChangeMarginType(ctx).
+		Symbol(sym).
+		MarginType(models.ChangeMarginTypeMarginTypeParameterIsolated).
+		Execute()
+	if err != nil && !isBinanceNoNeedToChange(err) {
+		return fmt.Errorf("binance futures set isolated margin (%s): %w", sym, err)
+	}
+	return nil
+}
+
+// MarkPrice returns the current mark price for symbol from GET /fapi/v1/premiumIndex.
+func (c *FuturesClient) MarkPrice(ctx context.Context, symbol string) (float64, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		sym = c.activeSymbol()
+	}
+	resp, err := c.client.RestApi.MarketDataAPI.MarkPrice(ctx).Symbol(sym).Execute()
+	if err != nil {
+		return 0, fmt.Errorf("binance futures mark price (%s): %w", sym, err)
+	}
+	var raw string
+	if resp.Data.MarkPriceResponse1 != nil {
+		raw = resp.Data.MarkPriceResponse1.GetMarkPrice()
+	} else if resp.Data.MarkPriceResponse2 != nil {
+		for _, item := range resp.Data.MarkPriceResponse2.Items {
+			if strings.EqualFold(item.GetSymbol(), sym) {
+				raw = item.GetMarkPrice()
+				break
+			}
+		}
+	}
+	price, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || !(price > 0) {
+		return 0, fmt.Errorf("binance futures: invalid mark price %q for %s", raw, sym)
+	}
+	return price, nil
+}
+
+// AvailableMargin returns the availableBalance for asset (e.g. "USDT" or "USDC")
+// from GET /fapi/v3/balance.
+func (c *FuturesClient) AvailableMargin(ctx context.Context, asset string) (float64, error) {
+	want := strings.ToUpper(strings.TrimSpace(asset))
+	if want == "" {
+		want = quoteAssetForSymbol(c.activeSymbol())
+	}
+	resp, err := c.client.RestApi.AccountAPI.FuturesAccountBalanceV3(ctx).Execute()
+	if err != nil {
+		return 0, fmt.Errorf("binance futures balance (%s): %w", want, err)
+	}
+	for _, item := range resp.Data.Items {
+		if !strings.EqualFold(strings.TrimSpace(item.GetAsset()), want) {
+			continue
+		}
+		avail, err := strconv.ParseFloat(strings.TrimSpace(item.GetAvailableBalance()), 64)
+		if err != nil {
+			return 0, fmt.Errorf("binance futures parse %s available balance %q: %w", want, item.GetAvailableBalance(), err)
+		}
+		return avail, nil
+	}
+	return 0, nil
+}
+
+// CheckInstrument validates One-Way Mode, TRADING status, LOT_SIZE/MARKET_LOT_SIZE
+// bounds and step precision, and MIN_NOTIONAL at the live mark price before spot
+// capital is committed.
+func (c *FuturesClient) CheckInstrument(ctx context.Context, symbol string, btcSize float64) error {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		sym = c.activeSymbol()
+	}
+	if !(btcSize > 0) || math.IsNaN(btcSize) || math.IsInf(btcSize, 0) {
+		return fmt.Errorf("binance futures: hedge size must be positive")
+	}
+	if err := c.CheckPositionMode(ctx); err != nil {
+		return err
+	}
+	info, err := c.client.RestApi.MarketDataAPI.ExchangeInformation(ctx).Execute()
+	if err != nil {
+		return fmt.Errorf("binance futures exchange info (%s): %w", sym, err)
+	}
+	for _, entry := range info.Data.Symbols {
+		if !strings.EqualFold(entry.GetSymbol(), sym) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(entry.GetStatus()), "TRADING") {
+			return fmt.Errorf("binance futures: %s is not TRADING (status=%s)", sym, entry.GetStatus())
+		}
+		var minQty, maxQty, stepSize, minNotional float64
+		for _, flt := range entry.Filters {
+			switch strings.ToUpper(strings.TrimSpace(flt.GetFilterType())) {
+			case "LOT_SIZE", "MARKET_LOT_SIZE":
+				if v, err := strconv.ParseFloat(strings.TrimSpace(flt.GetMinQty()), 64); err == nil && v > minQty {
+					minQty = v
+				}
+				if v, err := strconv.ParseFloat(strings.TrimSpace(flt.GetMaxQty()), 64); err == nil && v > 0 && (maxQty == 0 || v < maxQty) {
+					maxQty = v
+				}
+				if v, err := strconv.ParseFloat(strings.TrimSpace(flt.GetStepSize()), 64); err == nil && v > stepSize {
+					stepSize = v
+				}
+			case "MIN_NOTIONAL":
+				if v, err := strconv.ParseFloat(strings.TrimSpace(flt.GetNotional()), 64); err == nil && v > minNotional {
+					minNotional = v
+				}
+			}
+		}
+		if minQty > 0 && btcSize+1e-12 < minQty {
+			return fmt.Errorf("binance futures: hedge size %.8f BTC is below %s minQty %.8f BTC", btcSize, sym, minQty)
+		}
+		if maxQty > 0 && btcSize-1e-12 > maxQty {
+			return fmt.Errorf("binance futures: hedge size %.8f BTC exceeds %s maxQty %.8f BTC", btcSize, sym, maxQty)
+		}
+		if stepSize > 0 {
+			steps := btcSize / stepSize
+			if math.Abs(steps-math.Round(steps)) > 1e-6 {
+				return fmt.Errorf("binance futures: %s requires whole %.8f BTC lots (got %.8f BTC)", sym, stepSize, btcSize)
+			}
+		}
+		if minNotional > 0 {
+			mark, err := c.MarkPrice(ctx, sym)
+			if err != nil {
+				return err
+			}
+			notional := btcSize * mark
+			if notional+1e-6 < minNotional {
+				return fmt.Errorf("binance futures: %s notional %.2f %s is below minimum %.2f %s", sym, notional, quoteAssetForSymbol(sym), minNotional, quoteAssetForSymbol(sym))
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("binance futures: %s not found in exchangeInfo", sym)
+}
+
 func (c *FuturesClient) CurrentPosition(ctx context.Context) (cex.HedgePositionUpdate, error) {
-	resp, err := c.client.RestApi.TradeAPI.PositionInformationV3(ctx).Symbol(hedgeSymbol).Execute()
+	sym := c.activeSymbol()
+	currency := quoteAssetForSymbol(sym)
+	resp, err := c.client.RestApi.TradeAPI.PositionInformationV3(ctx).Symbol(sym).Execute()
 	if err != nil {
 		return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures position risk: %w", err)
 	}
-	update := cex.HedgePositionUpdate{Venue: "binance_futures", Instrument: hedgeSymbol, Side: "flat", Currency: "USDT", UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
+	update := cex.HedgePositionUpdate{Venue: "binance_futures", Instrument: sym, Side: "flat", Currency: currency, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
+	var netAmount float64
+	nonZeroRows := 0
 	for _, row := range resp.Data.Items {
-		if !strings.EqualFold(row.GetSymbol(), hedgeSymbol) {
+		if !strings.EqualFold(row.GetSymbol(), sym) {
 			continue
 		}
 		amount, _ := strconv.ParseFloat(row.GetPositionAmt(), 64)
-		update.SizeBTC = absFloat(amount)
-		update.Side = sideFromSignedSize(amount)
-		update.EntryPrice, _ = strconv.ParseFloat(row.GetEntryPrice(), 64)
-		update.UnrealizedPnL, _ = strconv.ParseFloat(row.GetUnRealizedProfit(), 64)
-		return update, nil
+		if amount == 0 {
+			continue
+		}
+		nonZeroRows++
+		netAmount += amount
+		if nonZeroRows == 1 {
+			update.EntryPrice, _ = strconv.ParseFloat(row.GetEntryPrice(), 64)
+		}
+		pnl, _ := strconv.ParseFloat(row.GetUnRealizedProfit(), 64)
+		update.UnrealizedPnL += pnl
+	}
+	if nonZeroRows > 0 {
+		update.SizeBTC = absFloat(netAmount)
+		update.Side = sideFromSignedSize(netAmount)
 	}
 	return update, nil
 }

@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"commons/mmcapabilities"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/exchangeconnectors/cex/binance"
 	"dexTakerController/internal/exchangeconnectors/cex/coinbase"
@@ -526,5 +530,78 @@ func TestBalancesFromKraken(t *testing.T) {
 	}
 	if len(resp.Fiat) != 1 || resp.Fiat[0].Asset != "EUR" {
 		t.Fatalf("fiat balances = %#v, want EUR only", resp.Fiat)
+	}
+}
+
+type fakeCapabilityReader struct {
+	states map[string]mmcapabilities.ProviderState
+}
+
+func (f fakeCapabilityReader) State(_ context.Context, providerID string) (mmcapabilities.ProviderState, error) {
+	if s, ok := f.states[strings.ToLower(strings.TrimSpace(providerID))]; ok {
+		return s, nil
+	}
+	return mmcapabilities.ProviderState{}, errors.New("not found")
+}
+
+func TestBinanceFuturesKeyPrefersHedgePermissionKey(t *testing.T) {
+	spotOnly, _ := json.Marshal(map[string]string{PermSpotTrading: PermGranted, PermHedgePositions: PermDenied})
+	futuresEnabled, _ := json.Marshal(map[string]string{PermSpotTrading: PermDenied, PermHedgePositions: PermGranted})
+	svc := NewService(credentialRepo{keysByProvider: map[string][]db.APIKey{
+		"Binance": {
+			{APIKey: "spot-key", APISecret: "spot-secret", Permissions: spotOnly},
+			{APIKey: "futures-key", APISecret: "futures-secret", Permissions: futuresEnabled},
+		},
+	}}, Config{})
+
+	key, err := svc.futuresKey(context.Background(), "binance_futures")
+	if err != nil {
+		t.Fatalf("futuresKey: %v", err)
+	}
+	if key.APIKey != "futures-key" {
+		t.Fatalf("futuresKey = %q, want futures-key", key.APIKey)
+	}
+}
+
+func TestActiveHedgeInstrumentAndCheckHedgeMarginUseConfiguredBaseURLAndInstrument(t *testing.T) {
+	var seenSymbol string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/fapi/v1/premiumIndex":
+			seenSymbol = r.URL.Query().Get("symbol")
+			_ = json.NewEncoder(w).Encode(map[string]any{"symbol": seenSymbol, "markPrice": "70000.00"})
+		case "/fapi/v3/balance":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"asset": "USDT", "availableBalance": "5000.00"},
+				{"asset": "USDC", "availableBalance": "150.00"},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	svc := NewService(credentialRepo{keysByProvider: map[string][]db.APIKey{
+		"Binance": {{APIKey: "k", APISecret: "s"}},
+	}}, Config{BinanceFuturesBaseURL: srv.URL}).WithCapabilities(fakeCapabilityReader{
+		states: map[string]mmcapabilities.ProviderState{
+			"binance": {ActiveHedgeInstrument: "BTCUSDC"},
+		},
+	})
+
+	if got := svc.ActiveHedgeInstrument(context.Background(), "binance_futures"); got != "BTCUSDC" {
+		t.Fatalf("ActiveHedgeInstrument = %q, want BTCUSDC", got)
+	}
+	// 0.01 BTC * 70000 / 5x = 140 USDC; with 15% cushion = 161 USDC > 150 USDC -> must fail!
+	if err := svc.CheckHedgeMargin(context.Background(), "binance_futures", 0.01, 5, 70000); err == nil || !strings.Contains(err.Error(), "USDC") {
+		t.Fatalf("expected insufficient USDC margin error, got %v", err)
+	}
+	if seenSymbol != "BTCUSDC" {
+		t.Fatalf("mark price queried %q, want BTCUSDC", seenSymbol)
+	}
+	// 0.005 BTC * 70000 / 5x = 70 USDC; with 15% cushion = 80.5 USDC <= 150 USDC -> must pass!
+	if err := svc.CheckHedgeMargin(context.Background(), "binance_futures", 0.005, 5, 70000); err != nil {
+		t.Fatalf("CheckHedgeMargin should pass with sufficient USDC margin, got %v", err)
 	}
 }

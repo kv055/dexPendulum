@@ -90,6 +90,7 @@ func main() {
 	mostroRelays := splitCSV(envOr("MOSTRO_RELAYS", "wss://relay.mostro.network,wss://relay.mostro.services,wss://mostro-p2p.tech"))
 	dexReleaseToken := envOr("DEX_RELEASE_WEBHOOK_TOKEN", "")
 	binanceBaseURL := envOr("BINANCE_API_BASE_URL", "")
+	binanceFuturesBaseURL := envOr("BINANCE_FUTURES_API_BASE_URL", "")
 	krakenBaseURL := envOr("KRAKEN_API_BASE_URL", "")
 	krakenFuturesBaseURL := envOr("KRAKEN_FUTURES_API_BASE_URL", "")
 	coinbaseBaseURL := envOr("COINBASE_API_BASE_URL", "")
@@ -429,25 +430,27 @@ func main() {
 		WithSweepInterval(parseDexReleaseSweepInterval(envOr("DEX_RELEASE_SWEEP_INTERVAL", ""))).
 		WithMaxFailures(int(envInt64Or("DEX_RELEASE_MAX_FAILURES", dexrelease.DefaultMaxFailures)))
 	exchangeAccountHealth := accounthealth.NewChecker(repo, cexaccount.Config{
-		HodlHodlBaseURL:      hhBaseURL,
-		BinanceBaseURL:       binanceBaseURL,
-		KrakenBaseURL:        krakenBaseURL,
-		KrakenFuturesBaseURL: krakenFuturesBaseURL,
-		CoinbaseBaseURL:      coinbaseBaseURL,
-		CoinbaseINTXBaseURL:  envOr("COINBASE_INTX_API_BASE_URL", ""),
-		RobosatsBaseURL:      robosatsURL,
-		TorProxyURL:          torProxyURL,
+		HodlHodlBaseURL:       hhBaseURL,
+		BinanceBaseURL:        binanceBaseURL,
+		BinanceFuturesBaseURL: binanceFuturesBaseURL,
+		KrakenBaseURL:         krakenBaseURL,
+		KrakenFuturesBaseURL:  krakenFuturesBaseURL,
+		CoinbaseBaseURL:       coinbaseBaseURL,
+		CoinbaseINTXBaseURL:   envOr("COINBASE_INTX_API_BASE_URL", ""),
+		RobosatsBaseURL:       robosatsURL,
+		TorProxyURL:           torProxyURL,
 	})
 	cexAccountService := cexaccount.NewService(repo, cexaccount.Config{
-		HodlHodlBaseURL:      hhBaseURL,
-		BinanceBaseURL:       binanceBaseURL,
-		KrakenBaseURL:        krakenBaseURL,
-		KrakenFuturesBaseURL: krakenFuturesBaseURL,
-		CoinbaseBaseURL:      coinbaseBaseURL,
-		CoinbaseINTXBaseURL:  envOr("COINBASE_INTX_API_BASE_URL", ""),
-		RobosatsBaseURL:      robosatsURL,
-		TorProxyURL:          torProxyURL,
-	})
+		HodlHodlBaseURL:       hhBaseURL,
+		BinanceBaseURL:        binanceBaseURL,
+		BinanceFuturesBaseURL: binanceFuturesBaseURL,
+		KrakenBaseURL:         krakenBaseURL,
+		KrakenFuturesBaseURL:  krakenFuturesBaseURL,
+		CoinbaseBaseURL:       coinbaseBaseURL,
+		CoinbaseINTXBaseURL:   envOr("COINBASE_INTX_API_BASE_URL", ""),
+		RobosatsBaseURL:       robosatsURL,
+		TorProxyURL:           torProxyURL,
+	}).WithCapabilities(capabilityStore)
 	whitelistFetcher := pretrade.WhitelistFetcherFunc(func(ctx context.Context, provider string) ([]string, error) {
 		addrs, err := cexAccountService.WithdrawalAddresses(ctx, provider)
 		if err != nil {
@@ -578,6 +581,7 @@ func main() {
 	})
 	preTradeChecker.SetDexConnections(dexConnections)
 	preTradeChecker.SetPaymentNotificationPolicy(preTradeSettingsRepo)
+	preTradeChecker.SetHedgeMargin(pretrade.HedgeMarginCheckerFunc(cexAccountService.CheckHedgeMargin))
 	cexAccountService.WithPreTradeChecker(preTradeChecker)
 	dexRelayWorker := dexrelay.NewWorker(repo, cexAccountService, btc, dexTaker, dexPaymentResolver).
 		WithAnomalyNotifier(anomalyNotifier)

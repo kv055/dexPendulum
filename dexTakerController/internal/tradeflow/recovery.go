@@ -92,6 +92,21 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 	}
 
 	if !rc.confirmedSpot() {
+		if querier, ok := tf.svc.(spotOrderQuerier); ok {
+			if queried, qerr := querier.QuerySpotOrder(ctx, rc.order.Provider, rc.order.FiatCurrency, "", spotClientOrderID(tx.ID)); qerr == nil && confirmedSpotFill(queried) && queried.Execution.FilledBTC >= rc.order.BTCAmount-0.5e-8 {
+				if _, werr := spotWithdrawal(queried, rc.order); werr == nil {
+					if err := recordSpotBuy(tf.store, tx.ID, queried, queried.Execution.FilledBTC); err != nil {
+						return fmt.Errorf("tradeflow recovery: persist reconciled spot buy: %w", err)
+					}
+					rc.bundle.Spot = queried
+					slog.Warn("tradeflow recovery: reconciled spot order by client_order_id",
+						"transaction_id", tx.ID, "provider", rc.order.Provider, "order_id", queried.OrderID, "filled_btc", queried.Execution.FilledBTC)
+				}
+			}
+		}
+	}
+
+	if !rc.confirmedSpot() {
 		slog.Error("tradeflow recovery: spot-buy outcome unknown — parking for manual review",
 			"transaction_id", tx.ID, "provider", rc.order.Provider)
 		reason := "spot-buy outcome is missing and cannot be retried safely"

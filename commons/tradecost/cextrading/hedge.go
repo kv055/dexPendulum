@@ -83,7 +83,13 @@ func (c *cachedHedgeInput) get(venue hedge.Venue) (hedge.LivePerpInputs, error) 
 			if profileErr != nil {
 				err = profileErr
 			} else {
-				inputs = hedge.LivePerpInputs{Venue: string(venue), Instrument: profile.Instrument,
+				instrument := profile.Instrument
+				if fees.HedgeInstrument.Valid {
+					if opt, normErr := hedge.NormalizeInstrument(venue, fees.HedgeInstrument.String); normErr == nil {
+						instrument = opt.Symbol
+					}
+				}
+				inputs = hedge.LivePerpInputs{Venue: string(venue), Instrument: instrument,
 					OpenFeeRate: fees.FuturesOpenTakerRate.Float64, CloseFeeRate: fees.FuturesCloseTakerRate.Float64,
 					FundingRate: fees.FuturesFundingRate.Float64, FundingInterval: time.Duration(fees.FundingIntervalSeconds.Int64) * time.Second,
 					FetchedAt: fees.FetchedAt.Time}
@@ -191,6 +197,7 @@ func nonNegativeFundingCostRate(fundingRate float64, side string) float64 {
 // cexToHedgeVenue maps a spot CEX name to its paired perp hedge venue.
 // Used in coupled mode to ensure the same exchange is used for both legs.
 var cexToHedgeVenue = map[string]hedge.Venue{
+	"binance":  hedge.VenueBinanceFutures,
 	"kraken":   hedge.VenueKrakenFutures,
 	"coinbase": hedge.VenueCoinbaseFutures,
 }

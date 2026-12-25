@@ -673,6 +673,9 @@ func (s *Server) handleCexPreTradeCheck(w http.ResponseWriter, r *http.Request) 
 		RequiredBTCLiquidity:     route.RequiredBTCLiquidity,
 		RoutingFeeAllowanceSat:   route.RoutingFeeAllowanceSat,
 		LightningLiquiditySource: lightningSource,
+		QuotedReferencePrice:     route.CostInputs.ReferencePrice,
+		HedgeNotionalBTC:         route.HedgeNotional,
+		HedgeLeverage:            route.Leverage,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)

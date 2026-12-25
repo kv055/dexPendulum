@@ -15,9 +15,17 @@ export interface CEXAvailability {
   blockers: CEXCapabilityBlocker[];
 }
 
+export interface CEXHedgeInstrumentOption {
+  symbol: string;
+  quote_asset: string;
+  label: string;
+  is_default?: boolean;
+}
+
 export interface CEXPolicy {
   spot_enabled: boolean;
   hedge_enabled: boolean;
+  hedge_instrument?: string;
   updated_at?: string;
 }
 
@@ -29,6 +37,9 @@ export interface CEXPermissionExchange {
   execution_supported: boolean;
   active_key_count: number;
   permissions_checked_at?: string | null;
+  default_hedge_instrument?: string;
+  active_hedge_instrument?: string;
+  supported_hedge_instruments?: CEXHedgeInstrumentOption[];
   fee_snapshot?: {
     spot_taker_fee_percent?: number | null;
     withdrawal_fee_btc?: number | null;

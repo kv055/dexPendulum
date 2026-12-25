@@ -141,6 +141,28 @@ func TestResolvedHedgefullSwapRouteDerivesRequiredBTCLiquidity(t *testing.T) {
 	}
 }
 
+func TestResolvedHedgelessRouteUsesFiatCollateralNotTotalFiat(t *testing.T) {
+	bd := tradecost.CostBreakdown{
+		BTCAmount: 0.01, RouteCEX: "binance", RouteMethod: "onchain_direct", TradeDirection: "bid",
+		Capital: tradecost.CapitalRequirement{
+			BTCPrice:           50000,
+			FiatCollateral:     500,
+			TotalFiat:          1075, // BTC pool fiat (575) + fiat collateral (500)
+			SecurityDepositBTC: 0.0015,
+			BTCLiquidityBTC:    0.0115,
+		},
+	}
+	route := resolvedRouteFromBreakdown(bd, "EUR", transactionalRoutingSettings{
+		ConfigVersion: 1, TradeMode: tradecost.TradeModeHedgelessDoubleCollateral, TargetDirection: "bid",
+	})
+	if route == nil {
+		t.Fatal("resolved route is nil")
+	}
+	if route.RequiredCapital != 500 {
+		t.Fatalf("hedgeless RequiredCapital = %.2f, want FiatCollateral 500.00 (not TotalFiat 1075.00)", route.RequiredCapital)
+	}
+}
+
 func TestCappedTradeIsExecutableComparesTheFixedSide(t *testing.T) {
 	f64 := func(v float64) *float64 { return &v }
 	const capFiat = 800.0
