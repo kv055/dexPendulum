@@ -137,3 +137,68 @@ func TestRoboSatsPersistedQuoteSeparatesListingAndNativeOrder(t *testing.T) {
 		t.Fatalf("stored identity mismatch: %v", err)
 	}
 }
+
+func TestRoboSatsBTCUnitQuoteAcceptsFiatRoundTripAndRejectsDrift(t *testing.T) {
+	oldDB, oldHub, oldSecret := db, hub, internalAPISecret
+	t.Cleanup(func() { db, hub, internalAPISecret = oldDB, oldHub, oldSecret })
+	db = testdb.Open(t)
+	internalAPISecret = "test-secret"
+	if _, err := db.Exec(`INSERT INTO offers(id,exchange,fiat_currency,direction,price,offer_id,venue_coordinator_id,payment_methods,is_live)
+ VALUES (1,'robosats','EUR','bid',87342.15,'lake:42','lake',ARRAY['SEPA'],TRUE)`); err != nil {
+		t.Fatal(err)
+	}
+	offers, err := newLiveOfferRepository(db).Load(context.Background())
+	if err != nil || len(offers) != 1 {
+		t.Fatalf("load listings: %v %v", offers, err)
+	}
+	offers[0].ReferencePrice = 82000
+	amountLimit := 1000.0
+	hub = &LiveHub{offers: offers, bookRevision: 1, routingSettings: transactionalRoutingSettings{ConfigVersion: 1, TradeMode: "hedgeless_double_collateral", TargetDirection: "bid", FiatCurrency: "EUR", AmountFiat: &amountLimit}}
+
+	fiatResp := "436.71"
+	principalSat := int64(499999) // 0.005 * 87342.15 = 436.71075 -> 436.71 -> ceil(436.71/87342.15*1e8) = 499999 sats (0.00499999 != 0.005)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(roboNativeTerms{
+			CoordinatorID: "lake",
+			OrderID:       "42",
+			Price:         "87342.15",
+			BondPercent:   "3",
+			FiatAmount:    fiatResp,
+			Currency:      "EUR",
+			PaymentMethod: "SEPA",
+			PrincipalSat:  principalSat,
+			MaxBondSat:    15038,
+			MaxEscrowSat:  501755,
+			ExpiresAt:     time.Now().Add(2 * time.Minute),
+		})
+	}))
+	defer upstream.Close()
+	t.Setenv("TAKER_CONTROLLER_API_URL", upstream.URL)
+
+	// Valid BTC-unit RoboSats quote round-trips through 2-decimal EUR cleanly.
+	req := httptest.NewRequest(http.MethodPost, "/api/execution-quotes", strings.NewReader(`{"offer_db_id":1,"exchange":"robosats","offer_id":"lake:42","venue_coordinator_id":"lake","amount":"0.005","unit":"btc","payment_method":"SEPA"}`))
+	rec := httptest.NewRecorder()
+	handleExecutionQuotes(rec, req)
+	var resp executionQuoteResponse
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &resp) != nil || resp.FiatAmount != 436.71 || resp.BTCAmount != 0.00499999 {
+		t.Fatalf("BTC-unit RoboSats quote failed: HTTP %d: %s", rec.Code, rec.Body)
+	}
+
+	// Sub-satoshi precision must still be rejected.
+	req = httptest.NewRequest(http.MethodPost, "/api/execution-quotes", strings.NewReader(`{"offer_db_id":1,"exchange":"robosats","offer_id":"lake:42","venue_coordinator_id":"lake","amount":"0.005000001","unit":"btc","payment_method":"SEPA"}`))
+	rec = httptest.NewRecorder()
+	handleExecutionQuotes(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("sub-satoshi input accepted: HTTP %d: %s", rec.Code, rec.Body)
+	}
+
+	// Materially mismatched fiat from coordinator must still be rejected.
+	fiatResp = "450.00"
+	principalSat = 515215
+	req = httptest.NewRequest(http.MethodPost, "/api/execution-quotes", strings.NewReader(`{"offer_db_id":1,"exchange":"robosats","offer_id":"lake:42","venue_coordinator_id":"lake","amount":"0.005","unit":"btc","payment_method":"SEPA"}`))
+	rec = httptest.NewRecorder()
+	handleExecutionQuotes(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("mismatched coordinator fiat accepted: HTTP %d: %s", rec.Code, rec.Body)
+	}
+}

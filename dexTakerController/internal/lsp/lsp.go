@@ -98,6 +98,21 @@ func Inspect(cfg Config, channels []lnd.Channel) Status {
 	return s
 }
 
+// UsableChannelBalances sums conservative spendable outbound and inbound
+// balances across all active channels, excluding channel reserves, commitment
+// fees, and pending HTLC amounts.
+func UsableChannelBalances(channels []lnd.Channel) (outboundSat, inboundSat int64) {
+	for _, ch := range channels {
+		if !ch.Active {
+			continue
+		}
+		local, remote := usable(ch, 0)
+		outboundSat += local
+		inboundSat += remote
+	}
+	return outboundSat, inboundSat
+}
+
 func usable(ch lnd.Channel, headroom int64) (int64, int64) {
 	local := sat(ch.LocalBalance) - sat(ch.LocalChanReserveSat) - sat(ch.CommitFee) - pending(ch)
 	remote := sat(ch.RemoteBalance) - sat(ch.RemoteChanReserveSat) - pending(ch)

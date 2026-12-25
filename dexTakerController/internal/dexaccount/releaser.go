@@ -73,8 +73,17 @@ type ReleaseInput struct {
 type ReleaseResult struct {
 	// ReleaseTxID is the on-chain release/payout transaction id when the venue exposes one.
 	ReleaseTxID string
+	// Verified reports that read-only venue reconciliation confirmed the release
+	// even when the venue settles over Lightning without an on-chain txid.
+	Verified bool
 	// Raw carries any extra venue-specific detail worth persisting.
 	Raw map[string]any
+}
+
+// HasVerifiedPayout reports whether the result carries verified release proof
+// (either an on-chain payout txid or a read-only Lightning release confirmation).
+func (r *ReleaseResult) HasVerifiedPayout() bool {
+	return r != nil && (strings.TrimSpace(r.ReleaseTxID) != "" || r.Verified)
 }
 
 // SecurityDepositReturnInput identifies the post-release collateral return for
@@ -117,6 +126,24 @@ func (r *Releaser) ReconcileRelease(ctx context.Context, in ReleaseInput) (*Rele
 			}
 			if trade != nil && trade.TradeID == in.ContractID && strings.TrimSpace(trade.PayoutTxID) != "" {
 				return &ReleaseResult{ReleaseTxID: trade.PayoutTxID}, nil
+			}
+		}
+	case db.DexRoboSats:
+		if r.robosats != nil {
+			pos, released, err := r.robosats.CheckBoundRelease(ctx, in.RequestID, in.ContractID)
+			if err != nil {
+				return nil, err
+			}
+			if released && pos != nil {
+				return &ReleaseResult{
+					Verified: true,
+					Raw: map[string]any{
+						"exchange":           "robosats",
+						"order_id":           pos.ID,
+						"robosats_trade_ref": in.ContractID,
+						"status":             pos.Status,
+					},
+				}, nil
 			}
 		}
 	}

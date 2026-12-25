@@ -412,6 +412,24 @@ func (c *Client) GetPosition(ctx context.Context, positionID string) (*Position,
 	return &pos, nil
 }
 
+// InspectPosition retrieves a position without failing on terminal order
+// statuses (cancelled, expired, failed lightning, dispute lost) so post-take
+// monitoring and release reconciliation can observe and alert on them.
+func (c *Client) InspectPosition(ctx context.Context, positionID string) (*Position, error) {
+	if positionID == "" {
+		return nil, errors.New("robosats: position ID is required")
+	}
+
+	var pos Position
+	if err := c.request(ctx, http.MethodGet, c.orderPath(positionID), nil, &pos); err != nil {
+		return nil, err
+	}
+	if err := pos.ValidateInspectResponse(); err != nil {
+		return nil, err
+	}
+	return &pos, nil
+}
+
 // CreatePosition creates a position.
 func (c *Client) CreatePosition(ctx context.Context, params CreatePositionParams) (*Position, error) {
 	var pos Position

@@ -295,7 +295,7 @@ func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db
 		}
 		if reader, ok := w.releaser.(releaseReader); ok {
 			result, err := reader.ReconcileRelease(ctx, in)
-			if err == nil && result != nil && strings.TrimSpace(result.ReleaseTxID) != "" {
+			if err == nil && result.HasVerifiedPayout() {
 				return result, nil
 			}
 			if err != nil {
@@ -322,7 +322,7 @@ func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db
 		// parking. Never submit the release a second time.
 		if reader, ok := w.releaser.(releaseReader); ok {
 			proof, lookupErr := reader.ReconcileRelease(ctx, in)
-			if lookupErr == nil && proof != nil && strings.TrimSpace(proof.ReleaseTxID) != "" {
+			if lookupErr == nil && proof.HasVerifiedPayout() {
 				return proof, nil
 			}
 		}

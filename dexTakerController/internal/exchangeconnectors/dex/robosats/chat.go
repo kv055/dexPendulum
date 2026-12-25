@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 )
@@ -72,9 +73,10 @@ func (c *Client) GetChatMessages(ctx context.Context, orderID string) (*ChatThre
 	}
 	var peer *openpgp.Entity
 	if pk := unescapeArmor(raw.PeerPubKey); pk != "" {
-		// A bad peer key only costs us signature verification; keep going so we can still
-		// decrypt with our own key.
-		peer, _ = readArmoredEntity(pk)
+		peer, err = readArmoredEntity(pk)
+		if err != nil {
+			return nil, fmt.Errorf("robosats: parse peer public key: %w", err)
+		}
 	}
 
 	thread := &ChatThread{
@@ -83,7 +85,23 @@ func (c *Client) GetChatMessages(ctx context.Context, orderID string) (*ChatThre
 		PeerPubKey:    unescapeArmor(raw.PeerPubKey),
 	}
 	for _, m := range raw.Messages {
-		plaintext, own, derr := decryptChatMessageAuthenticated(unescapeArmor(m.Message), self, peer)
+		body := unescapeArmor(m.Message)
+		if !isPGPArmoredMessage(body) {
+			// Coordinators may insert unsigned plaintext system/status messages
+			// (e.g., escrow locked, fiat sent, dispute opened). Preserve them
+			// with Own=false so they never break chat polling and can never
+			// spoof our own authenticated payment request, while keeping PGP
+			// messages strictly fail-closed below.
+			thread.Messages = append(thread.Messages, ChatMessage{
+				Index:     m.Index,
+				Time:      m.Time,
+				Nick:      m.Nick,
+				Plaintext: strings.TrimSpace(body),
+				Own:       false,
+			})
+			continue
+		}
+		plaintext, own, derr := decryptChatMessageAuthenticated(body, self, peer)
 		if derr != nil {
 			return nil, fmt.Errorf("robosats: decrypt chat message %d: %w", m.Index, derr)
 		}
@@ -96,6 +114,10 @@ func (c *Client) GetChatMessages(ctx context.Context, orderID string) (*ChatThre
 		})
 	}
 	return thread, nil
+}
+
+func isPGPArmoredMessage(s string) bool {
+	return strings.Contains(s, "BEGIN PGP")
 }
 
 // SendChatMessage encrypts+signs plaintext to the counterparty and posts it to the order's

@@ -278,3 +278,90 @@ func (fakeStore) LockExecution(context.Context) (func(), error) { return func() 
 func (fakeStore) GetTransaction(uint) (*db.Transaction, error) {
 	return nil, errors.New("missing transaction")
 }
+
+type durableRoboTaker struct {
+	prepared bool
+	pass     int
+	events   *[]string
+}
+
+func (d *durableRoboTaker) RoboSatsLiquidityPrepared(_ context.Context, _ uint64, mark bool) (bool, error) {
+	if mark {
+		d.prepared = true
+	}
+	return d.prepared, nil
+}
+
+func (d *durableRoboTaker) Take(_ context.Context, in dexaccount.OfferInput) (*dexaccount.TakeResult, error) {
+	d.pass++
+	if d.events != nil {
+		*d.events = append(*d.events, "take")
+	}
+	if d.pass == 1 {
+		return nil, context.DeadlineExceeded
+	}
+	return &dexaccount.TakeResult{
+		Execution: map[string]any{
+			"exchange":        "robosats",
+			"offer_id":        in.OfferID,
+			"position_id":     in.OfferID,
+			"coordinator_id":  "lake",
+			"robosats_funded": true,
+			"payment_hash":    "escrow-hash",
+			"amount_sat":      int64(100100),
+		},
+	}, nil
+}
+
+func (d *durableRoboTaker) ResolveDeposit(context.Context, string, map[string]any) (string, string, error) {
+	return "", "", nil
+}
+
+func TestRelayDurableRoboSatsKeepsReservationAcrossTimeoutPassAndReleasesOnCompletion(t *testing.T) {
+	events := []string{}
+	sel, _ := json.Marshal(map[string]any{"offer_id": "42", "exchange": "robosats", "venue_coordinator_id": "lake", "quote_id": "q-1"})
+	meta, _ := db.MarshalDexOfferCreation(db.DexOfferMeta{
+		SelectedOffer: sel,
+		ResolvedRoute: &db.ResolvedRoute{ConfigVersion: 1, Provider: "binance", BTCAmount: 0.001, RequiredBTCLiquidity: 0.001031, RequiredCapital: 100, Settlement: "onchain_swap"},
+	})
+	tx := &db.Transaction{
+		ID:               42,
+		Status:           db.StatusCexCryptoWithdrawalArrived,
+		Dex:              db.DexRoboSats,
+		CexBitcoinAmount: 0.001031,
+		DexOfferCreation: meta,
+	}
+	taker := &durableRoboTaker{events: &events}
+	w := &Worker{
+		repo:      fakeStore{},
+		taker:     taker,
+		lnd:       &fakeLND{},
+		liquidity: fakeLiquidity{events: &events},
+		satPerVb:  2,
+	}
+
+	// Pass 1: PrepareOutbound runs, Take yields on 45s timeout -> reservation MUST NOT be released yet.
+	if err := w.relayToDEX(context.Background(), tx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("pass 1 err = %v, want context.DeadlineExceeded", err)
+	}
+	if len(events) != 2 || events[0] != "prepare" || events[1] != "take" {
+		t.Fatalf("pass 1 events = %v, want [prepare take] (reservation kept across timeout)", events)
+	}
+
+	// Pass 2: already prepared -> skips PrepareOutbound, Take completes funding -> reservation IS released.
+	if err := w.relayToDEX(context.Background(), tx); err != nil {
+		t.Fatalf("pass 2 err = %v", err)
+	}
+	want := []string{"prepare", "take", "take", "release"}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+	}
+	if tx.Status != db.StatusDexPositionTaken {
+		t.Fatalf("status = %s, want %s", tx.Status, db.StatusDexPositionTaken)
+	}
+}

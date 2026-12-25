@@ -746,3 +746,44 @@ func (c *Coordinator) ConfirmBoundFiat(ctx context.Context, requestID uint64, re
 	}
 	return pos, nil
 }
+
+// CheckBoundRelease is strictly read-only. It queries the pinned coordinator
+// order and reports released=true only when the coordinator confirms the seller
+// already released escrow (sending sats, completed trade, or failed buyer
+// payout invoice after escrow settlement).
+func (c *Coordinator) CheckBoundRelease(ctx context.Context, requestID uint64, ref string) (*Position, bool, error) {
+	s, err := c.Progress(ctx, requestID)
+	if err != nil {
+		return nil, false, err
+	}
+	if requestID == 0 || s == nil || s.Request.RequestID != requestID || !s.Funded || s.TradeRef() != ref ||
+		s.RecoveryEncrypted == "" || s.Request.CoordinatorURL == "" || c.DialPinned == nil {
+		return nil, false, fmt.Errorf("robosats: funded trade and pinned identity required to reconcile release")
+	}
+	id, err := identity.NativeOrderID(s.Request.CoordinatorID, s.Request.OrderID)
+	if err != nil || id != s.Request.OrderID {
+		return nil, false, fmt.Errorf("robosats: invalid bound order")
+	}
+	api, err := c.SessionAPI(ctx, s)
+	if err != nil {
+		return nil, false, err
+	}
+	var pos *Position
+	if client, ok := api.(*Client); ok {
+		pos, err = client.InspectPosition(ctx, id)
+	} else {
+		pos, err = api.GetPosition(ctx, id)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if pos == nil || pos.ID != id {
+		return nil, false, fmt.Errorf("robosats: reconcile response order mismatch")
+	}
+	switch pos.Status {
+	case StatusSendingSats, StatusSuccessfulTrade, StatusFailedLightning:
+		return pos, true, nil
+	default:
+		return pos, false, nil
+	}
+}

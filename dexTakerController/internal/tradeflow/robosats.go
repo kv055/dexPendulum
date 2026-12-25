@@ -155,33 +155,53 @@ func (tf *TradeFlow) runRoboSatsOnce(ctx context.Context) {
 	}
 }
 
-func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job db.RoboSatsJob) error {
+func (tf *TradeFlow) withExecutionLock(ctx context.Context, fn func() error) error {
 	release, err := tf.store.LockExecution(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
+	return fn()
+}
+
+func isRoboSatsPreFundedStatus(status db.TransactionStatus) bool {
+	switch status {
+	case db.StatusTransactionNeedsReview,
+		db.StatusHedgelessTradeStarted, db.StatusHedgelessFundingInitiated,
+		db.StatusCexTradeflowStarted, db.StatusCexTradeflowNeedsReview,
+		db.StatusHedgeFailedNeedsReview, db.StatusCexTradeSuccessful,
+		db.StatusCexCryptoWithdrawalInitiated, db.StatusCexCryptoWithdrawalArrived:
+		return true
+	default:
+		return false
+	}
+}
+
+func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job db.RoboSatsJob) error {
 	unlock, err := repo.LockRoboSatsExecution(ctx, job.TransactionID)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	// Reload under the lock: another process may have finished a queued job
-	// after this process listed it. Never use the stale queue snapshot to run it.
-	jobs, err := repo.RoboSatsJobs(ctx)
-	if err != nil {
+	reloadJob := func() (db.RoboSatsJob, bool, error) {
+		jobs, listErr := repo.RoboSatsJobs(ctx)
+		if listErr != nil {
+			return db.RoboSatsJob{}, false, listErr
+		}
+		for _, current := range jobs {
+			if current.TransactionID == job.TransactionID {
+				return current, true, nil
+			}
+		}
+		return db.RoboSatsJob{}, false, nil
+	}
+	// Reload under the per-trade lock: another process may have finished a queued
+	// job after this process listed it. Never use the stale queue snapshot.
+	currentJob, found, err := reloadJob()
+	if err != nil || !found {
 		return err
 	}
-	found := false
-	for _, current := range jobs {
-		if current.TransactionID == job.TransactionID {
-			job, found = current, true
-			break
-		}
-	}
-	if !found {
-		return nil
-	}
+	job = currentJob
 	var order Order
 	if err := json.Unmarshal(job.OrderData, &order); err != nil {
 		return err
@@ -194,46 +214,81 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 	if tx.TransactionComplete {
 		return tf.completeRoboSats(ctx, tx)
 	}
-	park := func(reason string) error {
-		if err := mutateRow(tf.store, tx.ID, func(t *db.Transaction) { t.SetStatus(db.StatusTransactionNeedsReview, reason) }); err != nil {
-			return err
+
+	var stepErr error
+	var parked, becameComplete bool
+	if job.State == "queued" || (job.State != "needs_review" && isRoboSatsPreFundedStatus(tx.Status)) {
+		lockErr := tf.withExecutionLock(ctx, func() error {
+			// Re-verify under the global financial lock before moving funds.
+			latestJob, stillActive, reloadErr := reloadJob()
+			if reloadErr != nil || !stillActive {
+				parked = !stillActive
+				return reloadErr
+			}
+			job = latestJob
+			latestTx, getErr := tf.store.GetTransaction(job.TransactionID)
+			if getErr != nil {
+				return getErr
+			}
+			tx = latestTx
+			if tx.TransactionComplete {
+				becameComplete = true
+				return nil
+			}
+			park := func(reason string) error {
+				if err := mutateRow(tf.store, tx.ID, func(t *db.Transaction) { t.SetStatus(db.StatusTransactionNeedsReview, reason) }); err != nil {
+					return err
+				}
+				if err := repo.SetRoboSatsJob(ctx, tx.ID, "needs_review", reason); err != nil {
+					return err
+				}
+				tf.notifyNeedsReview(tx.ID, "robosats", string(db.StatusTransactionNeedsReview), "RoboSats job parked for manual review", reason)
+				parked = true
+				return nil
+			}
+			if job.State == "queued" {
+				if err := repo.SetRoboSatsJob(ctx, tx.ID, "running", ""); err != nil {
+					return err
+				}
+				_, stepErr = tf.run(ctx, order, true)
+			} else if job.State != "needs_review" {
+				switch tx.Status {
+				case db.StatusTransactionNeedsReview:
+					return park("worker stopped before preparation completed; inspect before restarting")
+				case db.StatusHedgelessTradeStarted, db.StatusHedgelessFundingInitiated:
+					session, loadErr := tf.robo.Progress(ctx, uint64(tx.ID))
+					if loadErr != nil {
+						return loadErr
+					}
+					if session == nil || !session.PreparationComplete {
+						return park("liquidity preparation was interrupted; reconcile its outcome before resuming")
+					}
+					_, stepErr = tf.resumeRoboSatsHedgeless(ctx, tx.ID, order)
+				case db.StatusCexTradeflowStarted, db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview, db.StatusCexTradeSuccessful:
+					// A CEX call may have succeeded without a local receipt. Existing
+					// cross-venue recovery cannot prove absence of a delayed fill. Do not
+					// re-buy, re-hedge or re-withdraw automatically in this ambiguity.
+					return park("CEX operation lacks a complete receipt; reconcile with exchange before resuming")
+				case db.StatusCexCryptoWithdrawalInitiated, db.StatusCexCryptoWithdrawalArrived:
+					if tf.roboRelay == nil {
+						return fmt.Errorf("RoboSats relay unavailable")
+					}
+					stepErr = tf.roboRelay(ctx, tx)
+				}
+			}
+			return nil
+		})
+		if lockErr != nil {
+			return lockErr
 		}
-		if err := repo.SetRoboSatsJob(ctx, tx.ID, "needs_review", reason); err != nil {
-			return err
+		if parked {
+			return nil
 		}
-		tf.notifyNeedsReview(tx.ID, "robosats", string(db.StatusTransactionNeedsReview), "RoboSats job parked for manual review", reason)
-		return nil
+		if becameComplete {
+			return tf.completeRoboSats(ctx, tx)
+		}
 	}
-	if job.State == "queued" {
-		if err := repo.SetRoboSatsJob(ctx, tx.ID, "running", ""); err != nil {
-			return err
-		}
-		_, err = tf.run(ctx, order, true)
-	} else if job.State != "needs_review" {
-		switch tx.Status {
-		case db.StatusTransactionNeedsReview:
-			return park("worker stopped before preparation completed; inspect before restarting")
-		case db.StatusHedgelessTradeStarted, db.StatusHedgelessFundingInitiated:
-			session, loadErr := tf.robo.Progress(ctx, uint64(tx.ID))
-			if loadErr != nil {
-				return loadErr
-			}
-			if session == nil || !session.PreparationComplete {
-				return park("liquidity preparation was interrupted; reconcile its outcome before resuming")
-			}
-			_, err = tf.resumeRoboSatsHedgeless(ctx, tx.ID, order)
-		case db.StatusCexTradeflowStarted, db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview, db.StatusCexTradeSuccessful:
-			// A CEX call may have succeeded without a local receipt. Existing
-			// cross-venue recovery cannot prove absence of a delayed fill. Do not
-			// re-buy, re-hedge or re-withdraw automatically in this ambiguity.
-			return park("CEX operation lacks a complete receipt; reconcile with exchange before resuming")
-		case db.StatusCexCryptoWithdrawalInitiated, db.StatusCexCryptoWithdrawalArrived:
-			if tf.roboRelay == nil {
-				return fmt.Errorf("RoboSats relay unavailable")
-			}
-			err = tf.roboRelay(ctx, tx)
-		}
-	}
+
 	// Persist diagnostics with a fresh context even when this pass timed out.
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -244,36 +299,52 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 	if s == nil {
 		return fmt.Errorf("RoboSats admitted identity is missing")
 	}
-	if s.Phase == robosats.PhaseNeedsReview {
-		if e := repo.SetRoboSatsJob(cleanup, tx.ID, "needs_review", s.LastError); e != nil {
-			return e
-		}
-		if e := mutateRow(tf.store, tx.ID, func(t *db.Transaction) { t.SetStatus(db.StatusDexTakenFundingNeedsReview, s.LastError) }); e != nil {
+	if s.Phase == robosats.PhaseNeedsReview && job.State != "needs_review" {
+		if e := tf.withExecutionLock(cleanup, func() error {
+			if e := repo.SetRoboSatsJob(cleanup, tx.ID, "needs_review", s.LastError); e != nil {
+				return e
+			}
+			return mutateRow(tf.store, tx.ID, func(t *db.Transaction) { t.SetStatus(db.StatusDexTakenFundingNeedsReview, s.LastError) })
+		}); e != nil {
 			return e
 		}
 		tf.notifyNeedsReview(tx.ID, "robosats", string(db.StatusDexTakenFundingNeedsReview), "RoboSats escrow/funding parked for manual review", s.LastError)
 	}
-	if err != nil && s.Phase != robosats.PhaseNeedsReview {
-		_ = repo.SetRoboSatsJob(cleanup, tx.ID, "running", err.Error())
+	if stepErr != nil && s.Phase != robosats.PhaseNeedsReview {
+		_ = repo.SetRoboSatsJob(cleanup, tx.ID, "running", stepErr.Error())
 	}
 	if s.Funded {
 		fresh, e := tf.store.GetTransaction(tx.ID)
 		if e != nil {
 			return e
 		}
-		// Chat failure must never undo escrow confirmation or restart funding.
+		// Run Tor chat OUTSIDE the global execution lock so slow onion round-trips
+		// never block release, healthcheck, or wallet actions. Chat failure must
+		// never undo escrow confirmation or restart funding.
 		if tf.roboChat != nil && ctx.Err() == nil {
 			if e = tf.roboChat(ctx, fresh); e != nil {
 				slog.Warn("RoboSats chat pending", "transaction_id", tx.ID, "err", e)
 			}
 		}
-		if fresh.TradeMode == cexaccount.TradeModeHedgelessDoubleCollateral && ctx.Err() == nil {
-			if e = tf.advanceRefill(ctx, fresh); e != nil {
+		if fresh.TradeMode == cexaccount.TradeModeHedgelessDoubleCollateral &&
+			fresh.BTCPoolRefillStatus != refillRestored &&
+			fresh.BTCPoolRefillStatus != refillNeedsReview &&
+			ctx.Err() == nil {
+			if e = tf.withExecutionLock(ctx, func() error {
+				reloaded, getErr := tf.store.GetTransaction(tx.ID)
+				if getErr != nil {
+					return getErr
+				}
+				if reloaded.BTCPoolRefillStatus == refillRestored || reloaded.BTCPoolRefillStatus == refillNeedsReview {
+					return nil
+				}
+				return tf.advanceRefill(ctx, reloaded)
+			}); e != nil {
 				return e
 			}
 		}
 	}
-	return err
+	return stepErr
 }
 
 func (tf *TradeFlow) markRoboSatsPrepared(ctx context.Context, id uint) error {
@@ -344,8 +415,19 @@ func isRoboOrder(order Order) bool {
 
 func (tf *TradeFlow) completeRoboSats(ctx context.Context, tx *db.Transaction) error {
 	if tx.TradeMode == cexaccount.TradeModeHedgelessDoubleCollateral && tx.BTCPoolRefillStatus != refillRestored {
-		return tf.advanceRefill(ctx, tx)
+		return tf.withExecutionLock(ctx, func() error {
+			fresh, err := tf.store.GetTransaction(tx.ID)
+			if err != nil {
+				return err
+			}
+			if fresh.BTCPoolRefillStatus == refillRestored {
+				return nil
+			}
+			return tf.advanceRefill(ctx, fresh)
+		})
 	}
+	// Perform read-only Tor and LND checks outside LockExecution so slow onion
+	// round-trips never starve release, healthcheck, or wallet endpoints.
 	s, err := tf.robo.Progress(ctx, uint64(tx.ID))
 	if err != nil {
 		return err
@@ -377,10 +459,19 @@ func (tf *TradeFlow) completeRoboSats(ctx context.Context, tx *db.Transaction) e
 			return fmt.Errorf("RoboSats hold has not resolved")
 		}
 	}
-	if repo, ok := tf.store.(interface {
+	repo, ok := tf.store.(interface {
 		CompleteRoboSats(context.Context, uint) error
-	}); ok {
-		return repo.CompleteRoboSats(ctx, tx.ID)
+	})
+	if !ok {
+		return fmt.Errorf("RoboSats completion repository unavailable")
 	}
-	return fmt.Errorf("RoboSats completion repository unavailable")
+	if err := tf.withExecutionLock(ctx, func() error {
+		return repo.CompleteRoboSats(ctx, tx.ID)
+	}); err != nil {
+		return err
+	}
+	if tf.liquidity != nil {
+		_ = tf.liquidity.Release(context.WithoutCancel(ctx), fmt.Sprintf("relay-trade-%d", tx.ID))
+	}
+	return nil
 }

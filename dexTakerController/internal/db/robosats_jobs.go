@@ -114,7 +114,8 @@ func (r *TransactionRepository) RoboSatsJobs(ctx context.Context) ([]RoboSatsJob
 }
 
 // CompleteRoboSats releases only a completed, externally reconciled job. The
-// caller holds the execution lock and has checked robot and LND hold states.
+// caller holds the execution lock for this DB transition and has already
+// verified robot and LND hold states outside the lock.
 func (r *TransactionRepository) CompleteRoboSats(ctx context.Context, id uint) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var complete bool
@@ -124,7 +125,11 @@ func (r *TransactionRepository) CompleteRoboSats(ctx context.Context, id uint) e
 		if !complete {
 			return fmt.Errorf("RoboSats transaction is not complete")
 		}
-		res := tx.Exec(`UPDATE robosats_trade_sessions SET reservation_active=FALSE WHERE transaction_id=? AND phase IN ('chat_sent','needs_review')`, id)
+		res := tx.Exec(`UPDATE robosats_trade_sessions
+			SET reservation_active=FALSE,
+				phase=CASE WHEN phase IN ('chat_sent','needs_review') THEN phase ELSE 'chat_sent' END,
+				updated_at=CURRENT_TIMESTAMP
+			WHERE transaction_id=? AND (phase IN ('escrow_locked','chat_ready','chat_sent','needs_review') OR (session_data->>'funded')='true')`, id)
 		if res.Error != nil {
 			return res.Error
 		}

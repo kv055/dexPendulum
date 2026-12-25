@@ -9,9 +9,23 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+)
+
+const (
+	// defaultFloatingPriceSlippageBps is the bounded satoshi headroom added on
+	// floating-price RoboSats offers (25 bps = 0.25%) so minor BTC ticks between
+	// quote, take, and escrow invoice do not fail post-withdrawal or slash a
+	// locked taker bond. Configurable via ROBOSATS_PRICE_SLIPPAGE_BPS (0..200).
+	defaultFloatingPriceSlippageBps int64 = 25
+	maxConfiguredPriceSlippageBps   int64 = 200
+	// maxUpwardPriceDriftBps caps favorable (higher fiat/BTC) price moves so a
+	// broken price feed is still rejected while normal favorable ticks pass.
+	maxUpwardPriceDriftBps int64 = 500
 )
 
 type QuoteInput struct {
@@ -32,10 +46,11 @@ type NativeTerms struct {
 	BondPercent   string    `json:"bond_percent"`
 	TakerFee      string    `json:"taker_fee"`
 	PrincipalSat  int64     `json:"principal_sat"`
-	MaxBondSat    int64     `json:"max_bond_sat"`
-	MaxEscrowSat  int64     `json:"max_escrow_sat"`
-	NodePubKey    string    `json:"node_pubkey"`
-	ExpiresAt     time.Time `json:"expires_at"`
+	MaxBondSat       int64     `json:"max_bond_sat"`
+	MaxEscrowSat     int64     `json:"max_escrow_sat"`
+	MaxPriceDriftBps int64     `json:"max_price_drift_bps,omitempty"`
+	NodePubKey       string    `json:"node_pubkey"`
+	ExpiresAt        time.Time `json:"expires_at"`
 }
 
 var decimalPattern = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
@@ -93,7 +108,90 @@ func (c *Client) Quote(ctx context.Context, in QuoteInput) (*NativeTerms, error)
 			"The RoboSats coordinator did not confirm a mainnet Lightning node (network %q), so its invoices can't be verified. Try again later or pick an offer from another coordinator.", info.Network).
 			WithStatus(http.StatusConflict)
 	}
-	return quoteFromPosition(p, in, info.Fee.String(), info.Node, time.Now())
+	terms, err := quoteFromPosition(p, in, info.Fee.String(), info.Node, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	if err := applyFloatingSlippage(terms, p, configuredPriceSlippageBps()); err != nil {
+		return nil, err
+	}
+	return terms, nil
+}
+
+func configuredPriceSlippageBps() int64 {
+	raw := strings.TrimSpace(os.Getenv("ROBOSATS_PRICE_SLIPPAGE_BPS"))
+	if raw == "" {
+		return defaultFloatingPriceSlippageBps
+	}
+	bps, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || bps < 0 {
+		return defaultFloatingPriceSlippageBps
+	}
+	if bps > maxConfiguredPriceSlippageBps {
+		return maxConfiguredPriceSlippageBps
+	}
+	return bps
+}
+
+func isFloatingPriceOrder(p *Position) bool {
+	if p == nil {
+		return false
+	}
+	s := strings.TrimSpace(p.Price.String())
+	if s == "" || strings.EqualFold(s, "null") {
+		return true
+	}
+	v, err := decimal(s)
+	return err != nil || v.Sign() <= 0
+}
+
+// applyFloatingSlippage adds bounded worst-case satoshi headroom for floating
+// (premium-indexed) orders by recomputing MaxBondSat/MaxEscrowSat at
+// price * (1 - bps/10000). Fixed-price orders are left untouched.
+func applyFloatingSlippage(terms *NativeTerms, p *Position, bps int64) error {
+	if terms == nil || bps <= 0 || !isFloatingPriceOrder(p) {
+		return nil
+	}
+	if bps > maxConfiguredPriceSlippageBps {
+		bps = maxConfiguredPriceSlippageBps
+	}
+	price, err := decimal(terms.Price)
+	if err != nil || price.Sign() <= 0 {
+		return nil
+	}
+	amount, err := decimal(terms.FiatAmount)
+	if err != nil || amount.Sign() <= 0 {
+		return nil
+	}
+	bond, err := decimal(terms.BondPercent)
+	if err != nil || bond.Sign() <= 0 {
+		return nil
+	}
+	fee, err := decimal(terms.TakerFee)
+	if err != nil {
+		return nil
+	}
+	minPrice := new(big.Rat).Mul(price, big.NewRat(10000-bps, 10000))
+	worstPrincipal, err := ceilSats(new(big.Rat).Mul(new(big.Rat).Quo(amount, minPrice), big.NewRat(100000000, 1)))
+	if err != nil {
+		return err
+	}
+	worstBond, err := ceilSats(new(big.Rat).Mul(big.NewRat(worstPrincipal, 1), new(big.Rat).Quo(bond, big.NewRat(100, 1))))
+	if err != nil {
+		return err
+	}
+	worstEscrow, err := ceilSats(new(big.Rat).Mul(big.NewRat(worstPrincipal, 1), new(big.Rat).Add(big.NewRat(1, 1), fee)))
+	if err != nil {
+		return err
+	}
+	if worstBond > terms.MaxBondSat {
+		terms.MaxBondSat = worstBond
+	}
+	if worstEscrow > terms.MaxEscrowSat {
+		terms.MaxEscrowSat = worstEscrow
+	}
+	terms.MaxPriceDriftBps = bps
+	return nil
 }
 func quoteFromPosition(p *Position, in QuoteInput, feeString, node string, now time.Time) (*NativeTerms, error) {
 	if err := offerStateProblem(p, in.OrderID); err != nil {
@@ -201,7 +299,35 @@ func (t *NativeTerms) CheckPosition(p *Position, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if fresh.Price != t.Price || fresh.BondPercent != t.BondPercent || fresh.MaxBondSat > t.MaxBondSat || fresh.MaxEscrowSat > t.MaxEscrowSat {
+	quotedBond, err1 := decimal(t.BondPercent)
+	freshBond, err2 := decimal(fresh.BondPercent)
+	if err1 != nil || err2 != nil || freshBond.Cmp(quotedBond) != 0 {
+		return apierror.Newf(CodeTermsChanged,
+			"Offer #%s changed on RoboSats since your quote (price %s → %s, bond %s%% → %s%%). Review the new quote and confirm again.",
+			t.OrderID, t.Price, fresh.Price, t.BondPercent, fresh.BondPercent).WithStatus(http.StatusConflict)
+	}
+	if fresh.MaxBondSat > t.MaxBondSat || fresh.MaxEscrowSat > t.MaxEscrowSat {
+		return apierror.Newf(CodeTermsChanged,
+			"Offer #%s changed on RoboSats since your quote (price %s → %s, bond %s%% → %s%%). Review the new quote and confirm again.",
+			t.OrderID, t.Price, fresh.Price, t.BondPercent, fresh.BondPercent).WithStatus(http.StatusConflict)
+	}
+	quotedPrice, err1 := decimal(t.Price)
+	freshPrice, err2 := decimal(fresh.Price)
+	if err1 != nil || err2 != nil || quotedPrice.Sign() <= 0 || freshPrice.Sign() <= 0 {
+		return apierror.Newf(CodeTermsChanged,
+			"Offer #%s changed on RoboSats since your quote (price %s → %s, bond %s%% → %s%%). Review the new quote and confirm again.",
+			t.OrderID, t.Price, fresh.Price, t.BondPercent, fresh.BondPercent).WithStatus(http.StatusConflict)
+	}
+	// Seller-side bid trade: higher fiat/BTC means fewer sats for the same fiat
+	// (favorable), bounded at +5% as a sanity guard. Lower fiat/BTC is bounded
+	// by MaxPriceDriftBps AND by the hard MaxBondSat/MaxEscrowSat caps above.
+	downBps := t.MaxPriceDriftBps
+	if downBps < 0 {
+		downBps = 0
+	}
+	minPrice := new(big.Rat).Mul(quotedPrice, big.NewRat(10000-downBps, 10000))
+	maxPrice := new(big.Rat).Mul(quotedPrice, big.NewRat(10000+maxUpwardPriceDriftBps, 10000))
+	if freshPrice.Cmp(minPrice) < 0 || freshPrice.Cmp(maxPrice) > 0 {
 		return apierror.Newf(CodeTermsChanged,
 			"Offer #%s changed on RoboSats since your quote (price %s → %s, bond %s%% → %s%%). Review the new quote and confirm again.",
 			t.OrderID, t.Price, fresh.Price, t.BondPercent, fresh.BondPercent).WithStatus(http.StatusConflict)

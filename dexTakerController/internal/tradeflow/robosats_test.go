@@ -10,6 +10,7 @@ import (
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/exchangeconnectors/dex/robosats"
+	lnd "dexTakerController/internal/wallethub"
 )
 
 func TestRoboSatsDoesNotRetryAnAmbiguousInitialHedge(t *testing.T) {
@@ -218,5 +219,138 @@ func TestQueuedRoboSatsStartsMatchingAdmissionOnce(t *testing.T) {
 	}
 	if svc.spotCallCount != 1 || svc.hedgeCallCount != 1 || svc.withdrawCallCount != 1 {
 		t.Fatal("admitted job did not execute exactly once")
+	}
+}
+
+type lockTrackingRoboMemory struct {
+	*roboMemory
+	lockHeld      bool
+	lockAcquires  int
+	completedIDs  []uint
+	completeCheck func()
+}
+
+func (m *lockTrackingRoboMemory) LockExecution(context.Context) (func(), error) {
+	m.lockHeld = true
+	m.lockAcquires++
+	return func() { m.lockHeld = false }, nil
+}
+
+func (m *lockTrackingRoboMemory) CompleteRoboSats(_ context.Context, id uint) error {
+	if m.completeCheck != nil {
+		m.completeCheck()
+	}
+	m.completedIDs = append(m.completedIDs, id)
+	return nil
+}
+
+type lockCheckRoboAPI struct {
+	onGetRobot func()
+}
+
+func (a lockCheckRoboAPI) GetRobot(context.Context) (robosats.Robot, error) {
+	if a.onGetRobot != nil {
+		a.onGetRobot()
+	}
+	return robosats.Robot{"active_order_id": 0}, nil
+}
+func (a lockCheckRoboAPI) GetPosition(context.Context, string) (*robosats.Position, error) {
+	return nil, nil
+}
+func (a lockCheckRoboAPI) TakeOfferWithAmount(context.Context, string, string) (*robosats.Position, error) {
+	return nil, nil
+}
+func (a lockCheckRoboAPI) GetChatMessages(context.Context, string) (*robosats.ChatThread, error) {
+	return nil, nil
+}
+func (a lockCheckRoboAPI) SendChatMessage(context.Context, string, string) error { return nil }
+func (a lockCheckRoboAPI) Identity() *robosats.Identity                          { return nil }
+
+type lockCheckRoboWallet struct {
+	onTrack func()
+}
+
+func (w lockCheckRoboWallet) DecodeInvoice(context.Context, string) (*lnd.DecodedInvoice, error) {
+	return nil, nil
+}
+func (w lockCheckRoboWallet) HoldPayment(context.Context, string, string, int64) (string, error) {
+	return "IN_FLIGHT", nil
+}
+func (w lockCheckRoboWallet) TrackHoldPayment(context.Context, string) (string, error) {
+	if w.onTrack != nil {
+		w.onTrack()
+	}
+	return "SUCCEEDED", nil
+}
+
+func TestRoboSatsFundedChatAndCompletionDoNotHoldGlobalExecutionLock(t *testing.T) {
+	base := &roboMemory{
+		fakeStore: newFakeStore(),
+		session: &robosats.Session{
+			Funded: true,
+			Phase:  robosats.PhaseEscrowLocked,
+			Request: robosats.TakeRequest{
+				RequestID:     1,
+				CoordinatorID: "lake",
+				OrderID:       "42",
+				CredentialID:  1,
+			},
+			Payments: map[string]*robosats.Payment{
+				"escrow": {Hash: "escrow-hash", Submitted: true},
+			},
+		},
+	}
+	store := &lockTrackingRoboMemory{roboMemory: base}
+	tx := &db.Transaction{Dex: db.DexRoboSats, Status: db.StatusDexPositionTaken}
+	if err := store.CreateTransaction(tx); err != nil {
+		t.Fatal(err)
+	}
+	store.job = db.RoboSatsJob{TransactionID: tx.ID, State: "running", OrderData: json.RawMessage(`{"Dex":"robosats","QuoteID":"q"}`)}
+
+	chatSawLockHeld := false
+	chatCalls := 0
+	getRobotSawLockHeld := false
+	trackSawLockHeld := false
+	completeSawLockHeld := false
+	store.completeCheck = func() { completeSawLockHeld = store.lockHeld }
+
+	coord := &robosats.Coordinator{
+		Store:  base,
+		Wallet: lockCheckRoboWallet{onTrack: func() { trackSawLockHeld = store.lockHeld }},
+		Token:  func(context.Context, int64) (string, error) { return "tok", nil },
+		Dial: func(string, string) (robosats.OrderAPI, error) {
+			return lockCheckRoboAPI{onGetRobot: func() { getRobotSawLockHeld = store.lockHeld }}, nil
+		},
+	}
+
+	tf := New(happyFake(), store).WithRoboSats(coord, true, nil, func(_ context.Context, _ *db.Transaction) error {
+		chatCalls++
+		chatSawLockHeld = store.lockHeld
+		return nil
+	})
+
+	// 1. Funded trade in DexPositionTaken runs chat WITHOUT acquiring LockExecution.
+	if err := tf.runRoboSatsJob(context.Background(), store, store.job); err != nil {
+		t.Fatalf("funded chat pass failed: %v", err)
+	}
+	if chatCalls != 1 || chatSawLockHeld || store.lockAcquires != 0 {
+		t.Fatalf("chatCalls=%d chatSawLockHeld=%v lockAcquires=%d, want chat lock-free", chatCalls, chatSawLockHeld, store.lockAcquires)
+	}
+
+	// 2. Completed trade checks GetRobot and TrackHoldPayment WITHOUT LockExecution,
+	//    and acquires LockExecution strictly for CompleteRoboSats DB commit.
+	tx.Status = db.StatusDexPositionReleased
+	tx.TransactionComplete = true
+	if err := store.UpdateTransaction(tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tf.runRoboSatsJob(context.Background(), store, store.job); err != nil {
+		t.Fatalf("completion pass failed: %v", err)
+	}
+	if getRobotSawLockHeld || trackSawLockHeld {
+		t.Fatalf("Tor/LND checks ran under global LockExecution: getRobot=%v track=%v", getRobotSawLockHeld, trackSawLockHeld)
+	}
+	if !completeSawLockHeld || len(store.completedIDs) != 1 || store.completedIDs[0] != tx.ID || store.lockAcquires != 1 {
+		t.Fatalf("CompleteRoboSats locking: held=%v ids=%v acquires=%d", completeSawLockHeld, store.completedIDs, store.lockAcquires)
 	}
 }
