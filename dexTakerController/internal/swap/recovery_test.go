@@ -78,6 +78,36 @@ func TestRecoverySkipsSwapDrivenByExecute(t *testing.T) {
 	}
 }
 
+func TestExecutePendingSettlementResumesWithoutDuplicateBroadcast(t *testing.T) {
+	p := &fakeProvider{statuses: []RemoteStatus{{State: "transaction.mempool"}, {State: "transaction.mempool"}}}
+	w := &fakeWallet{}
+	s := &fakeStore{}
+	c := Coordinator{Provider: p, Wallet: w, Store: s, Sealer: fakeSealer{}, MaxFeeSat: 100, MaxFeePPM: 50000, PollInterval: 20 * time.Millisecond, timeOut: time.Second}
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	rec, err := c.Execute(shortCtx, "relay-trade-9", 9, 1000, 2000, 1000, 2000, 2000)
+	var execErr *ExecutionError
+	if !errors.As(err, &execErr) || !execErr.IsPending() {
+		t.Fatalf("expected pending settlement error on short pass timeout, got %v", err)
+	}
+	if rec.State != StateFunded || w.calls != 1 {
+		t.Fatalf("rec=%+v walletCalls=%d", rec, w.calls)
+	}
+
+	// Simulate next worker pass: store reports the funded swap as incomplete,
+	// provider now reports settled -> Execute resumes without broadcasting again.
+	s.incomplete = []Record{rec}
+	p.statuses = []RemoteStatus{{Settled: true}}
+	settled, err := c.Execute(context.Background(), "relay-trade-9", 9, 1000, 2000, 1000, 2000, 2000)
+	if err != nil {
+		t.Fatalf("resume Execute failed: %v", err)
+	}
+	if settled.State != StateSettled || w.calls != 1 || s.finalized != 1 {
+		t.Fatalf("settled=%+v walletCalls=%d finalized=%d", settled, w.calls, s.finalized)
+	}
+}
+
 func TestBoltzRefundedStatusIsNotTrustedAsOurRefund(t *testing.T) {
 	p := &fakeProvider{statuses: []RemoteStatus{{State: "transaction.refunded", Failed: true, Refundable: false}}}
 	s := &fakeStore{incomplete: []Record{{ID: "x", State: StateFunded}}}

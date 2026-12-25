@@ -144,9 +144,10 @@ func (tf *TradeFlow) runRoboSatsOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		// A bounded pass survives HTTP disconnects, yet yields regularly for
-		// shutdown and restarts. Coordinator payments recover by hash next pass.
-		pass, cancel := context.WithTimeout(ctx, 45*time.Second)
+		// A bounded pass survives HTTP disconnects while giving LND's 75s
+		// HoldPayment router attempt room to complete without premature timeout.
+		// Coordinator payments recover by hash and Boltz swaps resume next pass.
+		pass, cancel := context.WithTimeout(ctx, 95*time.Second)
 		err := tf.runRoboSatsJob(pass, repo, job)
 		cancel()
 		if err != nil {

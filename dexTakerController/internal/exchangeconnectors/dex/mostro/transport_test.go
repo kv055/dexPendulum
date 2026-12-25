@@ -139,3 +139,23 @@ func TestRelayQueryRejectsPartialOrTruncatedHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestRelayOpenSkipsUnreachableDeadRelayWhenHealthyRelayEOSEs(t *testing.T) {
+	key := nostr.GeneratePrivateKey()
+	e := nostr.Event{Kind: 14, CreatedAt: nostr.Now(), Content: "alive"}
+	if err := e.Sign(key); err != nil {
+		t.Fatal(err)
+	}
+	healthy := replayRelay(t, []nostr.Event{e}, nil, nil, false)
+	// Dead relay URL on an unused localhost port (immediate connection refused).
+	dead := "ws://127.0.0.1:1"
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	events, err := (RelayTransport{Relays: []string{dead, healthy}}).Query(ctx, nostr.Filter{Kinds: []int{14}, Limit: 100})
+	if err != nil {
+		t.Fatalf("unreachable relay broke healthy relay query: %v", err)
+	}
+	if len(events) != 1 || events[0].ID != e.ID {
+		t.Fatalf("events=%+v, want [%s]", events, e.ID)
+	}
+}

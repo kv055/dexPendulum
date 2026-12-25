@@ -118,3 +118,75 @@ func TestSignReleaseProducesWitness(t *testing.T) {
 		}
 	}
 }
+
+// TestSignReleaseOrders2of3WitnessAndDropsPlaceholders verifies that when a
+// server-presigned HodlHodl release transaction carries [OP_0, empty_placeholder,
+// server_sig, witnessScript] and our seller pubkey precedes the server pubkey in
+// witnessScript, SignRelease drops the placeholder and places our signature
+// BEFORE the server's signature so CHECKMULTISIG/CLEANSTACK succeeds.
+func TestSignReleaseOrders2of3WitnessAndDropsPlaceholders(t *testing.T) {
+	sellerKey, err := DeriveKey([]byte("seller-escrow-seed-test-0000001"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverKey, err := DeriveKey([]byte("server-escrow-seed-test-0000002"), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buyerKey, err := DeriveKey([]byte("buyer-escrow-seed-test-00000003"), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2-of-3 multisig: [sellerPub, serverPub, buyerPub]
+	witnessScript, err := hex.DecodeString("52" +
+		"21" + hex.EncodeToString(sellerKey.PubKey().SerializeCompressed()) +
+		"21" + hex.EncodeToString(serverKey.PubKey().SerializeCompressed()) +
+		"21" + hex.EncodeToString(buyerKey.PubKey().SerializeCompressed()) +
+		"53ae")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, _ := hex.DecodeString(unsignedBIP143)
+	tx, err := parseTx(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inAmounts := []int64{500, 600000000}
+	for i := range tx.Inputs {
+		sh := tx.sighashSegwit(i, witnessScript, inAmounts[i])
+		srvSig := append(ecdsa.Sign(serverKey, sh).Serialize(), byte(sighashAll))
+		// Server presigned tx with empty placeholder slot for seller + server sig.
+		tx.Inputs[i].Witness = [][]byte{{}, {}, srvSig, witnessScript}
+	}
+	tx.HasWitness = true
+	presignedHex := hex.EncodeToString(tx.serialize())
+
+	signedHex, err := SignRelease(presignedHex, inAmounts, witnessScript, sellerKey)
+	if err != nil {
+		t.Fatalf("SignRelease: %v", err)
+	}
+	signedRaw, _ := hex.DecodeString(signedHex)
+	signedTx, err := parseTx(signedRaw)
+	if err != nil {
+		t.Fatalf("parse signed: %v", err)
+	}
+	for i, in := range signedTx.Inputs {
+		// Exact 2-of-3 witness length: [OP_0, sellerSig, serverSig, witnessScript] = 4 items!
+		if len(in.Witness) != 4 {
+			t.Fatalf("input %d witness len = %d, want 4 (placeholder was not dropped)", i, len(in.Witness))
+		}
+		if len(in.Witness[0]) != 0 || !bytes.Equal(in.Witness[3], witnessScript) {
+			t.Fatalf("input %d bad dummy or witnessScript", i)
+		}
+		sh := signedTx.sighashSegwit(i, witnessScript, inAmounts[i])
+		sig0, err := ecdsa.ParseDERSignature(in.Witness[1][:len(in.Witness[1])-1])
+		if err != nil || !sig0.Verify(sh, sellerKey.PubKey()) {
+			t.Fatalf("input %d witness[1] must verify against sellerKey (pubkey index 0)", i)
+		}
+		sig1, err := ecdsa.ParseDERSignature(in.Witness[2][:len(in.Witness[2])-1])
+		if err != nil || !sig1.Verify(sh, serverKey.PubKey()) {
+			t.Fatalf("input %d witness[2] must verify against serverKey (pubkey index 1)", i)
+		}
+	}
+}

@@ -18,6 +18,7 @@ import (
 type LiquidityPreparationError struct {
 	Stage             string
 	FundsMayHaveMoved bool
+	Pending           bool
 	Err               error
 }
 
@@ -26,9 +27,16 @@ func (e *LiquidityPreparationError) Unwrap() error { return e.Err }
 func (e *LiquidityPreparationError) MayHaveMovedFunds() bool {
 	return e.FundsMayHaveMoved
 }
+func (e *LiquidityPreparationError) IsSettlementPending() bool {
+	return e.Pending
+}
 
 func preparationError(stage string, fundsMayHaveMoved bool, err error) error {
 	return &LiquidityPreparationError{Stage: stage, FundsMayHaveMoved: fundsMayHaveMoved, Err: err}
+}
+
+func pendingPreparationError(stage string, fundsMayHaveMoved bool, err error) error {
+	return &LiquidityPreparationError{Stage: stage, FundsMayHaveMoved: fundsMayHaveMoved, Pending: true, Err: err}
 }
 
 func liquidityPreparationFundsMayHaveMoved(err error) bool {
@@ -74,6 +82,9 @@ func (e SwapExecutor) EnsureOutbound(ctx context.Context, reservationID string, 
 	if err != nil {
 		var executionErr *swap.ExecutionError
 		if errors.As(err, &executionErr) {
+			if executionErr.IsPending() {
+				return pendingPreparationError(executionErr.Stage, executionErr.FundsMayHaveMoved, err)
+			}
 			return preparationError(executionErr.Stage, executionErr.FundsMayHaveMoved, err)
 		}
 		return preparationError("swap_prepare", false, err)

@@ -33,6 +33,7 @@ import (
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq2"
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
+	hhescrow "dexTakerController/internal/exchangeconnectors/dex/hodlhodl/escrow"
 	"dexTakerController/internal/exchangeconnectors/dex/mostro"
 	"dexTakerController/internal/exchangeconnectors/dex/robosats"
 	"dexTakerController/internal/healthcheck"
@@ -89,7 +90,7 @@ func main() {
 	hhEscrowPaymentPassword := envOr("HODLHODL_ESCROW_PAYMENT_PASSWORD", "")
 	mostroMnemonic := envOr("MOSTRO_MNEMONIC", "")
 	mostroIdentityLabel := envOr("MOSTRO_IDENTITY_LABEL", "default")
-	mostroRelays := splitCSV(envOr("MOSTRO_RELAYS", "wss://relay.mostro.network,wss://relay.mostro.services,wss://mostro-p2p.tech"))
+	mostroRelays := splitCSV(envOr("MOSTRO_RELAYS", "wss://relay.mostro.network,wss://nos.lol,wss://mostro-p2p.tech,wss://relay.damus.io,wss://relay.snort.social,wss://relay.primal.net"))
 	dexReleaseToken := envOr("DEX_RELEASE_WEBHOOK_TOKEN", "")
 	binanceBaseURL := envOr("BINANCE_API_BASE_URL", "")
 	binanceFuturesBaseURL := envOr("BINANCE_FUTURES_API_BASE_URL", "")
@@ -244,6 +245,9 @@ func main() {
 		log.Printf("warning: failed to load HodlHodl credentials from database: %v", err)
 		hh = hodlhodl.NewClient(hhBaseURL, "")
 	}
+	hh.WithCredentialLoader(func(loadCtx context.Context) (string, string, error) {
+		return hodlHodlCredentialsFromDB(loadCtx, repo)
+	})
 
 	// ── Bisq / RoboSats ──────────────────────────────────────────────────────
 	bq := bisq.NewClient(bisqGRPCHost, bisqAPIPassword)
@@ -611,6 +615,14 @@ func main() {
 			return nil, err
 		}
 		return client, nil
+	}).WithHodlHodlEscrowCheck(func() error {
+		if strings.TrimSpace(hhEscrowSeed) == "" || strings.TrimSpace(hhEscrowPaymentPassword) == "" {
+			return fmt.Errorf("HodlHodl escrow release secrets (HODLHODL_ESCROW_SEED / HODLHODL_ESCROW_PAYMENT_PASSWORD) are not configured")
+		}
+		if _, err := hhescrow.DecryptSeed(hhEscrowSeed, hhEscrowPaymentPassword); err != nil {
+			return fmt.Errorf("HodlHodl escrow seed could not be decrypted with HODLHODL_ESCROW_PAYMENT_PASSWORD: %w", err)
+		}
+		return nil
 	}).WithPeach(peachFactory)
 	preTradeChecker.SetDexConnections(dexConnections)
 	preTradeChecker.SetPaymentNotificationPolicy(preTradeSettingsRepo)
@@ -1328,19 +1340,27 @@ type exchangeAPIKeyRepo interface {
 	GetActiveAPIKeysForProvider(ctx context.Context, provider string) ([]db.APIKey, error)
 }
 
-func hodlHodlClientFromDB(ctx context.Context, repo exchangeAPIKeyRepo, baseURL string) (*hodlhodl.Client, error) {
+func hodlHodlCredentialsFromDB(ctx context.Context, repo exchangeAPIKeyRepo) (string, string, error) {
 	keys, err := repo.GetActiveAPIKeysForProvider(ctx, "HodlHodl")
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
 	for _, key := range keys {
 		apiKey := strings.TrimSpace(key.APIKey)
 		signatureKey := strings.TrimSpace(key.APISecret)
 		if apiKey != "" && signatureKey != "" {
-			return hodlhodl.NewClient(baseURL, apiKey).WithSignatureKey(signatureKey), nil
+			return apiKey, signatureKey, nil
 		}
 	}
-	return nil, fmt.Errorf("no active HodlHodl API credentials configured")
+	return "", "", fmt.Errorf("no active HodlHodl API credentials configured")
+}
+
+func hodlHodlClientFromDB(ctx context.Context, repo exchangeAPIKeyRepo, baseURL string) (*hodlhodl.Client, error) {
+	apiKey, signatureKey, err := hodlHodlCredentialsFromDB(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	return hodlhodl.NewClient(baseURL, apiKey).WithSignatureKey(signatureKey), nil
 }
 
 func robosatsAuthTokenFromDB(ctx context.Context, repo exchangeAPIKeyRepo) (string, error) {

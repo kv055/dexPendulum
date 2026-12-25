@@ -469,3 +469,41 @@ func TestExecuteDurableRetriesTransientReconcileErrorWithoutParking(t *testing.T
 		t.Fatalf("follow-up reconcile failed: calls=%d stage=%s", driver.reconcileCalls, base.runs[id].Stage)
 	}
 }
+
+type transientNextStepDriver struct {
+	*recordingRunner
+	calls int
+	err   error
+}
+
+func (d *transientNextStepDriver) NextBisqStep(context.Context, tradeflow.Order, []db.BisqAction) (*tradeflow.BisqStep, error) {
+	d.calls++
+	if d.err != nil {
+		return nil, d.err
+	}
+	return nil, nil
+}
+
+func TestExecuteDurableRetriesTransientNextStepErrorWithoutParking(t *testing.T) {
+	base := newDurableFake()
+	id := seededRun(t, base)
+	driver := &transientNextStepDriver{
+		recordingRunner: &recordingRunner{},
+		err:             errors.New("rpc error: code = ResourceExhausted desc = rate limit exceeded"),
+	}
+	alerts := &fakeBisqAnomaly{}
+	svc := New(nil, base, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts)
+
+	// Transient rate-limit error during confirmation polling must NOT park the run.
+	svc.Execute(context.Background(), id)
+	if driver.calls != 1 || base.runs[id].Stage != db.BisqStageAccepted || alerts.calls != 0 {
+		t.Fatalf("transient NextBisqStep parked run: calls=%d stage=%s alerts=%d", driver.calls, base.runs[id].Stage, alerts.calls)
+	}
+
+	// Next tick succeeds cleanly.
+	driver.err = nil
+	svc.Execute(context.Background(), id)
+	if driver.calls != 2 || base.runs[id].Stage != db.BisqStageTaken {
+		t.Fatalf("follow-up tick failed: calls=%d stage=%s", driver.calls, base.runs[id].Stage)
+	}
+}

@@ -100,6 +100,10 @@ type Order struct {
 	// RoutingFeeAllowanceSat is reserved and passed to LND for Lightning DEX
 	// payments. Zero is normalized to the conservative default.
 	RoutingFeeAllowanceSat int64
+	// SwapOverheadSat records the estimated Boltz submarine-swap fee overhead
+	// (lockup + funding fee - lightning output) paid by a hedgeless trade so
+	// advanceRefill replenishes it instead of leaving a permanent pool shortfall.
+	SwapOverheadSat int64
 	// LightningLiquiditySource is the transactional setting snapshotted by the
 	// API immediately before execution.
 	LightningLiquiditySource string

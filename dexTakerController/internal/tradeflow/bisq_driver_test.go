@@ -14,6 +14,7 @@ import (
 	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/pretrade"
+	lnd "dexTakerController/internal/wallethub"
 )
 
 type fakeBisqDaemon struct {
@@ -85,6 +86,30 @@ func (w *fakeLabeledWallet) SendOnChainWithLabel(_ context.Context, addr string,
 
 func (w *fakeLabeledWallet) FindLabeledSend(context.Context, string, int64, string) (string, bool, error) {
 	return w.foundTxID, w.found, nil
+}
+
+type fakePreparedFundingWallet struct {
+	fakeLabeledWallet
+	prepareDeadline time.Time
+	publishDeadline time.Time
+	leaseDuration   time.Duration
+}
+
+func (w *fakePreparedFundingWallet) PrepareFunding(_ context.Context, addr string, amount, _ uint64, _ uint64, deadline time.Time) (*lnd.PreparedFunding, error) {
+	w.prepareDeadline = deadline
+	leaseExpires := time.Now().Add(w.leaseDuration)
+	if leaseExpires.Unix() <= deadline.Unix() {
+		return nil, errors.New("funding input lease does not cover execution deadline")
+	}
+	return &lnd.PreparedFunding{TxID: strings.Repeat("d", 64), Address: addr, AmountSats: amount, FeeSats: 1000}, nil
+}
+
+func (w *fakePreparedFundingWallet) PublishPreparedFundingWithLabel(_ context.Context, prepared lnd.PreparedFunding, label string, deadline time.Time) error {
+	w.publishDeadline = deadline
+	w.lastAddr = prepared.Address
+	w.lastAmount = int64(prepared.AmountSats)
+	w.lastLabel = label
+	return nil
 }
 
 type fakeBisqChainSource struct {
@@ -438,5 +463,47 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 	}
 	if len(store.releasedPoolIDs) != 1 || store.releasedPoolIDs[0] != tx.ID {
 		t.Fatalf("releasedPoolIDs = %v, want [%d]", store.releasedPoolIDs, tx.ID)
+	}
+}
+
+func TestProductionBisqDriverPreparedFundingCaps4HourPlanDeadlineFor10MinLNDLease(t *testing.T) {
+	store := newFakeStore()
+	plan := sampleBisqPlan()
+	plan.MaxFundingFeeSats = 2_500
+	plan.DeadlineAt = time.Now().Add(db.DefaultBisqAcceptedDeadline) // 4h deadline
+	order := Order{
+		Provider:             "binance",
+		MarketSide:           "bid",
+		BTCAmount:            0.01,
+		FiatCurrency:         "EUR",
+		RequiredBTCLiquidity: 0.0116,
+		SecurityDepositBTC:   0.0015,
+		OfferID:              "bisq-offer-lease",
+		Dex:                  "bisq",
+		FiatAmount:           550,
+		PaymentMethod:        "SEPA",
+		TradeMode:            cexaccount.TradeModeHedgelessDoubleCollateral,
+		BisqPlan:             plan,
+	}
+	meta, _ := db.MarshalDexOfferCreation(db.DexOfferMeta{BisqExecution: plan})
+	tx := &db.Transaction{Dex: db.DexBisq, TradeMode: order.TradeMode, Status: db.StatusHedgelessTradeStarted, DexOfferCreation: meta}
+	if err := store.CreateTransaction(tx); err != nil {
+		t.Fatal(err)
+	}
+	order.TransactionID = tx.ID
+
+	// Real LND /v2/wallet/psbt/fund defaults to a 10-minute UTXO lease.
+	wallet := &fakePreparedFundingWallet{leaseDuration: 10 * time.Minute}
+	tf := New(hedgelessService(), store).WithHedgelessExecution(&fakeHedgelessDEX{}, wallet)
+	driver := &ProductionBisqStepDriver{TF: tf, Bisq: &fakeBisqDaemon{}}
+	step, err := driver.lndFundBisqStep(order, plan)
+	if err != nil {
+		t.Fatalf("lndFundBisqStep: %v", err)
+	}
+	if _, err := step.Perform(context.Background(), "bisq-1-lnd_fund_bisq"); err != nil {
+		t.Fatalf("Perform with 4h plan deadline and 10m LND lease failed: %v", err)
+	}
+	if time.Until(wallet.prepareDeadline) > 4*time.Minute {
+		t.Fatalf("PrepareFunding deadline too far out (%v); would fail real 10m LND lease", time.Until(wallet.prepareDeadline))
 	}
 }

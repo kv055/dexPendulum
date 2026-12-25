@@ -33,6 +33,11 @@ type HodlHodlEscrowConfig struct {
 // parking the trade as an uncertain release.
 var ErrBisqAwaitingBuyerPaymentStarted = errors.New("bisq: buyer has not marked payment started yet")
 
+// ErrHodlHodlAwaitingBuyerPaid is returned before signing a HodlHodl release
+// when fiat arrived in the bank before the buyer clicked "I've paid" on
+// HodlHodl, so the release worker retries safely instead of parking on tick 1.
+var ErrHodlHodlAwaitingBuyerPaid = errors.New("hodlhodl: buyer has not marked contract paid yet")
+
 const (
 	// Bisq's GrpcWalletsService rate-limits GetTransactions to 1 req/s.
 	defaultBisqDepositPollInterval = 1200 * time.Millisecond
@@ -170,6 +175,23 @@ func (r *Releaser) ReconcileRelease(ctx context.Context, in ReleaseInput) (*Rele
 				}, nil
 			}
 		}
+	case db.DexMostro:
+		if r.mostro != nil {
+			complete, err := r.mostro.Reconcile(ctx, in.RequestID, in.ContractID)
+			if err != nil {
+				return nil, err
+			}
+			if complete {
+				return &ReleaseResult{
+					Verified: true,
+					Raw: map[string]any{
+						"exchange": "mostro",
+						"order_id": in.ContractID,
+						"state":    "released",
+					},
+				}, nil
+			}
+		}
 	case db.DexPeachBitcoin:
 		return r.reconcilePeachRelease(ctx, in.ContractID)
 	}
@@ -191,7 +213,7 @@ func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult
 		if err := r.mostro.Release(ctx, in.RequestID, contractID); err != nil {
 			return nil, err
 		}
-		return &ReleaseResult{Raw: map[string]any{"exchange": "mostro", "order_id": contractID, "state": "released"}}, nil
+		return &ReleaseResult{Verified: true, Raw: map[string]any{"exchange": "mostro", "order_id": contractID, "state": "released"}}, nil
 	case db.DexHodlHodl:
 		return r.releaseHodlHodl(ctx, contractID)
 	case db.DexBisq:
@@ -228,17 +250,23 @@ func (r *Releaser) ReturnSecurityDeposit(ctx context.Context, in SecurityDeposit
 		} else if existing != nil {
 			return &SecurityDepositReturnResult{Method: "bisq_withdraw_funds", TxID: existing.TxID}, nil
 		}
+		pollInterval := r.bisqPollInterval
+		if pollInterval <= 0 {
+			pollInterval = defaultBisqDepositPollInterval
+		}
 		if err := r.bisq.WithdrawFunds(ctx, contractID, address, memo); err != nil {
-			// A lost RPC response is ambiguous. Re-read wallet history before
-			// allowing the caller to retry the trade-specific withdrawal.
+			// A lost RPC response is ambiguous. Wait past Bisq's 1 req/s
+			// GetTransactions limiter before re-reading wallet history so the
+			// lookup does not immediately fail with ResourceExhausted.
+			select {
+			case <-ctx.Done():
+				return nil, fmt.Errorf("withdraw Bisq trade funds: %w", err)
+			case <-time.After(pollInterval):
+			}
 			if existing, lookupErr := r.bisq.TransactionByMemo(ctx, memo); lookupErr == nil && existing != nil {
 				return &SecurityDepositReturnResult{Method: "bisq_withdraw_funds", TxID: existing.TxID}, nil
 			}
 			return nil, fmt.Errorf("withdraw Bisq trade funds: %w", err)
-		}
-		pollInterval := r.bisqPollInterval
-		if pollInterval <= 0 {
-			pollInterval = defaultBisqDepositPollInterval
 		}
 		for attempt := 0; attempt < bisqDepositPollAttempts; attempt++ {
 			select {
@@ -294,8 +322,11 @@ func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string) (*Rel
 	if contract.Status == hodlhodl.ContractCompleted && strings.TrimSpace(contract.Escrow.ReleaseTransactionID) != "" {
 		return &ReleaseResult{ReleaseTxID: contract.Escrow.ReleaseTransactionID}, nil
 	}
+	if contract.Status == hodlhodl.ContractPending || contract.Status == hodlhodl.ContractDepositing || contract.Status == hodlhodl.ContractInProgress {
+		return nil, fmt.Errorf("%w (contract %s status=%s)", ErrHodlHodlAwaitingBuyerPaid, contractID, contract.Status)
+	}
 	if contract.Status != hodlhodl.ContractPaid {
-		return nil, fmt.Errorf("hodlhodl: contract %s is not awaiting release", contractID)
+		return nil, fmt.Errorf("hodlhodl: contract %s is not awaiting release (status=%s)", contractID, contract.Status)
 	}
 	witnessScript, err := hex.DecodeString(strings.TrimSpace(contract.Escrow.WitnessScript))
 	if err != nil {
@@ -305,6 +336,19 @@ func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string) (*Rel
 	rt, err := r.hodlhodl.GetReleaseTransaction(ctx, contractID)
 	if err != nil {
 		return nil, fmt.Errorf("get release transaction: %w", err)
+	}
+	if rt == nil || strings.TrimSpace(rt.Hex) == "" || len(rt.InAmounts) == 0 || rt.GoesToBuyer <= 0 {
+		return nil, fmt.Errorf("hodlhodl: release transaction for contract %s failed output sanity check (goes_to_buyer=%d, inputs=%d)", contractID, func() int64 {
+			if rt == nil {
+				return 0
+			}
+			return rt.GoesToBuyer
+		}(), func() int {
+			if rt == nil {
+				return 0
+			}
+			return len(rt.InAmounts)
+		}())
 	}
 
 	seed, err := escrow.DecryptSeed(r.hhEscrow.EncryptedSeed, r.hhEscrow.PaymentPassword)

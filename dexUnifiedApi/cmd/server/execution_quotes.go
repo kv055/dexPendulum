@@ -133,6 +133,9 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 		// limits can be stale when the coordinator's floating price changes.
 		offer.BTCMin, offer.BTCMax, offer.FiatMin, offer.FiatMax = nil, nil, nil, nil
 		pct, _ := strconv.ParseFloat(native.BondPercent, 64)
+		// RoboSats bond_percent is expressed as a percentage (e.g. "3" for 3%),
+		// while offer.SecurityDepositPct and tradecost expect a fraction (0.03).
+		pct /= 100
 		offer.SecurityDepositPct = &pct
 	}
 	sized, reason := checkOfferAmountLimits(offer, sizedAmount{BTC: btcAmount, Fiat: fiatAmount}, offerPrice)
@@ -206,6 +209,15 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 	}
 	maxBond := int64(math.Ceil(math.Max(0, bondBTC) * 1e8))
 	maxEscrow := int64(math.Round(btcAmount * 1e8))
+	if strings.EqualFold(offer.Exchange, "mostro") && bd.DexFeeBTC > 0 {
+		// Mostro's seller hold invoice charges principal + ceil(principal * fee/2).
+		// Include the estimated seller fee (rounded up) in both MaxEscrowSat and
+		// RequiredBTCLiquidity so budget validation and CEX spot sizing cover it.
+		maxEscrow += int64(math.Ceil(bd.DexFeeBTC * 1e8))
+		if route != nil {
+			route.RequiredBTCLiquidity = float64(maxBond+maxEscrow) / 1e8
+		}
+	}
 	if native != nil {
 		maxBond, maxEscrow = native.MaxBondSat, native.MaxEscrowSat
 		if route != nil {
@@ -233,8 +245,22 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 	}
 	bondFee, escrowFee := int64(0), int64(0)
 	if route != nil && route.RoutingFeeAllowanceSat > 0 {
-		bondFee = route.RoutingFeeAllowanceSat / 2
-		escrowFee = route.RoutingFeeAllowanceSat - bondFee
+		total := route.RoutingFeeAllowanceSat
+		if maxBond <= 0 {
+			escrowFee = total
+		} else {
+			// Allocate routing fee headroom proportionally to bond vs escrow size
+			// (bond is typically ~3% of escrow) instead of 50/50, so the much
+			// larger escrow hold invoice is not starved of routing fee budget.
+			bondFee = int64(math.Ceil(float64(total) * float64(maxBond) / float64(maxBond+maxEscrow)))
+			if bondFee < 10 && total > 20 {
+				bondFee = 10
+			}
+			if bondFee > total/2 {
+				bondFee = total / 2
+			}
+			escrowFee = total - bondFee
+		}
 	}
 	expires := now.Add(time.Minute)
 	if limit := seen.Add(5 * time.Minute); limit.Before(expires) {
@@ -249,7 +275,10 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 		nativeJSON = string(raw)
 	}
 	if strings.EqualFold(offer.Exchange, "mostro") {
-		if offer.VenueNodePubKey == "" || offer.SourceEventID == "" || offer.ProtocolVersion <= 0 {
+		// ProtocolVersion may be 0 when wiped by migration 20260913162653;
+		// mostro.Manager.preflight resolves the live protocol_version from the
+		// signed kind 38385 node event before sending any command.
+		if offer.VenueNodePubKey == "" || offer.SourceEventID == "" || offer.ProtocolVersion < 0 {
 			apiFail(w, http.StatusConflict, "offer_incomplete", "Mostro listing identity is incomplete.")
 			return
 		}

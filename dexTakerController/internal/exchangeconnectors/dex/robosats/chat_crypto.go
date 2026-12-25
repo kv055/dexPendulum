@@ -72,8 +72,14 @@ func decryptChatMessageAuthenticated(armoredMsg string, self, peer *openpgp.Enti
 	if err != nil {
 		return "", false, fmt.Errorf("robosats: read decrypted chat message: %w", err)
 	}
-	if !md.IsSigned || md.SignedBy == nil || md.SignatureError != nil {
+	if !md.IsSigned || md.SignatureError != nil {
 		return "", false, errors.New("robosats: chat signature could not be authenticated")
+	}
+	// A coordinator dispute mediator signs with the coordinator's key, which is
+	// not in {self, peer}. Treat decrypted messages signed by an unknown key as
+	// non-own (unverified third-party) rather than failing the entire chat poll.
+	if md.SignedBy == nil {
+		return string(buf), false, nil
 	}
 	own := bytes.Equal(md.SignedBy.Entity.PrimaryKey.Fingerprint, self.PrimaryKey.Fingerprint)
 	return string(buf), own, nil

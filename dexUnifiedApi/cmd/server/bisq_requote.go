@@ -40,6 +40,9 @@ func (h *LiveHub) requoteBisq(req bisqroute.Request, now time.Time) (*resolvedRo
 			req.TradeAmountSats, req.SecurityDepositSats, req.TakerFeeSats, req.MiningFeeSats, req.TotalToPaySats)
 	}
 	settings := h.transactionalRoutingSettings()
+	if settings.FeeTier == "" {
+		settings.FeeTier = "economic"
+	}
 	switch {
 	case settings.ConfigVersion <= 0:
 		return nil, requoteFailed("no transactional liquidity target is saved yet; save one in the liquidity workspace")
@@ -122,8 +125,13 @@ func (h *LiveHub) requoteBisq(req bisqroute.Request, now time.Time) (*resolvedRo
 	// valuation is not an amount the CEX is authorized to spend.
 	fundingBTC := float64(req.TotalToPaySats) / 1e8
 	spotBTC := fundingBTC
+	depositReturnReserveSats := uint64(0)
 	if req.TradeMode == tradecost.TradeModeHedgelessDoubleCollateral {
-		spotBTC = btc + float64(req.TakerFeeSats+req.MiningFeeSats+req.FundingFeeCapSats)/1e8
+		depositReturnReserveSats = req.MiningFeeSats
+		if req.FundingFeeCapSats > depositReturnReserveSats {
+			depositReturnReserveSats = req.FundingFeeCapSats
+		}
+		spotBTC = btc + float64(req.TakerFeeSats+req.MiningFeeSats+req.FundingFeeCapSats+depositReturnReserveSats)/1e8
 	}
 	feeRate := bd.CexTakerFeeBTC / btc
 	if feeRate < 0 || feeRate >= 1 {
@@ -137,7 +145,7 @@ func (h *LiveHub) requoteBisq(req bisqroute.Request, now time.Time) (*resolvedRo
 	route.CEXWithdrawalFeeBTC = bd.WithdrawalFeeBTC
 	route.CostInputs.SpotTakerFeeBTC = spotBTC * feeRate
 	route.CostInputs.DEXFeeBTC = float64(req.TakerFeeSats) / 1e8
-	route.CostInputs.MinerFeeBTC = float64(req.MiningFeeSats+req.FundingFeeCapSats) / 1e8
+	route.CostInputs.MinerFeeBTC = float64(req.MiningFeeSats+req.FundingFeeCapSats+depositReturnReserveSats) / 1e8
 	// Use daemon proceeds and exact fee amounts, including the cost of
 	// acquiring the deposit. The refundable principal is not itself a cost.
 	route.TotalCostBTC += route.CostInputs.SpotTakerFeeBTC - bd.CexTakerFeeBTC + route.CostInputs.DEXFeeBTC - bd.DexFeeBTC + route.CostInputs.MinerFeeBTC - bd.NetworkFeeBTC

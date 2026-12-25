@@ -395,16 +395,24 @@ func (c *BidChecker) checkLSPAndLiquidity(ctx context.Context, side string, p Pa
 	c.walletMu.RLock()
 	onchainSource := c.btcBalance
 	c.walletMu.RUnlock()
-	if onchainSource == nil {
+	isHedgeless := NormalizeTradeMode(p.TradeMode) == TradeModeHedgelessDoubleCollateral
+	if onchainSource != nil {
+		onchainBTC, balanceErr := onchainSource.ConfirmedOnChainBTC(ctx)
+		if balanceErr != nil {
+			if isHedgeless {
+				return fmt.Errorf("read confirmed LND on-chain balance: %w", balanceErr)
+			}
+		} else {
+			report.ConfirmedOnchainSat = int64(onchainBTC * 1e8)
+		}
+	} else if isHedgeless {
 		report.BlockingReason = "confirmed LND on-chain balance is not available"
 		return errors.New(report.BlockingReason)
 	}
-	onchainBTC, balanceErr := onchainSource.ConfirmedOnChainBTC(ctx)
-	if balanceErr != nil {
-		return fmt.Errorf("read confirmed LND on-chain balance: %w", balanceErr)
-	}
-	report.ConfirmedOnchainSat = int64(onchainBTC * 1e8)
-	if report.ConfirmedOnchainSat < quote.LockupAmountSat+quote.FundingTxFeeSat {
+	// In hedgefull mode, on-chain BTC for the submarine swap arrives from the CEX
+	// withdrawal after PreTradeCheck; only hedgeless trades must hold confirmed
+	// LND on-chain balance up front.
+	if isHedgeless && report.ConfirmedOnchainSat < quote.LockupAmountSat+quote.FundingTxFeeSat {
 		report.BlockingReason = fmt.Sprintf("insufficient confirmed LND on-chain balance: available %d sats, expected lockup and funding fee %d sats", report.ConfirmedOnchainSat, quote.LockupAmountSat+quote.FundingTxFeeSat)
 		return errors.New(report.BlockingReason)
 	}

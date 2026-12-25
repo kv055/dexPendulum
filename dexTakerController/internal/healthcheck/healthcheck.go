@@ -613,6 +613,9 @@ func (h *HealthChecker) notifyAnomalyOnce(ctx context.Context, tx *db.Transactio
 func (h *HealthChecker) verifyDexPositionTaken(ctx context.Context, tx *db.Transaction) error {
 	switch tx.Dex {
 	case db.DexHodlHodl:
+		if h.hodlhodl == nil {
+			return fmt.Errorf("verifyDexPositionTaken: hodlhodl client is not configured")
+		}
 		contractID, err := dexContractID(tx)
 		if err != nil {
 			return fmt.Errorf("verifyDexPositionTaken: %w", err)
@@ -661,6 +664,9 @@ func (h *HealthChecker) verifyDexPositionReleased(ctx context.Context, tx *db.Tr
 	}
 	switch tx.Dex {
 	case db.DexHodlHodl:
+		if h.hodlhodl == nil {
+			return fmt.Errorf("verifyDexPositionReleased: hodlhodl client is not configured")
+		}
 		contractID, err := dexContractID(tx)
 		if err != nil {
 			return fmt.Errorf("verifyDexPositionReleased: %w", err)

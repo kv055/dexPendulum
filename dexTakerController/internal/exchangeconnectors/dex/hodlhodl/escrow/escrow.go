@@ -11,6 +11,7 @@
 package escrow
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -149,36 +150,119 @@ func SignRelease(unsignedHex string, inAmounts []int64, witnessScript []byte, ke
 		return "", fmt.Errorf("escrow: have %d input amounts but tx has %d inputs", len(inAmounts), len(tx.Inputs))
 	}
 
+	pubKeys, err := parseMultisigPubKeys(witnessScript)
+	if err != nil {
+		return "", err
+	}
+	ownPub := key.PubKey().SerializeCompressed()
+	ownIdx := -1
+	for idx, pk := range pubKeys {
+		if bytes.Equal(pk.SerializeCompressed(), ownPub) {
+			ownIdx = idx
+			break
+		}
+	}
+	if ownIdx < 0 {
+		return "", errors.New("escrow: derived signing key is not present in witnessScript")
+	}
+
 	for i := range tx.Inputs {
 		sighash := tx.sighashSegwit(i, witnessScript, inAmounts[i])
 		sig := ecdsa.Sign(key, sighash)
 		sigWithType := append(sig.Serialize(), byte(sighashAll))
-		tx.Inputs[i].Witness = insertSignature(tx.Inputs[i].Witness, sigWithType, witnessScript)
+		tx.Inputs[i].Witness = assembleMultisigWitness(tx.Inputs[i].Witness, sigWithType, ownIdx, sighash, pubKeys, witnessScript)
 	}
 	tx.HasWitness = true
 	return hex.EncodeToString(tx.serialize()), nil
 }
 
-// insertSignature places sig into a P2WSH multisig witness stack. If the input already has
-// a stack (server-presigned), sig is inserted just before the final witnessScript element;
-// otherwise a fresh [OP_0 dummy, sig, witnessScript] stack is built (the leading empty is
-// the CHECKMULTISIG off-by-one item).
-func insertSignature(existing [][]byte, sig, witnessScript []byte) [][]byte {
-	if len(existing) == 0 {
-		return [][]byte{{}, sig, witnessScript}
+// parseMultisigPubKeys parses standard bare P2WSH multisig scripts of the form:
+// OP_M <33-byte pubkey 1> ... <33-byte pubkey N> OP_N OP_CHECKMULTISIG.
+func parseMultisigPubKeys(script []byte) ([]*secp256k1.PublicKey, error) {
+	if len(script) < 3 || script[len(script)-1] != 0xae { // OP_CHECKMULTISIG
+		return nil, errors.New("escrow: witnessScript is not a CHECKMULTISIG script")
 	}
-	// Drop a trailing witnessScript if present, re-append after our sig.
-	last := existing[len(existing)-1]
-	if string(last) == string(witnessScript) {
-		head := existing[:len(existing)-1]
-		out := make([][]byte, 0, len(existing)+1)
-		out = append(out, head...)
-		out = append(out, sig)
-		out = append(out, witnessScript)
-		return out
+	m := int(script[0]) - 0x50 // OP_1..OP_16 -> 1..16
+	n := int(script[len(script)-2]) - 0x50
+	if m < 1 || n < m || n > 16 {
+		return nil, errors.New("escrow: invalid M-of-N threshold in witnessScript")
 	}
-	out := make([][]byte, 0, len(existing)+1)
-	out = append(out, existing...)
-	out = append(out, sig)
+	pos := 1
+	end := len(script) - 2
+	keys := make([]*secp256k1.PublicKey, 0, n)
+	for pos < end {
+		pushLen := int(script[pos])
+		pos++
+		if (pushLen != 33 && pushLen != 65) || pos+pushLen > end {
+			return nil, errors.New("escrow: malformed pubkey push in witnessScript")
+		}
+		pk, err := secp256k1.ParsePubKey(script[pos : pos+pushLen])
+		if err != nil {
+			return nil, fmt.Errorf("escrow: parse pubkey in witnessScript: %w", err)
+		}
+		keys = append(keys, pk)
+		pos += pushLen
+	}
+	if len(keys) != n {
+		return nil, fmt.Errorf("escrow: witnessScript pubkey count %d does not match N=%d", len(keys), n)
+	}
+	return keys, nil
+}
+
+// assembleMultisigWitness builds a valid BIP141/CHECKMULTISIG witness stack:
+// [OP_0 dummy, sigs in ascending witnessScript pubkey order..., witnessScript].
+// Any empty placeholder slots from a server-presigned transaction are discarded,
+// and existing signatures are matched to their pubkey so order always matches
+// OP_CHECKMULTISIG regardless of whether our key precedes or follows the server's.
+func assembleMultisigWitness(existing [][]byte, ourSig []byte, ownIdx int, sighash []byte, pubKeys []*secp256k1.PublicKey, witnessScript []byte) [][]byte {
+	slots := make([][]byte, len(pubKeys))
+	for idx, elem := range existing {
+		if len(elem) == 0 {
+			continue // drop OP_0 dummy and any empty placeholder slots
+		}
+		if idx == len(existing)-1 && bytes.Equal(elem, witnessScript) {
+			continue // drop trailing witnessScript; re-appended at the end
+		}
+		if len(elem) < 9 {
+			continue
+		}
+		der := elem[:len(elem)-1] // strip sighash byte
+		parsed, err := ecdsa.ParseDERSignature(der)
+		if err != nil {
+			continue
+		}
+		for pkIdx, pk := range pubKeys {
+			if slots[pkIdx] == nil && parsed.Verify(sighash, pk) {
+				slots[pkIdx] = elem
+				break
+			}
+		}
+	}
+	// If our key already occupies ownIdx (e.g. duplicate pubkeys in tests), place
+	// our signature in the first free matching slot; otherwise overwrite ownIdx.
+	if slots[ownIdx] == nil {
+		slots[ownIdx] = ourSig
+	} else {
+		ownBytes := pubKeys[ownIdx].SerializeCompressed()
+		placed := false
+		for pkIdx, pk := range pubKeys {
+			if slots[pkIdx] == nil && bytes.Equal(pk.SerializeCompressed(), ownBytes) {
+				slots[pkIdx] = ourSig
+				placed = true
+				break
+			}
+		}
+		if !placed {
+			slots[ownIdx] = ourSig
+		}
+	}
+	out := make([][]byte, 0, len(pubKeys)+2)
+	out = append(out, []byte{}) // OP_0 CHECKMULTISIG dummy
+	for _, s := range slots {
+		if len(s) > 0 {
+			out = append(out, s)
+		}
+	}
+	out = append(out, witnessScript)
 	return out
 }

@@ -359,3 +359,31 @@ func TestQuoteRejectsUnsyncedDaemonAndSizesDynamicHedgelessFee(t *testing.T) {
 		t.Fatalf("dynamic hedgeless fee = %d / %d, want 7500", q.HedgelessFeeSats, q.Limits.MaxFundingFeeSats)
 	}
 }
+
+func TestQuoteAccepts4DecimalVolumeAsLongFromRequoteBisq(t *testing.T) {
+	store := newFakeStore()
+	store.mapping = &db.BisqPaymentAccountMapping{LocalAccountID: 7, BisqPaymentAccountID: "acct-9", PaymentMethodName: "SEPA", Currency: "EUR"}
+	store.dest = &db.BisqFundingDestination{Address: "bc1qdesignated", IsActive: true}
+	// VolumeAsLong=5_000_051 -> RequoteBisq returns 500.0051, while FiatAmountFromVolumeAsLong rounds to 500.01.
+	daemon := &fakeDaemon{
+		capable:  true,
+		accounts: []bisq.PaymentAccount{{ID: "acct-9", PaymentMethodID: "SEPA", TradeCurrency: "EUR"}},
+		quote: &bisq.TakeOfferQuote{
+			OfferID: "offer-subcent", PaymentAccountID: "acct-9", CurrencyCode: "EUR", IsBuyOffer: true, IsCurrencyForTakerFeeBtc: true,
+			TradeAmountSats: 1_000_000, SecurityDepositSats: 150_000, TakerFeeSats: 8_000,
+			MiningFeeSats: 2_000, TotalToPaySats: 1_160_000, VolumeAsLong: 5_000_051, Volume: "500.0051 EUR",
+		},
+	}
+	svc := New(daemon, store, fakeWhitelist{addrs: []string{"bc1qdesignated"}}, &recordingRunner{}).
+		WithRouteQuoter(fakeRouteQuoter{})
+	q, err := svc.Quote(context.Background(), QuoteRequest{
+		OfferID: "offer-subcent", BTCAmountSats: 1_000_000, TradeMode: "hedgefull_single_collateral",
+		PaymentMethod: "SEPA", FiatCurrency: "EUR", Provider: "binance", ResolvedRoute: testRoute(),
+	})
+	if err != nil {
+		t.Fatalf("Quote rejected valid 4-decimal VolumeAsLong: %v", err)
+	}
+	if q.FiatAmount != 500.01 {
+		t.Fatalf("FiatAmount = %.4f, want 500.01", q.FiatAmount)
+	}
+}

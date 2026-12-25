@@ -550,9 +550,14 @@ func (d *ProductionBisqStepDriver) lndFundBisqStep(order Order, plan *db.BisqExe
 			}
 			var txid string
 			if prep, ok := d.TF.hedgelessWallet.(preparedFundingSender); ok && plan.MaxFundingFeeSats > 0 {
-				deadline := plan.DeadlineAt
-				if deadline.IsZero() {
-					deadline = time.Now().Add(3 * time.Minute)
+				// LND's /v2/wallet/psbt/fund defaults to a 10-minute UTXO lease and
+				// rejects PrepareFunding if the lease expires before deadline. Because
+				// preparation and broadcast happen back-to-back within seconds, cap the
+				// funding publish deadline to 3 minutes while still respecting an
+				// earlier plan deadline.
+				deadline := time.Now().Add(3 * time.Minute)
+				if !plan.DeadlineAt.IsZero() && plan.DeadlineAt.Before(deadline) {
+					deadline = plan.DeadlineAt
 				}
 				prepared, prepErr := prep.PrepareFunding(ctx, plan.FundingAddress, plan.TotalToPaySats, plan.MaxFundingFeeSats, uint64(feeRate), deadline)
 				if prepErr != nil {

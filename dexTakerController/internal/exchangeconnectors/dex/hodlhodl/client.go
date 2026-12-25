@@ -27,7 +27,10 @@ type Client struct {
 	// requests (release_transaction, …). Distinct from the Bitcoin escrow seed used to
 	// sign the release transaction itself. Empty until set via WithSignatureKey.
 	signatureKey string
-	http         *http.Client
+	// credLoader optionally reloads API + signature keys dynamically (e.g. from DB)
+	// so keys added or rotated after controller boot work without a restart.
+	credLoader func(context.Context) (apiKey, signatureKey string, err error)
+	http       *http.Client
 }
 
 // MeResponse represents a me response.
@@ -55,6 +58,22 @@ func NewClient(baseURL, apiKey string) *Client {
 func (c *Client) WithSignatureKey(signatureKey string) *Client {
 	c.signatureKey = signatureKey
 	return c
+}
+
+// WithCredentialLoader attaches a dynamic credential lookup consulted on each
+// request when present, falling back to the statically configured keys.
+func (c *Client) WithCredentialLoader(loader func(context.Context) (apiKey, signatureKey string, err error)) *Client {
+	c.credLoader = loader
+	return c
+}
+
+func (c *Client) resolvedCredentials(ctx context.Context) (string, string) {
+	if c.credLoader != nil {
+		if apiKey, sigKey, err := c.credLoader(ctx); err == nil && strings.TrimSpace(apiKey) != "" {
+			return strings.TrimSpace(apiKey), strings.TrimSpace(sigKey)
+		}
+	}
+	return c.apiKey, c.signatureKey
 }
 
 // errorEnvelope is the common error shape returned by the HodlHodl API.
@@ -97,8 +116,8 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 	if err != nil {
 		return err
 	}
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if apiKey, _ := c.resolvedCredentials(ctx); apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	return c.do(req, path, out)
 }
@@ -154,8 +173,8 @@ func (c *Client) post(ctx context.Context, path string, body any, out any) error
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if apiKey, _ := c.resolvedCredentials(ctx); apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	return c.do(req, path, out)
 }
@@ -285,23 +304,43 @@ func (c *Client) GetMyContracts(ctx context.Context, status ContractStatus) ([]C
 }
 
 // CreateContract accepts an offer by creating a new contract.
-// Returns the newly created contract.
+// Returns the newly created contract. Value and Volume are mutually exclusive;
+// empty fields are omitted so HodlHodl does not reject the payload with 422.
 func (c *Client) CreateContract(ctx context.Context, p CreateContractParams) (*Contract, error) {
-	body := map[string]any{
-		"contract": map[string]any{
-			"offer_id":                           p.OfferID,
-			"offer_version":                      p.OfferVersion,
-			"payment_method_instruction_id":      p.PaymentMethodInstructionID,
-			"payment_method_instruction_version": p.PaymentMethodInstructionVer,
-			"value":                              p.Value,
-			"volume":                             p.Volume,
-		},
+	contractFields := map[string]any{
+		"offer_id":                           p.OfferID,
+		"offer_version":                      p.OfferVersion,
+		"payment_method_instruction_id":      p.PaymentMethodInstructionID,
+		"payment_method_instruction_version": p.PaymentMethodInstructionVer,
+	}
+	if strings.TrimSpace(p.Value) != "" {
+		contractFields["value"] = p.Value
+	}
+	if strings.TrimSpace(p.Volume) != "" {
+		contractFields["volume"] = p.Volume
 	}
 	if p.Comment != "" {
-		body["contract"].(map[string]any)["comment"] = p.Comment
+		contractFields["comment"] = p.Comment
 	}
+	body := map[string]any{"contract": contractFields}
 	var resp contractResponse
 	if err := c.post(ctx, "/api/v1/contracts", body, &resp); err != nil {
+		return nil, err
+	}
+	return &resp.Contract, nil
+}
+
+// ConfirmContract confirms the non-custodial escrow parameters for a pending
+// contract (POST /api/v1/contracts/:id/confirm), transitioning it to depositing.
+func (c *Client) ConfirmContract(ctx context.Context, contractID string) (*Contract, error) {
+	_, sigKey := c.resolvedCredentials(ctx)
+	var body any
+	if strings.TrimSpace(sigKey) != "" {
+		nonce, mac := c.signRequest(ctx, sigKey)
+		body = map[string]any{"nonce": nonce, "hmac": mac}
+	}
+	var resp contractResponse
+	if err := c.post(ctx, "/api/v1/contracts/"+contractID+"/confirm", body, &resp); err != nil {
 		return nil, err
 	}
 	return &resp.Contract, nil
@@ -324,10 +363,11 @@ func (c *Client) GetReleaseTransaction(ctx context.Context, contractID string) (
 // escrowed BTC to the buyer. Like other privileged endpoints it carries the signature-key
 // HMAC (nonce + hmac) in the body; the signature key must be set via WithSignatureKey.
 func (c *Client) SubmitReleaseTransaction(ctx context.Context, contractID, signedHex string) (*Contract, error) {
-	if strings.TrimSpace(c.signatureKey) == "" {
+	_, sigKey := c.resolvedCredentials(ctx)
+	if strings.TrimSpace(sigKey) == "" {
 		return nil, fmt.Errorf("hodlhodl: signature key not configured (WithSignatureKey); cannot release")
 	}
-	nonce, mac := c.signRequest(ctx, c.signatureKey)
+	nonce, mac := c.signRequest(ctx, sigKey)
 	body := map[string]any{
 		"nonce": nonce,
 		"hmac":  mac,
@@ -405,25 +445,22 @@ func OfferPaymentMethodIDs(offer *Offer) map[string]struct{} {
 	return out
 }
 
-// TakeOffer accepts an offer by ID with a fiat amount and returns the escrow
-// bitcoin address to deposit BTC into. instructionID names the saved payment
-// method instruction (our payout details) that HodlHodl shows the buyer; it must
-// exist on the account and, when the offer lists accepted payment methods, its
-// payment method must be one of them. The client then creates the contract and
-// polls until HodlHodl provisions the escrow address.
-func (c *Client) TakeOffer(ctx context.Context, offerID, fiatAmount, instructionID string) (escrowAddress string, contract *Contract, err error) {
+// CreateContractForOffer validates the live offer and payment instruction and
+// creates the HodlHodl contract without blocking indefinitely on escrow address
+// provisioning (which can wait for a human maker's payment password).
+func (c *Client) CreateContractForOffer(ctx context.Context, offerID, fiatAmount, instructionID string) (*Offer, *Contract, error) {
 	instructionID = strings.TrimSpace(instructionID)
 	if instructionID == "" {
-		return "", nil, fmt.Errorf("TakeOffer: a payment method instruction must be selected")
+		return nil, nil, fmt.Errorf("TakeOffer: a payment method instruction must be selected")
 	}
 	offer, err := c.GetOffer(ctx, offerID)
 	if err != nil {
-		return "", nil, fmt.Errorf("TakeOffer: fetch offer: %w", err)
+		return nil, nil, fmt.Errorf("TakeOffer: fetch offer: %w", err)
 	}
 
 	pmis, err := c.GetMyPaymentMethodInstructions(ctx)
 	if err != nil {
-		return "", nil, fmt.Errorf("TakeOffer: fetch payment methods: %w", err)
+		return nil, nil, fmt.Errorf("TakeOffer: fetch payment methods: %w", err)
 	}
 	var pmi *PaymentMethodInstruction
 	for i := range pmis {
@@ -433,15 +470,15 @@ func (c *Client) TakeOffer(ctx context.Context, offerID, fiatAmount, instruction
 		}
 	}
 	if pmi == nil {
-		return "", nil, fmt.Errorf("TakeOffer: payment method instruction %s no longer exists on your HodlHodl account", instructionID)
+		return nil, nil, fmt.Errorf("TakeOffer: payment method instruction %s no longer exists on your HodlHodl account", instructionID)
 	}
 	if accepted := OfferPaymentMethodIDs(offer); len(accepted) > 0 {
 		if _, ok := accepted[pmi.PaymentMethodID]; !ok || pmi.PaymentMethodID == "" {
-			return "", nil, fmt.Errorf("TakeOffer: offer %s does not accept the payment method of instruction %q", offer.ID, pmi.Name)
+			return nil, nil, fmt.Errorf("TakeOffer: offer %s does not accept the payment method of instruction %q", offer.ID, pmi.Name)
 		}
 	}
 
-	contract, err = c.CreateContract(ctx, CreateContractParams{
+	contract, err := c.CreateContract(ctx, CreateContractParams{
 		OfferID:                     offer.ID,
 		OfferVersion:                offer.Version,
 		PaymentMethodInstructionID:  pmi.ID,
@@ -449,21 +486,40 @@ func (c *Client) TakeOffer(ctx context.Context, offerID, fiatAmount, instruction
 		Value:                       fiatAmount,
 	})
 	if err != nil {
-		return "", nil, fmt.Errorf("TakeOffer: create contract: %w", err)
+		return nil, nil, fmt.Errorf("TakeOffer: create contract: %w", err)
+	}
+	return offer, contract, nil
+}
+
+// TakeOffer accepts an offer by ID with a fiat amount and returns the escrow
+// bitcoin address (when provisioned within a bounded 15s window) and contract.
+// Callers must NOT hold global DB locks indefinitely; if escrow.address is still
+// empty after the brief window, callers persist contract.ID and poll asynchronously.
+func (c *Client) TakeOffer(ctx context.Context, offerID, fiatAmount, instructionID string) (escrowAddress string, contract *Contract, err error) {
+	_, contract, err = c.CreateContractForOffer(ctx, offerID, fiatAmount, instructionID)
+	if err != nil {
+		return "", nil, err
 	}
 
-	// Poll until the escrow address is provisioned by HodlHodl.
-	ticker := time.NewTicker(2 * time.Second)
+	// Brief bounded check in case the maker has automatic escrow generation;
+	// avoid holding DB locks or triggering 429 rate limits on human makers.
+	pollCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	for contract.Escrow.Address == "" {
 		select {
-		case <-ctx.Done():
-			return "", contract, fmt.Errorf("TakeOffer: context cancelled waiting for escrow address: %w", ctx.Err())
+		case <-pollCtx.Done():
+			return "", contract, nil
 		case <-ticker.C:
-			contract, err = c.GetContract(ctx, contract.ID)
-			if err != nil {
-				return "", nil, fmt.Errorf("TakeOffer: poll contract: %w", err)
+			polled, pollErr := c.GetContract(pollCtx, contract.ID)
+			if pollErr != nil {
+				if pollCtx.Err() != nil {
+					return "", contract, nil
+				}
+				return "", contract, fmt.Errorf("TakeOffer: poll contract: %w", pollErr)
 			}
+			contract = polled
 		}
 	}
 

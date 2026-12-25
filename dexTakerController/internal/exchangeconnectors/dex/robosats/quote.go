@@ -3,6 +3,7 @@ package robosats
 import (
 	"commons/apierror"
 	"commons/fiat"
+	"commons/paymentmethods"
 	identity "commons/robosats"
 	"context"
 	"encoding/json"
@@ -212,7 +213,7 @@ func quoteFromPosition(p *Position, in QuoteInput, feeString, node string, now t
 	if want := fiat.RoboSatsCurrencyID(in.Currency); raw.Currency == 0 || raw.Currency != want {
 		return nil, apierror.Newf(CodeCurrencyChanged, "Offer #%s is no longer priced in %s on RoboSats (it now uses %s). Refresh the offer list.", in.OrderID, strings.ToUpper(in.Currency), roboSatsCurrencyName(raw.Currency)).WithStatus(http.StatusConflict)
 	}
-	if !strings.EqualFold(strings.TrimSpace(p.PaymentMethod), strings.TrimSpace(in.PaymentMethod)) {
+	if !roboSatsPaymentMethodMatches(p.PaymentMethod, in.PaymentMethod) {
 		return nil, apierror.Newf(CodePaymentMethod, "The payment method %q doesn't match offer #%s on RoboSats, which lists %q. Pick the offer's own payment method.", strings.TrimSpace(in.PaymentMethod), in.OrderID, strings.TrimSpace(p.PaymentMethod)).WithStatus(http.StatusConflict)
 	}
 	price, err := decimal(raw.Price.String())
@@ -279,6 +280,31 @@ func quoteFromPosition(p *Position, in QuoteInput, feeString, node string, now t
 		return nil, apierror.Newf(CodeOfferExpiring, "Offer #%s expires in less than 30 seconds, too soon to take it safely. Pick another offer.", in.OrderID).WithStatus(http.StatusConflict)
 	}
 	return &NativeTerms{CoordinatorID: in.CoordinatorID, OrderID: in.OrderID, FiatAmount: fiatString, Currency: in.Currency, PaymentMethod: in.PaymentMethod, Price: raw.Price.String(), BondPercent: raw.Bond.String(), TakerFee: feeString, PrincipalSat: principal, MaxBondSat: bondSat, MaxEscrowSat: escrow, NodePubKey: node, ExpiresAt: expires}, nil
+}
+
+// roboSatsPaymentMethodMatches accepts exact matches as well as any canonical
+// payment method produced from RoboSats's free-text payment_method field
+// (e.g. "Revolut Instant SEPA" matching "Revolut" or "SEPA Instant").
+func roboSatsPaymentMethodMatches(rawOfferMethod, requested string) bool {
+	want := strings.TrimSpace(requested)
+	if want == "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(rawOfferMethod), want) {
+		return true
+	}
+	wantCanon := paymentmethods.Canonicalize(want)
+	for _, offered := range paymentmethods.Canonicalize(rawOfferMethod) {
+		if strings.EqualFold(offered, want) {
+			return true
+		}
+		for _, wc := range wantCanon {
+			if strings.EqualFold(offered, wc) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // roboSatsCurrencyName maps a RoboSats currency ID back to its code for messages.

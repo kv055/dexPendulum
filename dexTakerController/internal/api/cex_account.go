@@ -415,7 +415,7 @@ func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.
 			Event   string `json:"source_event_id"`
 			Version int    `json:"protocol_version"`
 		}
-		if json.Unmarshal(quote.NativeTerms, &terms) != nil || terms.Node == "" || terms.Event == "" || terms.Version <= 0 {
+		if json.Unmarshal(quote.NativeTerms, &terms) != nil || terms.Node == "" || terms.Event == "" || terms.Version < 0 {
 			return quoteMismatch("Mostro listing")
 		}
 		authoritative["venue_node_pubkey"] = terms.Node

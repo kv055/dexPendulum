@@ -318,10 +318,12 @@ func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db
 	}
 	result, err := w.releaser.Release(ctx, in)
 	if err != nil || result == nil {
-		// If Bisq or Peach explicitly reported the buyer has not marked payment
-		// made/started yet, no confirm/release call was sent: clear the intent
+		// If Bisq, Peach, or HodlHodl explicitly reported the buyer has not marked
+		// payment made/started/paid yet, no release call was sent: clear the intent
 		// so the periodic sweep can retry cleanly once the buyer confirms.
-		if errors.Is(err, dexaccount.ErrBisqAwaitingBuyerPaymentStarted) || errors.Is(err, dexaccount.ErrPeachAwaitingBuyerPaymentMade) {
+		if errors.Is(err, dexaccount.ErrBisqAwaitingBuyerPaymentStarted) ||
+			errors.Is(err, dexaccount.ErrPeachAwaitingBuyerPaymentMade) ||
+			errors.Is(err, dexaccount.ErrHodlHodlAwaitingBuyerPaid) {
 			meta.ReleaseIntent = nil
 			if cleared, mErr := db.MarshalDexOfferCreation(*meta); mErr == nil {
 				tx.DexOfferCreation = cleared

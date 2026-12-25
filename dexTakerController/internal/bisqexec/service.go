@@ -363,8 +363,10 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*QuoteResult, er
 	if err != nil {
 		return nil, err
 	}
+	exactFiat := float64(daemonQuote.VolumeAsLong) / 1e4
+	fiatMatches := math.Abs(route.FiatAmount-exactFiat) <= 0.00001 || math.Abs(route.FiatAmount-fiat) <= 0.00001
 	if route == nil || route.ValidateAuthoritativeSnapshot() != nil || !strings.EqualFold(route.Provider, req.Provider) || route.TradeMode != req.TradeMode || route.MarketSide != "bid" || route.Settlement != "onchain_direct" ||
-		!strings.EqualFold(route.FiatCurrency, currency) || dexaccount.BTCToSats(route.BTCAmount) != int64(daemonQuote.TradeAmountSats) || math.Abs(route.FiatAmount-fiat) > 0.00001 || route.RequiredCapital <= 0 || math.IsNaN(route.RequiredCapital) || math.IsInf(route.RequiredCapital, 0) {
+		!strings.EqualFold(route.FiatCurrency, currency) || dexaccount.BTCToSats(route.BTCAmount) != int64(daemonQuote.TradeAmountSats) || !fiatMatches || route.RequiredCapital <= 0 || math.IsNaN(route.RequiredCapital) || math.IsInf(route.RequiredCapital, 0) {
 		return nil, quoteMismatch(errors.New("authoritative route does not match daemon quote"))
 	}
 	limits := db.BisqSpendingLimits{
