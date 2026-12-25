@@ -337,3 +337,123 @@ func TestFlagForReviewSkipsWhenReasonAlreadySet(t *testing.T) {
 		t.Fatalf("reason changed after failed flag: %q", *tx.StatusReason)
 	}
 }
+
+func durableRoboSatsTakenTransaction(t *testing.T) *db.Transaction {
+	t.Helper()
+	meta, err := db.MarshalDexOfferCreation(db.DexOfferMeta{
+		SelectedOffer: []byte(`{"exchange":"robosats","offer_id":"4242","venue_coordinator_id":"satstralia","quote_id":"q-1"}`),
+		Execution:     map[string]any{"exchange": "robosats", "position_id": "4242", "coordinator_id": "satstralia", "robosats_funded": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &db.Transaction{ID: 19, Dex: db.DexRoboSats, Status: db.StatusDexPositionTaken, FiatAmount: 75, FiatCurrency: "EUR", DexOfferCreation: meta}
+}
+
+func TestRoboSatsPositionTakenMonitorsDisputesCancelExpiryAndUnexpectedSettlement(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		wantAlert string
+	}{
+		{name: "sending fiat normal", status: robosats.StatusSendingFiat},
+		{name: "in dispute", status: robosats.StatusInDispute, wantAlert: "robosats order in dispute; handle mediation in RoboSats"},
+		{name: "wait dispute resolution", status: robosats.StatusWaitDisputeResolution, wantAlert: "robosats order in dispute; handle mediation in RoboSats"},
+		{name: "maker lost dispute", status: robosats.StatusMakerLostDispute, wantAlert: "robosats order in dispute; handle mediation in RoboSats"},
+		{name: "taker lost dispute", status: robosats.StatusTakerLostDispute, wantAlert: "robosats order in dispute; handle mediation in RoboSats"},
+		{name: "cancelled", status: robosats.StatusCancelled, wantAlert: "robosats order cancelled or expired before completion"},
+		{name: "expired", status: robosats.StatusExpired, wantAlert: "robosats order cancelled or expired before completion"},
+		{name: "collaborative cancel", status: robosats.StatusCollaborativeCancel, wantAlert: "robosats order cancelled or expired before completion"},
+		{name: "unexpected settlement", status: robosats.StatusSuccessfulTrade, wantAlert: "robosats order moved to settlement before recorded fiat arrival"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			orders := &fakeRoboSatsOrders{pos: &robosats.Position{ID: "4242", Status: tc.status, StatusMessage: "info"}}
+			notifier := &fakeAnomalyNotifier{enabled: true}
+			reviews := &fakeReviewFlagger{}
+			h := &HealthChecker{robosats: orders, anomaly: notifier, reviews: reviews, repo: &fakeTransactionStore{}}
+			tx := durableRoboSatsTakenTransaction(t)
+
+			for i := 0; i < 2; i++ {
+				if err := h.verify(context.Background(), tx); err != nil {
+					t.Fatalf("verify: %v", err)
+				}
+			}
+			if orders.ref != "satstralia:4242" || orders.calls != 2 {
+				t.Fatalf("durable RoboSats row not monitored: ref=%q calls=%d", orders.ref, orders.calls)
+			}
+			if tc.wantAlert == "" {
+				if len(notifier.calls) != 0 || len(reviews.calls) != 0 {
+					t.Fatalf("unexpected alert/flag: %+v %+v", notifier.calls, reviews.calls)
+				}
+				return
+			}
+			if len(notifier.calls) != 1 || notifier.calls[0].reason != tc.wantAlert {
+				t.Fatalf("alerts = %+v, want one %q", notifier.calls, tc.wantAlert)
+			}
+			if len(reviews.calls) != 1 || reviews.calls[0].expected != db.StatusDexPositionTaken {
+				t.Fatalf("review flags = %+v", reviews.calls)
+			}
+		})
+	}
+}
+
+func TestRoboSatsPositionTakenEscalatesStaleFiatSentOnce(t *testing.T) {
+	now := time.Date(2026, time.December, 25, 10, 0, 0, 0, time.UTC)
+	orders := &fakeRoboSatsOrders{pos: &robosats.Position{ID: "4242", Status: robosats.StatusFiatSent}}
+	notifier := &fakeAnomalyNotifier{enabled: true}
+	h := &HealthChecker{
+		robosats:                orders,
+		anomaly:                 notifier,
+		bisqFiatEscalationDelay: 2 * time.Hour,
+		now:                     func() time.Time { return now },
+	}
+	tx := durableRoboSatsTakenTransaction(t)
+
+	if err := h.verify(context.Background(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if len(notifier.calls) != 0 {
+		t.Fatalf("escalated immediately: %+v", notifier.calls)
+	}
+
+	now = now.Add(2*time.Hour + time.Minute)
+	for i := 0; i < 2; i++ {
+		if err := h.verify(context.Background(), tx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(notifier.calls) != 1 || !strings.Contains(notifier.calls[0].reason, "buyer marked fiat sent on RoboSats") {
+		t.Fatalf("alerts = %+v", notifier.calls)
+	}
+}
+
+func TestVerifyBisqPositionReleasedBlocksAndAlertsOnDispute(t *testing.T) {
+	source := &fakeBisqPositionSource{trade: &bisq.Trade{
+		TradeID:          "bisq-disputed-1",
+		DisputeState:     "MEDIATION_REQUESTED",
+		TradePeriodState: "SECOND_HALF",
+		IsPayoutPublished: true,
+		PayoutTxID:       "payout-tx-should-not-complete",
+	}}
+	notifier := &fakeAnomalyNotifier{enabled: true}
+	reviews := &fakeReviewFlagger{}
+	store := &fakeTransactionStore{}
+	h := &HealthChecker{bisq: source, anomaly: notifier, reviews: reviews, repo: store}
+	tx := bisqTakenTransaction(t)
+	tx.ID = 23
+	tx.Status = db.StatusDexPositionReleased
+
+	if err := h.verify(context.Background(), tx); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if tx.TransactionComplete || store.updates != 0 {
+		t.Fatalf("disputed Bisq release must not complete: complete=%v updates=%d", tx.TransactionComplete, store.updates)
+	}
+	if len(notifier.calls) != 1 || !strings.Contains(notifier.calls[0].reason, "MEDIATION_REQUESTED") {
+		t.Fatalf("alerts = %+v", notifier.calls)
+	}
+	if len(reviews.calls) != 1 || reviews.calls[0].reason != "Bisq dispute: MEDIATION_REQUESTED" {
+		t.Fatalf("review flags = %+v", reviews.calls)
+	}
+}

@@ -124,7 +124,7 @@ func (t *Taker) Take(ctx context.Context, in OfferInput) (*TakeResult, error) {
 	case db.DexHodlHodl:
 		return t.takeHodlHodl(ctx, in)
 	case db.DexBisq:
-		return t.takeBisq(ctx, in)
+		return nil, fmt.Errorf("bisq: direct legacy take is removed; execute Bisq v1 trades through bisqexec")
 	case db.DexBisq2:
 		return t.takeBisq2(ctx, in)
 	case db.DexRoboSats:
@@ -276,62 +276,6 @@ func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, e
 		},
 		DepositAddress: escrowAddress,
 	}, nil
-}
-
-func (t *Taker) takeBisq(ctx context.Context, in OfferInput) (*TakeResult, error) {
-	if strings.TrimSpace(in.PaymentAccountID) == "" {
-		return nil, fmt.Errorf("bisq: payment_account_id is required")
-	}
-	if t.bisq == nil {
-		return nil, fmt.Errorf("bisq client is not configured")
-	}
-	amountSats := uint64(BTCToSats(in.BTCAmount))
-	if amountSats == 0 {
-		return nil, fmt.Errorf("bisq: btc amount is required")
-	}
-	trade, err := t.bisq.GuardedTakeOffer(ctx, in.OfferID, bisq.GuardedTakeOfferParams{
-		PaymentAccountID:   in.PaymentAccountID,
-		AmountSats:         amountSats,
-		MaxWalletDebitSats: in.MaxWalletDebitSats,
-		MinVolumeAsLong:    in.MinVolumeAsLong,
-	})
-	if err != nil {
-		return nil, err
-	}
-	fiatAmount := bisq.FiatAmountFromVolumeAsLong(parseVolumeAsLong(trade.TradeVolume))
-	if trade.TradeAmountSats > 0 && trade.TradeAmountSats != amountSats {
-		return nil, fmt.Errorf("bisq: taken amount %d sats does not match confirmed %d sats", trade.TradeAmountSats, amountSats)
-	}
-	return &TakeResult{
-		Execution: map[string]any{
-			"exchange":           "bisq",
-			"offer_id":           in.OfferID,
-			"trade_id":           trade.TradeID,
-			"trade":              trade,
-			"requested_sats":     amountSats,
-			"trade_amount_sats":  trade.TradeAmountSats,
-			"trade_price":        trade.TradePrice,
-			"trade_volume":       trade.TradeVolume,
-			"fiat_amount":        fiatAmount,
-			"payment_account_id": in.PaymentAccountID,
-		},
-	}, nil
-}
-
-func parseVolumeAsLong(volume string) int64 {
-	volume = strings.TrimSpace(volume)
-	if volume == "" {
-		return 0
-	}
-	fields := strings.Fields(volume)
-	if len(fields) == 0 {
-		return 0
-	}
-	value, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil {
-		return 0
-	}
-	return int64(math.Round(value * 10000))
 }
 
 func (t *Taker) takeBisq2(ctx context.Context, in OfferInput) (*TakeResult, error) {

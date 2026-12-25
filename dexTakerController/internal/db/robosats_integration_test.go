@@ -230,4 +230,34 @@ func TestRoboSatsAtomicAdmissionPostgres(t *testing.T) {
 	if err := repo.UpdateTransaction(hedgeTx); err != nil {
 		t.Fatalf("hedgefull update with nullable pool state: %v", err)
 	}
+	// Unfunded created session must still refuse CompleteRoboSats even if tx is marked complete.
+	hedgeTx.TransactionComplete = true
+	if err := repo.UpdateTransaction(hedgeTx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CompleteRoboSats(ctx, hedgeID); err == nil {
+		t.Fatal("unfunded created session released reservation")
+	}
+	// Funded escrow_locked session (without chat_sent) must complete cleanly without deadlock.
+	hedgeSession, err := repo.LoadRoboSatsSession(ctx, uint64(hedgeID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hedgeSession.Funded = true
+	hedgeSession.Phase = robosats.PhaseEscrowLocked
+	if err := repo.SaveRoboSatsSession(ctx, hedgeSession); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CompleteRoboSats(ctx, hedgeID); err != nil {
+		t.Fatalf("funded escrow_locked session deadlocked CompleteRoboSats: %v", err)
+	}
+	if jobs, err := repo.RoboSatsJobs(ctx); err != nil || len(jobs) != 0 {
+		t.Fatalf("completed escrow_locked job still queued: %+v %v", jobs, err)
+	}
+	// Completing an escrow_locked trade must also release the historical partial
+	// unique index so the next trade on the same robot and coordinator admits cleanly.
+	followUpQuote := makeQuote(time.Now().Add(time.Minute))
+	if _, err := repo.AdmitRoboSats(ctx, followUpQuote, json.RawMessage(`{}`), makeSession(followUpQuote)); err != nil {
+		t.Fatalf("follow-up admission after completing escrow_locked trade failed: %v", err)
+	}
 }

@@ -882,7 +882,7 @@ func decodeRefillDetails(raw json.RawMessage) refillDetails {
 }
 
 func markHedgelessPoolRestored(store transactionStore, id uint) error {
-	return mutateRow(store, id, func(tx *db.Transaction) {
+	if err := mutateRow(store, id, func(tx *db.Transaction) {
 		tx.BTCPoolRefillStatus = refillRestored
 		details := decodeRefillDetails(tx.BTCPoolRefillDetails)
 		if details.SecurityDepositReturn != nil {
@@ -891,7 +891,17 @@ func markHedgelessPoolRestored(store transactionStore, id uint) error {
 			details.SecurityDepositReturn.UpdatedAt = time.Now().UTC()
 			tx.BTCPoolRefillDetails, _ = json.Marshal(details)
 		}
-	})
+	}); err != nil {
+		return err
+	}
+	if releaser, ok := store.(interface {
+		ReleaseBisqPoolReservation(context.Context, uint) error
+	}); ok {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return releaser.ReleaseBisqPoolReservation(releaseCtx, id)
+	}
+	return nil
 }
 
 func appendRefillAttempt(store transactionStore, id uint, address string, attempt refillAttempt, status string) error {
@@ -980,7 +990,7 @@ func (tf *TradeFlow) runRefillOnce(ctx context.Context) {
 }
 
 func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) error {
-	if db.BisqManaged(tx) {
+	if db.BisqManaged(tx) && tx.Status != db.StatusDexPositionTaken && tx.Status != db.StatusDexFiatHasArrived && tx.Status != db.StatusDexPositionReleased {
 		return nil
 	}
 	hc, ok := tf.svc.(hedgelessCEX)

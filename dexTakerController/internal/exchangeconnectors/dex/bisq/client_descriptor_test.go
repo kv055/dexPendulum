@@ -1,6 +1,11 @@
 package bisq
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
 
 func TestVersionDescriptor(t *testing.T) {
 	if msg := newMessage("GetVersionRequest"); msg == nil {
@@ -135,5 +140,26 @@ func TestQuoteAndGuardedTakeDescriptor(t *testing.T) {
 	setInt64(guarded, "min_volume_as_long", 4_900_000)
 	if stringField(guarded, "payment_account_id") != "acct-1" {
 		t.Fatal("guarded payment_account_id was not set")
+	}
+}
+
+func TestPaymentMethodLimitsAndTakeFailureReasonDescriptors(t *testing.T) {
+	pm := newMessage("PaymentMethod")
+	setString(pm, "id", "SEPA")
+	setInt64(pm, "max_trade_period", 518_400_000)
+	setInt64(pm, "max_trade_limit", 100_000_000)
+	if got := int64Field(pm, "max_trade_period"); got != 518_400_000 {
+		t.Fatalf("max_trade_period = %d, want 518400000", got)
+	}
+	if got := int64Field(pm, "max_trade_limit"); got != 100_000_000 {
+		t.Fatalf("max_trade_limit = %d, want 100000000", got)
+	}
+
+	reply := newMessage("TakeOfferReply")
+	reason := newMessage("AvailabilityResultWithDescription")
+	setString(reason, "description", "Offer is no longer available")
+	reply.Set(reply.Descriptor().Fields().ByName("failure_reason"), protoreflect.ValueOfMessage(reason.ProtoReflect()))
+	if _, err := tradeFromTakeReply(reply); err == nil || !strings.Contains(err.Error(), "Offer is no longer available") {
+		t.Fatalf("tradeFromTakeReply failure_reason err = %v", err)
 	}
 }

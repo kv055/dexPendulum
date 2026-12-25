@@ -28,6 +28,7 @@ const (
 	defaultRecoveryGracePeriod     = 3 * time.Minute
 	defaultBisqFiatEscalationDelay = 2 * time.Hour
 	defaultFiatArrivedAlertAfter   = 30 * time.Minute
+	roboSatsOrderCheckTimeout      = 15 * time.Second
 )
 
 // TradeflowRecoverer drives stuck/failed tradeflow rows forward. Implemented by
@@ -285,7 +286,7 @@ func (h *HealthChecker) Run(ctx context.Context) error {
 
 // verify dispatches to the appropriate scenario based on the current status.
 func (h *HealthChecker) verify(ctx context.Context, tx *db.Transaction) error {
-	if db.IsDurableRoboSats(tx) && tx.Status != db.StatusDexFiatHasArrived && tx.Status != db.StatusDexPositionReleased {
+	if db.IsDurableRoboSats(tx) && tx.Status != db.StatusDexPositionTaken && tx.Status != db.StatusDexFiatHasArrived && tx.Status != db.StatusDexPositionReleased {
 		return nil // The durable RoboSats runner owns funding, recovery and chat.
 	}
 	if db.BisqManaged(tx) && tx.Status != db.StatusDexPositionTaken && tx.Status != db.StatusDexFiatHasArrived && tx.Status != db.StatusDexPositionReleased {
@@ -606,7 +607,9 @@ func (h *HealthChecker) verifyDexPositionTaken(ctx context.Context, tx *db.Trans
 			return fmt.Errorf("mostro: payment chat resolver is not configured")
 		}
 		return h.captureChatPayment(ctx, tx)
-	case db.DexRoboSats, db.DexBisq2:
+	case db.DexRoboSats:
+		return h.verifyRoboSatsPositionTaken(ctx, tx)
+	case db.DexBisq2:
 		return h.captureChatPayment(ctx, tx)
 	default:
 		return fmt.Errorf("verifyDexPositionTaken: unknown DEX %q", tx.Dex)
@@ -695,6 +698,9 @@ func (h *HealthChecker) verifyBisqPositionReleased(ctx context.Context, tx *db.T
 	if trade.HasFailed || strings.TrimSpace(trade.ErrorMessage) != "" {
 		detail := fmt.Sprintf("phase=%s state=%s error=%s", trade.Phase, trade.State, strings.TrimSpace(trade.ErrorMessage))
 		return h.notifyBisqReleaseAnomalyOnce(ctx, tx, tradeID, "trade_failure", "bisq payout verification failed", detail)
+	}
+	if trade.InDispute() {
+		return h.checkBisqDispute(ctx, tx, tradeID, trade)
 	}
 	if !trade.PayoutPublished() {
 		return nil
@@ -827,7 +833,8 @@ func valueOr(v, fallback string) string {
 
 // verifyDexFiatHasArrived only observes: dexrelease owns the release. It alerts
 // when the release has not been recorded within fiatArrivedAlertAfter and, for
-// Bisq, when the trade enters a dispute while the release is pending.
+// Bisq/RoboSats, when the trade enters a dispute or terminal state while the
+// release is pending.
 func (h *HealthChecker) verifyDexFiatHasArrived(ctx context.Context, tx *db.Transaction) error {
 	errs := []error{h.checkFiatArrivedStale(ctx, tx)}
 	if tx.Dex == db.DexBisq && h.bisq != nil && h.anomaly != nil {
@@ -838,6 +845,19 @@ func (h *HealthChecker) verifyDexFiatHasArrived(ctx context.Context, tx *db.Tran
 				errs = append(errs, fmt.Errorf("verifyDexFiatHasArrived: %w", err))
 			case trade != nil:
 				errs = append(errs, h.checkBisqDispute(ctx, tx, tradeID, trade))
+			}
+		}
+	}
+	if tx.Dex == db.DexRoboSats && h.robosats != nil {
+		if ref, err := dexContractID(tx); err == nil {
+			checkCtx, cancel := context.WithTimeout(ctx, roboSatsOrderCheckTimeout)
+			pos, err := h.robosats.RoboSatsOrder(checkCtx, ref)
+			cancel()
+			switch {
+			case err != nil:
+				errs = append(errs, fmt.Errorf("verifyDexFiatHasArrived: %w", err))
+			case pos != nil:
+				errs = append(errs, h.checkRoboSatsOrderAnomaly(ctx, tx, ref, pos, false))
 			}
 		}
 	}
@@ -912,6 +932,112 @@ func (h *HealthChecker) forgetFiatArrived(current map[uint]bool) {
 	}
 }
 
+// verifyRoboSatsPositionTaken monitors a funded RoboSats trade while awaiting
+// fiat confirmation. Durable RoboSats chat is driven by RunRoboSatsWorker; legacy
+// rows still run captureChatPayment here. Disputes, cancellations, expiries, and
+// stale buyer fiat-sent notices are flagged and alerted without mutating status.
+func (h *HealthChecker) verifyRoboSatsPositionTaken(ctx context.Context, tx *db.Transaction) error {
+	var errs []error
+	if !db.IsDurableRoboSats(tx) {
+		if err := h.captureChatPayment(ctx, tx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if h.robosats == nil {
+		return errors.Join(errs...)
+	}
+	ref, err := dexContractID(tx)
+	if err != nil || ref == "" {
+		return errors.Join(errs...)
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, roboSatsOrderCheckTimeout)
+	pos, err := h.robosats.RoboSatsOrder(checkCtx, ref)
+	cancel()
+	if err != nil {
+		return errors.Join(append(errs, fmt.Errorf("verifyRoboSatsPositionTaken: get order: %w", err))...)
+	}
+	if pos == nil {
+		return errors.Join(errs...)
+	}
+	errs = append(errs,
+		h.checkRoboSatsOrderAnomaly(ctx, tx, ref, pos, true),
+		h.maybeEscalateRoboSatsFiatSent(ctx, tx, ref, pos),
+	)
+	return errors.Join(errs...)
+}
+
+func (h *HealthChecker) checkRoboSatsOrderAnomaly(ctx context.Context, tx *db.Transaction, ref string, pos *robosats.Position, alertUnexpectedSettlement bool) error {
+	var reason, review string
+	switch pos.Status {
+	case robosats.StatusInDispute, robosats.StatusWaitDisputeResolution,
+		robosats.StatusMakerLostDispute, robosats.StatusTakerLostDispute:
+		reason = "robosats order in dispute; handle mediation in RoboSats"
+		review = fmt.Sprintf("RoboSats dispute: order status %d", pos.Status)
+	case robosats.StatusExpired, robosats.StatusCancelled, robosats.StatusCollaborativeCancel:
+		reason = "robosats order cancelled or expired before completion"
+		review = fmt.Sprintf("RoboSats order ended unexpectedly: status %d", pos.Status)
+	case robosats.StatusSendingSats, robosats.StatusSuccessfulTrade, robosats.StatusFailedLightning:
+		if !alertUnexpectedSettlement {
+			return nil
+		}
+		reason = "robosats order moved to settlement before recorded fiat arrival"
+		review = fmt.Sprintf("RoboSats unexpected settlement: status %d", pos.Status)
+	default:
+		return nil
+	}
+	detail := fmt.Sprintf("tx=%d status=%s order_status=%d fiat=%.2f %s %s",
+		tx.ID, tx.Status, pos.Status, tx.FiatAmount, tx.FiatCurrency, strings.TrimSpace(pos.StatusMessage))
+	return errors.Join(
+		h.flagForReview(ctx, tx, review),
+		h.notifyAnomalyOnce(ctx, tx, ref, fmt.Sprintf("robosats_taken_status:%d", pos.Status), reason, strings.TrimSpace(detail)),
+	)
+}
+
+func (h *HealthChecker) maybeEscalateRoboSatsFiatSent(ctx context.Context, tx *db.Transaction, ref string, pos *robosats.Position) error {
+	if h.bisqFiatEscalationDelay <= 0 || h.anomaly == nil || pos.Status != robosats.StatusFiatSent {
+		return nil
+	}
+	now := time.Now()
+	if h.now != nil {
+		now = h.now()
+	}
+	key := "robosats:" + ref
+
+	h.bisqFiatEscalationMu.Lock()
+	if h.bisqFiatEscalations == nil {
+		h.bisqFiatEscalations = make(map[string]bisqFiatEscalationState)
+	}
+	state, observed := h.bisqFiatEscalations[key]
+	if !observed {
+		h.bisqFiatEscalations[key] = bisqFiatEscalationState{firstSeen: now}
+		h.bisqFiatEscalationMu.Unlock()
+		return nil
+	}
+	if state.notified || state.notifying || now.Sub(state.firstSeen) < h.bisqFiatEscalationDelay || !h.anomaly.Enabled() {
+		h.bisqFiatEscalationMu.Unlock()
+		return nil
+	}
+	state.notifying = true
+	h.bisqFiatEscalations[key] = state
+	h.bisqFiatEscalationMu.Unlock()
+
+	waiting := now.Sub(state.firstSeen).Round(time.Minute)
+	detail := fmt.Sprintf("tx=%d order_status=%d fiat=%.2f %s fiat_sent_observed_for=%s",
+		tx.ID, pos.Status, tx.FiatAmount, tx.FiatCurrency, waiting)
+	err := h.notifyAnomaly(ctx, string(tx.Dex), ref,
+		"buyer marked fiat sent on RoboSats but fiat receipt is not yet confirmed; verify receipt manually before release", detail)
+
+	h.bisqFiatEscalationMu.Lock()
+	state = h.bisqFiatEscalations[key]
+	state.notifying = false
+	if err == nil {
+		state.notified = true
+	}
+	h.bisqFiatEscalations[key] = state
+	h.bisqFiatEscalationMu.Unlock()
+	return err
+}
+
 // verifyRoboSatsPositionReleased completes the row once the coordinator reports
 // the trade finished (escrow settled to the buyer). A dispute, expiry or
 // cancellation after our release alerts once per order status and flags the row.
@@ -926,7 +1052,9 @@ func (h *HealthChecker) verifyRoboSatsPositionReleased(ctx context.Context, tx *
 	if err != nil {
 		return fmt.Errorf("verifyRoboSatsPositionReleased: %w", err)
 	}
-	pos, err := h.robosats.RoboSatsOrder(ctx, ref)
+	checkCtx, cancel := context.WithTimeout(ctx, roboSatsOrderCheckTimeout)
+	pos, err := h.robosats.RoboSatsOrder(checkCtx, ref)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("verifyRoboSatsPositionReleased: get order: %w", err)
 	}

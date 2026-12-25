@@ -46,3 +46,38 @@ func TestInspectRejectsSamePeerReplacementOrInactiveChannel(t *testing.T) {
 		}
 	}
 }
+
+func TestUsableChannelBalancesExcludesReservesCommitFeeHTLCsAndInactive(t *testing.T) {
+	channels := []lnd.Channel{
+		{
+			Active:               true,
+			LocalBalance:         "100000",
+			LocalChanReserveSat:  "10000",
+			CommitFee:            "2500",
+			RemoteBalance:        "80000",
+			RemoteChanReserveSat: "8000",
+			PendingHTLCs:         []lnd.PendingHTLC{{Amount: "5000"}, {Amount: "2500"}},
+		},
+		{
+			// Reserve + commit fee exceed local balance; must clamp to 0 instead of subtracting from other channels.
+			Active:               true,
+			LocalBalance:         "5000",
+			LocalChanReserveSat:  "10000",
+			CommitFee:            "1000",
+			RemoteBalance:        "50000",
+			RemoteChanReserveSat: "5000",
+		},
+		{
+			// Inactive channel must be ignored completely.
+			Active:        false,
+			LocalBalance:  "500000",
+			RemoteBalance: "500000",
+		},
+	}
+	outbound, inbound := UsableChannelBalances(channels)
+	// Channel 1: local 100000 - 10000 - 2500 - 7500 = 80000; remote 80000 - 8000 - 7500 = 64500
+	// Channel 2: local clamped to 0; remote 50000 - 5000 = 45000
+	if outbound != 80000 || inbound != 109500 {
+		t.Fatalf("UsableChannelBalances = (%d, %d), want (80000, 109500)", outbound, inbound)
+	}
+}

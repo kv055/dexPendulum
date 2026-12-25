@@ -121,7 +121,18 @@ func (r *TransactionRepository) AcceptBisqQuote(ctx context.Context, quoteID, ke
 		if err != nil {
 			return err
 		}
-		if err := tx.Create(row).Error; err != nil {
+		omit := make([]string, 0, 2)
+		if row.CexHedgingPosition == "" {
+			omit = append(omit, "CexHedgingPosition")
+		}
+		if row.BTCPoolRefillStatus == "" {
+			omit = append(omit, "BTCPoolRefillStatus")
+		}
+		insert := tx
+		if len(omit) > 0 {
+			insert = tx.Omit(omit...)
+		}
+		if err := insert.Create(row).Error; err != nil {
 			return err
 		}
 		run = BisqExecutionRun{TransactionID: row.ID, QuoteID: quote.ID, RequestKey: key, Version: 2, Stage: BisqStageAccepted, DeadlineAt: now.Add(30 * time.Minute)}
@@ -205,8 +216,18 @@ func (r *TransactionRepository) BeginBisqAction(ctx context.Context, l BisqLease
 			return ErrBisqConflict
 		}
 		var allowed bool
-		if err := tx.Raw("SELECT ?::timestamptz > clock_timestamp()", run.DeadlineAt).Scan(&allowed).Error; err != nil {
-			return err
+		if action.Kind == "refill_pool" {
+			// Post-take hedgeless pool refill runs after the offer-take deadline
+			// only when the Bisq take itself is already confirmed.
+			var taken int64
+			if err := tx.Model(&BisqAction{}).Where("transaction_id=? AND kind='take' AND state='confirmed'", l.TransactionID).Count(&taken).Error; err != nil {
+				return err
+			}
+			allowed = taken == 1
+		} else {
+			if err := tx.Raw("SELECT ?::timestamptz > clock_timestamp()", run.DeadlineAt).Scan(&allowed).Error; err != nil {
+				return err
+			}
 		}
 		if !allowed {
 			return ErrBisqExpired
@@ -347,4 +368,14 @@ func (r *TransactionRepository) FinishBisqRun(ctx context.Context, l BisqLease) 
 		// for. Releasing a worker lease never releases this financial reservation.
 		return tx.Exec("DELETE FROM bisq_execution_reservations WHERE transaction_id=? AND resource='bisq-v1'", row.ID).Error
 	})
+}
+
+// ReleaseBisqPoolReservation clears the hedgeless LND pool reservation for a
+// Bisq-managed transaction once its BTC pool refill and security deposit return
+// have been verified restored.
+func (r *TransactionRepository) ReleaseBisqPoolReservation(ctx context.Context, transactionID uint) error {
+	return r.db.WithContext(ctx).Exec(
+		"DELETE FROM bisq_execution_reservations WHERE transaction_id=? AND resource='lnd-pool'",
+		transactionID,
+	).Error
 }

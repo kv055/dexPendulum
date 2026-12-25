@@ -142,7 +142,19 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 	}
 	btcAmount, fiatAmount = sized.BTC, sized.Fiat
 
-	if (unit == "btc" && amount != btcAmount) || (unit == "fiat" && amount != fiatAmount) {
+	amountChanged := (unit == "btc" && amount != btcAmount) || (unit == "fiat" && amount != fiatAmount)
+	if native != nil && unit == "btc" {
+		// RoboSats prices and takes orders in 2-decimal fiat, so a BTC input
+		// round-trips through fiat (amount * offerPrice -> 2 decimals -> ceil sats).
+		// Accept exact 8-decimal BTC inputs whose round-tripped fiat matches
+		// within one fiat cent and whose satoshi count stays within one cent + 2 sats.
+		expectedFiat := tradecost.Round2(amount * offerPrice)
+		maxRoundTripBTC := (0.01 / offerPrice) + 2e-8
+		amountChanged = tradecost.Round8(amount) != amount ||
+			math.Abs(fiatAmount-expectedFiat) > 0.01+1e-9 ||
+			math.Abs(btcAmount-amount) > maxRoundTripBTC
+	}
+	if amountChanged {
 		apiFail(w, http.StatusConflict, "amount_changed", "The venue cannot execute the exact amount entered. Check the amount and precision.")
 		return
 	}

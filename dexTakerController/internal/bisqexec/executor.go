@@ -17,6 +17,7 @@ import (
 
 type DurableStore interface {
 	tradeflow.TradeGate
+	LockExecution(context.Context) (func(), error)
 	AcceptBisqQuote(context.Context, string, string, func(*db.BisqExecutionQuote, time.Time) (*db.Transaction, error)) (*db.Transaction, error)
 	ClaimBisqRun(context.Context, uint, string) (*db.BisqLease, error)
 	RenewBisqLease(context.Context, db.BisqLease) error
@@ -53,12 +54,14 @@ func acceptedRow(q *db.BisqExecutionQuote, key string, now time.Time) (*db.Trans
 		return nil, err
 	}
 	status := db.StatusCexTradeflowStarted
+	refillStatus := ""
 	if q.TradeMode == "hedgeless_double_collateral" {
 		status = db.StatusHedgelessTradeStarted
+		refillStatus = "pending"
 	}
 	return &db.Transaction{Direction: "bid", FiatAmount: plan.FiatAmount, FiatCurrency: order.FiatCurrency, PaymentMethod: q.PaymentMethod,
 		Cex: db.CexExchangeFromProvider(order.Provider), Dex: db.DexBisq, Status: status, DexOfferID: q.OfferID, TradeMode: q.TradeMode,
-		BTCRequiredLiquidity: order.RequiredBTCLiquidity, DestinationAddress: plan.FundingAddress, DexOfferCreation: raw}, nil
+		BTCRequiredLiquidity: order.RequiredBTCLiquidity, BTCPoolRefillStatus: refillStatus, DestinationAddress: plan.FundingAddress, DexOfferCreation: raw}, nil
 }
 
 func (s *Service) executeDurable(parent context.Context, id uint) {
@@ -103,7 +106,23 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 	park := func(reason string) {
 		if err := store.ParkBisqRun(ctx, *lease, reason); err != nil {
 			slog.Error("bisq: park execution", "transaction_id", id, "error", err)
+			return
 		}
+		if s.anomaly != nil && s.anomaly.Enabled() {
+			notifyCtx, stop := context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
+			defer stop()
+			if err := s.anomaly.NotifyAnomaly(notifyCtx, "bisq", fmt.Sprintf("tx-%d", id), "Bisq execution parked for manual review", reason); err != nil {
+				slog.Warn("bisq: park anomaly notification failed", "transaction_id", id, "error", err)
+			}
+		}
+	}
+	withExecLock := func(fn func() error) error {
+		unlock, lockErr := store.LockExecution(ctx)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer unlock()
+		return fn()
 	}
 	tx, err := s.store.GetTransaction(id)
 	if err != nil {
@@ -139,8 +158,10 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 			return
 		}
 		if step == nil {
-			if err := store.FinishBisqRun(ctx, *lease); err != nil {
-				slog.Error("bisq: finish", "error", err)
+			if err := withExecLock(func() error { return store.FinishBisqRun(ctx, *lease) }); err != nil {
+				if !errors.Is(err, db.ErrExecutionBusy) {
+					slog.Error("bisq: finish", "error", err)
+				}
 			}
 			return
 		}
@@ -169,50 +190,85 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				park("ambiguous " + step.Kind + "; no safe reconciliation available")
 				return
 			}
-			receipt, err := step.Reconcile(ctx, *previous)
-			if errors.Is(err, tradeflow.ErrBisqWaiting) {
+			var waiting, completeFailed bool
+			lockErr := withExecLock(func() error {
+				receipt, recErr := step.Reconcile(ctx, *previous)
+				if errors.Is(recErr, tradeflow.ErrBisqWaiting) {
+					waiting = true
+					return nil
+				}
+				if recErr != nil {
+					return recErr
+				}
+				if compErr := store.CompleteBisqAction(ctx, *lease, step.Kind, receipt); compErr != nil {
+					completeFailed = true
+					return compErr
+				}
+				return nil
+			})
+			if errors.Is(lockErr, db.ErrExecutionBusy) || waiting || completeFailed {
 				return
 			}
-			if err != nil {
-				park("reconcile " + step.Kind + ": " + err.Error())
-				return
-			}
-			if err = store.CompleteBisqAction(ctx, *lease, step.Kind, receipt); err != nil {
+			if lockErr != nil {
+				park("reconcile " + step.Kind + ": " + lockErr.Error())
 				return
 			}
 			continue
 		}
-		if !s.now().Before(run.DeadlineAt) {
+		takeConfirmed := false
+		for i := range actions {
+			if actions[i].Kind == "take" && actions[i].State == "confirmed" {
+				takeConfirmed = true
+				break
+			}
+		}
+		if !takeConfirmed && !s.now().Before(run.DeadlineAt) {
 			park("accepted Bisq execution deadline expired")
 			return
 		}
 		if err := store.RenewBisqLease(ctx, *lease); err != nil {
 			return
 		}
-		action := db.BisqAction{TransactionID: id, Kind: step.Kind, ExternalKey: fmt.Sprintf("bisq-%d-%s", id, step.Kind), Request: step.Request}
-		created, err := store.BeginBisqAction(ctx, *lease, action)
-		if errors.Is(err, db.ErrBisqExpired) {
-			park(err.Error())
-			return
-		}
-		if err != nil || !created {
-			return
-		}
-		if ctx.Err() != nil {
-			return
-		}
-		// Adapters also enforce the deadline at the venue boundary. Cancellation
-		// alone cannot undo an external request whose response was lost.
-		actionCtx, stop := context.WithDeadline(ctx, run.DeadlineAt)
-		receipt, err := step.Perform(actionCtx, action.ExternalKey)
-		stop()
-		if err != nil {
-			// The persisted intent is deliberately retained. A later worker must
-			// reconcile the request, even when this error looks like a transport failure.
-			slog.Warn("bisq: action needs reconciliation", "transaction_id", id, "kind", step.Kind, "error", err)
-			return
-		}
-		if err = store.CompleteBisqAction(ctx, *lease, step.Kind, receipt); err != nil {
+		var performDone bool
+		lockErr := withExecLock(func() error {
+			action := db.BisqAction{TransactionID: id, Kind: step.Kind, ExternalKey: fmt.Sprintf("bisq-%d-%s", id, step.Kind), Request: step.Request}
+			created, beginErr := store.BeginBisqAction(ctx, *lease, action)
+			if errors.Is(beginErr, db.ErrBisqExpired) {
+				park(beginErr.Error())
+				return nil
+			}
+			if beginErr != nil || !created {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			// Adapters also enforce the deadline at the venue boundary. Cancellation
+			// alone cannot undo an external request whose response was lost.
+			// Once the Bisq offer is already taken, post-take steps (e.g. hedgeless
+			// refill) use a bounded call timeout rather than the offer-take deadline.
+			var actionCtx context.Context
+			var stop context.CancelFunc
+			if takeConfirmed {
+				actionCtx, stop = context.WithTimeout(ctx, 3*time.Minute)
+			} else {
+				actionCtx, stop = context.WithDeadline(ctx, run.DeadlineAt)
+			}
+			receipt, perfErr := step.Perform(actionCtx, action.ExternalKey)
+			stop()
+			if perfErr != nil {
+				// The persisted intent is deliberately retained. A later worker must
+				// reconcile the request, even when this error looks like a transport failure.
+				slog.Warn("bisq: action needs reconciliation", "transaction_id", id, "kind", step.Kind, "error", perfErr)
+				return nil
+			}
+			if compErr := store.CompleteBisqAction(ctx, *lease, step.Kind, receipt); compErr != nil {
+				return nil
+			}
+			performDone = true
+			return nil
+		})
+		if errors.Is(lockErr, db.ErrExecutionBusy) || !performDone {
 			return
 		}
 	}

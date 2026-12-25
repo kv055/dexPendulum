@@ -80,3 +80,30 @@ func TestTimedOutReleaseAdoptsVerifiedPayoutWithoutResubmission(t *testing.T) {
 		t.Fatalf("release status %s, calls %d, metadata %+v, error %v", row.Status, venue.callCount(), meta, err)
 	}
 }
+
+type lightningPayoutReader struct{ *fakeReleaser }
+
+func (r lightningPayoutReader) ReconcileRelease(_ context.Context, in dexaccount.ReleaseInput) (*dexaccount.ReleaseResult, error) {
+	if in.ContractID != "lake:42" || in.RequestID != 42 {
+		return nil, errors.New("incorrect lookup")
+	}
+	return &dexaccount.ReleaseResult{Verified: true, Raw: map[string]any{"exchange": "robosats", "status": 14}}, nil
+}
+
+func TestTimedOutLightningReleaseReconcilesWithVerifiedFlag(t *testing.T) {
+	tx := fiatArrivedTx()
+	tx.Dex = db.DexRoboSats
+	tx.DexOfferCreation = []byte(`{"execution":{"exchange":"robosats","coordinator_id":"lake","position_id":"42"}}`)
+	store := newFakeStore(tx)
+	venue := lightningPayoutReader{&fakeReleaser{err: context.DeadlineExceeded}}
+	for range 2 {
+		if err := NewWorker(store, venue).release(context.Background(), 42); err != nil {
+			t.Fatalf("lightning release reconcile failed: %v", err)
+		}
+	}
+	row := store.snapshot()
+	meta, err := db.ParseDexOfferCreation(row.DexOfferCreation)
+	if err != nil || row.Status != db.StatusDexPositionReleased || meta.ReleaseIntent != nil || venue.callCount() != 1 {
+		t.Fatalf("status=%s calls=%d meta=%+v err=%v", row.Status, venue.callCount(), meta, err)
+	}
+}

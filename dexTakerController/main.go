@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
@@ -619,16 +620,44 @@ func main() {
 		if err != nil {
 			return err
 		}
-		tx.CounterpartyPaymentInfo = info
-		if err := repo.UpdateTransaction(tx); err != nil {
-			return err
+		// Persist CounterpartyPaymentInfo on a freshly reloaded row under the
+		// execution lock so a slow Tor chat call cannot clobber a concurrent
+		// status transition (such as operator ConfirmFiatReceived).
+		unlock, lockErr := repo.LockExecution(ctx)
+		if lockErr != nil {
+			return lockErr
+		}
+		fresh, getErr := repo.GetTransaction(tx.ID)
+		if getErr != nil {
+			unlock()
+			return getErr
+		}
+		fresh.CounterpartyPaymentInfo = info
+		saveErr := repo.UpdateTransaction(fresh)
+		unlock()
+		if saveErr != nil {
+			return saveErr
 		}
 		return telegramSvc.RegisterTradeChat(ctx, "robosats", ref)
+	})
+	tradeFlow.WithBisqStepDriver(&tradeflow.ProductionBisqStepDriver{
+		TF:        tradeFlow,
+		Bisq:      bq,
+		Whitelist: whitelistFetcher,
+		Payments:  dexPaymentResolver,
 	})
 	bisqExec := bisqexec.New(bq, repo, whitelistFetcher, tradeFlow).
 		WithRouteQuoter(bisqexec.HTTPRouteQuoter{BaseURL: envOr("UNIFIED_API_INTERNAL_URL", "http://unified-api:5010"), Secret: internalAPISecret}).
 		WithEnabled(limits.Enabled).
-		WithWorkerEnabled(limits.WorkersEnabled)
+		WithWorkerEnabled(limits.WorkersEnabled).
+		WithAnomalyNotifier(anomalyNotifier)
+	if limits.WorkersEnabled {
+		bisqExec.WithEnqueue(func(txID uint) {
+			startWorker(func() {
+				bisqExec.Execute(ctx, txID)
+			})
+		})
+	}
 	hc := healthcheck.NewHealthChecker(repo, btc, hh, tradeFlow).
 		WithRecoveryGracePeriod(parseAccountHealthInterval(envOr("TRADEFLOW_RECOVERY_GRACE", "3m"))).
 		WithBisqFiatEscalationDelay(bisqFiatEscalationDelay).
@@ -832,32 +861,20 @@ func main() {
 		}))
 		preTradeChecker.SetLightningBalance(pretrade.LightningBalanceSourceFuncs{
 			OutboundFn: func(ctx context.Context) (float64, error) {
-				bal, err := lndClient.ChannelBalance(ctx)
+				channels, err := lndClient.ListChannels(ctx)
 				if err != nil {
 					return 0, err
 				}
-				if bal == nil || strings.TrimSpace(bal.LocalBalance.Sat) == "" {
-					return 0, nil
-				}
-				sats, err := strconv.ParseInt(strings.TrimSpace(bal.LocalBalance.Sat), 10, 64)
-				if err != nil {
-					return 0, fmt.Errorf("parse LND local channel balance: %w", err)
-				}
-				return float64(sats) / 1e8, nil
+				outboundSat, _ := lsp.UsableChannelBalances(channels)
+				return float64(outboundSat) / 1e8, nil
 			},
 			InboundFn: func(ctx context.Context) (float64, error) {
-				bal, err := lndClient.ChannelBalance(ctx)
+				channels, err := lndClient.ListChannels(ctx)
 				if err != nil {
 					return 0, err
 				}
-				if bal == nil || strings.TrimSpace(bal.RemoteBalance.Sat) == "" {
-					return 0, nil
-				}
-				sats, err := strconv.ParseInt(strings.TrimSpace(bal.RemoteBalance.Sat), 10, 64)
-				if err != nil {
-					return 0, fmt.Errorf("parse LND remote channel balance: %w", err)
-				}
-				return float64(sats) / 1e8, nil
+				_, inboundSat := lsp.UsableChannelBalances(channels)
+				return float64(inboundSat) / 1e8, nil
 			},
 		})
 		preTradeChecker.SetLightningChannels(pretrade.LightningChannelSourceFunc(func(ctx context.Context) (bool, error) {
@@ -974,7 +991,29 @@ func main() {
 			// Pre-trade previews now price the lockup at the live fee rate too.
 			preTradeChecker.SetSwapQuoteSource(quotes)
 		}
-		liquidityExecutor := tradeflow.SwapExecutor{Coordinator: coordinator, Balance: walletRuntime, Status: lspStatusSource}
+		liquidityExecutor := tradeflow.SwapExecutor{
+			Coordinator: coordinator,
+			Balance:     walletRuntime,
+			Status:      lspStatusSource,
+			LiquiditySource: func(srcCtx context.Context) (string, error) {
+				settings, cfgErr := transactionalLiquiditySettingsRepo.Get(srcCtx)
+				if cfgErr != nil {
+					if errors.Is(cfgErr, db.ErrTransactionalLiquiditySettingsNotFound) {
+						return pretrade.LightningLiquidityOwnChannels, nil
+					}
+					return "", cfgErr
+				}
+				return settings.LightningLiquiditySource, nil
+			},
+			OwnChannelsOutboundSat: func(chCtx context.Context) (int64, error) {
+				channels, chErr := lndClient.ListChannels(chCtx)
+				if chErr != nil {
+					return 0, chErr
+				}
+				outboundSat, _ := lsp.UsableChannelBalances(channels)
+				return outboundSat, nil
+			},
+		}
 		tradeFlow.WithLiquidityExecutor(liquidityExecutor)
 		dexRelayWorker.SetLiquidityExecutor(liquidityExecutor)
 		if limits.WorkersEnabled {

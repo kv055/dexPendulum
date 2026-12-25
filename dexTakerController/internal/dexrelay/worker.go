@@ -426,11 +426,11 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 			return err
 		}
 	}
+	reservationID := fmt.Sprintf("relay-trade-%d", tx.ID)
 	if meta.ResolvedRoute.UsesLightning() && !prepared {
 		if w.liquidity == nil {
 			return fmt.Errorf("lightning liquidity preparation is not configured")
 		}
-		reservationID := fmt.Sprintf("relay-trade-%d", tx.ID)
 		if err := w.liquidity.PrepareOutbound(ctx, reservationID, tx.ID, paymentSat, routingFeeSat); err != nil {
 			if moneyMayHaveMoved(err) {
 				tx.SetStatus(db.StatusLiquidityPreparationNeedsReview, err.Error())
@@ -441,12 +441,25 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 			}
 			return fmt.Errorf("prepare RoboSats outbound liquidity: %w", err)
 		}
-		defer func() { _ = w.liquidity.Release(context.WithoutCancel(ctx), reservationID) }()
 		if roboPreparation != nil {
 			if _, err := roboPreparation.RoboSatsLiquidityPrepared(ctx, uint64(tx.ID), true); err != nil {
+				_ = w.liquidity.Release(context.WithoutCancel(ctx), reservationID)
 				return err
 			}
+			prepared = true
+		} else {
+			defer func() { _ = w.liquidity.Release(context.WithoutCancel(ctx), reservationID) }()
 		}
+	}
+	if roboPreparation != nil && meta.ResolvedRoute.UsesLightning() && w.liquidity != nil {
+		// Keep the outbound liquidity reservation intact across 45s RoboSats
+		// funding passes so another worker/swap cannot spend those sats before
+		// bond/escrow HTLCs are submitted; release it once funding finishes.
+		defer func() {
+			if db.HasRelayCompleted(tx.CexToDexWithdrawalTxDetails) {
+				_ = w.liquidity.Release(context.WithoutCancel(ctx), reservationID)
+			}
+		}()
 	}
 
 	// RoboSats and Mostro reconcile through their durable sessions. A plain

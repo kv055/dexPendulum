@@ -73,8 +73,17 @@ type ReleaseInput struct {
 type ReleaseResult struct {
 	// ReleaseTxID is the on-chain release/payout transaction id when the venue exposes one.
 	ReleaseTxID string
+	// Verified reports that read-only venue reconciliation confirmed the release
+	// even when the venue settles over Lightning without an on-chain txid.
+	Verified bool
 	// Raw carries any extra venue-specific detail worth persisting.
 	Raw map[string]any
+}
+
+// HasVerifiedPayout reports whether the result carries verified release proof
+// (either an on-chain payout txid or a read-only Lightning release confirmation).
+func (r *ReleaseResult) HasVerifiedPayout() bool {
+	return r != nil && (strings.TrimSpace(r.ReleaseTxID) != "" || r.Verified)
 }
 
 // SecurityDepositReturnInput identifies the post-release collateral return for
@@ -117,6 +126,24 @@ func (r *Releaser) ReconcileRelease(ctx context.Context, in ReleaseInput) (*Rele
 			}
 			if trade != nil && trade.TradeID == in.ContractID && strings.TrimSpace(trade.PayoutTxID) != "" {
 				return &ReleaseResult{ReleaseTxID: trade.PayoutTxID}, nil
+			}
+		}
+	case db.DexRoboSats:
+		if r.robosats != nil {
+			pos, released, err := r.robosats.CheckBoundRelease(ctx, in.RequestID, in.ContractID)
+			if err != nil {
+				return nil, err
+			}
+			if released && pos != nil {
+				return &ReleaseResult{
+					Verified: true,
+					Raw: map[string]any{
+						"exchange":           "robosats",
+						"order_id":           pos.ID,
+						"robosats_trade_ref": in.ContractID,
+						"status":             pos.Status,
+					},
+				}, nil
 			}
 		}
 	}
@@ -271,10 +298,35 @@ func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string) (*Rel
 }
 
 // releaseBisq tells the bisq daemon the fiat arrived; it signs+broadcasts the payout
-// internally. The reply is empty, so we read the resulting payout tx id back via GetPosition.
+// internally. Before confirming, it checks the live trade state and refuses release
+// if the trade has entered a dispute or failed.
 func (r *Releaser) releaseBisq(ctx context.Context, tradeID string) (*ReleaseResult, error) {
 	if r.bisq == nil {
 		return nil, fmt.Errorf("bisq client is not configured")
+	}
+	existing, err := r.bisq.GetPosition(ctx, tradeID)
+	if err != nil {
+		return nil, fmt.Errorf("check bisq trade before release: %w", err)
+	}
+	if existing == nil {
+		return nil, fmt.Errorf("bisq: trade %s not found", tradeID)
+	}
+	if existing.InDispute() {
+		return nil, fmt.Errorf("bisq: refusing release for trade %s in dispute (%s)", tradeID, existing.DisputeState)
+	}
+	if existing.HasFailed || strings.TrimSpace(existing.ErrorMessage) != "" {
+		return nil, fmt.Errorf("bisq: refusing release for failed trade %s (%s)", tradeID, strings.TrimSpace(existing.ErrorMessage))
+	}
+	if existing.PayoutPublished() && strings.TrimSpace(existing.PayoutTxID) != "" {
+		return &ReleaseResult{
+			ReleaseTxID: existing.PayoutTxID,
+			Raw: map[string]any{
+				"exchange": "bisq",
+				"trade_id": tradeID,
+				"state":    existing.State,
+				"phase":    existing.Phase,
+			},
+		}, nil
 	}
 	if err := r.bisq.ConfirmPaymentReceived(ctx, tradeID); err != nil {
 		return nil, fmt.Errorf("confirm payment received: %w", err)

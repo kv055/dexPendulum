@@ -429,5 +429,5 @@ func (p *PaymentResolver) RoboSatsOrder(ctx context.Context, ref string) (*robos
 	if err != nil {
 		return nil, err
 	}
-	return client.GetPosition(ctx, orderID)
+	return client.InspectPosition(ctx, orderID)
 }

@@ -74,8 +74,11 @@ const (
 	PhaseNeedsReview     = "needs_review"
 )
 
-// ValidateResponse rejects coordinator error payloads even when HTTP is 200.
-func (p *Position) ValidateResponse() error {
+// ValidateInspectResponse validates coordinator envelope fields and status
+// bounds without rejecting terminal order statuses (cancelled, expired, failed
+// lightning, dispute outcomes). Intended for read-only monitoring and release
+// reconciliation.
+func (p *Position) ValidateInspectResponse() error {
 	if p == nil {
 		return permanent("robosats: empty order response")
 	}
@@ -84,6 +87,15 @@ func (p *Position) ValidateResponse() error {
 	}
 	if p.Status < StatusWaitingMakerBond || p.Status > StatusTakerLostDispute {
 		return permanent("robosats: unknown order status %d", p.Status)
+	}
+	return nil
+}
+
+// ValidateResponse rejects coordinator error payloads and terminal order states
+// even when HTTP is 200.
+func (p *Position) ValidateResponse() error {
+	if err := p.ValidateInspectResponse(); err != nil {
+		return err
 	}
 	switch p.Status {
 	case StatusCancelled, StatusExpired, StatusCollaborativeCancel,

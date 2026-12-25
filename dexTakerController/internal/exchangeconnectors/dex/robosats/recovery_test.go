@@ -161,3 +161,81 @@ func TestRoboSatsReleaseUsesPinnedSessionAndNativeID(t *testing.T) {
 		t.Fatalf("pinned release: %v calls=%d", err, calls)
 	}
 }
+
+func TestInspectPositionAndCheckBoundRelease(t *testing.T) {
+	t.Setenv("APP_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	ctx := context.Background()
+	id, err := NewIdentity("reconcile-robot-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentStatus := StatusFiatSent
+	postCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			postCalls++
+			http.Error(w, "must be read-only GET", http.StatusMethodNotAllowed)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"id":42,"type":0,"status":%d,"status_message":"status %d"}`, currentStatus, currentStatus)
+	}))
+	defer srv.Close()
+
+	// Client.InspectPosition must return terminal statuses that GetPosition rejects.
+	direct := NewClient(Config{BaseURL: srv.URL})
+	for _, st := range []int{StatusCancelled, StatusExpired, StatusCollaborativeCancel, StatusFailedLightning, StatusMakerLostDispute, StatusTakerLostDispute} {
+		currentStatus = st
+		if _, err := direct.GetPosition(ctx, "42"); err == nil {
+			t.Fatalf("GetPosition unexpectedly accepted terminal status %d", st)
+		}
+		pos, err := direct.InspectPosition(ctx, "42")
+		if err != nil || pos == nil || pos.Status != st {
+			t.Fatalf("InspectPosition(status=%d) = (%+v, %v)", st, pos, err)
+		}
+	}
+
+	c := &Coordinator{
+		Store:    &memoryStore{},
+		Registry: map[string]string{"lake": srv.URL},
+		Token:    func(context.Context, int64) (string, error) { return "reconcile-robot-token", nil },
+		Dial:     func(string, string) (OrderAPI, error) { return identityAPI{&fakeOrderAPI{}, id}, nil },
+	}
+	s := &Session{Request: TakeRequest{RequestID: 15, CoordinatorID: "lake", OrderID: "42", QuoteID: "q"}, Funded: true}
+	if err := c.SnapshotIdentity(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Store.CreateRoboSatsSession(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	c.Dial = nil
+	c.Token = nil
+	c.Registry = nil
+	c.DialPinned = func(endpoint, token string) (OrderAPI, error) {
+		return NewClient(Config{BaseURL: endpoint, AuthToken: token}), nil
+	}
+
+	for _, tc := range []struct {
+		status   int
+		released bool
+	}{
+		{StatusSendingFiat, false},
+		{StatusFiatSent, false},
+		{StatusInDispute, false},
+		{StatusCancelled, false},
+		{StatusSendingSats, true},
+		{StatusSuccessfulTrade, true},
+		{StatusFailedLightning, true},
+	} {
+		currentStatus = tc.status
+		pos, released, err := c.CheckBoundRelease(ctx, 15, "lake:42")
+		if err != nil {
+			t.Fatalf("CheckBoundRelease(status=%d) err = %v", tc.status, err)
+		}
+		if released != tc.released || pos == nil || pos.Status != tc.status {
+			t.Fatalf("CheckBoundRelease(status=%d) = (pos=%+v, released=%v), want released=%v", tc.status, pos, released, tc.released)
+		}
+	}
+	if postCalls != 0 {
+		t.Fatalf("CheckBoundRelease made %d non-GET requests", postCalls)
+	}
+}
