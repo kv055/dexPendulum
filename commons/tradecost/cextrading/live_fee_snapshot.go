@@ -87,15 +87,21 @@ func FetchLiveFeeSnapshot(exchange string, credentials exchangecredentials.Crede
 	return snapshot, nil
 }
 
-// FetchLiveHedgeFeeSnapshot obtains only the derivatives fields. It is useful
-// when an exchange account has a futures-only credential separate from spot.
+// FetchLiveHedgeFeeSnapshot obtains only the derivatives fields for the venue's
+// default futures instrument.
 func FetchLiveHedgeFeeSnapshot(exchange string, credentials exchangecredentials.Credentials) (LiveFeeSnapshot, error) {
+	return FetchLiveHedgeFeeSnapshotForInstrument(exchange, "", credentials)
+}
+
+// FetchLiveHedgeFeeSnapshotForInstrument obtains only the derivatives fields
+// for the requested futures instrument (or venue default when blank).
+func FetchLiveHedgeFeeSnapshotForInstrument(exchange, instrument string, credentials exchangecredentials.Credentials) (LiveFeeSnapshot, error) {
 	exchange = strings.ToLower(strings.TrimSpace(exchange))
 	venue, ok := hedgeVenueForExchange(exchange)
 	if !ok {
 		return LiveFeeSnapshot{}, fmt.Errorf("%s does not have a configured hedge venue", exchange)
 	}
-	inputs, err := hedge.FetchDefaultVenueInputs(venue, credentials)
+	inputs, err := hedge.FetchVenueInputs(venue, instrument, credentials)
 	if err != nil {
 		return LiveFeeSnapshot{}, err
 	}

@@ -654,13 +654,19 @@ func resolvedRouteFromBreakdown(bd tradecost.CostBreakdown, fiatCurrency string,
 		// Lightning payment amount: the DEX position plus its security deposit.
 		requiredBTCLiquidity = tradecost.Round8(bd.BTCAmount + bd.Capital.SecurityDepositBTC)
 	}
+	requiredCapital := bd.Capital.TotalFiat
+	if settings.TradeMode == tradecost.TradeModeHedgelessDoubleCollateral && bd.Capital.FiatCollateral > 0 {
+		// In hedgeless mode the pre-funded BTC pool is checked separately against LND;
+		// the CEX fiat balance only needs to cover the replacement spot purchase.
+		requiredCapital = bd.Capital.FiatCollateral
+	}
 	route := &resolvedRoute{
 		ConfigVersion: settings.ConfigVersion, SnapshotRevision: settings.SnapshotRevision, ResolvedAt: settings.ResolvedAt, TradeMode: settings.TradeMode,
 		TargetDirection: settings.TargetDirection, MarketSide: bd.TradeDirection,
 		Provider: bd.RouteCEX, Settlement: bd.RouteMethod,
 		FiatCurrency: fiatCurrency, BTCAmount: bd.BTCAmount,
 		FiatAmount:           tradecost.Round2(bd.BTCAmount * bd.Capital.BTCPrice),
-		RequiredCapital:      bd.Capital.TotalFiat,
+		RequiredCapital:      requiredCapital,
 		RequiredBTCLiquidity: requiredBTCLiquidity,
 		SecurityDepositBTC:   bd.Capital.SecurityDepositBTC,
 		TotalCostBTC:         bd.TotalCostBTC, TotalCostPercent: bd.TotalCostPct,

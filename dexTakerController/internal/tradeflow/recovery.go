@@ -92,11 +92,31 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 	}
 
 	if !rc.confirmedSpot() {
+		if querier, ok := tf.svc.(spotOrderQuerier); ok {
+			if queried, qerr := querier.QuerySpotOrder(ctx, rc.order.Provider, rc.order.FiatCurrency, "", spotClientOrderID(tx.ID)); qerr == nil && confirmedSpotFill(queried) && queried.Execution.FilledBTC >= rc.order.BTCAmount-0.5e-8 {
+				if _, werr := spotWithdrawal(queried, rc.order); werr == nil {
+					if err := recordSpotBuy(tf.store, tx.ID, queried, queried.Execution.FilledBTC); err != nil {
+						return fmt.Errorf("tradeflow recovery: persist reconciled spot buy: %w", err)
+					}
+					rc.bundle.Spot = queried
+					slog.Warn("tradeflow recovery: reconciled spot order by client_order_id",
+						"transaction_id", tx.ID, "provider", rc.order.Provider, "order_id", queried.OrderID, "filled_btc", queried.Execution.FilledBTC)
+				}
+			}
+		}
+	}
+
+	if !rc.confirmedSpot() {
 		slog.Error("tradeflow recovery: spot-buy outcome unknown — parking for manual review",
 			"transaction_id", tx.ID, "provider", rc.order.Provider)
-		return mutateRow(tf.store, tx.ID, func(t *db.Transaction) {
-			t.SetStatus(db.StatusCexTradeflowNeedsReview, "spot-buy outcome is missing and cannot be retried safely")
-		})
+		reason := "spot-buy outcome is missing and cannot be retried safely"
+		if err := mutateRow(tf.store, tx.ID, func(t *db.Transaction) {
+			t.SetStatus(db.StatusCexTradeflowNeedsReview, reason)
+		}); err != nil {
+			return err
+		}
+		tf.notifyNeedsReview(tx.ID, rc.order.Provider, string(db.StatusCexTradeflowNeedsReview), "Tradeflow recovery parked — spot-buy outcome unknown", reason)
+		return nil
 	}
 
 	// A crash can leave a logged attempt without its final hedge receipt.
@@ -105,6 +125,7 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 		if err := markHedgeFailed(tf.store, tx.ID, rc.bundle.Spot, fmt.Errorf("interrupted hedge placement requires reconciliation")); err != nil {
 			return err
 		}
+		tf.notifyNeedsReview(tx.ID, rc.order.HedgeVenue, string(db.StatusHedgeFailedNeedsReview), "Interrupted hedge placement parked for reconciliation", "attempting automated order-ID reconciliation")
 		return tf.RecoverHedge(ctx, tx)
 	}
 	hedge := rc.bundle.Hedge
@@ -113,13 +134,22 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 		// an existing position when recovering a missing receipt.
 		snap, checkErr := tf.svc.LiveHedgePosition(ctx, rc.order.HedgeVenue)
 		if checkErr != nil || snap == nil || snap.Side != "flat" || snap.SizeBTC != 0 || strings.EqualFold(rc.order.HedgeVenue, "kraken_futures") {
-			return markHedgeFailed(tf.store, tx.ID, rc.bundle.Spot, fmt.Errorf("missing hedge receipt: verify position and instrument before resuming"))
+			reason := fmt.Errorf("missing hedge receipt: verify position and instrument before resuming")
+			if err := markHedgeFailed(tf.store, tx.ID, rc.bundle.Spot, reason); err != nil {
+				return err
+			}
+			tf.notifyNeedsReview(tx.ID, rc.order.HedgeVenue, string(db.StatusHedgeFailedNeedsReview), "Recovery parked — missing hedge receipt", reason.Error())
+			return nil
 		}
 		hedge, err = tf.openHedgeWithRetry(ctx, rc.order, tx.ID)
 		if err != nil {
 			slog.Error("tradeflow recovery: hedge still failing — parking at HedgeFailedNeedsReview",
 				"transaction_id", tx.ID, "hedge_venue", rc.order.HedgeVenue, "err", err)
-			return markHedgeFailed(tf.store, tx.ID, rc.bundle.Spot, err)
+			if perr := markHedgeFailed(tf.store, tx.ID, rc.bundle.Spot, err); perr != nil {
+				return perr
+			}
+			tf.notifyNeedsReview(tx.ID, rc.order.HedgeVenue, string(db.StatusHedgeFailedNeedsReview), "CRITICAL: Recovery hedge failed — unhedged BTC", err.Error())
+			return nil
 		}
 	}
 	if err := recordHedge(tf.store, tx.ID, rc.order, rc.bundle.Spot, hedge); err != nil {
@@ -277,9 +307,14 @@ func (tf *TradeFlow) ResumeWithdrawal(ctx context.Context, tx *db.Transaction) (
 		return recordWithdrawal(tf.store, tx.ID, rc.order, rc.bundle.Spot, rc.bundle.Hedge, result, rc.lndAddr, settlement)
 	}
 
-	return mutateRow(tf.store, tx.ID, func(row *db.Transaction) {
-		row.SetStatus(db.StatusCexTradeflowNeedsReview, "Withdrawal has no matching receipt. Reconcile with the exchange before any new transfer.")
-	})
+	reason := "Withdrawal has no matching receipt. Reconcile with the exchange before any new transfer."
+	if err := mutateRow(tf.store, tx.ID, func(row *db.Transaction) {
+		row.SetStatus(db.StatusCexTradeflowNeedsReview, reason)
+	}); err != nil {
+		return err
+	}
+	tf.notifyNeedsReview(tx.ID, rc.order.Provider, string(db.StatusCexTradeflowNeedsReview), "Withdrawal recovery parked — receipt missing", reason)
+	return nil
 }
 
 // withdrawalResultFrom builds a Result around an already-existing withdrawal found by

@@ -78,4 +78,30 @@ func TestRegistryIncludesCostOnlyProviderAsUnsupportedForExecution(t *testing.T)
 	if state.Spot.EffectiveEnabled || len(state.Spot.Blockers) == 0 || state.Spot.Blockers[0].Code != BlockUnsupported {
 		t.Fatalf("bitstamp spot state = %+v", state.Spot)
 	}
+	if state.DefaultHedgeInstrument != "" || len(state.SupportedHedgeInstruments) != 0 {
+		t.Fatalf("bitstamp should have no hedge instruments, got %+v", state)
+	}
+}
+
+func TestEvaluateResolvesDefaultAndOverriddenHedgeInstrument(t *testing.T) {
+	binance, ok := ProviderByID("binance")
+	if !ok {
+		t.Fatal("binance provider missing")
+	}
+	now := time.Now().UTC()
+	defState := evaluate(binance, accountResult{}, DefaultPolicy(), now, DefaultMaxAge)
+	if defState.DefaultHedgeInstrument != "BTCUSDT" || defState.ActiveHedgeInstrument != "BTCUSDT" {
+		t.Fatalf("default state instruments = %q/%q, want BTCUSDT/BTCUSDT", defState.DefaultHedgeInstrument, defState.ActiveHedgeInstrument)
+	}
+	if len(defState.SupportedHedgeInstruments) < 2 {
+		t.Fatalf("expected BTCUSDT and BTCUSDC options, got %+v", defState.SupportedHedgeInstruments)
+	}
+
+	overrideState := evaluate(binance, accountResult{}, Policy{SpotEnabled: true, HedgeEnabled: true, HedgeInstrument: "btcusdc"}, now, DefaultMaxAge)
+	if overrideState.DefaultHedgeInstrument != "BTCUSDT" || overrideState.ActiveHedgeInstrument != "BTCUSDC" {
+		t.Fatalf("override instruments = %q/%q, want BTCUSDT/BTCUSDC", overrideState.DefaultHedgeInstrument, overrideState.ActiveHedgeInstrument)
+	}
+	if overrideState.Policy.HedgeInstrument != "BTCUSDC" {
+		t.Fatalf("policy hedge_instrument = %q, want BTCUSDC", overrideState.Policy.HedgeInstrument)
+	}
 }

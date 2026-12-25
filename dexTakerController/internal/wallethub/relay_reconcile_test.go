@@ -52,31 +52,50 @@ func TestFindOnChainSendMatchesExactOutput(t *testing.T) {
 }
 
 func TestLookupLightningPaymentNormalizesHashEncoding(t *testing.T) {
-	raw, _ := hex.DecodeString(strings.Repeat("ab", 32))
+	hexAB := strings.Repeat("ab", 32)
+	hexCD := strings.Repeat("cd", 32)
+	rawAB, _ := hex.DecodeString(hexAB)
+	rawCD, _ := hex.DecodeString(hexCD)
+	b64URLAB := base64.URLEncoding.EncodeToString(rawAB)
+	b64URLCD := base64.URLEncoding.EncodeToString(rawCD)
+
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v1/payments" {
+		if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/v2/router/track/") {
+			t.Errorf("unexpected endpoint %s %s (expected /v2/router/track/)", r.Method, r.URL.Path)
 			http.NotFound(w, r)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"payments": []map[string]any{
-				{"payment_hash": base64.StdEncoding.EncodeToString(raw), "status": "SUCCEEDED"},
-				{"payment_hash": strings.Repeat("cd", 32), "status": "FAILED"},
-			},
-		})
+		key := strings.TrimPrefix(r.URL.Path, "/v2/router/track/")
+		switch key {
+		case b64URLAB:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{"payment_hash": hexAB, "status": "SUCCEEDED"},
+			})
+		case b64URLCD:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]any{"payment_hash": hexCD, "status": "FAILED"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 5, "message": "payment not found"})
+		}
 	}))
 	defer server.Close()
 	client := &Client{host: server.URL, httpClient: server.Client()}
 
-	status, found, err := client.LookupLightningPayment(context.Background(), strings.Repeat("ab", 32))
+	// Hex lookup
+	status, found, err := client.LookupLightningPayment(context.Background(), hexAB)
 	if err != nil || !found || status != "SUCCEEDED" {
 		t.Fatalf("hex lookup = (%q, %v, %v), want (SUCCEEDED, true, nil)", status, found, err)
 	}
-	status, found, err = client.LookupLightningPayment(context.Background(), strings.Repeat("cd", 32))
+	// Standard base64 input lookup
+	status, found, err = client.LookupLightningPayment(context.Background(), base64.StdEncoding.EncodeToString(rawCD))
 	if err != nil || !found || status != "FAILED" {
-		t.Fatalf("second lookup = (%q, %v, %v), want (FAILED, true, nil)", status, found, err)
+		t.Fatalf("base64 lookup = (%q, %v, %v), want (FAILED, true, nil)", status, found, err)
 	}
+	// Missing payment -> NOT_FOUND mapped to found=false, err=nil
 	if _, found, err := client.LookupLightningPayment(context.Background(), strings.Repeat("ef", 32)); err != nil || found {
 		t.Fatalf("missing hash matched: found=%v err=%v", found, err)
 	}

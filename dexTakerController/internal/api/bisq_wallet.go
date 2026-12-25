@@ -173,6 +173,14 @@ func (s *Server) handleBisqWalletWithdraw(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	if repo := s.currentRepo(); repo != nil {
+		unlock, err := repo.LockExecution(r.Context())
+		if err != nil {
+			writeError(w, http.StatusConflict, fmt.Errorf("cannot withdraw while financial execution is active: %w", err))
+			return
+		}
+		defer unlock()
+	}
 	if strings.TrimSpace(req.Password) != "" {
 		if err := s.bisqWallet.UnlockWallet(r.Context(), req.Password, defaultUnlockTimeoutSeconds); err != nil {
 			writeError(w, http.StatusBadGateway, fmt.Errorf("unlock wallet: %w", err))

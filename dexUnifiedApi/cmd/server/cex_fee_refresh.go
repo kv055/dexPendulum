@@ -112,13 +112,18 @@ func refreshProviderFees(ctx context.Context, database *sql.DB, credentials *exc
 	}(), withdrawalSource, withdrawalMetricErr)
 
 	if provider != "bitstamp" {
+		// Load operator-selected hedge instrument override (if any) so fee and
+		// funding refreshes query the exact perpetual contract configured.
+		var configuredInstrument sql.NullString
+		_ = database.QueryRowContext(ctx, `SELECT hedge_instrument FROM mm_cex_provider_policies WHERE provider = $1`, provider).Scan(&configuredInstrument)
+
 		// Try keys verified for hedging first: Kraken keeps a separate
 		// futures-only key, and its spot key cannot sign futures requests.
 		hedgeCredentialSets, hedgeCredentialErr := credentials.ResolveAllPreferring(provider, mmcapabilities.PermHedgePositions)
 		if hedgeCredentialErr != nil {
 			hedgeCredentialSets = nil
 		}
-		hedgeSnapshot, hedgeErr := fetchFirstHedgeCredential(hedgeCredentialSets, provider)
+		hedgeSnapshot, hedgeErr := fetchFirstHedgeCredential(hedgeCredentialSets, provider, strings.TrimSpace(configuredInstrument.String))
 		if hedgeErr == nil {
 			_, hedgeErr = database.ExecContext(ctx, `UPDATE mm_cex_provider_policies SET
 				futures_open_taker_fee_percent=$2, futures_close_taker_fee_percent=$3,
@@ -170,12 +175,12 @@ func fetchFirstCredential[T any](sets []exchangecredentials.Credentials, require
 	return zero, fmt.Errorf("%s", strings.Join(failures, "; "))
 }
 
-func fetchFirstHedgeCredential(sets []exchangecredentials.Credentials, provider string) (cextrading.LiveFeeSnapshot, error) {
+func fetchFirstHedgeCredential(sets []exchangecredentials.Credentials, provider, instrument string) (cextrading.LiveFeeSnapshot, error) {
 	return fetchFirstCredential(sets, false, func(creds exchangecredentials.Credentials) (cextrading.LiveFeeSnapshot, error) {
 		if provider == "coinbase" && strings.TrimSpace(creds.Passphrase) == "" {
 			return cextrading.LiveFeeSnapshot{}, fmt.Errorf("coinbase INTX credentials not configured on this key")
 		}
-		return cextrading.FetchLiveHedgeFeeSnapshot(provider, creds)
+		return cextrading.FetchLiveHedgeFeeSnapshotForInstrument(provider, instrument, creds)
 	})
 }
 

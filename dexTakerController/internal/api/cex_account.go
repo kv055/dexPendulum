@@ -73,12 +73,20 @@ func (s *Server) handleCexTradeflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isBisqV1(req.Dex) {
+		if err := s.checkVenueAllowed(req.Dex, "", ""); err != nil {
+			writeError(w, http.StatusForbidden, err)
+			return
+		}
 		// Bisq v1 uses its own daemon quote and atomic acceptance.
 		s.acceptBisqTradeflow(w, r, req)
 		return
 	}
 	if strings.TrimSpace(req.OfferID) == "" || strings.TrimSpace(req.Dex) == "" || req.TransactionID != 0 {
 		writeError(w, http.StatusBadRequest, tradeflow.RouteProblem("provide offer_id and dex and omit transaction_id"))
+		return
+	}
+	if err := s.checkVenueAllowed(req.Dex, "", ""); err != nil {
+		writeError(w, http.StatusForbidden, err)
 		return
 	}
 	if err := s.applyExecutionQuote(r.Context(), &req); err != nil {
@@ -135,6 +143,14 @@ func (s *Server) handleCexTradeflow(w http.ResponseWriter, r *http.Request) {
 	tradeMode, err := pretrade.ParseTradeMode(req.TradeMode)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	hedgeCheck := req.HedgeVenue
+	if tradeMode == pretrade.TradeModeHedgelessDoubleCollateral {
+		hedgeCheck = ""
+	}
+	if err := s.checkVenueAllowed(req.Dex, canonical, hedgeCheck); err != nil {
+		writeError(w, http.StatusForbidden, err)
 		return
 	}
 	marketSide := normalizeMarketSide(req.MarketSide)
@@ -297,16 +313,6 @@ func (s *Server) applyExecutionQuote(ctx context.Context, req *tradeflowRequest)
 	}
 	quoteID := strings.TrimSpace(req.QuoteID)
 	if quoteID == "" {
-		if db.DexPlatformFromSlug(req.Dex) == db.DexBisq2 {
-			// A legacy Bisq Easy request may only identify Bisq Easy.
-			var selected struct {
-				Exchange string `json:"exchange"`
-			}
-			if len(req.SelectedOffer) > 0 && (json.Unmarshal(req.SelectedOffer, &selected) != nil || selected.Exchange != "" && db.DexPlatformFromSlug(selected.Exchange) != db.DexBisq2) {
-				return quoteMismatch("venue")
-			}
-			return nil
-		}
 		return apierror.New(CodeQuoteMissing, "A fresh execution quote is required. Reopen confirmation and check the amount.").WithStatus(http.StatusBadRequest)
 	}
 	load := s.loadExecutionQuote
@@ -667,6 +673,9 @@ func (s *Server) handleCexPreTradeCheck(w http.ResponseWriter, r *http.Request) 
 		RequiredBTCLiquidity:     route.RequiredBTCLiquidity,
 		RoutingFeeAllowanceSat:   route.RoutingFeeAllowanceSat,
 		LightningLiquiditySource: lightningSource,
+		QuotedReferencePrice:     route.CostInputs.ReferencePrice,
+		HedgeNotionalBTC:         route.HedgeNotional,
+		HedgeLeverage:            route.Leverage,
 	})
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,14 @@ type Client interface {
 	ListChannels(ctx context.Context) ([]lnd.Channel, error)
 	ExportChannelBackup(ctx context.Context) error
 	LastExportedChannelBackup() ([]byte, int)
+}
+
+type channelBackupVerifier interface {
+	VerifyChannelBackups(ctx context.Context, multiChanBackup []byte) error
+}
+
+type onChainBalanceReader interface {
+	OnChainBalance(ctx context.Context) (*lnd.OnChainBalanceResponse, error)
 }
 
 // ChainBackend is the Bitcoin Core RPC endpoint used by LND.
@@ -203,13 +212,15 @@ func (c *Checker) check(ctx context.Context, unlockIfNeeded, checkChain bool) (R
 	}
 
 	var liveChannelCount int
+	var hasOnChainFunds bool
 	channelsListed := false
 	if clientConfigured(client) {
 		if nodeInfo, err := client.NodeInfo(ctx); err != nil {
-			addInfo("node sync", fmt.Sprintf("node info unavailable: %v", err))
+			addRequired("node sync", false, fmt.Sprintf("node info unavailable: %v", err))
 		} else {
-			addInfo(
+			addRequired(
 				"node sync",
+				nodeInfo.SyncedToChain,
 				fmt.Sprintf(
 					"synced_to_chain=%t synced_to_graph=%t block_height=%d",
 					nodeInfo.SyncedToChain,
@@ -217,6 +228,17 @@ func (c *Checker) check(ctx context.Context, unlockIfNeeded, checkChain bool) (R
 					nodeInfo.BlockHeight,
 				),
 			)
+		}
+
+		if balReader, ok := client.(onChainBalanceReader); ok {
+			if bal, err := balReader.OnChainBalance(ctx); err == nil && bal != nil {
+				confirmed, _ := strconv.ParseInt(strings.TrimSpace(bal.ConfirmedBalance), 10, 64)
+				unconfirmed, _ := strconv.ParseInt(strings.TrimSpace(bal.UnconfirmedBalance), 10, 64)
+				total, _ := strconv.ParseInt(strings.TrimSpace(bal.TotalBalance), 10, 64)
+				if confirmed > 0 || unconfirmed > 0 || total > 0 {
+					hasOnChainFunds = true
+				}
+			}
 		}
 
 		channels, err := client.ListChannels(ctx)
@@ -229,7 +251,7 @@ func (c *Checker) check(ctx context.Context, unlockIfNeeded, checkChain bool) (R
 		}
 	}
 
-	needsSeed := liveChannelCount > 0
+	needsSeed := liveChannelCount > 0 || hasOnChainFunds
 	storedBackup, err := c.repo.LatestLNDChannelBackup(ctx, int64(account.ID))
 	if err != nil {
 		return Result{}, err
@@ -241,7 +263,7 @@ func (c *Checker) check(ctx context.Context, unlockIfNeeded, checkChain bool) (R
 	if needsSeed && strings.TrimSpace(mnemonic) == "" {
 		addRequired("aezeed seed", false, "missing in database")
 	} else if strings.TrimSpace(mnemonic) == "" {
-		addInfo("aezeed seed", "not stored yet (ok for a wallet with no channels)")
+		addInfo("aezeed seed", "not stored yet (ok for an unfunded wallet with no channels)")
 	} else {
 		addRequired("aezeed seed", true, "configured in database")
 	}
@@ -261,14 +283,32 @@ func (c *Checker) check(ctx context.Context, unlockIfNeeded, checkChain bool) (R
 		// Channel list failed; backup validation is skipped.
 	} else if liveChannelCount == 0 {
 		addInfo("channel backup", "no channels to verify")
+	} else if storedBackup == nil {
+		addRequired("channel backup", false, "no backup stored in database")
+	} else if verifier, ok := client.(channelBackupVerifier); ok {
+		if len(storedBackup.MultiChanBackup) == 0 {
+			addRequired("channel backup", false, "stored backup payload is empty")
+		} else if liveChannelCount != storedBackup.ChannelCount {
+			addRequired(
+				"channel backup",
+				false,
+				fmt.Sprintf("listed channels=%d stored backup channels=%d", liveChannelCount, storedBackup.ChannelCount),
+			)
+		} else if err := verifier.VerifyChannelBackups(ctx, storedBackup.MultiChanBackup); err != nil {
+			addRequired("channel backup", false, fmt.Sprintf("LND rejected stored backup: %v", err))
+		} else {
+			addRequired(
+				"channel backup",
+				true,
+				fmt.Sprintf("%d channel(s), verified by LND", storedBackup.ChannelCount),
+			)
+		}
 	} else if err := client.ExportChannelBackup(ctx); err != nil {
 		addRequired("channel backup", false, err.Error())
 	} else {
 		liveRaw, liveBackupCount := client.LastExportedChannelBackup()
 		liveHash := hashBackupBytes(liveRaw)
-		if storedBackup == nil {
-			addRequired("channel backup", false, "no backup stored in database")
-		} else if liveHash == "" {
+		if liveHash == "" {
 			addRequired("channel backup", false, "live export returned empty backup payload")
 		} else if !strings.EqualFold(liveHash, storedBackup.BackupSHA256) {
 			addRequired(
@@ -317,9 +357,10 @@ func (c *Checker) check(ctx context.Context, unlockIfNeeded, checkChain bool) (R
 	}, nil
 }
 
-// RunAndLog executes Check and logs the outcome for periodic health jobs.
+// RunAndLog executes a health check — automatically re-unlocking the LND
+// wallet if LND restarted LOCKED — and logs the outcome for periodic jobs.
 func (c *Checker) RunAndLog(ctx context.Context) {
-	result, err := c.Check(ctx)
+	result, err := c.check(ctx, true, false)
 	if err != nil {
 		log.Printf("[AccountHealth] %s: %v", db.LNDAccountProvider, err)
 		return

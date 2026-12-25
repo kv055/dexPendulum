@@ -2053,6 +2053,7 @@ export function TradingAccountsPanel() {
   const [openingChannel, setOpeningChannel] = useState(false);
   const [closingChannelPoint, setClosingChannelPoint] = useState<string | null>(null);
   const [cexDataByAccount, setCexDataByAccount] = useState<Record<number, CexAccountSlice>>({});
+  const [hedgeInstrumentErrorByExchange, setHedgeInstrumentErrorByExchange] = useState<Record<string, string | null>>({});
   // Bisq1 "Saved payment methods" section state. Loaded lazily when the section is first
   // opened (it needs the DEX stack, which may be down independently of the panel).
   const [bisqPmAccounts, setBisqPmAccounts] = useState<BisqPaymentAccount[]>([]);
@@ -4779,12 +4780,79 @@ export function TradingAccountsPanel() {
     );
   };
 
+  const renderHedgeInstrumentSelector = (account: TradingAccount) => {
+    const exchange = cexPermissions?.exchanges.find(item =>
+      item.account_id === account.id || item.exchange.trim().toLowerCase() === account.provider.trim().toLowerCase(),
+    );
+    const options = exchange?.supported_hedge_instruments ?? [];
+    if (!exchange || options.length === 0) return null;
+
+    const defaultSymbol = exchange.default_hedge_instrument || options.find(opt => opt.is_default)?.symbol || options[0].symbol;
+    const activeSymbol = exchange.active_hedge_instrument || exchange.policy.hedge_instrument || defaultSymbol;
+    const isOverridden = Boolean(exchange.policy.hedge_instrument) && exchange.policy.hedge_instrument !== defaultSymbol;
+    const saving = cexPermissions?.updating === exchange.exchange;
+    const saveError = hedgeInstrumentErrorByExchange[exchange.exchange] ?? null;
+
+    const handleSelect = async (nextSymbol: string) => {
+      if (!cexPermissions) return;
+      setHedgeInstrumentErrorByExchange(prev => ({ ...prev, [exchange.exchange]: null }));
+      try {
+        const overrideValue = nextSymbol === defaultSymbol ? '' : nextSymbol;
+        await cexPermissions.updatePolicy(exchange.exchange, {
+          spot_enabled: exchange.policy.spot_enabled,
+          hedge_enabled: exchange.policy.hedge_enabled,
+          hedge_instrument: overrideValue,
+        });
+      } catch (err) {
+        setHedgeInstrumentErrorByExchange(prev => ({
+          ...prev,
+          [exchange.exchange]: err instanceof Error ? err.message : 'Failed to update hedge instrument.',
+        }));
+      }
+    };
+
+    return (
+      <div className="flex flex-col gap-1" data-testid={`hedge-instrument-control-${exchange.exchange}`}>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label={`${account.provider} futures hedge instrument`}
+            className="rounded-md border border-border bg-bg px-2 py-1 text-xs text-text outline-none focus:border-accent disabled:cursor-not-allowed disabled:opacity-60"
+            value={activeSymbol}
+            disabled={saving || options.length <= 1}
+            onChange={event => void handleSelect(event.target.value)}
+          >
+            {options.map(option => (
+              <option key={option.symbol} value={option.symbol}>
+                {option.symbol} — {option.label}{option.is_default ? ' (Default)' : ''}
+              </option>
+            ))}
+          </select>
+          {isOverridden ? (
+            <button
+              type="button"
+              className={compactButtonCls}
+              disabled={saving}
+              onClick={() => void handleSelect(defaultSymbol)}
+            >
+              Reset to default ({defaultSymbol})
+            </button>
+          ) : (
+            <span className="text-[0.65rem] text-muted">Using default</span>
+          )}
+          {saving ? <span className="text-[0.65rem] text-muted">Saving…</span> : null}
+        </div>
+        {saveError ? <span className="text-[0.65rem] text-red">{saveError}</span> : null}
+      </div>
+    );
+  };
+
   const renderCexHedgingSection = (account: TradingAccount) => {
     const slice = cexDataByAccount[account.id]?.hedgePositions;
     const open = !!openSectionsByAccount[account.id]?.cexHedging;
     const positions = slice?.data;
     const activeCount = positions?.active.length ?? 0;
     const pastCount = positions?.past.length ?? 0;
+    const instrumentSelector = renderHedgeInstrumentSelector(account);
     return (
       <CollapsibleSection
         title="Hedging"
@@ -4798,6 +4866,14 @@ export function TradingAccountsPanel() {
           </button>
         }
       >
+        {instrumentSelector ? (
+          <div className="rounded border border-border/70 bg-bg/40 px-2.5 py-2 mb-1 grid gap-1">
+            <span className="text-[0.6rem] font-medium uppercase tracking-wider text-muted">
+              Futures hedge instrument
+            </span>
+            {instrumentSelector}
+          </div>
+        ) : null}
         <p className="text-[0.65rem] text-muted leading-relaxed px-1">
           Hedge positions linked to MM transactions for this exchange.
         </p>
@@ -5146,6 +5222,16 @@ export function TradingAccountsPanel() {
               tone={cexMainnetDeposit ? 'good' : cexDepositSlice && !cexDepositSlice.loading ? 'bad' : 'default'}
             />
           ) : null}
+          {isCexAccount(account) && cexFeeExchange?.active_hedge_instrument ? (
+            <StatTile
+              label="Hedge instrument"
+              value={
+                cexFeeExchange.policy.hedge_instrument && cexFeeExchange.policy.hedge_instrument !== cexFeeExchange.default_hedge_instrument
+                  ? cexFeeExchange.active_hedge_instrument
+                  : `${cexFeeExchange.active_hedge_instrument} (default)`
+              }
+            />
+          ) : null}
         </div>
         {showCredentialRows || isCexAccount(account) ? (
           <InfoRowList>
@@ -5198,24 +5284,31 @@ export function TradingAccountsPanel() {
               </>
             ) : null}
             {isCexAccount(account) ? (
-              <InfoRow label="BTC deposit address (mainnet)">
-                {cexDepositSlice?.loading && !cexMainnetDeposit ? (
-                  <span className="text-muted">Loading…</span>
-                ) : cexDepositSlice?.error && !cexMainnetDeposit ? (
-                  <span className="text-red">{cexDepositSlice.error}</span>
-                ) : cexMainnetDeposit ? (
-                  <SecretField
-                    value={cexMainnetDeposit.address}
-                    visible={visibleAccountSecretsByAccount[account.id]?.[cexDepositField] === true}
-                    onToggle={() => toggleLocalSecretVisibility(account.id, cexDepositField)}
-                    copyable
-                  />
-                ) : cexDepositSlice && !cexDepositSlice.loading ? (
-                  <span className="text-muted">No BTC deposit address on this account yet.</span>
-                ) : (
-                  <span className="text-muted">—</span>
-                )}
-              </InfoRow>
+              <>
+                <InfoRow label="BTC deposit address (mainnet)">
+                  {cexDepositSlice?.loading && !cexMainnetDeposit ? (
+                    <span className="text-muted">Loading…</span>
+                  ) : cexDepositSlice?.error && !cexMainnetDeposit ? (
+                    <span className="text-red">{cexDepositSlice.error}</span>
+                  ) : cexMainnetDeposit ? (
+                    <SecretField
+                      value={cexMainnetDeposit.address}
+                      visible={visibleAccountSecretsByAccount[account.id]?.[cexDepositField] === true}
+                      onToggle={() => toggleLocalSecretVisibility(account.id, cexDepositField)}
+                      copyable
+                    />
+                  ) : cexDepositSlice && !cexDepositSlice.loading ? (
+                    <span className="text-muted">No BTC deposit address on this account yet.</span>
+                  ) : (
+                    <span className="text-muted">—</span>
+                  )}
+                </InfoRow>
+                {cexFeeExchange?.supported_hedge_instruments && cexFeeExchange.supported_hedge_instruments.length > 0 ? (
+                  <InfoRow label="Futures hedge instrument">
+                    {renderHedgeInstrumentSelector(account)}
+                  </InfoRow>
+                ) : null}
+              </>
             ) : null}
           </InfoRowList>
         ) : null}

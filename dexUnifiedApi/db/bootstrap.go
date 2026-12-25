@@ -43,6 +43,46 @@ var monitorPublicColumns = []struct {
 	{table: "api_keys", columns: "id, account_id, is_active, permissions, permissions_checked_at, permission_check_error"},
 }
 
+// grafanaROTables are the non-secret market and telemetry tables that
+// Grafana's postgres-dexarb datasource reads in full. Every other table stays
+// denied so a Grafana Viewer / GRAFANA_AGENT_TOKEN can never query sessions,
+// credentials, seeds, backups, or counterparty PII.
+var grafanaROTables = []string{
+	"offers",
+	"order_lifecycle",
+	"ohlc",
+	"snapshots",
+	"snapshot_log",
+	"payment_methods",
+	"mm_cex_provider_policies",
+	"fiat_phone_heartbeats",
+}
+
+// grafanaROColumns are the strictly non-secret, non-PII analytics columns on
+// operational tables used by Grafana dashboards (e.g. business-pnl.json).
+// Sensitive JSON blobs (dex_offer_creation, counterparty_payment_info,
+// dex_fiat_arrival, cex_transaction_details, fiat_tx_push_logs.raw/title/text)
+// remain unreadable by dex_grafana_ro.
+var grafanaROColumns = []struct {
+	table   string
+	columns string
+}{
+	{
+		table: "transactions",
+		columns: "id, direction, fiat_amount, fiat_currency, cex, cex_hedging_position, dex, status, payment_method, " +
+			"trade_mode, btc_pool_target_btc, btc_required_liquidity, btc_pool_refill_status, " +
+			"cex_bitcoin_amount, cex_transaction_timestamp, cex_transaction_fee, cex_withdrawal_fee, " +
+			"cex_counter_position_fee, dex_offer_id, dex_offer_db_id, dex_offer_taken, dex_btc_release, dex_fees, " +
+			"transfer_fiat_to_cex_start_time, transfer_fiat_to_cex_arrival_time, transaction_complete, " +
+			"total_transaction_pnl, total_transaction_time_elapsed, total_transaction_volatility_in_btc_price, " +
+			"premium_over_cex_price_to_break_even_prediction, created_at, updated_at, deleted_at",
+	},
+	{
+		table:   "fiat_tx_push_logs",
+		columns: "id, received_at, updated_at, app, amount, currency, sender, status, matched_tx_id, rule_decision",
+	},
+}
+
 // RoleBootstrapConfig represents a role bootstrap config.
 type RoleBootstrapConfig struct {
 	// DatabaseName is the database name value for the role bootstrap config.
@@ -239,8 +279,12 @@ func tableExists(admin *DB, table string) bool {
 }
 
 // ensureGrafanaRORole creates/updates the SELECT-only role Grafana's Postgres
-// datasource logs in with. Unlike the app roles it is optional — skipped
-// without error while POSTGRES_GRAFANA_RO_PASSWORD is unprovisioned.
+// datasource logs in with. Like ensureMonitorPublicRole, it is rebuilt from
+// nothing on every reconciliation (default privileges revoked, REVOKE ALL, then
+// explicit table/column grants), so secret/session/PII tables and future tables
+// are never exposed to Grafana Viewers or GRAFANA_AGENT_TOKEN holders. Unlike
+// the app roles it is optional — skipped while POSTGRES_GRAFANA_RO_PASSWORD is
+// unprovisioned.
 func ensureGrafanaRORole(admin *DB, cfg RoleBootstrapConfig) error {
 	if strings.TrimSpace(cfg.GrafanaROPassword) == "" {
 		return nil
@@ -252,9 +296,24 @@ func ensureGrafanaRORole(admin *DB, cfg RoleBootstrapConfig) error {
 	statements := []string{
 		fmt.Sprintf(`GRANT CONNECT ON DATABASE "%s" TO %s`, cfg.DatabaseName, roleGrafanaRO),
 		fmt.Sprintf(`GRANT USAGE ON SCHEMA public TO %s`, roleGrafanaRO),
-		fmt.Sprintf(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO %s`, roleGrafanaRO),
-		fmt.Sprintf(`ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA public GRANT SELECT ON TABLES TO %s`,
+		// Clear the legacy default privilege on existing databases so newly
+		// migrated tables are never granted to Grafana automatically.
+		fmt.Sprintf(`ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA public REVOKE SELECT ON TABLES FROM %s`,
 			roleUnifiedAPI, roleGrafanaRO),
+		// Also revokes column privileges, so the explicit grants below are exact.
+		fmt.Sprintf(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %s`, roleGrafanaRO),
+		fmt.Sprintf(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %s`, roleGrafanaRO),
+	}
+	for _, table := range grafanaROTables {
+		if tableExists(admin, table) {
+			statements = append(statements, fmt.Sprintf(`GRANT SELECT ON public.%s TO %s`, table, roleGrafanaRO))
+		}
+	}
+	for _, grant := range grafanaROColumns {
+		if tableExists(admin, grant.table) {
+			statements = append(statements,
+				fmt.Sprintf(`GRANT SELECT (%s) ON public.%s TO %s`, grant.columns, grant.table, roleGrafanaRO))
+		}
 	}
 	for _, stmt := range statements {
 		if _, err := admin.DB.Exec(stmt); err != nil {

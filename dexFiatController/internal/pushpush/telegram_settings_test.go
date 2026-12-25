@@ -2,11 +2,13 @@ package pushpush
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"os"
 	"testing"
 	"time"
 
+	"commons/credentialcrypto"
 	"commons/telegram"
 )
 
@@ -69,12 +71,17 @@ CREATE TABLE IF NOT EXISTS telegram_settings (
 	}
 	defer func() { _, _ = store.DB().ExecContext(ctx, `DELETE FROM telegram_settings`) }()
 
-	// Seed a configured row.
+	t.Setenv("APP_ENCRYPTION_KEY", base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	encSeed, err := credentialcrypto.Encrypt("tok-seed")
+	if err != nil {
+		t.Fatalf("encrypt seed token: %v", err)
+	}
+	// Seed an encrypted row (as dexTakerController now writes).
 	if _, err := store.DB().ExecContext(ctx, `
 INSERT INTO telegram_settings (id, bot_token, chat_id, pushpush_webhook_url, config_version)
-VALUES (1, 'tok-seed', '111', 'https://example/wh', 1)
-ON CONFLICT (id) DO UPDATE SET bot_token='tok-seed', chat_id='111', pushpush_webhook_url='https://example/wh', config_version=1
-`); err != nil {
+VALUES (1, $1, '111', 'https://example/wh', 1)
+ON CONFLICT (id) DO UPDATE SET bot_token=$1, chat_id='111', pushpush_webhook_url='https://example/wh', config_version=1
+`, encSeed); err != nil {
 		t.Fatalf("seed row: %v", err)
 	}
 

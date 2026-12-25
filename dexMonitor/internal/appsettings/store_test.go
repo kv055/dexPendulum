@@ -76,9 +76,10 @@ func TestEffectiveValuePrefersDB(t *testing.T) {
 	if got := EffectiveValue(fields["A_DB_SECRET"], rows, getenv); got != "s3cr3t" {
 		t.Errorf("db secret = %q", got)
 	}
-	// File-backed fields and empty rows fall back to the environment.
+	// File-backed fields ignore stale DB rows and always read the environment.
+	rows["A_FILE_FLAG"] = Setting{Value: "stale-db-value"}
 	if got := EffectiveValue(fields["A_FILE_FLAG"], rows, getenv); got != "from-env" {
-		t.Errorf("file flag = %q", got)
+		t.Errorf("file flag = %q, want env fallback", got)
 	}
 	rows["A_DB_STRING"] = Setting{Value: "  "}
 	if got := EffectiveValue(fields["A_DB_STRING"], rows, getenv); got != "from-env" {

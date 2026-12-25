@@ -146,6 +146,27 @@ func (s *Server) WithLNDWallet(client lndWalletClient) *Server {
 	return s
 }
 
+// WithLNDChannelBackupHook registers a callback invoked right after a channel
+// open or close succeeds so static channel backups are persisted immediately.
+func (s *Server) WithLNDChannelBackupHook(fn func(context.Context)) *Server {
+	s.lndWalletMu.Lock()
+	s.lndChannelBackupHook = fn
+	s.lndWalletMu.Unlock()
+	return s
+}
+
+func (s *Server) triggerLNDChannelBackup(ctx context.Context) {
+	s.lndWalletMu.RLock()
+	hook := s.lndChannelBackupHook
+	s.lndWalletMu.RUnlock()
+	if hook == nil {
+		return
+	}
+	hookCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	hook(hookCtx)
+}
+
 func (s *Server) setLNDWallet(client lndWalletClient) {
 	s.lndWalletMu.Lock()
 	s.lndWallet = client
@@ -280,6 +301,14 @@ func (s *Server) handleLNDOpenChannel(w http.ResponseWriter, r *http.Request) {
 	if req.SatPerVbyte == 0 && req.TargetConf == 0 {
 		req.TargetConf = 3
 	}
+	if repo := s.currentRepo(); repo != nil {
+		unlock, err := repo.LockExecution(r.Context())
+		if err != nil {
+			writeError(w, http.StatusConflict, fmt.Errorf("cannot open LND channel while financial execution is active: %w", err))
+			return
+		}
+		defer unlock()
+	}
 
 	channels, err := client.ListChannels(r.Context())
 	if err != nil {
@@ -324,6 +353,8 @@ func (s *Server) handleLNDOpenChannel(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+
+	s.triggerLNDChannelBackup(r.Context())
 
 	channelPoint := ""
 	if resp.FundingTxid != "" {
@@ -394,7 +425,33 @@ func (s *Server) handleLNDCloseChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.SatPerVbyte <= 0 {
-		req.SatPerVbyte = 2
+		if est, ok := client.(interface {
+			EstimateFeeRate(context.Context, int) (int64, error)
+		}); ok {
+			rate, feeErr := est.EstimateFeeRate(r.Context(), 3)
+			if feeErr != nil {
+				writeError(w, http.StatusBadGateway, fmt.Errorf("estimate close fee rate: %w", feeErr))
+				return
+			}
+			if rate < 1 {
+				rate = 1
+			}
+			if rate > 500 {
+				writeError(w, http.StatusBadGateway, fmt.Errorf("estimated close fee rate %d sat/vB exceeds 500 sat/vB safety cap", rate))
+				return
+			}
+			req.SatPerVbyte = rate
+		} else {
+			req.SatPerVbyte = 2
+		}
+	}
+	if repo := s.currentRepo(); repo != nil {
+		unlock, err := repo.LockExecution(r.Context())
+		if err != nil {
+			writeError(w, http.StatusConflict, fmt.Errorf("cannot close LND channel while financial execution is active: %w", err))
+			return
+		}
+		defer unlock()
 	}
 
 	resp, err := client.CloseChannel(r.Context(), channelPoint, req.Force, req.SatPerVbyte)
@@ -402,6 +459,7 @@ func (s *Server) handleLNDCloseChannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, fmt.Errorf("close channel: %w", err))
 		return
 	}
+	s.triggerLNDChannelBackup(r.Context())
 
 	writeJSON(w, http.StatusOK, closeLNDChannelResponse{ClosingTxid: resp.ClosingTxid})
 }

@@ -6,6 +6,7 @@ package pushpush
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"commons/metrics"
@@ -69,6 +71,8 @@ type Server struct {
 	// metrics is the commons service registry; when set, Run serves /metrics and
 	// wraps the mux with the RED request middleware.
 	metrics *metrics.ServiceRegistry
+
+	bgWG sync.WaitGroup
 }
 
 type heartbeatLogger interface {
@@ -194,9 +198,17 @@ func (s *Server) Run(ctx context.Context) error {
 	s.registerRoutes(mux)
 	if !s.captureOnly {
 		// Hot-reload the shared Telegram bot config from the DB row.
-		go runTelegramSettingsPoller(ctx, s.store.DB(), s.tg, s.cfg.HTTPClient, s.telegramVersion)
-		go s.emailReader.Run(ctx)
+		s.bgWG.Add(3)
 		go func() {
+			defer s.bgWG.Done()
+			runTelegramSettingsPoller(ctx, s.store.DB(), s.tg, s.cfg.HTTPClient, s.telegramVersion)
+		}()
+		go func() {
+			defer s.bgWG.Done()
+			s.emailReader.Run(ctx)
+		}()
+		go func() {
+			defer s.bgWG.Done()
 			if err := s.ingestion.RetryPendingConfirmations(ctx); err != nil {
 				log.Printf("pushpush: retry pending payment confirmations: %v", err)
 			}
@@ -227,11 +239,28 @@ func (s *Server) Run(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		return srv.Shutdown(shutdownCtx)
+		err := srv.Shutdown(shutdownCtx)
+		s.waitBackground(15 * time.Second)
+		return err
 	case err := <-errCh:
 		return err
+	}
+}
+
+func (s *Server) waitBackground(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		s.bgWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		log.Printf("pushpush: warning: background workers did not drain within %s", timeout)
 	}
 }
 
@@ -482,7 +511,9 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.recordCallbackAttempt(r.Context(), CallbackAttempt{Endpoint: "notify", Outcome: "accepted", StatusCode: http.StatusAccepted, App: n.App})
+	s.bgWG.Add(1)
 	go func() {
+		defer s.bgWG.Done()
 		if err := s.ingestion.Process(context.Background(), receipt); err != nil {
 			log.Printf("payment ingestion: process push signal: %v", err)
 		}
@@ -500,11 +531,23 @@ func (s *Server) recordCallbackAttempt(ctx context.Context, attempt CallbackAtte
 }
 
 func (s *Server) authorizeNotify(r *http.Request) bool {
-	return s.captureOnly || (s.cfg.NotifySecret != "" && r.Header.Get("X-Webhook-Secret") == s.cfg.NotifySecret)
+	if s.captureOnly {
+		return true
+	}
+	if s.cfg.NotifySecret == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Webhook-Secret")), []byte(s.cfg.NotifySecret)) == 1
 }
 
 func (s *Server) authorizeHeartbeat(r *http.Request) bool {
-	return s.captureOnly || (s.cfg.NotifySecret != "" && r.Header.Get("X-Webhook-Secret") == s.cfg.NotifySecret)
+	if s.captureOnly {
+		return true
+	}
+	if s.cfg.NotifySecret == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Webhook-Secret")), []byte(s.cfg.NotifySecret)) == 1
 }
 
 // appFromUserAgent maps forwarder User-Agents to a stable app key. Forwarders

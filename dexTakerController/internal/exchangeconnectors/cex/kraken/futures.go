@@ -27,11 +27,39 @@ const (
 // FuturesClient adapts Kraken's official derivatives SDK. Its REST and WebSocket
 // implementations own request signing and transport.
 type FuturesClient struct {
-	rest      *derivatives.REST
-	apiKey    string
-	apiSecret string
-	nonce     *krakenapi.EpochCounter
-	http      *http.Client
+	rest       *derivatives.REST
+	apiKey     string
+	apiSecret  string
+	nonce      *krakenapi.EpochCounter
+	http       *http.Client
+	instrument string
+}
+
+// WithInstrument configures the linear Kraken Futures perpetual contract used
+// by CheckInstrument, CurrentPosition, and StreamPositions (defaults to PF_XBTUSD).
+func (c *FuturesClient) WithInstrument(symbol string) *FuturesClient {
+	if sym := strings.ToUpper(strings.TrimSpace(symbol)); sym != "" {
+		c.instrument = sym
+	}
+	return c
+}
+
+func (c *FuturesClient) activeInstrument() string {
+	if sym := strings.ToUpper(strings.TrimSpace(c.instrument)); sym != "" {
+		return sym
+	}
+	return hedgeInstrument
+}
+
+func krakenSupportedLinearInstrument(symbol string) (string, string, bool) {
+	switch strings.ToUpper(strings.TrimSpace(symbol)) {
+	case "PF_XBTUSD":
+		return "PF_XBTUSD", "USD", true
+	case "PF_XBTEUR":
+		return "PF_XBTEUR", "EUR", true
+	default:
+		return "", "", false
+	}
 }
 
 type FuturesAPIKeyInfo struct {
@@ -126,9 +154,11 @@ func (c *FuturesClient) CloseOrder(ctx context.Context, symbol, side string, btc
 }
 
 func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btcNotional float64, clientOrderID string, reduceOnly bool) (*cex.FuturesOrderResult, error) {
-	if (side != "short" && side != "long") || symbol != hedgeInstrument || !validLinearSize(btcNotional) {
-		return nil, fmt.Errorf("kraken futures: require %s in whole 0.0001 BTC lots", hedgeInstrument)
+	canonicalSymbol, _, supported := krakenSupportedLinearInstrument(symbol)
+	if (side != "short" && side != "long") || !supported || !validLinearSize(btcNotional) {
+		return nil, fmt.Errorf("kraken futures: require supported linear BTC perpetual (PF_XBTUSD/PF_XBTEUR) in whole 0.0001 BTC lots")
 	}
+	symbol = canonicalSymbol
 	krakenSide := "sell"
 	if side == "long" {
 		krakenSide = "buy"
@@ -230,9 +260,11 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 		if orderID == "" && !strings.EqualFold(strings.TrimSpace(entry.Order.ClientOrderID), clientOrderID) {
 			continue
 		}
-		if symbol != hedgeInstrument || !strings.EqualFold(entry.Order.Symbol, symbol) {
+		canonicalSymbol, _, supported := krakenSupportedLinearInstrument(symbol)
+		if !supported || !strings.EqualFold(entry.Order.Symbol, canonicalSymbol) {
 			return nil, fmt.Errorf("kraken futures: unexpected order instrument %q", entry.Order.Symbol)
 		}
+		symbol = canonicalSymbol
 		// Both fields describe the same cumulative fill in native BTC units.
 		filledBTC := entry.Order.Filled
 		if filledBTC == 0 {
@@ -302,8 +334,12 @@ func validLinearSize(btc float64) bool {
 
 // CheckInstrument is read-only and runs before the spot purchase.
 func (c *FuturesClient) CheckInstrument(ctx context.Context, btc float64) error {
+	inst, wantQuote, supported := krakenSupportedLinearInstrument(c.activeInstrument())
+	if !supported {
+		return fmt.Errorf("kraken futures: unsupported instrument %q", c.activeInstrument())
+	}
 	if !validLinearSize(btc) {
-		return fmt.Errorf("kraken futures: %s requires whole 0.0001 BTC lots", hedgeInstrument)
+		return fmt.Errorf("kraken futures: %s requires whole 0.0001 BTC lots", inst)
 	}
 	type instrument struct {
 		Symbol, Type, Base, Quote                 string
@@ -320,16 +356,20 @@ func (c *FuturesClient) CheckInstrument(ctx context.Context, btc float64) error 
 		return err
 	}
 	for _, v := range resp.Result.Instruments {
-		if resp.Result.Result == "success" && v.Symbol == hedgeInstrument && v.Type == "flexible_futures" && v.Base == "BTC" && v.Quote == "USD" && v.ContractSize == 1 && v.ContractValueTradePrecision == 4 && v.MaxPositionSize >= btc && v.Tradeable && !v.Suspended && !v.PostOnly && !v.IsExpired {
+		if resp.Result.Result == "success" && v.Symbol == inst && v.Type == "flexible_futures" && v.Base == "BTC" && strings.EqualFold(v.Quote, wantQuote) && v.ContractSize == 1 && v.ContractValueTradePrecision == 4 && v.MaxPositionSize >= btc && v.Tradeable && !v.Suspended && !v.PostOnly && !v.IsExpired {
 			return nil
 		}
 	}
-	return fmt.Errorf("kraken futures: %s unavailable or contract specification changed", hedgeInstrument)
+	return fmt.Errorf("kraken futures: %s unavailable or contract specification changed", inst)
 }
 
 // CurrentPosition uses the official SDK's authenticated request construction for
 // the endpoint that is not modelled by v2.0.0 yet.
 func (c *FuturesClient) CurrentPosition(ctx context.Context) (cex.HedgePositionUpdate, error) {
+	inst, quote, supported := krakenSupportedLinearInstrument(c.activeInstrument())
+	if !supported {
+		return cex.HedgePositionUpdate{}, fmt.Errorf("kraken futures: unsupported instrument %q", c.activeInstrument())
+	}
 	type position struct {
 		Side, Symbol string
 		Price, Size  float64
@@ -348,9 +388,9 @@ func (c *FuturesClient) CurrentPosition(ctx context.Context) (cex.HedgePositionU
 	if resp.Result.OpenPositions == nil {
 		return cex.HedgePositionUpdate{}, fmt.Errorf("kraken futures: missing open positions")
 	}
-	update := cex.HedgePositionUpdate{Venue: "kraken_futures", Instrument: hedgeInstrument, Side: "flat", Currency: "USD", UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
+	update := cex.HedgePositionUpdate{Venue: "kraken_futures", Instrument: inst, Side: "flat", Currency: quote, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
 	for _, pos := range resp.Result.OpenPositions {
-		if !strings.EqualFold(pos.Symbol, hedgeInstrument) {
+		if !strings.EqualFold(pos.Symbol, inst) {
 			continue
 		}
 		update.Side, update.EntryPrice = strings.ToLower(pos.Side), pos.Price

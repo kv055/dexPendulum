@@ -111,14 +111,15 @@ type AcceptResult struct {
 
 // Service quotes, accepts, and runs durable Bisq v1 bid execution.
 type Service struct {
-	daemon      Daemon
-	store       Store
-	whitelist   WhitelistFetcher
-	runner      Runner
-	now         func() time.Time
-	enqueue     func(uint)
-	enabled     bool
-	routeQuoter RouteQuoter
+	daemon         Daemon
+	store          Store
+	whitelist      WhitelistFetcher
+	runner         Runner
+	now            func() time.Time
+	enqueue        func(uint)
+	enabled        bool
+	workersEnabled bool
+	routeQuoter    RouteQuoter
 }
 
 func New(daemon Daemon, store Store, whitelist WhitelistFetcher, runner Runner) *Service {
@@ -126,8 +127,22 @@ func New(daemon Daemon, store Store, whitelist WhitelistFetcher, runner Runner) 
 	return svc
 }
 
-// Enabled is a deployment gate, not a bypass for connector readiness checks.
-func (s *Service) WithEnabled(enabled bool) *Service { s.enabled = enabled; return s }
+// Enabled is a deployment gate for new Bisq trade acceptance, not a bypass for
+// connector readiness checks. Setting enabled also sets workersEnabled by
+// default; call WithWorkerEnabled separately to run drain-only recovery while
+// pausing new trade intake.
+func (s *Service) WithEnabled(enabled bool) *Service {
+	s.enabled = enabled
+	s.workersEnabled = enabled
+	return s
+}
+
+// WithWorkerEnabled controls whether already-accepted Bisq execution runs
+// continue advancing and settling even when new trade acceptance is paused.
+func (s *Service) WithWorkerEnabled(enabled bool) *Service {
+	s.workersEnabled = enabled
+	return s
+}
 
 func (s *Service) WithNow(now func() time.Time) *Service {
 	s.now = now
@@ -417,7 +432,7 @@ func (s *Service) RunPeriodic(ctx context.Context, interval time.Duration) {
 
 func (s *Service) resume(ctx context.Context) {
 	store, ok := s.store.(DurableStore)
-	if !s.enabled || !ok {
+	if !s.workersEnabled || !ok {
 		return
 	}
 	rows, err := store.ListBisqRuns(ctx)

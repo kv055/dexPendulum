@@ -166,6 +166,8 @@ function renderWorkspace(offers: Offer[] = []) {
   const cexPermissions: CEXPermissionsContextValue = {
     exchanges: [{
       account_id: 7, provider: 'Kraken', exchange: 'kraken', cost_supported: true, execution_supported: true, active_key_count: 1, permissions_checked_at: null,
+      default_hedge_instrument: 'PF_XBTUSD',
+      active_hedge_instrument: 'PF_XBTUSD',
       policy: { spot_enabled: true, hedge_enabled: true },
       spot: { supported: true, policy_enabled: true, available: true, effective_enabled: true, blocking_permissions: [], blockers: [] },
       hedge: { supported: true, policy_enabled: true, available: true, effective_enabled: true, blocking_permissions: [], blockers: [] },
@@ -732,5 +734,13 @@ describe('LiquidityWorkspace', () => {
     expect(screen.getByRole('button', { name: 'Create Magma order' })).toHaveProperty('disabled', true);
     await user.click(screen.getByRole('button', { name: 'Create Magma order' }));
     expect(createMagmaLSPOrder).not.toHaveBeenCalled();
+  });
+
+  it('shows read-only active futures hedge instrument in the expanded CEX Spot & Hedge card', async () => {
+    const user = userEvent.setup();
+    renderWorkspace();
+
+    await user.click(await screen.findByRole('button', { name: 'Expand CEX inventory' }));
+    expect(await screen.findByText('Futures · PF_XBTUSD (default)')).toBeTruthy();
   });
 });

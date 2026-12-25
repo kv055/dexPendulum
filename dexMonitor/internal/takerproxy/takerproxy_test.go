@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestForwardJSONPreservesPathQueryParams(t *testing.T) {
@@ -141,5 +142,31 @@ func TestForwardJSONForwardsBisqFormPath(t *testing.T) {
 	proxy.ForwardJSON(rec, req, "/api/bisq/payment-methods/REVOLUT/form")
 	if gotPath != "/api/bisq/payment-methods/REVOLUT/form" || rec.Code != http.StatusOK {
 		t.Fatalf("path/status = %q %d", gotPath, rec.Code)
+	}
+}
+
+func TestForwardJSONForwardsIdempotencyKeyAndTimeoutOverride(t *testing.T) {
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("Idempotency-Key")
+		time.Sleep(120 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	proxy := New(srv.URL)
+	proxy.Client = &http.Client{Timeout: 40 * time.Millisecond}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/taker-controller/cex/tradeflow", strings.NewReader(`{}`))
+	req.Header.Set("Idempotency-Key", "idem-abc-123")
+	rec := httptest.NewRecorder()
+	proxy.ForwardJSONWithTimeout(rec, req, "/api/cex/tradeflow", 2*time.Second)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	if gotKey != "idem-abc-123" {
+		t.Fatalf("Idempotency-Key = %q, want idem-abc-123", gotKey)
 	}
 }

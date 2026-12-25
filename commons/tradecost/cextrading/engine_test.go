@@ -207,13 +207,13 @@ func TestBestZeroAmountReturnsFalse(t *testing.T) {
 }
 
 func TestCoupledHedgePinsPairedVenueMap(t *testing.T) {
-	// Guards the coupling data: kraken/coinbase have paired perps; binance/bitstamp
-	// do not (so they fall back to evaluating all venues).
-	if cexToHedgeVenue["kraken"] == "" || cexToHedgeVenue["coinbase"] == "" {
-		t.Fatal("kraken and coinbase must have paired hedge venues")
+	// Guards the coupling data: kraken/coinbase/binance have paired perps;
+	// bitstamp does not (so bitstamp falls back to evaluating all venues).
+	if cexToHedgeVenue["kraken"] == "" || cexToHedgeVenue["coinbase"] == "" || cexToHedgeVenue["binance"] == "" {
+		t.Fatal("kraken, coinbase, and binance must have paired hedge venues")
 	}
-	if _, ok := cexToHedgeVenue["binance"]; ok {
-		t.Fatal("binance must not have a paired hedge venue")
+	if _, ok := cexToHedgeVenue["bitstamp"]; ok {
+		t.Fatal("bitstamp must not have a paired hedge venue")
 	}
 }
 

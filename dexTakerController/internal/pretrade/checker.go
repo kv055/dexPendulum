@@ -31,6 +31,7 @@ type BidChecker struct {
 	communication     CommunicationGateway
 	fiatController    FiatControllerChecker
 	dexConnections    DexConnectionChecker
+	hedgeMargin       HedgeMarginChecker
 	walletMu          sync.RWMutex
 	wallet            WalletSource
 	btcBalance        BTCBalanceSource
@@ -158,6 +159,12 @@ func (c *BidChecker) SetDexConnections(checker DexConnectionChecker) {
 	c.dexConnections = checker
 }
 
+// SetHedgeMargin enables the pre-trade futures margin balance check in
+// hedgefull mode.
+func (c *BidChecker) SetHedgeMargin(checker HedgeMarginChecker) {
+	c.hedgeMargin = checker
+}
+
 func (c *BidChecker) SetChatTemplates(fetcher ChatTemplateFetcher) {
 	c.chatTemplates = fetcher
 }
@@ -219,6 +226,11 @@ func (c *BidChecker) Run(ctx context.Context, p Params) Report {
 	appendResult(&report, namedCheck{"capital", capitalLabel, func() error {
 		return c.checkCapital(ctx, provider, p.FiatCurrency, p.RequiredCapital, tradeMode)
 	}})
+	if !isHedgeless && c.hedgeMargin != nil && strings.TrimSpace(p.HedgeVenue) != "" && p.HedgeNotionalBTC > 0 {
+		appendResult(&report, namedCheck{"hedge_margin", "Futures hedge margin", func() error {
+			return c.hedgeMargin.CheckHedgeMargin(ctx, p.HedgeVenue, p.HedgeNotionalBTC, p.HedgeLeverage, p.QuotedReferencePrice)
+		}})
+	}
 	// Hedgeless: total LND pool must cover position + deposit (all DEXes).
 	// Swap routes also run lightning_liquidity for directional channel capacity.
 	if isHedgeless {

@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dexTakerController/internal/bitcoin"
@@ -41,6 +42,42 @@ type Worker struct {
 	lnd       dexaccount.LNDRelay
 	liquidity relayLiquidity
 	satPerVb  int64
+	anomaly   anomalyAlerter
+	alertMu   sync.Mutex
+	alerted   map[string]struct{}
+}
+
+type anomalyAlerter interface {
+	NotifyAnomaly(ctx context.Context, exchange, tradeID, reason, detail string) error
+}
+
+// WithAnomalyNotifier wires operator Telegram alerts whenever a relay parks a
+// transaction for manual review or observes a failed CEX withdrawal.
+func (w *Worker) WithAnomalyNotifier(a anomalyAlerter) *Worker {
+	w.anomaly = a
+	return w
+}
+
+func (w *Worker) notifyReview(tx *db.Transaction, reason, detail string) {
+	if w == nil || w.anomaly == nil || tx == nil {
+		return
+	}
+	key := fmt.Sprintf("%d:%s", tx.ID, tx.Status)
+	w.alertMu.Lock()
+	if w.alerted == nil {
+		w.alerted = make(map[string]struct{})
+	}
+	if _, seen := w.alerted[key]; seen {
+		w.alertMu.Unlock()
+		return
+	}
+	w.alerted[key] = struct{}{}
+	w.alertMu.Unlock()
+	alertCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := w.anomaly.NotifyAnomaly(alertCtx, string(tx.Dex), fmt.Sprint(tx.ID), reason, detail); err != nil {
+		log.Printf("dexrelay: tx %d anomaly alert failed: %v", tx.ID, err)
+	}
 }
 type invoiceDecoder interface {
 	DecodeInvoice(context.Context, string) (*lnd.DecodedInvoice, error)
@@ -48,6 +85,35 @@ type invoiceDecoder interface {
 
 type labeledSender interface {
 	SendOnChainWithLabel(ctx context.Context, address string, amountSat, satPerVbyte int64, label string) (string, error)
+}
+
+type feeRateEstimator interface {
+	EstimateFeeRate(ctx context.Context, confTarget int) (int64, error)
+}
+
+const (
+	relayOnChainConfTarget    = 2
+	relayMaxOnChainFeeSatPerV = int64(500)
+)
+
+func (w *Worker) resolveOnChainFeeRate(ctx context.Context) (int64, error) {
+	if est, ok := w.lnd.(feeRateEstimator); ok {
+		rate, err := est.EstimateFeeRate(ctx, relayOnChainConfTarget)
+		if err != nil {
+			return 0, fmt.Errorf("estimate on-chain fee rate: %w", err)
+		}
+		if rate < 1 {
+			rate = 1
+		}
+		if rate > relayMaxOnChainFeeSatPerV {
+			return 0, fmt.Errorf("estimated on-chain fee rate %d sat/vB exceeds safety cap %d sat/vB", rate, relayMaxOnChainFeeSatPerV)
+		}
+		return rate, nil
+	}
+	if w.satPerVb > 0 {
+		return w.satPerVb, nil
+	}
+	return 2, nil
 }
 
 // onchainSendFinder and lightningPaymentQuerier reconcile a recorded relay
@@ -256,6 +322,14 @@ func (w *Worker) confirmWithdrawal(ctx context.Context, tx *db.Transaction) erro
 		return err
 	}
 	proof, err := cexaccount.VerifyWithdrawal(ctx, w.btc, status, wd.Provider, wd.WithdrawalID, wd.TxHash, address, tx.CexBitcoinAmount)
+	if errors.Is(err, cexaccount.ErrWithdrawalFailed) {
+		tx.SetStatus(db.StatusCexTradeflowNeedsReview, err.Error())
+		if saveErr := w.repo.UpdateTransaction(tx); saveErr != nil {
+			return fmt.Errorf("%v; persist CexTradeflowNeedsReview: %w", err, saveErr)
+		}
+		w.notifyReview(tx, "CEX withdrawal failed — manual review required", err.Error())
+		return err
+	}
 	if err != nil || proof == nil {
 		return err
 	}
@@ -272,8 +346,13 @@ func (w *Worker) confirmWithdrawal(ctx context.Context, tx *db.Transaction) erro
 	if tx.Dex != db.DexBisq2 {
 		required := math.Max(meta.ResolvedRoute.BTCAmount, meta.ResolvedRoute.RequiredBTCLiquidity)
 		if int64(proof.AmountSats) < dexaccount.BTCToSats(required) {
-			tx.SetStatus(db.StatusCexTradeflowNeedsReview, fmt.Sprintf("withdrawal delivered %d sats, need %d sats before taking the offer", proof.AmountSats, dexaccount.BTCToSats(required)))
-			return w.repo.UpdateTransaction(tx)
+			reason := fmt.Sprintf("withdrawal delivered %d sats, need %d sats before taking the offer", proof.AmountSats, dexaccount.BTCToSats(required))
+			tx.SetStatus(db.StatusCexTradeflowNeedsReview, reason)
+			if saveErr := w.repo.UpdateTransaction(tx); saveErr != nil {
+				return saveErr
+			}
+			w.notifyReview(tx, "CEX withdrawal arrived short — manual review required", reason)
+			return nil
 		}
 	}
 	tx.SetStatus(db.StatusCexCryptoWithdrawalArrived, "")
@@ -358,6 +437,7 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 				if persistErr := w.repo.UpdateTransaction(tx); persistErr != nil {
 					return fmt.Errorf("prepare RoboSats outbound liquidity: %v; persist review status: %w", err, persistErr)
 				}
+				w.notifyReview(tx, "Liquidity preparation parked for manual review", err.Error())
 			}
 			return fmt.Errorf("prepare RoboSats outbound liquidity: %w", err)
 		}
@@ -523,6 +603,13 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 	if depositAddr == "" && invoice == "" {
 		return w.parkTakenFundingReview(tx, fmt.Errorf("no deposit address or invoice available for relay"))
 	}
+	if depositAddr != "" {
+		feeRate, feeErr := w.resolveOnChainFeeRate(ctx)
+		if feeErr != nil {
+			return w.parkTakenFundingReview(tx, feeErr)
+		}
+		relayDetails.SatPerVbyte = feeRate
+	}
 
 	// Persist the payment intent BEFORE any broadcast. If the DB is down the
 	// persist fails and nothing is sent, so a run can never leave an
@@ -543,7 +630,7 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		if !ok || !valid {
 			return w.parkTakenFundingReview(tx, fmt.Errorf("cannot send a traceable on-chain relay"))
 		}
-		txid, sendErr := sender.SendOnChainWithLabel(ctx, depositAddr, relayDetails.AmountSat, w.satPerVb, intent.Label)
+		txid, sendErr := sender.SendOnChainWithLabel(ctx, depositAddr, relayDetails.AmountSat, relayDetails.SatPerVbyte, intent.Label)
 		if sendErr == nil && strings.TrimSpace(txid) == "" {
 			sendErr = fmt.Errorf("missing transaction ID")
 		}
@@ -707,6 +794,7 @@ func (w *Worker) parkTakenFundingReview(tx *db.Transaction, cause error) error {
 	if err := w.repo.UpdateTransaction(tx); err != nil {
 		return fmt.Errorf("%v; persist DexTakenFundingNeedsReview: %w", cause, err)
 	}
+	w.notifyReview(tx, "DEX funding parked for manual review", cause.Error())
 	return cause
 }
 
@@ -918,6 +1006,7 @@ func (w *Worker) parkBroadcastWithReceipt(tx *db.Transaction, meta db.DexOfferMe
 	if err := w.repo.UpdateTransaction(tx); err != nil {
 		return fmt.Errorf("%v; persist DexTakenFundingNeedsReview: %w", cause, err)
 	}
+	w.notifyReview(tx, "DEX broadcast parked with receipt — manual review required", reason)
 	return cause
 }
 

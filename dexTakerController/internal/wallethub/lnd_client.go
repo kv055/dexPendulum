@@ -16,6 +16,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dexTakerController/internal/metrics"
@@ -28,6 +29,7 @@ type Client struct {
 	httpClient                  *http.Client
 	walletJustInitialized       bool
 	generatedCipherSeedMnemonic []string
+	backupMu                    sync.RWMutex
 	lastExportedChannelBackup   []byte
 	lastExportedChannelCount    int
 }
@@ -58,6 +60,12 @@ type InitConfig struct {
 	RecoveryWindow int32
 	// ChannelBackupRestore is an optional static channel backup blob from Postgres.
 	ChannelBackupRestore []byte
+	// ChannelBackupRestoreCount is the channel count recorded alongside ChannelBackupRestore.
+	ChannelBackupRestoreCount int
+	// PersistGeneratedSeed, when set, is called with a newly generated 24-word
+	// aezeed BEFORE /v1/initwallet is invoked so wallet.db is never created
+	// without a durable seed backup in Postgres.
+	PersistGeneratedSeed func(ctx context.Context, mnemonic string) error
 }
 
 // New initialises the LND client, waits for LND to be reachable,
@@ -108,7 +116,7 @@ func New(
 		return nil, fmt.Errorf("loading macaroon after LND RPC readiness: %w", err)
 	}
 
-	if err := c.syncChannelBackups(ctx, initCfg.ChannelBackupRestore); err != nil {
+	if err := c.syncChannelBackupsWithCount(ctx, initCfg.ChannelBackupRestore, initCfg.ChannelBackupRestoreCount); err != nil {
 		return nil, fmt.Errorf("syncing channel backups: %w", err)
 	}
 
@@ -137,7 +145,14 @@ func (c *Client) LastExportedChannelBackup() ([]byte, int) {
 	if c == nil {
 		return nil, 0
 	}
-	return c.lastExportedChannelBackup, c.lastExportedChannelCount
+	c.backupMu.RLock()
+	defer c.backupMu.RUnlock()
+	if len(c.lastExportedChannelBackup) == 0 {
+		return nil, c.lastExportedChannelCount
+	}
+	out := make([]byte, len(c.lastExportedChannelBackup))
+	copy(out, c.lastExportedChannelBackup)
+	return out, c.lastExportedChannelCount
 }
 
 // ExportChannelBackup refreshes the static channel backup snapshot from LND.
@@ -211,14 +226,49 @@ type restoreChanBackupResponse struct {
 }
 
 func (c *Client) syncChannelBackups(ctx context.Context, restoreFrom []byte) error {
-	if c.walletJustInitialized && len(restoreFrom) > 0 {
+	return c.syncChannelBackupsWithCount(ctx, restoreFrom, 0)
+}
+
+func (c *Client) syncChannelBackupsWithCount(ctx context.Context, restoreFrom []byte, restoreCount int) error {
+	restore := func() error {
+		// RestoreChannelBackups requires the chain backend and channel subsystem
+		// to be active (SERVER_ACTIVE), not merely WalletUnlocker/RPC_ACTIVE.
+		if state, err := c.getState(ctx); err == nil && state != "SERVER_ACTIVE" {
+			fmt.Printf("lnd: state=%s, waiting for SERVER_ACTIVE before restoring channel backups...\n", state)
+			if err := c.waitState(ctx, "SERVER_ACTIVE"); err != nil {
+				return fmt.Errorf("wait for SERVER_ACTIVE before restore: %w", err)
+			}
+		}
 		restored, err := c.RestoreChannelBackups(ctx, restoreFrom)
 		if err != nil {
 			return fmt.Errorf("restore channel backups: %w", err)
 		}
 		fmt.Printf("lnd: restored %d channel backup(s) from database\n", restored)
+		return nil
 	}
-	return c.exportChannelBackup(ctx)
+
+	if c.walletJustInitialized && len(restoreFrom) > 0 {
+		if err := restore(); err != nil {
+			return err
+		}
+		return c.exportChannelBackup(ctx)
+	}
+	if err := c.exportChannelBackup(ctx); err != nil {
+		return err
+	}
+	// If LND crashed between initwallet and RestoreChannelBackups, the wallet
+	// restarts LOCKED (walletJustInitialized=false) with zero channels while
+	// Postgres still holds a non-empty SCB. Retry restore automatically.
+	if !c.walletJustInitialized && len(restoreFrom) > 0 && restoreCount > 0 {
+		_, liveCount := c.LastExportedChannelBackup()
+		if liveCount == 0 {
+			if err := restore(); err != nil {
+				return err
+			}
+			return c.exportChannelBackup(ctx)
+		}
+	}
+	return nil
 }
 
 func (c *Client) exportChannelBackup(ctx context.Context) error {
@@ -230,9 +280,88 @@ func (c *Client) exportChannelBackup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	c.backupMu.Lock()
 	c.lastExportedChannelBackup = raw
 	c.lastExportedChannelCount = channelCount
+	c.backupMu.Unlock()
 	return nil
+}
+
+// VerifyChannelBackups asks LND to cryptographically validate a stored
+// multi-channel SCB against the active wallet's channels (POST /v1/channels/backup/verify).
+func (c *Client) VerifyChannelBackups(ctx context.Context, multiChanBackup []byte) error {
+	if c == nil {
+		return fmt.Errorf("LND client is not configured")
+	}
+	if len(multiChanBackup) == 0 {
+		return fmt.Errorf("multi-channel backup is empty")
+	}
+	req := ChanBackupSnapshot{
+		MultiChanBackup: &MultiChanBackup{
+			MultiChanBackup: base64.StdEncoding.EncodeToString(multiChanBackup),
+		},
+	}
+	return c.post(ctx, "/v1/channels/backup/verify", req, nil)
+}
+
+// SubscribeChannelBackups opens a streaming GET /v1/channels/backup/subscribe
+// connection and invokes onBackup whenever LND emits a new static channel
+// backup (channel open, close, or funding update). It returns when ctx is
+// cancelled or the stream ends/errors.
+func (c *Client) SubscribeChannelBackups(ctx context.Context, onBackup func(raw []byte, channelCount int)) error {
+	if c == nil || c.httpClient == nil {
+		return fmt.Errorf("LND client is not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.host, "/")+"/v1/channels/backup/subscribe", nil)
+	if err != nil {
+		return err
+	}
+	if c.macaroon != "" {
+		req.Header.Set("Grpc-Metadata-macaroon", c.macaroon)
+	}
+	streamClient := &http.Client{Transport: c.httpClient.Transport}
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return newLNDAPIError(http.MethodGet, "/v1/channels/backup/subscribe", resp.StatusCode, body)
+	}
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var frame struct {
+			Result *ChanBackupSnapshot `json:"result"`
+			Error  json.RawMessage     `json:"error"`
+		}
+		if err := dec.Decode(&frame); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("read channel backup stream: %w", err)
+		}
+		if len(frame.Error) > 0 && string(frame.Error) != "null" {
+			return newLNDAPIError(http.MethodGet, "/v1/channels/backup/subscribe", resp.StatusCode, frame.Error)
+		}
+		if frame.Result == nil {
+			continue
+		}
+		raw, count, err := multiBackupBytes(frame.Result)
+		if err != nil {
+			return err
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		c.backupMu.Lock()
+		c.lastExportedChannelBackup = append([]byte(nil), raw...)
+		c.lastExportedChannelCount = count
+		c.backupMu.Unlock()
+		if onBackup != nil {
+			onBackup(append([]byte(nil), raw...), count)
+		}
+	}
 }
 
 // ExportAllChannelBackups returns static channel backups for all known channels.
@@ -310,6 +439,11 @@ func (c *Client) handleWalletState(
 				mnemonic, err := c.genSeed(ctx, cfg.AEZEEDPassphrase)
 				if err != nil {
 					return fmt.Errorf("generating cipher seed: %w", err)
+				}
+				if cfg.PersistGeneratedSeed != nil {
+					if err := cfg.PersistGeneratedSeed(ctx, strings.Join(mnemonic, " ")); err != nil {
+						return fmt.Errorf("persisting generated cipher seed before wallet init: %w", err)
+					}
 				}
 				cfg.CipherSeedMnemonic = mnemonic
 				c.generatedCipherSeedMnemonic = append([]string(nil), mnemonic...)
@@ -862,6 +996,9 @@ func (c *Client) PayInvoice(
 	paymentRequest string,
 	feeLimitSat int64,
 ) (*PayInvoiceResponse, error) {
+	if feeLimitSat < 0 {
+		return nil, fmt.Errorf("negative routing fee limit: %d", feeLimitSat)
+	}
 	req := PayInvoiceRequest{
 		PaymentRequest: paymentRequest,
 		FeeLimit:       &PayFeeLimit{Fixed: strconv.FormatInt(feeLimitSat, 10)},
@@ -901,11 +1038,15 @@ func (c *Client) ChannelBalance(ctx context.Context) (*ChannelBalanceResponse, e
 // ── HTTP internals ────────────────────────────────────────────────────────────
 
 func (c *Client) get(ctx context.Context, path string, out any) error {
+	return c.getWithLimit(ctx, path, 1<<20, out)
+}
+
+func (c *Client) getWithLimit(ctx context.Context, path string, maxBytes int64, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.host+path, nil)
 	if err != nil {
 		return err
 	}
-	return c.do(req, out)
+	return c.doWithLimit(req, maxBytes, out)
 }
 
 func (c *Client) post(ctx context.Context, path string, body, out any) error {
@@ -934,6 +1075,10 @@ func (c *Client) delete(ctx context.Context, path string, out any) error {
 }
 
 func (c *Client) do(req *http.Request, out any) error {
+	return c.doWithLimit(req, 1<<20, out)
+}
+
+func (c *Client) doWithLimit(req *http.Request, maxBytes int64, out any) error {
 	if c.macaroon != "" {
 		req.Header.Set("Grpc-Metadata-macaroon", c.macaroon)
 	}
@@ -944,7 +1089,10 @@ func (c *Client) do(req *http.Request, out any) error {
 	}
 	defer resp.Body.Close()
 
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if maxBytes <= 0 {
+		maxBytes = 1 << 20
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err != nil {
 		return fmt.Errorf("reading response body: %w", err)
 	}

@@ -10,9 +10,54 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var botTokenPathRE = regexp.MustCompile(`/bot[^/\s"']+`)
+
+func redactTokenString(s, token string) string {
+	s = botTokenPathRE.ReplaceAllString(s, "/bot<REDACTED>")
+	if token = strings.TrimSpace(token); token != "" {
+		s = strings.ReplaceAll(s, token, "<REDACTED>")
+	}
+	return s
+}
+
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+// redactTokenError strips Telegram bot tokens from transport/URL errors while
+// preserving errors.Is/errors.As matching (e.g. context.DeadlineExceeded, net.Error).
+func redactTokenError(err error, token string) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		sanitized := *urlErr
+		sanitized.URL = redactTokenString(urlErr.URL, token)
+		if sanitized.Err != nil {
+			cleanedInner := redactTokenString(sanitized.Err.Error(), token)
+			if cleanedInner != sanitized.Err.Error() {
+				sanitized.Err = &redactedError{msg: cleanedInner, err: sanitized.Err}
+			}
+		}
+		return &sanitized
+	}
+	cleaned := redactTokenString(err.Error(), token)
+	if cleaned == err.Error() {
+		return err
+	}
+	return &redactedError{msg: cleaned, err: err}
+}
 
 // Client sends messages and answers callback queries via the Telegram Bot API.
 // A nil client (from NewClient when token/chatID empty) disables outbound traffic.
@@ -88,12 +133,12 @@ func postWithToken(ctx context.Context, token, method string, body map[string]an
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("https://api.telegram.org/bot%s/%s", token, method), bytes.NewReader(b))
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, redactTokenError(err, token)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, redactTokenError(err, token)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -132,11 +177,12 @@ func (c *Client) post(ctx context.Context, method string, body map[string]any) (
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.api(method), bytes.NewReader(b))
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, redactTokenError(err, c.token)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.client.Do(req)
 	if err != nil {
+		err = redactTokenError(err, c.token)
 		recordAPICall(method, 0, err)
 		return nil, 0, err
 	}

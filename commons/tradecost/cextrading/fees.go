@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -315,12 +316,22 @@ func parseKrakenTakerFee(raw json.RawMessage) (float64, error) {
 }
 
 // fetchBinance fetches the user's taker fee via the official Spot SDK
-// (GET /api/v3/account/commission) for BTCUSDT. The API returns the fee already
-// as a fraction (e.g. "0.001" = 0.1%); the effective per-symbol rate includes
-// BNB discounts and matches what the account actually pays.
+// (GET /api/v3/account/commission) for BINANCE_FEE_SYMBOL (default BTCEUR,
+// falling back to BTCUSDT only if BTCEUR is rejected as an invalid symbol).
+// The API returns the fee already as a fraction (e.g. "0.001" = 0.1%); the
+// effective per-symbol rate reflects account tier and matches what the account
+// actually pays on EUR spot pairs.
 func (f *takerFeeFetcher) fetchBinance() (float64, error) {
 	client := binanceclient.NewSpot(f.apiKey, f.apiSecret, binanceClientOptions())
-	resp, err := client.RestApi.AccountAPI.AccountCommission(context.Background()).Symbol("BTCUSDT").Execute()
+	custom := strings.ToUpper(strings.TrimSpace(os.Getenv("BINANCE_FEE_SYMBOL")))
+	symbol := custom
+	if symbol == "" {
+		symbol = "BTCEUR"
+	}
+	resp, err := client.RestApi.AccountAPI.AccountCommission(context.Background()).Symbol(symbol).Execute()
+	if err != nil && custom == "" && isBinanceInvalidSymbolErr(err) {
+		resp, err = client.RestApi.AccountAPI.AccountCommission(context.Background()).Symbol("BTCUSDT").Execute()
+	}
 	if err != nil {
 		return 0, binanceclient.WrapError("AccountCommission", false, err)
 	}
@@ -331,6 +342,14 @@ func (f *takerFeeFetcher) fetchBinance() (float64, error) {
 		return 0, fmt.Errorf("binance: parse taker commission %q: %w", taker, err)
 	}
 	return rate, nil
+}
+
+func isBinanceInvalidSymbolErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "-1121") || strings.Contains(msg, "invalid symbol")
 }
 
 // fetchBitstamp fetches the user's taker fee via POST /api/v2/fees/trading/.

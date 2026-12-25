@@ -10,6 +10,7 @@ package bisqseed
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -107,5 +108,78 @@ func TestNoProviderOnConflictInScripts(t *testing.T) {
 			t.Errorf("%s uses ON CONFLICT (provider); accounts is UNIQUE(provider, category) since migration 022 — "+
 				"use the WHERE NOT EXISTS seed instead", f)
 		}
+	}
+}
+
+var (
+	anySQLHeredocRE    = regexp.MustCompile(`(?s)<<'SQL'\n(.*?)\nSQL`)
+	seedPhraseVarRE    = regexp.MustCompile(`:'BISQ_SEED_PHRASE_SQL'`)
+	walletCreatedVarRE = regexp.MustCompile(`:'BISQ_WALLET_CREATED_AT_SQL'`)
+)
+
+func extractSeedBackupSQL(t *testing.T, script string) string {
+	t.Helper()
+	b, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatalf("read %s: %v", script, err)
+	}
+	for _, m := range anySQLHeredocRE.FindAllSubmatch(b, -1) {
+		body := string(m[1])
+		if !strings.Contains(body, "INSERT INTO seeds") {
+			continue
+		}
+		sql := psqlSetRE.ReplaceAllLiteralString(body, "")
+		return strings.TrimSpace(sql)
+	}
+	t.Fatalf("no seeds-backup heredoc found in %s", script)
+	return ""
+}
+
+func execSeedBackupSQL(t *testing.T, ctx context.Context, execer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, rawSQL, provider, phrase, createdAt string) {
+	t.Helper()
+	lit := func(s string) string {
+		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	}
+	rendered := providerVarRE.ReplaceAllString(rawSQL, lit(provider))
+	rendered = seedPhraseVarRE.ReplaceAllString(rendered, lit(phrase))
+	rendered = walletCreatedVarRE.ReplaceAllString(rendered, lit(createdAt))
+	if _, err := execer.ExecContext(ctx, rendered); err != nil {
+		t.Fatalf("exec seed backup SQL failed: %v\nSQL:\n%s", err, rendered)
+	}
+}
+
+// TestBisqSeedBackupSkipsDuplicateAfterEncryption ensures restarting Bisq after
+// dexMonitor encrypts seeds.seed_phrase to enc:v1:... does not re-insert a
+// plaintext duplicate for the same wallet.
+func TestBisqSeedBackupSkipsDuplicateAfterEncryption(t *testing.T) {
+	db := testdb.Open(t)
+	ctx := context.Background()
+	stmt := extractSeedBackupSQL(t, "bisq-startup.sh")
+
+	// First boot inserts the seed once.
+	execSeedBackupSQL(t, ctx, db.DB, stmt, "Bisq", "word1 word2 word3", "2026-01-01T00:00:00Z")
+	// Simulate dexMonitor EncryptLegacySecrets encrypting the stored seed.
+	if _, err := db.DB.ExecContext(ctx, `UPDATE seeds SET seed_phrase = 'enc:v1:deadbeef:ciphertext'`); err != nil {
+		t.Fatalf("simulate encryption: %v", err)
+	}
+	// Restart with the same wallet timestamp must NOT insert a plaintext duplicate.
+	execSeedBackupSQL(t, ctx, db.DB, stmt, "Bisq", "word1 word2 word3", "2026-01-01T00:00:00Z")
+	var count int
+	var phrase string
+	if err := db.DB.QueryRowContext(ctx, `SELECT count(*), max(seed_phrase) FROM seeds`).Scan(&count, &phrase); err != nil {
+		t.Fatalf("query seeds: %v", err)
+	}
+	if count != 1 || phrase != "enc:v1:deadbeef:ciphertext" {
+		t.Fatalf("after restart: count=%d phrase=%q, want 1 encrypted row", count, phrase)
+	}
+	// A freshly created wallet with a new timestamp is still backed up.
+	execSeedBackupSQL(t, ctx, db.DB, stmt, "Bisq", "new1 new2 new3", "2026-06-01T00:00:00Z")
+	if err := db.DB.QueryRowContext(ctx, `SELECT count(*) FROM seeds`).Scan(&count); err != nil {
+		t.Fatalf("query seeds count: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("after new wallet: count=%d, want 2", count)
 	}
 }

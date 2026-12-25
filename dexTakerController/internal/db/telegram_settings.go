@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"commons/credentialcrypto"
 	"gorm.io/gorm"
 )
 
@@ -45,8 +46,8 @@ func NewTelegramSettingsRepository(db *gorm.DB) *TelegramSettingsRepository {
 	return &TelegramSettingsRepository{db: db}
 }
 
-// Get returns the single telegram_settings row. Returns ErrTelegramSettingsNotFound
-// when the row has not been seeded yet.
+// Get returns the single telegram_settings row with bot_token decrypted.
+// Returns ErrTelegramSettingsNotFound when the row has not been seeded yet.
 func (r *TelegramSettingsRepository) Get(ctx context.Context) (TelegramSettings, error) {
 	var s TelegramSettings
 	if err := r.db.WithContext(ctx).
@@ -57,7 +58,45 @@ func (r *TelegramSettingsRepository) Get(ctx context.Context) (TelegramSettings,
 		}
 		return TelegramSettings{}, fmt.Errorf("load telegram settings: %w", err)
 	}
+	if strings.TrimSpace(s.BotToken) != "" {
+		plain, err := credentialcrypto.Decrypt(s.BotToken)
+		if err != nil {
+			return TelegramSettings{}, fmt.Errorf("decrypt telegram bot_token: %w", err)
+		}
+		s.BotToken = plain
+	}
 	return s, nil
+}
+
+// EncryptLegacyBotToken upgrades any plaintext bot_token stored in
+// telegram_settings to enc:v1 ciphertext in place without bumping
+// config_version. Safe to call at startup; no-op when already encrypted or empty.
+func (r *TelegramSettingsRepository) EncryptLegacyBotToken(ctx context.Context) error {
+	var raw string
+	err := r.db.WithContext(ctx).
+		Raw(`SELECT bot_token FROM telegram_settings WHERE id = ?`, telegramSettingsRowID).
+		Scan(&raw).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return fmt.Errorf("read telegram bot_token for migration: %w", err)
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.HasPrefix(raw, "enc:v1:") {
+		return nil
+	}
+	encrypted, err := credentialcrypto.Encrypt(raw)
+	if err != nil {
+		return fmt.Errorf("encrypt legacy telegram bot_token: %w", err)
+	}
+	if err := r.db.WithContext(ctx).
+		Model(&TelegramSettings{}).
+		Where("id = ? AND bot_token = ?", telegramSettingsRowID, raw).
+		Update("bot_token", encrypted).Error; err != nil {
+		return fmt.Errorf("persist encrypted legacy telegram bot_token: %w", err)
+	}
+	return nil
 }
 
 // ConfigVersion returns the current config_version, or 0 when the row is absent.
@@ -85,15 +124,25 @@ type TelegramSettingsUpdate struct {
 	PushpushWebhookURL *string
 }
 
-// Update applies a partial update to the single row, bumps config_version, and
-// refreshes updated_at atomically. It returns the new full row.
+// Update applies a partial update to the single row, encrypting bot_token at
+// rest, bumps config_version, and refreshes updated_at atomically. It returns
+// the new full row (with decrypted BotToken).
 func (r *TelegramSettingsRepository) Update(ctx context.Context, u TelegramSettingsUpdate) (TelegramSettings, error) {
 	updates := map[string]any{
 		"config_version": gorm.Expr("config_version + 1"),
 		"updated_at":     time.Now().UTC(),
 	}
+	var encryptedToken string
 	if u.BotToken != nil {
-		updates["bot_token"] = strings.TrimSpace(*u.BotToken)
+		tok := strings.TrimSpace(*u.BotToken)
+		if tok != "" {
+			enc, err := credentialcrypto.Encrypt(tok)
+			if err != nil {
+				return TelegramSettings{}, fmt.Errorf("encrypt telegram bot_token: %w", err)
+			}
+			encryptedToken = enc
+		}
+		updates["bot_token"] = encryptedToken
 	}
 	if u.ChatID != nil {
 		updates["chat_id"] = strings.TrimSpace(*u.ChatID)
@@ -115,11 +164,10 @@ func (r *TelegramSettingsRepository) Update(ctx context.Context, u TelegramSetti
 		return TelegramSettings{}, fmt.Errorf("update telegram settings: %w", res.Error)
 	}
 	if res.RowsAffected == 0 {
-		// Row missing: insert with the requested fields then bump the version once
-		// more so callers observing ConfigVersion see a stable, increasing value.
-		row := TelegramSettings{ID: telegramSettingsRowID}
+		// Row missing: insert with initial config_version = 1.
+		row := TelegramSettings{ID: telegramSettingsRowID, ConfigVersion: 1}
 		if u.BotToken != nil {
-			row.BotToken = strings.TrimSpace(*u.BotToken)
+			row.BotToken = encryptedToken
 		}
 		if u.ChatID != nil {
 			row.ChatID = strings.TrimSpace(*u.ChatID)

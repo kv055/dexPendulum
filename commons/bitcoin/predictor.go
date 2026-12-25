@@ -3,6 +3,7 @@ package bitcoin
 import (
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -15,6 +16,7 @@ const failedFetchCooldown = 2 * time.Minute
 
 // BitcoinFeePredictor orchestrates fee fetching, analysis, and recommendations.
 type BitcoinFeePredictor struct {
+	mu              sync.RWMutex
 	fetcher         *NetworkDataFetcher
 	analyzer        *FeeAnalyzer
 	recommender     *FeeRecommender
@@ -50,7 +52,9 @@ func (bp *BitcoinFeePredictor) FetchLatestData() error {
 	// Always stamp the attempt time so we don't hammer the API on repeated failures.
 	// On failure, IsDataStale will allow a retry after failedFetchCooldown (2 min).
 	// On success, lastUpdateTime is set and the normal maxAge TTL applies.
+	bp.mu.Lock()
 	bp.lastAttemptTime = time.Now()
+	bp.mu.Unlock()
 
 	feeData, err := bp.fetcher.FetchRecommendedFees()
 	if err != nil {
@@ -66,6 +70,11 @@ func (bp *BitcoinFeePredictor) FetchLatestData() error {
 	if err != nil {
 		return fmt.Errorf("failed to fetch mempool data: %w", err)
 	}
+	// Lightning stats are best-effort — a failure here does not block onchain predictions.
+	ln, lnErr := bp.fetcher.FetchLightningFeeStats()
+
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
 	if err := bp.analyzer.AnalyzeFeeDistribution(mempool); err != nil {
 		return fmt.Errorf("failed to analyze mempool data: %w", err)
 	}
@@ -74,9 +83,7 @@ func (bp *BitcoinFeePredictor) FetchLatestData() error {
 	bp.lastNetStats = stats
 	bp.lastMempoolData = mempool
 	bp.lastUpdateTime = time.Now()
-
-	// Lightning stats are best-effort — a failure here does not block onchain predictions.
-	if ln, err := bp.fetcher.FetchLightningFeeStats(); err == nil {
+	if lnErr == nil {
 		bp.lastLightning = ln
 	}
 
@@ -94,6 +101,12 @@ func (bp *BitcoinFeePredictor) PredictTransactionCost(inputCount int, outputCoun
 // PredictTransactionCostWithConfirmations predicts fees and confirmation timing for a
 // caller-selected number of confirmations.
 func (bp *BitcoinFeePredictor) PredictTransactionCostWithConfirmations(inputCount int, outputCount int, txType string, requiredConfirmations int) (*TransactionCostEstimate, error) {
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
+	return bp.predictTransactionCostLocked(inputCount, outputCount, txType, requiredConfirmations)
+}
+
+func (bp *BitcoinFeePredictor) predictTransactionCostLocked(inputCount int, outputCount int, txType string, requiredConfirmations int) (*TransactionCostEstimate, error) {
 	if bp.lastFeeData == nil {
 		return nil, fmt.Errorf("no fee data available, call FetchLatestData first")
 	}
@@ -105,30 +118,30 @@ func (bp *BitcoinFeePredictor) PredictTransactionCostWithConfirmations(inputCoun
 
 // GetFeeRecommendations returns all four standard tier recommendations for a transaction.
 func (bp *BitcoinFeePredictor) GetFeeRecommendations(inputCount int, outputCount int, txType string) ([]*FeeRecommendation, error) {
-	costEstimate, err := bp.PredictTransactionCost(inputCount, outputCount, txType)
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
+	costEstimate, err := bp.predictTransactionCostLocked(inputCount, outputCount, txType, defaultRequiredConfirmations)
 	if err != nil {
 		return nil, err
-	}
-	if bp.lastFeeData == nil {
-		return nil, fmt.Errorf("no fee data available")
 	}
 	return bp.recommender.GetAllRecommendations(costEstimate, bp.lastFeeData), nil
 }
 
 // GetRecommendedFee returns the best tier recommendation based on current congestion.
 func (bp *BitcoinFeePredictor) GetRecommendedFee(inputCount int, outputCount int, txType string) (*FeeRecommendation, error) {
-	costEstimate, err := bp.PredictTransactionCost(inputCount, outputCount, txType)
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
+	costEstimate, err := bp.predictTransactionCostLocked(inputCount, outputCount, txType, defaultRequiredConfirmations)
 	if err != nil {
 		return nil, err
-	}
-	if bp.lastFeeData == nil {
-		return nil, fmt.Errorf("no fee data available")
 	}
 	return bp.recommender.RecommendBestTier(costEstimate, bp.lastFeeData, bp.lastNetStats), nil
 }
 
 // GetCurrentNetworkState returns the cached NetworkStats. Requires a prior FetchLatestData call.
 func (bp *BitcoinFeePredictor) GetCurrentNetworkState() (*NetworkStats, error) {
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
 	if bp.lastNetStats == nil {
 		return nil, fmt.Errorf("no network data available, call FetchLatestData first")
 	}
@@ -137,6 +150,8 @@ func (bp *BitcoinFeePredictor) GetCurrentNetworkState() (*NetworkStats, error) {
 
 // GetCurrentFeeEstimate returns the cached FeeEstimate. Requires a prior FetchLatestData call.
 func (bp *BitcoinFeePredictor) GetCurrentFeeEstimate() (*FeeEstimate, error) {
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
 	if bp.lastFeeData == nil {
 		return nil, fmt.Errorf("no fee data available, call FetchLatestData first")
 	}
@@ -146,6 +161,8 @@ func (bp *BitcoinFeePredictor) GetCurrentFeeEstimate() (*FeeEstimate, error) {
 // GetSimpleFeeEstimate returns all four tier rates in sat/vB without a cost breakdown.
 // Returns: (economicSatVB, standardSatVB, fastSatVB, expressSatVB, error)
 func (bp *BitcoinFeePredictor) GetSimpleFeeEstimate() (int64, int64, int64, int64, error) {
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
 	if bp.lastFeeData == nil {
 		return 0, 0, 0, 0, fmt.Errorf("no fee data available")
 	}
@@ -156,7 +173,9 @@ func (bp *BitcoinFeePredictor) GetSimpleFeeEstimate() (int64, int64, int64, int6
 // together with the overall confidence score derived from the current network estimate.
 // This avoids two separate round-trips through PredictTransactionCost.
 func (bp *BitcoinFeePredictor) GetRecommendedFeeWithConfidence(inputCount int, outputCount int, txType string) (*FeeRecommendation, float64, error) {
-	estimate, err := bp.PredictTransactionCost(inputCount, outputCount, txType)
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
+	estimate, err := bp.predictTransactionCostLocked(inputCount, outputCount, txType, defaultRequiredConfirmations)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -166,18 +185,19 @@ func (bp *BitcoinFeePredictor) GetRecommendedFeeWithConfidence(inputCount int, o
 
 // EstimateCustomFee estimates cost for a caller-specified sat/vB rate.
 func (bp *BitcoinFeePredictor) EstimateCustomFee(inputCount int, outputCount int, txType string, customSatVB int64) (*FeeRecommendation, error) {
-	costEstimate, err := bp.PredictTransactionCost(inputCount, outputCount, txType)
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
+	costEstimate, err := bp.predictTransactionCostLocked(inputCount, outputCount, txType, defaultRequiredConfirmations)
 	if err != nil {
 		return nil, err
-	}
-	if bp.lastFeeData == nil {
-		return nil, fmt.Errorf("no fee data available")
 	}
 	return bp.recommender.GetCustomFee(costEstimate, bp.lastFeeData, customSatVB), nil
 }
 
 // GetNetworkConditionsSummary returns a human-readable snapshot of current network state.
 func (bp *BitcoinFeePredictor) GetNetworkConditionsSummary() (string, error) {
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
 	if bp.lastNetStats == nil || bp.lastFeeData == nil {
 		return "", fmt.Errorf("no data available")
 	}
@@ -224,7 +244,9 @@ func (bp *BitcoinFeePredictor) GetDetailedRecommendation(inputCount, outputCount
 // GetDetailedRecommendationForTier returns the recommendation for a specific fee tier
 // together with all intermediate data. If tier is empty, falls back to congestion-adaptive.
 func (bp *BitcoinFeePredictor) GetDetailedRecommendationForTier(inputCount, outputCount int, txType string, requiredConfirmations int, tier string) (*DetailedFeeContext, error) {
-	estimate, err := bp.PredictTransactionCostWithConfirmations(inputCount, outputCount, txType, requiredConfirmations)
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
+	estimate, err := bp.predictTransactionCostLocked(inputCount, outputCount, txType, requiredConfirmations)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +279,9 @@ func (bp *BitcoinFeePredictor) GetDetailedRecommendationForTier(inputCount, outp
 // GetDetailedRecommendationWithConfirmations returns the congestion-adaptive
 // recommendation for a caller-selected confirmation target.
 func (bp *BitcoinFeePredictor) GetDetailedRecommendationWithConfirmations(inputCount, outputCount int, txType string, requiredConfirmations int) (*DetailedFeeContext, error) {
-	estimate, err := bp.PredictTransactionCostWithConfirmations(inputCount, outputCount, txType, requiredConfirmations)
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
+	estimate, err := bp.predictTransactionCostLocked(inputCount, outputCount, txType, requiredConfirmations)
 	if err != nil {
 		return nil, err
 	}
@@ -287,13 +311,17 @@ func (bp *BitcoinFeePredictor) GetDetailedRecommendationWithConfirmations(inputC
 func (bp *BitcoinFeePredictor) EstimateLightningRoutingFee(amountBTC float64) float64 {
 	const fallbackSats = 500.0
 
-	if bp.lastLightning == nil {
+	bp.mu.RLock()
+	ln := bp.lastLightning
+	bp.mu.RUnlock()
+
+	if ln == nil {
 		return fallbackSats / 1e8
 	}
 
 	amountSat := amountBTC * 1e8
-	baseFeeSat := float64(bp.lastLightning.AvgBaseFeeMsat) / 1000.0
-	feeSat := (amountSat*float64(bp.lastLightning.MedFeeRatePPM)/1_000_000.0 + baseFeeSat) * lightningTypicalHops
+	baseFeeSat := float64(ln.AvgBaseFeeMsat) / 1000.0
+	feeSat := (amountSat*float64(ln.MedFeeRatePPM)/1_000_000.0 + baseFeeSat) * lightningTypicalHops
 	return feeSat / 1e8
 }
 
@@ -302,6 +330,8 @@ func (bp *BitcoinFeePredictor) EstimateLightningRoutingFee(amountBTC float64) fl
 // it returns true only after failedFetchCooldown has elapsed since the last attempt,
 // preventing the caller from hammering the API on repeated failures.
 func (bp *BitcoinFeePredictor) IsDataStale(maxAge time.Duration) bool {
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
 	// Have good data and it's fresh enough → not stale.
 	if !bp.lastUpdateTime.IsZero() && time.Since(bp.lastUpdateTime) <= maxAge {
 		return false
@@ -315,11 +345,15 @@ func (bp *BitcoinFeePredictor) IsDataStale(maxAge time.Duration) bool {
 
 // GetLastUpdateTime returns when data was last successfully fetched.
 func (bp *BitcoinFeePredictor) GetLastUpdateTime() time.Time {
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
 	return bp.lastUpdateTime
 }
 
 // GetDataAge returns how long ago the data was fetched, or -1 if never fetched.
 func (bp *BitcoinFeePredictor) GetDataAge() time.Duration {
+	bp.mu.RLock()
+	defer bp.mu.RUnlock()
 	if bp.lastUpdateTime.IsZero() {
 		return -1
 	}

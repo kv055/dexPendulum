@@ -229,6 +229,26 @@ func handleAppSettings(w http.ResponseWriter, r *http.Request) {
 			fileSynced = true
 		}
 		if len(dbKeys) > 0 {
+			// Guard against silent split-brain: if any db-backed key is also
+			// consumed by another service that reads its dotenv, refuse writes
+			// when the dotenv file is not mounted rather than saving a DB value
+			// those services will ignore.
+			if !writableFile {
+				var external []string
+				for _, key := range dbKeys {
+					for _, svc := range fields[key].RestartServices {
+						if !strings.EqualFold(strings.TrimSpace(svc), "dexmonitor") {
+							external = append(external, key)
+							break
+						}
+					}
+				}
+				if len(external) > 0 {
+					sort.Strings(external)
+					http.Error(w, fmt.Sprintf("settings file is not configured or not writable for cross-service keys: %s", strings.Join(external, ", ")), http.StatusNotImplemented)
+					return
+				}
+			}
 			if appSettingsStore == nil {
 				http.Error(w, "settings database is not configured", http.StatusInternalServerError)
 				return

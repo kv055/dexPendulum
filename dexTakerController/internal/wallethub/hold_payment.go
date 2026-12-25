@@ -43,7 +43,13 @@ func (c *Client) HoldPayment(ctx context.Context, invoice, hash string, feeSat i
 	if feeSat < 0 {
 		return "", fmt.Errorf("negative routing fee limit")
 	}
-	raw, err := json.Marshal(map[string]any{"payment_request": invoice, "fee_limit_sat": strconv.FormatInt(feeSat, 10), "timeout_seconds": 60, "no_inflight_updates": false})
+	raw, err := json.Marshal(map[string]any{
+		"payment_request":     invoice,
+		"fee_limit_sat":       strconv.FormatInt(feeSat, 10),
+		"timeout_seconds":     60,
+		"cltv_limit":          144,
+		"no_inflight_updates": false,
+	})
 	if err != nil {
 		return "", err
 	}
@@ -85,7 +91,7 @@ func (c *Client) routerPayment(ctx context.Context, method, path string, body []
 		if len(update.Error) > 0 && string(update.Error) != "null" {
 			return "", newLNDAPIError(method, path, resp.StatusCode, update.Error)
 		}
-		if update.Result.Hash != hash {
+		if !strings.EqualFold(update.Result.Hash, hash) {
 			return "", fmt.Errorf("LND payment hash mismatch")
 		}
 		switch update.Result.Status {

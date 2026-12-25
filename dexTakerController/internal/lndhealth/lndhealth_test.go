@@ -280,3 +280,115 @@ func TestCheckHealthyMatchingBackup(t *testing.T) {
 		t.Fatalf("healthy = false, want true; message=%s", result.Message)
 	}
 }
+
+type fakeVerifyingClient struct {
+	fakeClient
+	verifyErr error
+	balance   *lnd.OnChainBalanceResponse
+}
+
+func (f *fakeVerifyingClient) VerifyChannelBackups(context.Context, []byte) error {
+	return f.verifyErr
+}
+
+func (f *fakeVerifyingClient) OnChainBalance(context.Context) (*lnd.OnChainBalanceResponse, error) {
+	if f.balance != nil {
+		return f.balance, nil
+	}
+	return &lnd.OnChainBalanceResponse{ConfirmedBalance: "0", UnconfirmedBalance: "0", TotalBalance: "0"}, nil
+}
+
+func TestCheckUnhealthyWhenNotSyncedToChain(t *testing.T) {
+	repo := &fakeRepo{
+		password: "secret",
+		mnemonic: "seed words",
+		wallet:   &db.WalletAddress{Address: "bc1qexample"},
+	}
+	client := &fakeClient{
+		nodeInfo: &lnd.NodeInfoResponse{SyncedToChain: false, SyncedToGraph: false, BlockHeight: 800000},
+	}
+	result, err := NewChecker(repo, client).Check(context.Background())
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if result.Healthy {
+		t.Fatalf("healthy = true, want false when synced_to_chain=false; message=%s", result.Message)
+	}
+	if !strings.Contains(result.Message, "node sync ✗") {
+		t.Fatalf("message = %q, want node sync failure", result.Message)
+	}
+}
+
+func TestCheckUnhealthyWhenFundedOnChainWalletMissingSeed(t *testing.T) {
+	repo := &fakeRepo{
+		password: "secret",
+		mnemonic: "", // missing seed!
+		wallet:   &db.WalletAddress{Address: "bc1qexample"},
+	}
+	client := &fakeVerifyingClient{
+		balance: &lnd.OnChainBalanceResponse{ConfirmedBalance: "50000", UnconfirmedBalance: "0", TotalBalance: "50000"},
+	}
+	result, err := NewChecker(repo, client).Check(context.Background())
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if result.Healthy {
+		t.Fatalf("healthy = true, want false for funded on-chain wallet without aezeed; message=%s", result.Message)
+	}
+	if !strings.Contains(result.Message, "aezeed seed ✗") {
+		t.Fatalf("message = %q, want aezeed seed failure", result.Message)
+	}
+}
+
+func TestCheckVerifiesSCBViaLNDInsteadOfRandomNonceHash(t *testing.T) {
+	repo := &fakeRepo{
+		password: "secret",
+		mnemonic: "seed words",
+		wallet:   &db.WalletAddress{Address: "bc1qexample"},
+		storedBackup: &db.LNDChannelBackup{
+			MultiChanBackup: []byte("stored-scb-nonce-1"),
+			BackupSHA256:    "different-hash-due-to-random-nonce",
+			ChannelCount:    1,
+		},
+	}
+	client := &fakeVerifyingClient{
+		fakeClient: fakeClient{
+			channels:    []lnd.Channel{{Active: true}},
+			exportRaw:   []byte("live-scb-nonce-2"),
+			exportCount: 1,
+		},
+		verifyErr: nil,
+	}
+	result, err := NewChecker(repo, client).Check(context.Background())
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if !result.Healthy {
+		t.Fatalf("healthy = false, want true when VerifyChannelBackups passes; message=%s", result.Message)
+	}
+
+	client.verifyErr = errors.New("channel point missing")
+	result, err = NewChecker(repo, client).Check(context.Background())
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if result.Healthy {
+		t.Fatalf("healthy = true, want false when VerifyChannelBackups rejects backup")
+	}
+}
+
+func TestRunAndLogAutoUnlocksLockedWallet(t *testing.T) {
+	repo := &fakeRepo{
+		password: "secret",
+		mnemonic: "seed words",
+		wallet:   &db.WalletAddress{Address: "bc1qexample"},
+	}
+	client := &fakeClient{healthErr: errors.New("wallet locked"), unlockResult: true}
+	NewChecker(repo, client).RunAndLog(context.Background())
+	if !client.unlockCalled {
+		t.Fatal("RunAndLog did not attempt auto-re-unlock on locked wallet")
+	}
+	if !repo.updatedHealthy {
+		t.Fatal("expected healthy status persisted after auto-re-unlock")
+	}
+}

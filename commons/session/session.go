@@ -23,6 +23,13 @@ import (
 const (
 	KeyUserID   = "userID"
 	KeyUsername = "username"
+
+	// DefaultLifetime bounds the absolute age of an operator session so a
+	// leaked cookie cannot remain valid indefinitely.
+	DefaultLifetime = 7 * 24 * time.Hour
+
+	// DefaultIdleTimeout expires inactive operator sessions after 24 hours.
+	DefaultIdleTimeout = 24 * time.Hour
 )
 
 // Config configures the session cookie.
@@ -38,6 +45,12 @@ type Config struct {
 	// read-only public monitor): they never create sessions, and the instance
 	// that owns the sessions table runs its own cleanup.
 	DisableCleanup bool
+
+	// Lifetime overrides DefaultLifetime when > 0.
+	Lifetime time.Duration
+
+	// IdleTimeout overrides DefaultIdleTimeout when > 0.
+	IdleTimeout time.Duration
 }
 
 // Manager is the shared session manager. It embeds *scs.SessionManager, so
@@ -46,8 +59,8 @@ type Manager struct {
 	*scs.SessionManager
 }
 
-// NewManager builds the Postgres-backed session manager with an effectively
-// unlimited lifetime. postgresstore expects the `sessions` table to already
+// NewManager builds the Postgres-backed session manager with bounded absolute
+// and idle lifetimes. postgresstore expects the `sessions` table to already
 // exist (dexUnifiedApi migration 026).
 func NewManager(db *sql.DB, cfg Config) *Manager {
 	sm := scs.New()
@@ -57,7 +70,16 @@ func NewManager(db *sql.DB, cfg Config) *Manager {
 	} else {
 		sm.Store = postgresstore.New(db)
 	}
-	sm.Lifetime = 100 * 365 * 24 * time.Hour // effectively forever
+	lifetime := cfg.Lifetime
+	if lifetime <= 0 {
+		lifetime = DefaultLifetime
+	}
+	idleTimeout := cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = DefaultIdleTimeout
+	}
+	sm.Lifetime = lifetime
+	sm.IdleTimeout = idleTimeout
 	sm.Cookie.Name = "dex_session"
 	sm.Cookie.HttpOnly = true
 	sm.Cookie.SameSite = http.SameSiteLaxMode

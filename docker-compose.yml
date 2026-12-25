@@ -66,6 +66,7 @@ services:
           # 384M gives headroom without reclaiming the Bisq budget.
           memory: 384M
           cpus: '0.5'
+    stop_grace_period: 60s
     restart: unless-stopped
 
   tor:
@@ -154,6 +155,7 @@ services:
           # limit SIGKILLs the JVM, so keep it well above the heap.
           memory: 3840M
           cpus: '1.5'
+    stop_grace_period: 60s
     restart: unless-stopped
 
   bisq2:
@@ -190,6 +192,7 @@ services:
         limits:
           memory: 3072M
           cpus: '1.5'
+    stop_grace_period: 60s
     restart: unless-stopped
 
   unified-api:
@@ -345,37 +348,42 @@ services:
           cpus: '0.25'
     restart: unless-stopped
 
-  # postgres-backup:
-  #   logging: *default-logging
-  #   image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_OWNER:-kv055}/dexarbtrading-postgres-backup:${POSTGRES_BACKUP_IMAGE_TAG:-${IMAGE_TAG:-latest}}
-  #   depends_on:
-  #     postgres:
-  #       condition: service_healthy
-  #   env_file:
-  #     - ./.env
-  #   environment:
-  #     - POSTGRES_DB=${POSTGRES_DB}
-  #     - POSTGRES_ADMIN_USER=${POSTGRES_ADMIN_USER}
-  #     - POSTGRES_ADMIN_PASSWORD=${POSTGRES_ADMIN_PASSWORD}
-  #     - PG_BACKUP_POSTGRES_HOST=postgres
-  #     - PG_BACKUP_POSTGRES_PORT=5432
-  #     - PG_BACKUP_DIR=/backups
-  #     - PG_BACKUP_ENABLED=${PG_BACKUP_ENABLED:-true}
-  #     - PG_BACKUP_FILE_PREFIX=${PG_BACKUP_FILE_PREFIX:-dexarb}
-  #     - PG_BACKUP_INTERVAL=${PG_BACKUP_INTERVAL:-6h}
-  #     - PG_BACKUP_RETENTION_DAYS=${PG_BACKUP_RETENTION_DAYS:-14}
-  #     - PG_BACKUP_UPLOAD=${PG_BACKUP_UPLOAD:-true}
-  #     - PG_BACKUP_UPLOAD_REQUIRED=${PG_BACKUP_UPLOAD_REQUIRED:-true}
-  #     - PG_BACKUP_RCLONE_REMOTE=${PG_BACKUP_RCLONE_REMOTE:-proton:postgres-backups/dexarb}
-  #     - PG_BACKUP_COMMAND_TIMEOUT=${PG_BACKUP_COMMAND_TIMEOUT:-2h}
-  #   volumes:
-  #     - postgres-backups:/backups
-  #   deploy:
-  #     resources:
-  #       limits:
-  #         memory: 128M
-  #         cpus: '0.25'
-  #   restart: unless-stopped
+  postgres-backup:
+    logging: *default-logging
+    image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_OWNER:-kv055}/dexarbtrading-postgres-backup:${POSTGRES_BACKUP_IMAGE_TAG:-${IMAGE_TAG:-latest}}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ./.env
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB}
+      - POSTGRES_ADMIN_USER=${POSTGRES_ADMIN_USER}
+      - POSTGRES_ADMIN_PASSWORD=${POSTGRES_ADMIN_PASSWORD}
+      - PG_BACKUP_POSTGRES_HOST=postgres
+      - PG_BACKUP_POSTGRES_PORT=5432
+      - PG_BACKUP_DIR=/backups
+      - PG_BACKUP_ENABLED=${PG_BACKUP_ENABLED:-true}
+      - PG_BACKUP_FILE_PREFIX=${PG_BACKUP_FILE_PREFIX:-dexarb}
+      - PG_BACKUP_INTERVAL=${PG_BACKUP_INTERVAL:-6h}
+      - PG_BACKUP_RETENTION_DAYS=${PG_BACKUP_RETENTION_DAYS:-14}
+      - PG_BACKUP_UPLOAD=${PG_BACKUP_UPLOAD:-false}
+      - PG_BACKUP_UPLOAD_REQUIRED=${PG_BACKUP_UPLOAD_REQUIRED:-false}
+      - PG_BACKUP_RCLONE_REMOTE=${PG_BACKUP_RCLONE_REMOTE:-proton:postgres-backups/dexarb}
+      - PG_BACKUP_COMMAND_TIMEOUT=${PG_BACKUP_COMMAND_TIMEOUT:-2h}
+    volumes:
+      - postgres-backups:/backups
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.25'
+    restart: unless-stopped
 
   dexmonitor:
     <<: *hardened
@@ -405,6 +413,7 @@ services:
       - TOR_PROXY_ADDR=tor:9050
       - BISQ_GRPC_HOST=bisq:9998
       - BISQ_API_PASSWORD=${BISQ_API_PASSWORD:-}
+      - BISQ_APP_DATA_DIR=/bisq-data
       # OpenTelemetry: traces -> Alloy -> Tempo; structured logs scraped from stdout.
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-alloy:4317}
       - OTEL_SERVICE_NAME=dexmonitor
@@ -717,6 +726,7 @@ services:
           # probes; 256M absorbs bursts while host swap covers host pressure.
           memory: 256M
           cpus: '0.5'
+    stop_grace_period: 120s
     restart: unless-stopped
 
   lnd:
@@ -772,6 +782,7 @@ services:
         limits:
           memory: 1G
           cpus: '1.0'
+    stop_grace_period: 60s
     restart: unless-stopped
 
   # Maddy mail services are disabled for now. Keep this configuration here so
@@ -963,11 +974,13 @@ services:
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
       - PUSHPUSH_TELEGRAM_WEBHOOK_URL=${PUSHPUSH_TELEGRAM_WEBHOOK_URL:-}
       - TELEGRAM_WEBHOOK_SECRET=${TELEGRAM_WEBHOOK_SECRET:-}
+      - APP_ENCRYPTION_KEY=${APP_ENCRYPTION_KEY:-}
     deploy:
       resources:
         limits:
           memory: 1024M
           cpus: '1.0'
+    stop_grace_period: 30s
     restart: unless-stopped
 
   prometheus:

@@ -185,8 +185,9 @@ func (r *TransactionRepository) PickPaymentMethod(ctx context.Context, names []s
 	return &pm, nil
 }
 
-// GetAccountByID retrieves an accounts row by primary key. Returns (nil, nil)
-// when it does not exist (e.g. deleted after a payment method linked it).
+// GetAccountByID retrieves an accounts row by primary key, decrypting stored
+// contact/payment fields (email, phone, payment_tag). Returns (nil, nil) when
+// it does not exist (e.g. deleted after a payment method linked it).
 func (r *TransactionRepository) GetAccountByID(ctx context.Context, id int64) (*Account, error) {
 	var account Account
 	if err := r.db.WithContext(ctx).First(&account, id).Error; err != nil {
@@ -194,6 +195,20 @@ func (r *TransactionRepository) GetAccountByID(ctx context.Context, id int64) (*
 			return nil, nil
 		}
 		return nil, fmt.Errorf("load account %d: %w", id, err)
+	}
+	for name, field := range map[string]*string{
+		"email":       &account.Email,
+		"phone":       &account.Phone,
+		"payment_tag": &account.PaymentTag,
+	} {
+		if strings.TrimSpace(*field) == "" {
+			continue
+		}
+		plain, err := credentialcrypto.Decrypt(*field)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt account %d %s: %w", id, name, err)
+		}
+		*field = plain
 	}
 	return &account, nil
 }

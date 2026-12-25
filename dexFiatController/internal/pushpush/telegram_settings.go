@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"commons/credentialcrypto"
 	"commons/telegram"
 )
 
@@ -39,6 +40,13 @@ func loadTelegramSettings(ctx context.Context, db *sql.DB) (telegramSettingsRow,
 	}
 	if err != nil {
 		return telegramSettingsRow{}, false, err
+	}
+	if strings.TrimSpace(row.BotToken) != "" {
+		plain, err := credentialcrypto.Decrypt(row.BotToken)
+		if err != nil {
+			return telegramSettingsRow{}, false, err
+		}
+		row.BotToken = plain
 	}
 	return row, true, nil
 }
