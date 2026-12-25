@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
 	"dexTakerController/internal/exchangeconnectors/dex/robosats"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // TestReleaseDispatchErrors covers the venue-dispatch guard rails without touching the
@@ -145,5 +149,108 @@ func TestReconcileReleaseRoboSats(t *testing.T) {
 	res, err := r.ReconcileRelease(ctx, ReleaseInput{RequestID: 77, Exchange: "robosats", ContractID: "lake:42"})
 	if err != nil || !res.HasVerifiedPayout() {
 		t.Fatalf("ReconcileRelease(SuccessfulTrade) = (%+v, %v)", res, err)
+	}
+}
+
+type rawBytesCodec struct{}
+
+func (rawBytesCodec) Marshal(v any) ([]byte, error)   { return v.([]byte), nil }
+func (rawBytesCodec) Unmarshal(b []byte, v any) error { *(v.(*[]byte)) = append([]byte(nil), b...); return nil }
+func (rawBytesCodec) Name() string                    { return "proto" }
+
+func encodeBisqGetTradeReply(tradeID, disputeState, payoutTxID string, hasFailed, payoutPublished bool) []byte {
+	var trade []byte
+	if tradeID != "" {
+		trade = protowire.AppendTag(trade, 2, protowire.BytesType)
+		trade = protowire.AppendString(trade, tradeID)
+	}
+	if payoutTxID != "" {
+		trade = protowire.AppendTag(trade, 11, protowire.BytesType)
+		trade = protowire.AppendString(trade, payoutTxID)
+	}
+	if payoutPublished {
+		trade = protowire.AppendTag(trade, 22, protowire.VarintType)
+		trade = protowire.AppendVarint(trade, 1)
+	}
+	if hasFailed {
+		trade = protowire.AppendTag(trade, 30, protowire.VarintType)
+		trade = protowire.AppendVarint(trade, 1)
+	}
+	if disputeState != "" {
+		trade = protowire.AppendTag(trade, 34, protowire.BytesType)
+		trade = protowire.AppendString(trade, disputeState)
+	}
+	var reply []byte
+	reply = protowire.AppendTag(reply, 1, protowire.BytesType)
+	reply = protowire.AppendBytes(reply, trade)
+	return reply
+}
+
+func TestReleaseBisqRefusesDisputeAndFailedTrade(t *testing.T) {
+	var (
+		disputeState    string
+		hasFailed       bool
+		payoutPublished bool
+		payoutTxID      string
+		confirmCalls    int
+	)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer(grpc.ForceServerCodec(rawBytesCodec{}), grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		method, _ := grpc.MethodFromServerStream(stream)
+		var req []byte
+		if err := stream.RecvMsg(&req); err != nil {
+			return err
+		}
+		switch method {
+		case "/io.bisq.protobuffer.Trades/GetTrade":
+			return stream.SendMsg(encodeBisqGetTradeReply("trade-1", disputeState, payoutTxID, hasFailed, payoutPublished))
+		case "/io.bisq.protobuffer.Trades/ConfirmPaymentReceived":
+			confirmCalls++
+			payoutPublished = true
+			payoutTxID = "payout-txid-1"
+			return stream.SendMsg([]byte(nil))
+		default:
+			return fmt.Errorf("unexpected method %s", method)
+		}
+	}))
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	r := NewReleaser(nil, bisq.NewClient(lis.Addr().String(), "pw"), nil, nil, HodlHodlEscrowConfig{})
+	ctx := context.Background()
+
+	// 1. Disputed trade must refuse release before calling ConfirmPaymentReceived.
+	disputeState = "MEDIATION_REQUESTED"
+	if _, err := r.Release(ctx, ReleaseInput{Exchange: "bisq", ContractID: "trade-1"}); err == nil || !strings.Contains(err.Error(), "in dispute") {
+		t.Fatalf("disputed Bisq release err = %v, want in dispute refusal", err)
+	}
+	if confirmCalls != 0 {
+		t.Fatalf("ConfirmPaymentReceived called %d times on disputed trade", confirmCalls)
+	}
+
+	// 2. Failed trade must refuse release.
+	disputeState = "NO_DISPUTE"
+	hasFailed = true
+	if _, err := r.Release(ctx, ReleaseInput{Exchange: "bisq", ContractID: "trade-1"}); err == nil || !strings.Contains(err.Error(), "failed trade") {
+		t.Fatalf("failed Bisq release err = %v", err)
+	}
+	if confirmCalls != 0 {
+		t.Fatalf("ConfirmPaymentReceived called %d times on failed trade", confirmCalls)
+	}
+
+	// 3. Clean trade proceeds to ConfirmPaymentReceived and returns payout txid.
+	hasFailed = false
+	res, err := r.Release(ctx, ReleaseInput{Exchange: "bisq", ContractID: "trade-1"})
+	if err != nil || res.ReleaseTxID != "payout-txid-1" || confirmCalls != 1 {
+		t.Fatalf("clean Bisq release = (%+v, %v) confirmCalls=%d", res, err, confirmCalls)
+	}
+
+	// 4. Already-published payout returns idempotently without re-calling ConfirmPaymentReceived.
+	res, err = r.Release(ctx, ReleaseInput{Exchange: "bisq", ContractID: "trade-1"})
+	if err != nil || res.ReleaseTxID != "payout-txid-1" || confirmCalls != 1 {
+		t.Fatalf("idempotent Bisq release = (%+v, %v) confirmCalls=%d", res, err, confirmCalls)
 	}
 }

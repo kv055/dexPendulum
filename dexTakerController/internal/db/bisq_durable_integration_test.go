@@ -63,6 +63,16 @@ func bisqPostgres(t *testing.T) (*TransactionRepository, *gorm.DB) {
 	if err := database.AutoMigrate(&Transaction{}); err != nil {
 		t.Fatal(err)
 	}
+	// Mirror production enum and check constraints so empty strings never slip past tests.
+	for _, sql := range []string{
+		`CREATE TYPE cex_provider AS ENUM ('binance','kraken','coinbase')`,
+		`ALTER TABLE transactions ALTER COLUMN cex_hedging_position TYPE cex_provider USING NULLIF(cex_hedging_position, '')::cex_provider`,
+		`ALTER TABLE transactions ADD CONSTRAINT bisq_pool_status CHECK(btc_pool_refill_status IS NULL OR btc_pool_refill_status IN ('pending','spot_buy_pending','spot_bought','withdrawal_initiated','awaiting_security_deposit','restored','needs_review'))`,
+	} {
+		if err := database.Exec(sql).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := database.Exec(`CREATE TABLE accounts(id BIGSERIAL PRIMARY KEY);
 CREATE TABLE payment_methods(name TEXT, account_id BIGINT, is_active BOOLEAN)`).Error; err != nil {
 		t.Fatal(err)
@@ -277,17 +287,106 @@ VALUES(1,'SEPA','EUR','stale-account'),(2,'SEPA','EUR','current-account')`).Erro
 }
 
 func TestBisqPostgresLegacyRunBlocksNewFunding(t *testing.T) {
-	repo, database := bisqPostgres(t)
+	repo, _ := bisqPostgres(t)
 	quote := insertBisqQuote(t, repo)
 	raw, err := MarshalDexOfferCreation(DexOfferMeta{BisqExecution: &BisqExecutionPlan{Version: 1, Stage: BisqStageAccepted}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	legacy := &Transaction{Dex: DexBisq, Status: StatusCexTradeflowStarted, DexOfferCreation: raw}
-	if err := database.Create(legacy).Error; err != nil {
+	if err := repo.CreateTransaction(legacy); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := repo.AcceptBisqQuote(context.Background(), quote.ID, "key", buildBisqTestRow); !errors.Is(err, ErrBisqConflict) {
 		t.Fatalf("new funding overlapped an unreconciled legacy execution: %v", err)
+	}
+}
+
+func TestBisqPoolReservationReleaseAndDepositReturnSweepPostgres(t *testing.T) {
+	repo, database := bisqPostgres(t)
+	ctx := context.Background()
+
+	// 1. Accept hedgeless Bisq quote, finish run, then release lnd-pool reservation.
+	quote := &BisqExecutionQuote{
+		ID: uuid.NewString(), OfferID: "offer-hl-1", TradeMode: "hedgeless_double_collateral",
+		PaymentAccountID: "acct-1", FundingAddress: "bc1qdest",
+		Quote: json.RawMessage(`{}`), Limits: json.RawMessage(`{}`), ResolvedRoute: json.RawMessage(`{}`),
+		ExpiresAt: time.Now().Add(time.Minute),
+	}
+	if err := repo.CreateBisqExecutionQuote(ctx, quote); err != nil {
+		t.Fatal(err)
+	}
+	row, err := repo.AcceptBisqQuote(ctx, quote.ID, "hl-key-1", func(q *BisqExecutionQuote, now time.Time) (*Transaction, error) {
+		raw, err := MarshalDexOfferCreation(DexOfferMeta{BisqExecution: &BisqExecutionPlan{Version: 2, QuoteID: q.ID, Stage: BisqStageAccepted, DeadlineAt: now.Add(30 * time.Minute)}})
+		return &Transaction{
+			Dex: DexBisq, TradeMode: q.TradeMode, Status: StatusHedgelessTradeStarted,
+			BTCRequiredLiquidity: 0.0116, CexBitcoinAmount: 0.01, BTCPoolRefillStatus: "pending", DexOfferCreation: raw,
+		}, err
+	})
+	if err != nil {
+		t.Fatalf("AcceptBisqQuote hedgeless with production enum/check constraints: %v", err)
+	}
+	lease, err := repo.ClaimBisqRun(ctx, row.ID, uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.BeginBisqAction(ctx, *lease, BisqAction{Kind: "take", ExternalKey: "take-1", Request: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CompleteBisqAction(ctx, *lease, "take", json.RawMessage(`{"trade_id":"t-hl","fiat_amount":550}`)); err != nil {
+		t.Fatal(err)
+	}
+	// Post-take refill_pool must still be allowed after DeadlineAt expires.
+	if err := database.Exec("UPDATE bisq_execution_runs SET deadline_at=clock_timestamp()-interval '1 minute' WHERE transaction_id=?", row.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if created, err := repo.BeginBisqAction(ctx, *lease, BisqAction{Kind: "refill_pool", ExternalKey: "refill-1", Request: json.RawMessage(`{}`)}); err != nil || !created {
+		t.Fatalf("post-take refill_pool blocked after deadline: created=%v err=%v", created, err)
+	}
+	if err := repo.CompleteBisqAction(ctx, *lease, "refill_pool", json.RawMessage(`{"status":"withdrawal_initiated"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.FinishBisqRun(ctx, *lease); err != nil {
+		t.Fatal(err)
+	}
+	// Release lnd-pool reservation and mark restored.
+	if err := repo.ReleaseBisqPoolReservation(ctx, row.ID); err != nil {
+		t.Fatal(err)
+	}
+	var reserved int64
+	database.Table("bisq_execution_reservations").Where("transaction_id=?", row.ID).Count(&reserved)
+	if reserved != 0 {
+		t.Fatalf("reservations remaining after pool release = %d, want 0", reserved)
+	}
+
+	// 2. ListReleasePendingTransactionIDs sweeps DexFiatHasArrived AND released hedgeless rows with pending deposit return.
+	mustCreate := func(tx *Transaction) uint {
+		t.Helper()
+		if err := repo.CreateTransaction(tx); err != nil {
+			t.Fatal(err)
+		}
+		return tx.ID
+	}
+	idFiatArrived := mustCreate(&Transaction{Dex: DexBisq, Status: StatusDexFiatHasArrived})
+	idDepositPending := mustCreate(&Transaction{
+		Dex: DexBisq, Status: StatusDexPositionReleased, TradeMode: "hedgeless_double_collateral",
+		BTCRequiredLiquidity: 0.0116, CexBitcoinAmount: 0.01, BTCPoolRefillStatus: "awaiting_security_deposit",
+		BTCPoolRefillDetails: json.RawMessage(`{"security_deposit_return":{"status":"pending"}}`),
+	})
+	_ = mustCreate(&Transaction{
+		Dex: DexBisq, Status: StatusDexPositionReleased, TradeMode: "hedgeless_double_collateral",
+		BTCRequiredLiquidity: 0.0116, CexBitcoinAmount: 0.01, BTCPoolRefillStatus: "awaiting_security_deposit",
+		BTCPoolRefillDetails: json.RawMessage(`{"security_deposit_return":{"status":"initiated","txid":"tx-1"}}`),
+	})
+	_ = mustCreate(&Transaction{
+		Dex: DexBisq, Status: StatusDexPositionReleased, TradeMode: "hedgeless_double_collateral",
+		BTCRequiredLiquidity: 0.0116, CexBitcoinAmount: 0.01, BTCPoolRefillStatus: "restored",
+	})
+	ids, err := repo.ListReleasePendingTransactionIDs(ctx)
+	if err != nil {
+		t.Fatalf("ListReleasePendingTransactionIDs: %v", err)
+	}
+	if len(ids) != 2 || ids[0] != idFiatArrived || ids[1] != idDepositPending {
+		t.Fatalf("ListReleasePendingTransactionIDs = %v, want [%d %d]", ids, idFiatArrived, idDepositPending)
 	}
 }

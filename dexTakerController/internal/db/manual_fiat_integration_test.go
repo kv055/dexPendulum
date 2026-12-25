@@ -22,7 +22,7 @@ func TestConfirmFiatReceivedManuallyIsConditional(t *testing.T) {
 		{ID: 5, Direction: "ask", Status: StatusDexPositionTaken},
 	}
 	for i := range rows {
-		if err := database.Omit("Cex", "CexHedgingPosition", "Dex").Create(&rows[i]).Error; err != nil {
+		if err := database.Omit("Cex", "CexHedgingPosition", "Dex", "BTCPoolRefillStatus").Create(&rows[i]).Error; err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -699,6 +699,9 @@ func (h *HealthChecker) verifyBisqPositionReleased(ctx context.Context, tx *db.T
 		detail := fmt.Sprintf("phase=%s state=%s error=%s", trade.Phase, trade.State, strings.TrimSpace(trade.ErrorMessage))
 		return h.notifyBisqReleaseAnomalyOnce(ctx, tx, tradeID, "trade_failure", "bisq payout verification failed", detail)
 	}
+	if trade.InDispute() {
+		return h.checkBisqDispute(ctx, tx, tradeID, trade)
+	}
 	if !trade.PayoutPublished() {
 		return nil
 	}

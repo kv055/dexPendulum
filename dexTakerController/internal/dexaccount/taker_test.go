@@ -40,11 +40,11 @@ func TestResolveDepositRoboSatsHonorsCanceledContext(t *testing.T) {
 	}
 }
 
-func TestTakeBisqRequiresPaymentAccountID(t *testing.T) {
+func TestTakeBisqRedirectsToDurableExecutor(t *testing.T) {
 	taker := NewTaker(nil, nil, nil, nil, nil)
 	_, err := taker.Take(context.Background(), OfferInput{Exchange: "bisq", OfferID: "offer-1", BTCAmount: 0.01})
-	if err == nil || !strings.Contains(err.Error(), "payment_account_id") {
-		t.Fatalf("error = %v, want missing payment_account_id", err)
+	if err == nil || !strings.Contains(err.Error(), "bisqexec") {
+		t.Fatalf("error = %v, want bisqexec redirect", err)
 	}
 }
 

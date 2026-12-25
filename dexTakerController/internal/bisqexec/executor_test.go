@@ -321,3 +321,95 @@ func TestConcurrentExecutorsDoNotShareAnActiveLease(t *testing.T) {
 		t.Fatal("concurrent worker submitted the same financial action")
 	}
 }
+
+type lockTrackingDurableFake struct {
+	*durableFake
+	lockErr      error
+	lockHeld     bool
+	lockAcquires int
+}
+
+func (f *lockTrackingDurableFake) LockExecution(context.Context) (func(), error) {
+	if f.lockErr != nil {
+		return nil, f.lockErr
+	}
+	f.lockHeld = true
+	f.lockAcquires++
+	return func() { f.lockHeld = false }, nil
+}
+
+type fakeBisqAnomaly struct {
+	calls int
+	last  string
+}
+
+func (a *fakeBisqAnomaly) Enabled() bool { return true }
+func (a *fakeBisqAnomaly) NotifyAnomaly(_ context.Context, _, _, _, detail string) error {
+	a.calls++
+	a.last = detail
+	return nil
+}
+
+type postTakeRefillDriver struct {
+	*recordingRunner
+	performSawLock bool
+	store          *lockTrackingDurableFake
+	refillCalls    int
+}
+
+func (d *postTakeRefillDriver) NextBisqStep(_ context.Context, _ tradeflow.Order, actions []db.BisqAction) (*tradeflow.BisqStep, error) {
+	has := func(kind string) bool {
+		for _, a := range actions {
+			if a.Kind == kind && a.State == "confirmed" {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("take") {
+		return &tradeflow.BisqStep{Kind: "take", Request: json.RawMessage(`{}`), Perform: func(context.Context, string) (json.RawMessage, error) {
+			d.performSawLock = d.store.lockHeld
+			return json.RawMessage(`{"trade_id":"t-lock","fiat_amount":500}`), nil
+		}}, nil
+	}
+	if !has("refill_pool") {
+		return &tradeflow.BisqStep{Kind: "refill_pool", Request: json.RawMessage(`{}`), Perform: func(context.Context, string) (json.RawMessage, error) {
+			d.refillCalls++
+			return json.RawMessage(`{"status":"withdrawal_initiated"}`), nil
+		}}, nil
+	}
+	return nil, nil
+}
+
+func TestExecuteDurableLocksFinancialStepsYieldsWhenBusyAndAllowsPostTakeRefill(t *testing.T) {
+	base := newDurableFake()
+	store := &lockTrackingDurableFake{durableFake: base}
+	id := seededRun(t, base)
+	driver := &postTakeRefillDriver{recordingRunner: &recordingRunner{}, store: store}
+	alerts := &fakeBisqAnomaly{}
+	svc := New(nil, store, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts)
+
+	// When LockExecution returns ErrExecutionBusy, executeDurable yields without parking.
+	store.lockErr = db.ErrExecutionBusy
+	svc.Execute(context.Background(), id)
+	if base.runs[id].Stage != db.BisqStageAccepted || alerts.calls != 0 {
+		t.Fatalf("busy lock parked run: stage=%s alerts=%d", base.runs[id].Stage, alerts.calls)
+	}
+
+	// Expire deadline right after take is already confirmed: refill_pool + FinishBisqRun must still finish.
+	store.lockErr = nil
+	base.actions[id] = []db.BisqAction{{TransactionID: id, Kind: "take", State: "confirmed", Receipt: json.RawMessage(`{"trade_id":"t-1","fiat_amount":500}`)}}
+	base.runs[id].DeadlineAt = time.Now().Add(-time.Minute)
+	svc.Execute(context.Background(), id)
+	if driver.refillCalls != 1 || base.runs[id].Stage != db.BisqStageTaken || store.lockAcquires == 0 {
+		t.Fatalf("post-take refill after deadline failed: refill=%d stage=%s locks=%d", driver.refillCalls, base.runs[id].Stage, store.lockAcquires)
+	}
+
+	// Parking a run fires the anomaly alert.
+	id2 := seededRun(t, base)
+	base.runs[id2].DeadlineAt = time.Now().Add(-time.Minute)
+	svc.Execute(context.Background(), id2)
+	if base.runs[id2].Stage != db.BisqStageReviewRequired || alerts.calls != 1 {
+		t.Fatalf("park alert: stage=%s alerts=%d", base.runs[id2].Stage, alerts.calls)
+	}
+}

@@ -109,12 +109,18 @@ type AcceptResult struct {
 	TradeMode     string `json:"trade_mode"`
 }
 
+type anomalyNotifier interface {
+	Enabled() bool
+	NotifyAnomaly(ctx context.Context, exchange, tradeID, reason, detail string) error
+}
+
 // Service quotes, accepts, and runs durable Bisq v1 bid execution.
 type Service struct {
 	daemon         Daemon
 	store          Store
 	whitelist      WhitelistFetcher
 	runner         Runner
+	anomaly        anomalyNotifier
 	now            func() time.Time
 	enqueue        func(uint)
 	enabled        bool
@@ -151,6 +157,12 @@ func (s *Service) WithNow(now func() time.Time) *Service {
 
 func (s *Service) WithEnqueue(fn func(uint)) *Service {
 	s.enqueue = fn
+	return s
+}
+
+// WithAnomalyNotifier attaches operator alerting for manual-review parks.
+func (s *Service) WithAnomalyNotifier(n anomalyNotifier) *Service {
+	s.anomaly = n
 	return s
 }
 

@@ -25,6 +25,8 @@ const (
 	defaultCurrencyCode           = "EUR"
 	defaultTakerFeeCurrency       = "BTC"
 	tradesCategoryOpen      int32 = 0
+	tradesCategoryClosed    int32 = 1
+	tradesCategoryFailed    int32 = 2
 )
 
 // Client represents a client.
@@ -560,10 +562,31 @@ func (c *Client) RequireGuardVersion(ctx context.Context) error {
 func tradeFromTakeReply(resp *dynamicpb.Message) (*Trade, error) {
 	tradeField := resp.Descriptor().Fields().ByName("trade")
 	if !resp.Has(tradeField) {
+		if reason := takeFailureReason(resp); reason != "" {
+			return nil, fmt.Errorf("bisq: take offer failed: %s", reason)
+		}
 		return nil, errors.New("bisq: take offer returned no trade")
 	}
 	trade := tradeFromMessage(resp.Get(tradeField).Message())
 	return &trade, nil
+}
+
+func takeFailureReason(resp *dynamicpb.Message) string {
+	if resp == nil {
+		return ""
+	}
+	f := resp.Descriptor().Fields().ByName("failure_reason")
+	if f == nil || !resp.Has(f) {
+		return ""
+	}
+	msg := resp.Get(f).Message()
+	if desc := strings.TrimSpace(stringField(msg, "description")); desc != "" {
+		return desc
+	}
+	if codeField := msg.Descriptor().Fields().ByName("availability_result"); codeField != nil && msg.Has(codeField) {
+		return fmt.Sprintf("availability_result=%d", msg.Get(codeField).Int())
+	}
+	return ""
 }
 
 // RPCUnimplemented reports whether err is a gRPC Unimplemented status.
@@ -582,8 +605,12 @@ func FiatAmountFromVolumeAsLong(volumeAsLong int64) float64 {
 
 // GetOpenPositions retrieves an open positions.
 func (c *Client) GetOpenPositions(ctx context.Context) ([]Trade, error) {
+	return c.getTradesByCategory(ctx, tradesCategoryOpen)
+}
+
+func (c *Client) getTradesByCategory(ctx context.Context, category int32) ([]Trade, error) {
 	req := newMessage("GetTradesRequest")
-	setEnum(req, "category", tradesCategoryOpen)
+	setEnum(req, "category", category)
 
 	resp := newMessage("GetTradesReply")
 	if err := c.invoke(ctx, "/io.bisq.protobuffer.Trades/GetTrades", req, resp); err != nil {
@@ -596,6 +623,28 @@ func (c *Client) GetOpenPositions(ctx context.Context) ([]Trade, error) {
 		out = append(out, tradeFromMessage(list.Get(i).Message()))
 	}
 	return out, nil
+}
+
+// FindTradeByOfferID performs a strictly read-only lookup across open, closed,
+// and failed trades to reconcile an ambiguous GuardedTakeOffer call by offer ID.
+func (c *Client) FindTradeByOfferID(ctx context.Context, offerID string) (*Trade, error) {
+	offerID = strings.TrimSpace(offerID)
+	if offerID == "" {
+		return nil, errors.New("bisq: offer ID is required")
+	}
+	for _, cat := range []int32{tradesCategoryOpen, tradesCategoryClosed, tradesCategoryFailed} {
+		trades, err := c.getTradesByCategory(ctx, cat)
+		if err != nil {
+			return nil, err
+		}
+		for i := range trades {
+			if strings.TrimSpace(trades[i].OfferID) == offerID {
+				found := trades[i]
+				return &found, nil
+			}
+		}
+	}
+	return nil, nil
 }
 
 // GetPosition retrieves a position.
@@ -816,6 +865,28 @@ func (c *Client) RequireFundingAddress(ctx context.Context, address string) erro
 		}
 	}
 	return fmt.Errorf("bisq: funding address %s is not in the daemon wallet", address)
+}
+
+// FundingAddressConfirmedSats returns the Bisq daemon wallet's observed confirmed
+// satoshi balance on address (0 when the wallet has not yet synced confirmations).
+func (c *Client) FundingAddressConfirmedSats(ctx context.Context, address string) (int64, error) {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		return 0, errors.New("bisq: funding address is required")
+	}
+	addrs, err := c.GetFundingAddresses(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, a := range addrs {
+		if strings.EqualFold(strings.TrimSpace(a.Address), address) {
+			if a.NumConfirmations < 1 || a.BalanceSats <= 0 {
+				return 0, nil
+			}
+			return a.BalanceSats, nil
+		}
+	}
+	return 0, fmt.Errorf("bisq: funding address %s is not in the daemon wallet", address)
 }
 
 // GetBalances returns the bisq wallet's balance summary for currencyCode ("BTC" or "BSQ").
@@ -1208,6 +1279,8 @@ func buildFileDescriptor() *descriptorpb.FileDescriptorProto {
 			}),
 			message("PaymentMethod", []*descriptorpb.FieldDescriptorProto{
 				field("id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
+				field("max_trade_period", 2, descriptorpb.FieldDescriptorProto_TYPE_INT64),
+				field("max_trade_limit", 3, descriptorpb.FieldDescriptorProto_TYPE_INT64),
 			}),
 			message("TradeCurrency", []*descriptorpb.FieldDescriptorProto{
 				field("code", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
@@ -1311,8 +1384,13 @@ func buildFileDescriptor() *descriptorpb.FileDescriptorProto {
 				// dispute_state (34) is added by bisq-patches/trade-dispute-state.patch.
 				field("dispute_state", 34, descriptorpb.FieldDescriptorProto_TYPE_STRING),
 			}),
+			message("AvailabilityResultWithDescription", []*descriptorpb.FieldDescriptorProto{
+				field("availability_result", 1, descriptorpb.FieldDescriptorProto_TYPE_INT32),
+				field("description", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
+			}),
 			message("TakeOfferReply", []*descriptorpb.FieldDescriptorProto{
 				messageField("trade", 1, ".io.bisq.protobuffer.TradeInfo"),
+				messageField("failure_reason", 2, ".io.bisq.protobuffer.AvailabilityResultWithDescription"),
 			}),
 			message("QuoteTakeOfferRequest", []*descriptorpb.FieldDescriptorProto{
 				field("offer_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),

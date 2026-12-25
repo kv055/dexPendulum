@@ -640,10 +640,24 @@ func main() {
 		}
 		return telegramSvc.RegisterTradeChat(ctx, "robosats", ref)
 	})
+	tradeFlow.WithBisqStepDriver(&tradeflow.ProductionBisqStepDriver{
+		TF:        tradeFlow,
+		Bisq:      bq,
+		Whitelist: whitelistFetcher,
+		Payments:  dexPaymentResolver,
+	})
 	bisqExec := bisqexec.New(bq, repo, whitelistFetcher, tradeFlow).
 		WithRouteQuoter(bisqexec.HTTPRouteQuoter{BaseURL: envOr("UNIFIED_API_INTERNAL_URL", "http://unified-api:5010"), Secret: internalAPISecret}).
 		WithEnabled(limits.Enabled).
-		WithWorkerEnabled(limits.WorkersEnabled)
+		WithWorkerEnabled(limits.WorkersEnabled).
+		WithAnomalyNotifier(anomalyNotifier)
+	if limits.WorkersEnabled {
+		bisqExec.WithEnqueue(func(txID uint) {
+			startWorker(func() {
+				bisqExec.Execute(ctx, txID)
+			})
+		})
+	}
 	hc := healthcheck.NewHealthChecker(repo, btc, hh, tradeFlow).
 		WithRecoveryGracePeriod(parseAccountHealthInterval(envOr("TRADEFLOW_RECOVERY_GRACE", "3m"))).
 		WithBisqFiatEscalationDelay(bisqFiatEscalationDelay).

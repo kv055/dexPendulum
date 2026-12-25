@@ -427,3 +427,33 @@ func TestRoboSatsPositionTakenEscalatesStaleFiatSentOnce(t *testing.T) {
 		t.Fatalf("alerts = %+v", notifier.calls)
 	}
 }
+
+func TestVerifyBisqPositionReleasedBlocksAndAlertsOnDispute(t *testing.T) {
+	source := &fakeBisqPositionSource{trade: &bisq.Trade{
+		TradeID:          "bisq-disputed-1",
+		DisputeState:     "MEDIATION_REQUESTED",
+		TradePeriodState: "SECOND_HALF",
+		IsPayoutPublished: true,
+		PayoutTxID:       "payout-tx-should-not-complete",
+	}}
+	notifier := &fakeAnomalyNotifier{enabled: true}
+	reviews := &fakeReviewFlagger{}
+	store := &fakeTransactionStore{}
+	h := &HealthChecker{bisq: source, anomaly: notifier, reviews: reviews, repo: store}
+	tx := bisqTakenTransaction(t)
+	tx.ID = 23
+	tx.Status = db.StatusDexPositionReleased
+
+	if err := h.verify(context.Background(), tx); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if tx.TransactionComplete || store.updates != 0 {
+		t.Fatalf("disputed Bisq release must not complete: complete=%v updates=%d", tx.TransactionComplete, store.updates)
+	}
+	if len(notifier.calls) != 1 || !strings.Contains(notifier.calls[0].reason, "MEDIATION_REQUESTED") {
+		t.Fatalf("alerts = %+v", notifier.calls)
+	}
+	if len(reviews.calls) != 1 || reviews.calls[0].reason != "Bisq dispute: MEDIATION_REQUESTED" {
+		t.Fatalf("review flags = %+v", reviews.calls)
+	}
+}

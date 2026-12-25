@@ -670,13 +670,31 @@ func (r *TransactionRepository) GetIncompleteTransactions() ([]Transaction, erro
 }
 
 // ListReleasePendingTransactionIDs returns the ids of rows whose fiat has
-// arrived but whose BTC release has not been recorded yet, oldest first. Rows
-// parked for review carry a *NeedsReview status and are therefore excluded by
-// the status filter.
+// arrived and need BTC release, plus released hedgeless rows whose post-release
+// security-deposit return has not yet been initiated (e.g. after a crash
+// between release persistence and deposit return). Rows parked for review carry
+// a *NeedsReview status and are excluded.
 func (r *TransactionRepository) ListReleasePendingTransactionIDs(ctx context.Context) ([]uint, error) {
 	var ids []uint
 	if err := r.db.WithContext(ctx).Model(&Transaction{}).
-		Where("status = ? AND transaction_complete = ?", StatusDexFiatHasArrived, false).
+		Where(
+			`transaction_complete = ? AND (
+				status = ?
+				OR (
+					status = ?
+					AND trade_mode = ?
+					AND btc_required_liquidity > cex_bitcoin_amount
+					AND COALESCE(btc_pool_refill_status, '') NOT IN ?
+					AND COALESCE(btc_pool_refill_details->'security_deposit_return'->>'status', '') NOT IN ?
+				)
+			)`,
+			false,
+			StatusDexFiatHasArrived,
+			StatusDexPositionReleased,
+			"hedgeless_double_collateral",
+			[]string{"restored", "needs_review"},
+			[]string{"initiated", "returned", "needs_review"},
+		).
 		Order("created_at ASC").
 		Pluck("id", &ids).Error; err != nil {
 		return nil, fmt.Errorf("failed to list release-pending transactions: %w", err)

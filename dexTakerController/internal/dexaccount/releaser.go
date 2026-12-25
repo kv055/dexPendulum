@@ -298,10 +298,35 @@ func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string) (*Rel
 }
 
 // releaseBisq tells the bisq daemon the fiat arrived; it signs+broadcasts the payout
-// internally. The reply is empty, so we read the resulting payout tx id back via GetPosition.
+// internally. Before confirming, it checks the live trade state and refuses release
+// if the trade has entered a dispute or failed.
 func (r *Releaser) releaseBisq(ctx context.Context, tradeID string) (*ReleaseResult, error) {
 	if r.bisq == nil {
 		return nil, fmt.Errorf("bisq client is not configured")
+	}
+	existing, err := r.bisq.GetPosition(ctx, tradeID)
+	if err != nil {
+		return nil, fmt.Errorf("check bisq trade before release: %w", err)
+	}
+	if existing == nil {
+		return nil, fmt.Errorf("bisq: trade %s not found", tradeID)
+	}
+	if existing.InDispute() {
+		return nil, fmt.Errorf("bisq: refusing release for trade %s in dispute (%s)", tradeID, existing.DisputeState)
+	}
+	if existing.HasFailed || strings.TrimSpace(existing.ErrorMessage) != "" {
+		return nil, fmt.Errorf("bisq: refusing release for failed trade %s (%s)", tradeID, strings.TrimSpace(existing.ErrorMessage))
+	}
+	if existing.PayoutPublished() && strings.TrimSpace(existing.PayoutTxID) != "" {
+		return &ReleaseResult{
+			ReleaseTxID: existing.PayoutTxID,
+			Raw: map[string]any{
+				"exchange": "bisq",
+				"trade_id": tradeID,
+				"state":    existing.State,
+				"phase":    existing.Phase,
+			},
+		}, nil
 	}
 	if err := r.bisq.ConfirmPaymentReceived(ctx, tradeID); err != nil {
 		return nil, fmt.Errorf("confirm payment received: %w", err)
