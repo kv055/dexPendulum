@@ -738,7 +738,7 @@ start_release() {
   # per-service tags, Compose keeps its existing container unless its image or
   # service configuration actually changed.
   wait_for_running_dependencies
-  if [[ "$run_migration" == "true" ]]; then
+  if [[ "$is_candidate" == true ]]; then
     # Re-check immediately before container recreation to close the TOCTOU
     # window across image pulls and migrations.
     guard_active_trades || return 1
