@@ -41,7 +41,7 @@ func (r LibraryRefunder) refundAddress(ctx context.Context, id string) (string, 
 			return cached.(string), nil
 		}
 	}
-	address, err := r.refundAddress(ctx, id)
+	address, err := r.Destination.NewRefundAddress(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -101,7 +101,7 @@ func (r LibraryRefunder) Refund(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	address, err := r.Destination.NewRefundAddress(ctx)
+	address, err := r.refundAddress(ctx, id)
 	if err != nil {
 		return err
 	}

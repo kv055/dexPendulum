@@ -183,12 +183,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	srv.emailReader = emailReader
 	srv.cfg.PaymentEmail = emailReader.Config()
-	// Re-register the PUSHPUSH webhook at startup when fully configured.
-	if srv.tg != nil && strings.TrimSpace(tgCfg.WebhookURL) != "" {
-		if err := srv.tg.client().SetWebhook(context.Background(), tgCfg.WebhookURL); err != nil {
-			log.Printf("pushpush: warning: telegram setWebhook: %v", err)
-		}
-	}
+	// taker-controller owns webhook registration for the shared Telegram bot
+	// (nginx routes /telegram-webhook -> taker-controller -> fiat-controller).
+	// Do not call SetWebhook here or fiat-controller can clobber it.
 	return srv, nil
 }
 
@@ -416,7 +413,8 @@ func (s *Server) handleNotificationHealth(w http.ResponseWriter, r *http.Request
 	if s.emailHealth != nil {
 		emailLast = s.emailHealth.LastSuccess()
 	}
-	emailHealthy := !emailLast.IsZero() && time.Since(emailLast) <= s.cfg.PaymentEmail.HealthMaxAge
+	emailHealthy := s.cfg.PaymentEmail.Mode == paymentemail.Active &&
+		!emailLast.IsZero() && time.Since(emailLast) <= s.cfg.PaymentEmail.HealthMaxAge
 	writeJSON(w, http.StatusOK, map[string]any{
 		"payment_method":    method,
 		"provider":          provider,
@@ -704,6 +702,13 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)).Decode(&u); err != nil || u.CallbackQuery == nil {
 		w.WriteHeader(http.StatusOK)
 		return
+	}
+	if s.tg != nil {
+		if expectedChat := strings.TrimSpace(s.tg.client().ChatID()); expectedChat != "" && !telegram.FromConfiguredChat(u, expectedChat) {
+			log.Printf("pushpush: ignoring telegram callback outside configured chat")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 	}
 	ctx := context.Background()
 	data := u.CallbackQuery.Data

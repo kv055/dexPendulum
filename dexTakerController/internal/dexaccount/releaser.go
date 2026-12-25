@@ -173,6 +173,9 @@ func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult
 
 	switch db.DexPlatformFromSlug(in.Exchange) {
 	case db.DexMostro:
+		if r.mostro == nil {
+			return nil, fmt.Errorf("mostro client is not configured")
+		}
 		if err := r.mostro.Release(ctx, in.RequestID, contractID); err != nil {
 			return nil, err
 		}
@@ -236,6 +239,9 @@ func (r *Releaser) ReturnSecurityDeposit(ctx context.Context, in SecurityDeposit
 		}
 		return nil, fmt.Errorf("bisq deposit-return transaction was not observable by memo %q", memo)
 	case db.DexMostro:
+		if r.mostro == nil {
+			return nil, fmt.Errorf("mostro client is not configured")
+		}
 		if err := r.mostro.Release(ctx, in.RequestID, contractID); err != nil {
 			return nil, err
 		}

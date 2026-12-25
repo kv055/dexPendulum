@@ -735,6 +735,42 @@ type OnChainBalanceResponse struct {
 	ConfirmedBalance string `json:"confirmed_balance"`
 	// UnconfirmedBalance is the unconfirmed balance value for the on chain balance response.
 	UnconfirmedBalance string `json:"unconfirmed_balance"`
+	// LockedBalance is the satoshi balance locked in leased UTXOs.
+	LockedBalance string `json:"locked_balance"`
+	// ReservedBalanceAnchorChan is the satoshi reserve LND holds for anchor channel sweeps.
+	ReservedBalanceAnchorChan string `json:"reserved_balance_anchor_chan"`
+}
+
+// SpendableConfirmedSat returns confirmed on-chain satoshis minus LND's
+// anchor-channel reserve and locked UTXOs (floored at 0).
+func (b *OnChainBalanceResponse) SpendableConfirmedSat() (int64, error) {
+	if b == nil {
+		return 0, nil
+	}
+	parseOpt := func(raw string) (int64, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return 0, nil
+		}
+		return strconv.ParseInt(raw, 10, 64)
+	}
+	confirmed, err := parseOpt(b.ConfirmedBalance)
+	if err != nil {
+		return 0, err
+	}
+	locked, err := parseOpt(b.LockedBalance)
+	if err != nil {
+		return 0, err
+	}
+	anchorReserved, err := parseOpt(b.ReservedBalanceAnchorChan)
+	if err != nil {
+		return 0, err
+	}
+	spendable := confirmed - locked - anchorReserved
+	if spendable < 0 {
+		return 0, nil
+	}
+	return spendable, nil
 }
 
 // SendOnChainRequest represents a send on chain request.

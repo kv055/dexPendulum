@@ -186,9 +186,11 @@ func hedgeSideForDirection(direction string) string {
 	return "short"
 }
 
+// On perpetual futures exchanges (Binance/Kraken/Coinbase), positive funding
+// means longs pay shorts, and negative funding means shorts pay longs.
 func nonNegativeFundingCostRate(fundingRate float64, side string) float64 {
 	costRate := fundingRate
-	if side == "long" {
+	if side == "short" {
 		costRate = -fundingRate
 	}
 	return math.Max(costRate, 0)

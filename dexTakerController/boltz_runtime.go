@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"dexTakerController/internal/swap"
@@ -21,8 +20,10 @@ func (a lndBoltzRuntime) CreateSwapInvoice(ctx context.Context, amountSat int64)
 		return swap.Invoice{}, fmt.Errorf("invalid LND swap invoice request")
 	}
 	// Route hints are required: the LSP channel is private by default, and
-	// without hints Boltz cannot find a path to pay this invoice.
-	response, err := a.client.CreateRoutableInvoice(ctx, amountSat*1000, "Boltz submarine swap", 3600)
+	// without hints Boltz cannot find a path to pay this invoice. Use a 24h
+	// expiry (86400s) so slow mainnet block confirmations do not expire the
+	// invoice before Boltz can settle the submarine swap.
+	response, err := a.client.CreateRoutableInvoice(ctx, amountSat*1000, "Boltz submarine swap", 86400)
 	if err != nil {
 		return swap.Invoice{}, err
 	}
@@ -66,10 +67,10 @@ func (a lndBoltzRuntime) ConfirmedOnChainBTC(ctx context.Context) (float64, erro
 	if err != nil {
 		return 0, err
 	}
-	if balance == nil || strings.TrimSpace(balance.ConfirmedBalance) == "" {
+	if balance == nil {
 		return 0, nil
 	}
-	sats, err := strconv.ParseInt(strings.TrimSpace(balance.ConfirmedBalance), 10, 64)
+	sats, err := balance.SpendableConfirmedSat()
 	if err != nil {
 		return 0, fmt.Errorf("parse LND confirmed balance: %w", err)
 	}

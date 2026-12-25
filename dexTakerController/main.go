@@ -459,9 +459,15 @@ func main() {
 		}
 		var out []string
 		for _, a := range addrs {
-			if a.Whitelisted {
-				out = append(out, a.Address)
+			if !a.Whitelisted {
+				continue
 			}
+			// On multi-network exchanges (e.g. Binance), only BTC-network
+			// addresses are valid for Bitcoin on-chain withdrawals.
+			if net := strings.TrimSpace(a.Network); net != "" && !strings.EqualFold(net, "BTC") && !strings.EqualFold(net, "Bitcoin") {
+				continue
+			}
+			out = append(out, a.Address)
 		}
 		return out, nil
 	})
@@ -849,13 +855,9 @@ func main() {
 			if bal == nil {
 				return 0, fmt.Errorf("empty LND on-chain balance response")
 			}
-			raw := strings.TrimSpace(bal.ConfirmedBalance)
-			if raw == "" {
-				return 0, nil
-			}
-			sats, err := strconv.ParseInt(raw, 10, 64)
+			sats, err := bal.SpendableConfirmedSat()
 			if err != nil {
-				return 0, fmt.Errorf("parse LND confirmed balance %q: %w", raw, err)
+				return 0, fmt.Errorf("parse LND confirmed balance: %w", err)
 			}
 			return float64(sats) / 1e8, nil
 		}))
@@ -1501,12 +1503,12 @@ func venuePolicyFromEnv() api.VenuePolicy {
 		},
 		AllowedSpot: map[string]bool{
 			"binance":  true,
-			"kraken":   true,
+			"kraken":   enabled("ENABLE_KRAKEN_EXECUTION"),
 			"coinbase": enabled("ENABLE_COINBASE_EXECUTION"),
 		},
 		AllowedHedge: map[string]bool{
 			"binance_futures":  true,
-			"kraken_futures":   true,
+			"kraken_futures":   enabled("ENABLE_KRAKEN_FUTURES_EXECUTION"),
 			"coinbase_futures": enabled("ENABLE_COINBASE_FUTURES_EXECUTION"),
 		},
 	}

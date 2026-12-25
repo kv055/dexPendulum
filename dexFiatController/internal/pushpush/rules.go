@@ -52,19 +52,23 @@ func (rs *RuleStore) save() {
 	_ = os.WriteFile(rs.path, b, 0o644)
 }
 
-// Match reports whether normalized is allowed or denied for app. Deny takes precedence.
+// Match reports whether normalized is allowed or denied for app. Deny takes
+// precedence (substring match so broad deny rules block noise); Allow requires
+// an exact normalized shape match so buyer-controlled memos cannot inject an
+// allowed phrase into a payment request or unrelated notification.
 func (rs *RuleStore) Match(app, normalized string) (allowed, denied bool) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 
 	app = strings.ToLower(strings.TrimSpace(app))
+	normalized = strings.TrimSpace(normalized)
 	for _, p := range rs.Deny[app] {
 		if p != "" && strings.Contains(normalized, p) {
 			return false, true
 		}
 	}
 	for _, p := range rs.Allow[app] {
-		if p != "" && strings.Contains(normalized, p) {
+		if p != "" && normalized == strings.TrimSpace(p) {
 			return true, false
 		}
 	}

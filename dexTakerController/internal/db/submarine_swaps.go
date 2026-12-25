@@ -140,10 +140,11 @@ func (r *SubmarineSwapRepository) setState(ctx context.Context, id, state string
 }
 
 // Incomplete returns swaps that are not terminal: funded and refund_pending
-// are resumed automatically; needs_review is returned only for alerting.
+// are resumed automatically; funding_pending and needs_review are returned for
+// stuck-swap alerting so a crash during on-chain broadcast is never silent.
 func (r *SubmarineSwapRepository) Incomplete(ctx context.Context) ([]swap.Record, error) {
 	var rows []SubmarineSwap
-	if err := r.db.WithContext(ctx).Where("state IN ?", []string{swap.StateFunded, swap.StateRefundPending, swap.StateNeedsReview}).Find(&rows).Error; err != nil {
+	if err := r.db.WithContext(ctx).Where("state IN ?", []string{swap.StateFundingPending, swap.StateFunded, swap.StateRefundPending, swap.StateNeedsReview}).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	out := make([]swap.Record, 0, len(rows))

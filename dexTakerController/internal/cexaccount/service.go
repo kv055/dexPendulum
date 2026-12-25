@@ -733,10 +733,10 @@ func (s *Service) ConfirmedLNDOnChainBTC(ctx context.Context) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if bal == nil || strings.TrimSpace(bal.ConfirmedBalance) == "" {
+	if bal == nil {
 		return 0, nil
 	}
-	sats, err := strconv.ParseInt(strings.TrimSpace(bal.ConfirmedBalance), 10, 64)
+	sats, err := bal.SpendableConfirmedSat()
 	if err != nil {
 		return 0, fmt.Errorf("parse LND confirmed balance: %w", err)
 	}
@@ -1172,10 +1172,14 @@ func (s *Service) CheckHedgeMargin(ctx context.Context, venue string, notionalBT
 	if err != nil {
 		return err
 	}
-	lev := leverage
-	if lev < 1 {
-		lev = 1
+	// Match OpenHedge's integer leverage truncation (Binance Futures accepts
+	// integer leverage only) so pre-trade margin checks never pass on a
+	// fractional leverage that OpenHedge rounds down.
+	levInt := int(leverage)
+	if levInt < 1 {
+		levInt = 1
 	}
+	lev := float64(levInt)
 	required := (notionalBTC * markPrice / lev) * binanceFuturesMarginCushion
 	if available < required {
 		return fmt.Errorf("insufficient Binance Futures %s margin for %s: available %.2f %s, required %.2f %s (%.8f BTC @ %.2f / %.0fx + 15%% cushion)",

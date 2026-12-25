@@ -17,8 +17,16 @@ func TestParseAmount(t *testing.T) {
 		currency string
 	}{
 		{"You received €1,234.56 from Jane Doe", 1234.56, "EUR"},
+		{"You received €1,00 from Jane Doe", 1.00, "EUR"},
+		{"You received €1.000,00 from Jane Doe", 1000.00, "EUR"},
+		{"100,00 € erhalten", 100.00, "EUR"},
+		{"N26: You received 100.00 EUR", 100.00, "EUR"},
 		{"$10.00 payment", 10.00, "USD"},
 		{"100.00 GBP received", 100.00, "GBP"},
+		{"You received 250.50 CHF", 250.50, "CHF"},
+		// Prefixed foreign dollar currencies must NOT parse as USD.
+		{"You received MX$100 from Bob", 0, ""},
+		{"You received AR$500 from Bob", 0, ""},
 		{"no money here", 0, ""},
 	}
 	for _, c := range cases {
@@ -29,6 +37,17 @@ func TestParseAmount(t *testing.T) {
 		if cur != c.currency {
 			t.Errorf("parseAmount(%q) currency = %q, want %q", c.text, cur, c.currency)
 		}
+	}
+}
+
+func TestParseNotificationTimeUnixEpoch(t *testing.T) {
+	got := parseNotificationTime("1783110191")
+	if got.Unix() != 1783110191 {
+		t.Fatalf("parseNotificationTime(unix sec) = %v, want 1783110191", got)
+	}
+	gotMs := parseNotificationTime("1783110191000")
+	if gotMs.Unix() != 1783110191 {
+		t.Fatalf("parseNotificationTime(unix ms) = %v, want 1783110191", gotMs)
 	}
 }
 
@@ -65,9 +84,14 @@ func TestRuleStoreRoundTrip(t *testing.T) {
 	rs.Add("BankApp", "incoming wire from", true)
 	rs.Add("BankApp", "marketing newsletter", false)
 
-	allowed, denied := rs.Match("bankapp", "incoming wire from jane doe")
+	allowed, denied := rs.Match("bankapp", "incoming wire from")
 	if !allowed || denied {
-		t.Errorf("expected allowed match, got allowed=%v denied=%v", allowed, denied)
+		t.Errorf("expected exact allowed match, got allowed=%v denied=%v", allowed, denied)
+	}
+	// Substring / memo injection must NOT match an Allow rule.
+	allowed, denied = rs.Match("bankapp", "requested payment: incoming wire from")
+	if allowed || denied {
+		t.Errorf("memo injection matched Allow rule: allowed=%v denied=%v", allowed, denied)
 	}
 	allowed, denied = rs.Match("bankapp", "marketing newsletter q3")
 	if allowed || !denied {
@@ -80,7 +104,7 @@ func TestRuleStoreRoundTrip(t *testing.T) {
 
 	// Reload from disk to verify persistence.
 	rs2 := NewRuleStore(path)
-	allowed, _ = rs2.Match("bankapp", "incoming wire from x")
+	allowed, _ = rs2.Match("bankapp", "incoming wire from")
 	if !allowed {
 		t.Errorf("expected persisted allow rule to match after reload, got allowed=%v", allowed)
 	}

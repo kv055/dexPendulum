@@ -29,6 +29,8 @@ func TestParseWiseTemplateAndLocaleAmounts(t *testing.T) {
 		{"1,234.56", 123456},
 		{"1.234,56", 123456},
 		{"1234,56", 123456},
+		{"10.5", 1050},
+		{"10,5", 1050},
 	}
 	for _, test := range tests {
 		raw := wiseFixture("You received\r\nAmount: " + test.amount + " EUR\r\nFrom: Jane Doe\r\nReference: order-42")
@@ -97,6 +99,41 @@ func TestTemplateRejectsUnapprovedDKIMAndUnknownLayout(t *testing.T) {
 	}
 	if _, err := parseTemplateMail(message, time.Now()); err == nil {
 		t.Fatal("passing attacker signature was paired with failing Wise signature")
+	}
+
+	// Forged lower Authentication-Results header must be ignored (only topmost Maddy header is trusted).
+	forgedLower := []byte(strings.Join([]string{
+		"From: Wise <notifications@wise.com>",
+		"To: payments@example.test",
+		"Subject: You received money",
+		"Message-ID: <forged-1@attacker.test>",
+		"Date: Thu, 23 Jul 2026 10:15:00 +0000",
+		"Authentication-Results: mx.example.test; dkim=pass header.d=attacker.test; spf=pass; dmarc=pass",
+		"Authentication-Results: fake.mx; dkim=pass header.d=wise.com",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"You received\r\nAmount: 10.00 EUR\r\nFrom: Jane Doe\r\nReference: x",
+	}, "\r\n"))
+	message, err = decodePaymentMail(forgedLower)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseTemplateMail(message, time.Now()); err == nil {
+		t.Fatal("forged lower Authentication-Results header bypassed DKIM gate")
+	}
+
+	// Mismatched From domain must be rejected even if a header claims dkim=pass.
+	badFrom := strings.ReplaceAll(
+		string(wiseFixture("You received\r\nAmount: 10.00 EUR\r\nFrom: Jane Doe\r\nReference: x")),
+		"notifications@wise.com",
+		"spoof@attacker.test",
+	)
+	message, err = decodePaymentMail([]byte(badFrom))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseTemplateMail(message, time.Now()); err == nil {
+		t.Fatal("mismatched From domain bypassed domain alignment check")
 	}
 
 	unknown := wiseFixture("You received 10 EUR from Jane Doe")

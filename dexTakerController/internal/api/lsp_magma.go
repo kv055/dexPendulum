@@ -132,6 +132,14 @@ func (s *Server) handleMagmaLSPOrderPay(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if repo := s.currentRepo(); repo != nil {
+		unlock, lockErr := repo.LockExecution(r.Context())
+		if lockErr != nil {
+			writeError(w, http.StatusConflict, fmt.Errorf("another financial operation is in progress: %w", lockErr))
+			return
+		}
+		defer unlock()
+	}
 	record, err := s.magmaLSP.PayOrder(r.Context(), id, req.FeeLimitSat)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
