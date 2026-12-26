@@ -88,11 +88,64 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
-              expr: 'max(1 - dex_lnd_wallet_up) or max(dex_lnd_wallet_state{state="LOCKED"})'
+              expr: 'max((1 - dex_lnd_wallet_up) or dex_lnd_wallet_state{state="LOCKED"} or absent(dex_lnd_wallet_up))'
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200
               range: false
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              conditions:
+                - type: query
+                  evaluator:
+                    type: gt
+                    params: [0]
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                    params: []
+              refId: C
+      - uid: dexarb-bitcoin-rpc-down
+        title: Bitcoin Core RPC unavailable
+        condition: C
+        for: 5m
+        noDataState: Alerting
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: critical
+        annotations:
+          summary: "Bitcoin Core RPC readiness check failed"
+          description: "Check Tor onion reachability, Bitcoin Core and RPC credentials. LND needs this upstream to initialize."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: '1 - dex_bitcoind_rpc_up'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
               refId: A
           - refId: C
             relativeTimeRange:

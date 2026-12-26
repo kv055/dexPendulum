@@ -52,3 +52,8 @@ policies:
     group_wait: 30s
     group_interval: 5m
     repeat_interval: 4h
+    routes:
+      - receiver: Telegram
+        object_matchers:
+          - [severity, '=', warning]
+        repeat_interval: 24h

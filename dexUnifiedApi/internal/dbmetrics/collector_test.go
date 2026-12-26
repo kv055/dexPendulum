@@ -3,6 +3,8 @@ package dbmetrics
 import (
 	"reflect"
 	"testing"
+
+	"commons/mmcapabilities"
 )
 
 func TestFetchStatusStates(t *testing.T) {
@@ -58,5 +60,24 @@ func TestParseVenueNetwork(t *testing.T) {
 	n, ok = parseVenueNetwork("bisq", []byte(`{"p2p_peers":0}`))
 	if !ok || n.P2PLastMessageAgeMS != -1 {
 		t.Fatalf("missing age = %d (ok %v), want -1", n.P2PLastMessageAgeMS, ok)
+	}
+}
+
+func TestCapabilityBlock(t *testing.T) {
+	leg := mmcapabilities.LegState{Supported: true, Blockers: []mmcapabilities.Blocker{{Code: mmcapabilities.BlockMissingPermission}}}
+	if value, _ := capabilityBlock(leg); value != 0 {
+		t.Fatal("disabled hedge alerted")
+	}
+	leg.PolicyEnabled = true
+	if value, reason := capabilityBlock(leg); value != 1 || reason != mmcapabilities.BlockMissingPermission {
+		t.Fatal("missing permission not reported")
+	}
+	leg.Blockers[0].Code = mmcapabilities.BlockStale
+	if _, reason := capabilityBlock(leg); reason != mmcapabilities.BlockStale {
+		t.Fatal("stale check mislabeled")
+	}
+	leg.Available = true
+	if value, _ := capabilityBlock(leg); value != 0 {
+		t.Fatal("available leg alerted")
 	}
 }

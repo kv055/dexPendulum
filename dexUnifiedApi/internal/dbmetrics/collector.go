@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"commons/mmcapabilities"
 	dbutil "dexunifiedapi/db"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -55,6 +56,8 @@ type Collector struct {
 	ohlcAge        *prometheus.Desc
 	offersTotal    *prometheus.Desc
 	lifecycleRows  *prometheus.Desc
+	monitoringUp   *prometheus.Desc
+	cexBlocked     *prometheus.Desc
 	accountHealthy *prometheus.Desc
 	accountAge     *prometheus.Desc
 	fetchDuration  *prometheus.Desc
@@ -99,6 +102,8 @@ func NewCollector(db *dbutil.DB) *Collector {
 			"Total offers rows, split by live state.", []string{"is_live"}, nil),
 		lifecycleRows: prometheus.NewDesc("dex_lifecycle_rows_total",
 			"Estimated row count of order_lifecycle (planner estimate).", nil, nil),
+		monitoringUp: prometheus.NewDesc("dex_account_monitoring_up", "1 when account and CEX capability queries succeeded.", nil, nil),
+		cexBlocked:   prometheus.NewDesc("dex_cex_capability_blocked", "1 when an enabled CEX capability is unavailable.", []string{"provider", "capability", "reason"}, nil),
 		accountHealthy: prometheus.NewDesc("dex_account_healthy",
 			"Account health (1 healthy, 0 unhealthy) by provider and category.", []string{"provider", "category"}, nil),
 		accountAge: prometheus.NewDesc("dex_account_health_age_seconds",
@@ -142,6 +147,8 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.ohlcAge
 	ch <- c.offersTotal
 	ch <- c.lifecycleRows
+	ch <- c.monitoringUp
+	ch <- c.cexBlocked
 	ch <- c.accountHealthy
 	ch <- c.accountAge
 	ch <- c.fetchDuration
@@ -198,6 +205,16 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	}
 	if data.lifecycleRows.valid {
 		ch <- prometheus.MustNewConstMetric(c.lifecycleRows, prometheus.GaugeValue, data.lifecycleRows.value)
+	}
+	ch <- prometheus.MustNewConstMetric(c.monitoringUp, prometheus.GaugeValue, boolGauge(data.accountsOK && data.cex != nil))
+	for _, state := range data.cex {
+		if state.AccountID == 0 {
+			continue
+		}
+		for name, leg := range map[string]mmcapabilities.LegState{"spot": state.Spot, "hedge": state.Hedge} {
+			blocked, reason := capabilityBlock(leg)
+			ch <- prometheus.MustNewConstMetric(c.cexBlocked, prometheus.GaugeValue, blocked, state.Provider, name, reason)
+		}
 	}
 	for _, a := range data.accounts {
 		ch <- prometheus.MustNewConstMetric(c.accountHealthy, prometheus.GaugeValue, a.healthy, a.provider, a.category)
@@ -266,6 +283,7 @@ type accountStat struct {
 }
 
 type snapshot struct {
+	accountsOK     bool
 	liveOffers     []labeledVal
 	liquidity      []labeledVal
 	dirStats       []dirStat
@@ -275,6 +293,7 @@ type snapshot struct {
 	ohlcAge        nullFloat
 	offersTotal    []labeledVal
 	lifecycleRows  nullFloat
+	cex            []mmcapabilities.ProviderState
 	accounts       []accountStat
 	fetchDurations []labeledVal
 	fetchFailures  []labeledVal
@@ -331,6 +350,7 @@ func (c *Collector) query(ctx context.Context) *snapshot {
 		c.scanOHLC,
 		c.scanLifecycleRows,
 		c.scanAccounts,
+		c.scanCapabilities,
 	} {
 		sctx, cancel := context.WithTimeout(ctx, queryTimeout)
 		scan(sctx, s)
@@ -512,7 +532,7 @@ func (c *Collector) scanAccounts(ctx context.Context, s *snapshot) {
 		SELECT provider::text, COALESCE(category::text, 'unknown'),
 		       (CASE WHEN is_healthy THEN 1 ELSE 0 END)::float8,
 		       EXTRACT(EPOCH FROM (now() - last_health_check))::float8
-		FROM accounts`)
+		FROM accounts WHERE is_active AND last_health_check IS NOT NULL`)
 	if err != nil {
 		logErr("accounts", err)
 		return
@@ -521,11 +541,18 @@ func (c *Collector) scanAccounts(ctx context.Context, s *snapshot) {
 	for rows.Next() {
 		var a accountStat
 		if err := rows.Scan(&a.provider, &a.category, &a.healthy, scanNull(&a.age)); err != nil {
+			s.accounts = nil
 			logErr("accounts scan", err)
 			return
 		}
 		s.accounts = append(s.accounts, a)
 	}
+	if err := rows.Err(); err != nil {
+		logErr("accounts iteration", err)
+		s.accounts = nil
+		return
+	}
+	s.accountsOK = true
 }
 
 // scanNull adapts a nullFloat to database/sql's Scan via a tiny wrapper.
@@ -563,4 +590,23 @@ func (s *nullFloatScanner) Scan(src any) error {
 // invisible to the `{level="ERROR"}` Loki query).
 func logErr(what string, err error) {
 	slog.Error("dbmetrics query failed", "query", what, "err", err)
+}
+
+func (c *Collector) scanCapabilities(ctx context.Context, s *snapshot) {
+	states, err := mmcapabilities.NewStore(c.db.DB, 0).States(ctx)
+	if err != nil {
+		logErr("CEX capabilities", err)
+		return
+	}
+	s.cex = states
+}
+
+func capabilityBlock(leg mmcapabilities.LegState) (float64, string) {
+	if !leg.Supported || !leg.PolicyEnabled || leg.Available {
+		return 0, "none"
+	}
+	if len(leg.Blockers) == 0 {
+		return 1, "unknown"
+	}
+	return 1, leg.Blockers[0].Code
 }

@@ -107,6 +107,8 @@ services:
       tor:
         condition: service_healthy
     environment:
+      - RPC_PROBE_USER=${LND_BITCOIND_RPCUSER}
+      - RPC_PROBE_PASSWORD=${LND_BITCOIND_RPCPASS}
       - UPSTREAM_URL=http://${LND_BITCOIND_RPCHOST}:${LND_BITCOIND_RPCPORT:-8332}/
       - TOR_SOCKS_ADDR=tor:9050
     healthcheck:
