@@ -747,6 +747,8 @@ func main() {
 		WithBisq(bq).
 		WithPeachFactory(peachFactory).
 		WithHedgeCloser(cexAccountService)
+	bisqExec.OnTaken = hc.AfterTake
+	dexRelayWorker.OnTaken = hc.AfterTake
 	if limits.WorkersEnabled {
 		apiServer = apiServer.WithDexRelease(dexReleaseWorker, dexReleaseToken)
 	}

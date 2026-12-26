@@ -19,14 +19,16 @@ type VenueIntent struct {
 
 // DexOfferMeta is the structured DexOfferCreation JSON used by bid tradeflow and dexrelay.
 type DexOfferMeta struct {
-	TakeIntent        *VenueIntent       `json:"take_intent,omitempty"`
-	ReleaseIntent     *VenueIntent       `json:"release_intent,omitempty"`
-	SelectedOffer     json.RawMessage    `json:"selected_offer,omitempty"`
-	ResolvedRoute     *ResolvedRoute     `json:"resolved_route,omitempty"`
-	LNDReceiveAddress string             `json:"lnd_receive_address,omitempty"`
-	CexWithdrawal     *CexWithdrawalMeta `json:"cex_withdrawal,omitempty"`
-	Execution         map[string]any     `json:"execution,omitempty"`
-	TradeflowAt       *time.Time         `json:"tradeflow_at,omitempty"`
+	RefundHedge        *RefundHedge       `json:"refund_hedge,omitempty"`
+	AwaitingBuyerSince *time.Time         `json:"awaiting_buyer_since,omitempty"`
+	TakeIntent         *VenueIntent       `json:"take_intent,omitempty"`
+	ReleaseIntent      *VenueIntent       `json:"release_intent,omitempty"`
+	SelectedOffer      json.RawMessage    `json:"selected_offer,omitempty"`
+	ResolvedRoute      *ResolvedRoute     `json:"resolved_route,omitempty"`
+	LNDReceiveAddress  string             `json:"lnd_receive_address,omitempty"`
+	CexWithdrawal      *CexWithdrawalMeta `json:"cex_withdrawal,omitempty"`
+	Execution          map[string]any     `json:"execution,omitempty"`
+	TradeflowAt        *time.Time         `json:"tradeflow_at,omitempty"`
 	// TradeflowOrder is an opaque JSON snapshot of the tradeflow.Order that started
 	// this row, stashed at creation so the healthcheck recovery worker can rebuild
 	// the original parameters (hedge venue/side/notional, provider, …) and resume a
@@ -47,6 +49,17 @@ type DexOfferMeta struct {
 	// being blindly re-placed, and so settlement can prove the trade's own
 	// exposure is flat before marking the transaction complete.
 	HedgeCloseAttempts []HedgeAttemptMeta `json:"hedge_close_attempts,omitempty"`
+}
+
+// RefundHedge is separate from the retired pre-take short. A nonempty
+// ClientOrderID is a durable intent, never permission to re-submit.
+type RefundHedge struct {
+	Proof         string    `json:"proof"`
+	ClientOrderID string    `json:"client_order_id"`
+	SizeBTC       float64   `json:"size_btc"`
+	StartedAt     time.Time `json:"started_at"`
+	OrderID       string    `json:"order_id,omitempty"`
+	Verified      bool      `json:"verified,omitempty"`
 }
 
 // HedgeAccountIdentity pins the exchange API key and (when supported by the
@@ -82,13 +95,14 @@ func APIKeyFingerprint(apiKey string) string {
 // reconciliation. ClientOrderID is written before placement; OrderID is
 // attached when the venue acknowledges the order.
 type HedgeAttemptMeta struct {
-	Attempt       int                   `json:"attempt"`
-	ClientOrderID string                `json:"client_order_id"`
-	OrderID       string                `json:"order_id,omitempty"`
-	Venue         string                `json:"venue,omitempty"`
-	Instrument    string                `json:"instrument,omitempty"`
-	Account       *HedgeAccountIdentity `json:"account,omitempty"`
-	At            string                `json:"at,omitempty"`
+	Attempt         int                   `json:"attempt"`
+	ClientOrderID   string                `json:"client_order_id"`
+	OrderID         string                `json:"order_id,omitempty"`
+	Venue           string                `json:"venue,omitempty"`
+	Instrument      string                `json:"instrument,omitempty"`
+	Account         *HedgeAccountIdentity `json:"account,omitempty"`
+	At              string                `json:"at,omitempty"`
+	FirstNotFoundAt *time.Time            `json:"first_not_found_at,omitempty"`
 }
 
 // ResolvedRoute is the immutable execution route selected by Unified API and

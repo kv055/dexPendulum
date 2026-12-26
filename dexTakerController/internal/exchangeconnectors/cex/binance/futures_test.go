@@ -168,6 +168,31 @@ func TestBinanceFuturesQueryOrderNotFound(t *testing.T) {
 	}
 }
 
+func TestBinanceQueryRejectsMismatchedOrderAndMisleadingErrors(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		body string
+	}{
+		{200, `{"orderId":123,"clientOrderId":"other","symbol":"BTCUSDT","side":"SELL","status":"FILLED","executedQty":"0.01"}`},
+		{200, `{"orderId":123,"clientOrderId":"tf-42-r1","symbol":"BTCUSDC","side":"SELL","status":"FILLED","executedQty":"0.01"}`},
+		{200, `{"orderId":123,"clientOrderId":"tf-42-r1","symbol":"BTCUSDT","status":"FILLED","executedQty":"0.01"}`},
+		{400, `{"code":-20130,"msg":"unrelated -2013 text"}`},
+		{500, `{"code":-2013,"msg":"unexpected server error"}`},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(tc.code)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		client := NewFuturesClientWithBaseURL(srv.URL, "k", "s")
+		_, err := client.QueryOrder(context.Background(), "BTCUSDT", "", "tf-42-r1")
+		srv.Close()
+		if err == nil || errors.Is(err, cex.ErrFuturesOrderNotFound) {
+			t.Fatalf("invalid response %s err=%v", tc.body, err)
+		}
+	}
+}
+
 func TestBinanceFuturesLeverageErrorNon4046FailsClosed(t *testing.T) {
 	orderCalled := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

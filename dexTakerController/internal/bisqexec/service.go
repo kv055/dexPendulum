@@ -122,6 +122,7 @@ type anomalyNotifier interface {
 
 // Service quotes, accepts, and runs durable Bisq v1 bid execution.
 type Service struct {
+	OnTaken        func(context.Context, uint) // called under execution lock after durable take
 	daemon         Daemon
 	store          Store
 	whitelist      WhitelistFetcher

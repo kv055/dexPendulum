@@ -3,6 +3,7 @@ package tradeflow
 import (
 	"commons/apierror"
 	"context"
+	"dexTakerController/internal/cexaccount"
 	"errors"
 	"fmt"
 	"net/http"
@@ -137,6 +138,10 @@ func explain(err error) string {
 // spotBuyFailed words a failed market buy. A timeout or lost connection may
 // still have placed the order, so then the operator must check before retrying.
 func spotBuyFailed(provider string, technical, cause error) error {
+	if errors.Is(cause, cexaccount.ErrSpotNotSubmitted) {
+		return apierror.Wrapf(technical, CodeSpotBuyFailed, "No spot order was submitted to %s. %s", provider, explain(cause)).
+			WithStatus(http.StatusConflict).WithLeg(LegSpot)
+	}
 	if errors.Is(cause, context.DeadlineExceeded) || apierror.IsUnreachable(cause) {
 		return apierror.Wrapf(technical, CodeSpotBuyFailed,
 			"%s didn't answer the spot buy in time, so the order may or may not have been placed. Check %s's order history before retrying. Reason: %s", provider, provider, explain(cause)).

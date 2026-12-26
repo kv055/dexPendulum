@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"dexTakerController/internal/bitcoin"
 	"dexTakerController/internal/cexaccount"
@@ -468,5 +469,207 @@ func TestLegacyKrakenHedgeRequiresManualReview(t *testing.T) {
 		if _, err := hedgeOpenLegOf(tx); err == nil {
 			t.Fatalf("accepted legacy hedge %q", instrument)
 		}
+	}
+}
+
+func TestHedgeClosesWhenDexPositionTakenAndShortCircuitsAtRelease(t *testing.T) {
+	tx := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-taken-1"})
+	tx.Status = db.StatusDexPositionTaken
+	store := &fakeTransactionStore{}
+	closer := &fakeHedgeCloser{
+		orders: map[string]*cexaccount.HedgeOrderStatus{
+			"tf-42-c1": filledCloseOrder("CLOSE-42-c1", "tf-42-c1", 0.01),
+		},
+		liveSeq: []*cexaccount.HedgeSnapshot{
+			{Venue: "binance_futures", Side: "short", SizeBTC: 0.01},
+			{Side: "flat"},
+		},
+	}
+	h := &HealthChecker{
+		repo:  store,
+		hedge: closer,
+		bisq:  &fakeBisqPositionSource{trade: &bisq.Trade{Phase: "DEPOSIT_CONFIRMED"}},
+	}
+
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
+		t.Fatalf("verifyDexPositionTaken: %v", err)
+	}
+	if tx.TransactionComplete {
+		t.Fatal("transaction must not complete while only DexPositionTaken")
+	}
+	if len(closer.closes) != 1 {
+		t.Fatalf("close placements at DexPositionTaken = %d, want 1", len(closer.closes))
+	}
+	if !hedgeCloseVerified(tx) {
+		t.Fatal("expected hedge close proof to be persisted at DexPositionTaken")
+	}
+
+	// Later when BTC is released, verifyDexPositionReleased must complete
+	// without placing a second close order.
+	tx.Status = db.StatusDexPositionReleased
+	h.bisq = &fakeBisqPositionSource{trade: &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "payout-1"}}
+	h.btc = &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{TxID: "payout-1", StatusLabel: "mempool"}}
+	if err := h.verifyDexPositionReleased(context.Background(), tx); err != nil {
+		t.Fatalf("verifyDexPositionReleased: %v", err)
+	}
+	if !tx.TransactionComplete {
+		t.Fatal("expected transaction to complete after verified payout")
+	}
+	if len(closer.closes) != 1 {
+		t.Fatalf("close placements after release = %d, want 1 (no duplicate close)", len(closer.closes))
+	}
+}
+
+func TestHedgeCloseBinanceGuardedRetryOnDefinitiveNotFound(t *testing.T) {
+	baseTime := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	now := baseTime
+	meta, err := db.MarshalDexOfferCreation(db.DexOfferMeta{
+		Execution: map[string]any{"exchange": "bisq", "trade_id": "trade-1"},
+		HedgeCloseAttempts: []db.HedgeAttemptMeta{{
+			Attempt:       1,
+			ClientOrderID: "tf-42-c1",
+			Venue:         "binance_futures",
+			Instrument:    "BTCUSDT",
+			At:            baseTime.Format(time.RFC3339),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-1"})
+	tx.DexOfferCreation = meta
+	store := &fakeTransactionStore{}
+	closer := &fakeHedgeCloser{
+		orderErr: map[string]error{"tf-42-c1": cexaccount.ErrHedgeOrderNotFound},
+		orders: map[string]*cexaccount.HedgeOrderStatus{
+			"tf-42-c2": filledCloseOrder("CLOSE-42-c2", "tf-42-c2", 0.01),
+		},
+		live: &cexaccount.HedgeSnapshot{Venue: "binance_futures", Side: "short", SizeBTC: 0.01},
+	}
+	h := &HealthChecker{
+		repo:    store,
+		hedge:   closer,
+		anomaly: &fakeAnomalyNotifier{enabled: true},
+		reviews: &fakeReviewFlagger{},
+		now:     func() time.Time { return now },
+	}
+
+	// Within the 15s grace window, ErrHedgeOrderNotFound must still park without retrying.
+	now = baseTime.Add(5 * time.Second)
+	closed, err := h.ensureHedgeClosed(context.Background(), tx)
+	if err != nil || closed {
+		t.Fatalf("within grace: closed=%v err=%v, want false, nil", closed, err)
+	}
+	if len(closer.closes) != 0 {
+		t.Fatalf("retried during propagation grace window: %+v", closer.closes)
+	}
+
+	if store.updated == nil || hedgeCloseAttemptsOf(store.updated)[0].FirstNotFoundAt == nil {
+		t.Fatal("first negative lookup was not durable")
+	}
+	tx = store.updated
+	// After a restart a second, sufficiently separated negative lookup
+	// and unchanged exposure permit one retry with tf-42-c2.
+	now = baseTime.Add(20 * time.Second)
+	closer.liveSeq = []*cexaccount.HedgeSnapshot{
+		{Venue: "binance_futures", Side: "short", SizeBTC: 0.01},
+		{Side: "flat"},
+	}
+	closed, err = h.ensureHedgeClosed(context.Background(), tx)
+	if err != nil || !closed {
+		t.Fatalf("after grace: closed=%v err=%v, want true, nil", closed, err)
+	}
+	if len(closer.closes) != 1 || closer.closes[0].clientOrder != "tf-42-c2" {
+		t.Fatalf("closes = %+v, want retry with tf-42-c2", closer.closes)
+	}
+}
+
+func TestHedgeCloseBinanceRetryBlockedWhenLiveSizeChangedOrExhausted(t *testing.T) {
+	baseTime := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	later := baseTime.Add(time.Minute)
+
+	// Case 1: live position shrank -> refuse to retry absent attempt.
+	meta1, _ := db.MarshalDexOfferCreation(db.DexOfferMeta{
+		Execution: map[string]any{"exchange": "bisq", "trade_id": "trade-1"},
+		HedgeCloseAttempts: []db.HedgeAttemptMeta{{
+			Attempt: 1, ClientOrderID: "tf-42-c1", Venue: "binance_futures", At: baseTime.Format(time.RFC3339),
+		}},
+	})
+	tx1 := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-1"})
+	tx1.DexOfferCreation = meta1
+	closer1 := &fakeHedgeCloser{
+		orderErr: map[string]error{"tf-42-c1": cexaccount.ErrHedgeOrderNotFound},
+		live:     &cexaccount.HedgeSnapshot{Venue: "binance_futures", Side: "short", SizeBTC: 0.006},
+	}
+	h1 := &HealthChecker{repo: &fakeTransactionStore{}, hedge: closer1, now: func() time.Time { return later }}
+	if closed, err := h1.ensureHedgeClosed(context.Background(), tx1); err != nil || closed || len(closer1.closes) != 0 {
+		t.Fatalf("unexpected retry when live size shrank: closed=%v err=%v closes=%d", closed, err, len(closer1.closes))
+	}
+
+	// Case 2: 3 prior absent attempts -> retry budget exhausted, must park.
+	meta2, _ := db.MarshalDexOfferCreation(db.DexOfferMeta{
+		Execution: map[string]any{"exchange": "bisq", "trade_id": "trade-1"},
+		HedgeCloseAttempts: []db.HedgeAttemptMeta{
+			{Attempt: 1, ClientOrderID: "tf-42-c1", Venue: "binance_futures", At: baseTime.Format(time.RFC3339)},
+			{Attempt: 2, ClientOrderID: "tf-42-c2", Venue: "binance_futures", At: baseTime.Format(time.RFC3339)},
+			{Attempt: 3, ClientOrderID: "tf-42-c3", Venue: "binance_futures", At: baseTime.Format(time.RFC3339)},
+		},
+	})
+	tx2 := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-1"})
+	tx2.DexOfferCreation = meta2
+	closer2 := &fakeHedgeCloser{
+		orderErr: map[string]error{
+			"tf-42-c1": cexaccount.ErrHedgeOrderNotFound,
+			"tf-42-c2": cexaccount.ErrHedgeOrderNotFound,
+			"tf-42-c3": cexaccount.ErrHedgeOrderNotFound,
+		},
+		live: &cexaccount.HedgeSnapshot{Venue: "binance_futures", Side: "short", SizeBTC: 0.01},
+	}
+	h2 := &HealthChecker{repo: &fakeTransactionStore{}, hedge: closer2, now: func() time.Time { return later }}
+	if closed, err := h2.ensureHedgeClosed(context.Background(), tx2); err != nil || closed || len(closer2.closes) != 0 {
+		t.Fatalf("unexpected retry after budget exhausted: closed=%v err=%v closes=%d", closed, err, len(closer2.closes))
+	}
+}
+
+func TestHedgeCloseParkedAlertsRepeatPeriodically(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	meta, _ := db.MarshalDexOfferCreation(db.DexOfferMeta{
+		Execution:          map[string]any{"exchange": "hodlhodl", "contract_id": "contract-1"},
+		HedgeCloseAttempts: []db.HedgeAttemptMeta{{Attempt: 1, ClientOrderID: "tf-42-c1", OrderID: "K-1", Venue: "kraken_futures"}},
+	})
+	open, _ := json.Marshal(map[string]any{"venue": "kraken_futures", "instrument": "PF_XBTUSD", "side": "short", "btc_notional": 0.01})
+	tx := &db.Transaction{
+		ID: 42, Direction: "bid", Dex: db.DexHodlHodl, Status: db.StatusDexPositionTaken,
+		TradeMode: "hedgefull_single_collateral", CexBitcoinAmount: 0.01,
+		CexCounterPositionOpenDetails: open, DexOfferCreation: meta,
+	}
+	notifier := &fakeAnomalyNotifier{enabled: true}
+	closer := &fakeHedgeCloser{
+		orderErr: map[string]error{"tf-42-c1": errors.New("ambiguous"), "K-1": errors.New("ambiguous")},
+		live:     &cexaccount.HedgeSnapshot{Venue: "kraken_futures", Side: "short", SizeBTC: 0.01},
+	}
+	h := &HealthChecker{
+		repo: &fakeTransactionStore{}, hedge: closer, anomaly: notifier,
+		now: func() time.Time { return now },
+	}
+	// Tick 1 at t=0: sends alert #1.
+	if _, err := h.ensureHedgeClosed(context.Background(), tx); err != nil {
+		t.Fatal(err)
+	}
+	// Tick 2 at t+5m: suppressed.
+	now = now.Add(5 * time.Minute)
+	if _, err := h.ensureHedgeClosed(context.Background(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if len(notifier.calls) != 1 {
+		t.Fatalf("alerts after 5m = %d, want 1", len(notifier.calls))
+	}
+	// Tick 3 at t+16m: repeats alert #2.
+	now = now.Add(11 * time.Minute)
+	if _, err := h.ensureHedgeClosed(context.Background(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if len(notifier.calls) != 2 {
+		t.Fatalf("alerts after 16m = %d, want 2", len(notifier.calls))
 	}
 }

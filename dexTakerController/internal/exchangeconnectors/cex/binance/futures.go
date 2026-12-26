@@ -2,7 +2,10 @@ package binance
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	sdk "github.com/binance/binance-connector-go/common/v2/common"
 	"math"
 	"strconv"
 	"strings"
@@ -133,8 +136,8 @@ func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btc
 // QueryOrder returns the venue's record for one order, by exchange order id or by
 // the client order id supplied at placement. At least one id is required; the
 // exchange id wins when both are given. A venue "order does not exist" reply
-// maps to cex.ErrFuturesOrderNotFound (definitive proof the placement never
-// landed); any other error is ambiguous and must park, never retry.
+// maps to cex.ErrFuturesOrderNotFound. A single lookup is inconclusive.
+// The close worker applies the time, retry and live exposure checks.
 func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientOrderID string) (*cex.FuturesOrderStatus, error) {
 	orderID = strings.TrimSpace(orderID)
 	clientOrderID = strings.TrimSpace(clientOrderID)
@@ -158,6 +161,15 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 		}
 		return nil, fmt.Errorf("binance futures query order: %w", err)
 	}
+	// A mismatched response must never attribute another order to the
+	// current trade or be interpreted as permission to place a new close.
+	if resp.Data.GetOrderId() <= 0 ||
+		(orderID != "" && strconv.FormatInt(resp.Data.GetOrderId(), 10) != orderID) ||
+		(clientOrderID != "" && resp.Data.GetClientOrderId() != clientOrderID) ||
+		!strings.EqualFold(resp.Data.GetSymbol(), symbol) ||
+		(resp.Data.GetSide() != "BUY" && resp.Data.GetSide() != "SELL") {
+		return nil, fmt.Errorf("binance futures query order: incomplete or mismatched order identity")
+	}
 	rawExec := strings.TrimSpace(resp.Data.GetExecutedQty())
 	var executed float64
 	if rawExec != "" {
@@ -179,10 +191,18 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 }
 
 // isBinanceOrderNotFound matches the venue's "order does not exist" reply
-// (code -2013). Only this exact reply proves non-placement.
+// (code -2013). The caller must handle propagation delay and history expiry.
 func isBinanceOrderNotFound(err error) bool {
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "-2013") || strings.Contains(msg, "order does not exist")
+	var bad *sdk.BadRequestError
+	if !errors.As(err, &bad) {
+		return false
+	}
+	// The pinned SDK returns the HTTP body after its status prefix.
+	_, body, ok := strings.Cut(bad.Message, ", ")
+	var reply struct {
+		Code int `json:"code"`
+	}
+	return ok && json.Unmarshal([]byte(body), &reply) == nil && reply.Code == -2013
 }
 
 // normalizeFuturesSide maps BUY/SELL to long/short.

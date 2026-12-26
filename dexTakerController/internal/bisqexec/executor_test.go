@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/tradeflow"
 )
@@ -140,6 +141,9 @@ func (f *durableFake) ParkBisqRun(_ context.Context, l db.BisqLease, reason stri
 	f.runs[l.TransactionID].Stage = db.BisqStageReviewRequired
 	f.runs[l.TransactionID].ReviewReason = reason
 	return nil
+}
+func (f *durableFake) AbortUnsubmittedBisqSpot(ctx context.Context, l db.BisqLease, reason string) error {
+	return f.ParkBisqRun(ctx, l, "unused: "+reason)
 }
 func (f *durableFake) FinishBisqRun(_ context.Context, l db.BisqLease) error {
 	f.mu.Lock()
@@ -389,6 +393,13 @@ func TestExecuteDurableLocksFinancialStepsYieldsWhenBusyAndAllowsPostTakeRefill(
 	alerts := &fakeBisqAnomaly{}
 	svc := New(nil, store, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts)
 
+	onTaken := 0
+	svc.OnTaken = func(_ context.Context, txID uint) {
+		onTaken++
+		if txID != id || !store.lockHeld || base.runs[id].Stage != db.BisqStageTaken {
+			t.Fatal("take callback before durable finish or outside lock")
+		}
+	}
 	// When LockExecution returns ErrExecutionBusy, executeDurable yields without parking.
 	store.lockErr = db.ErrExecutionBusy
 	svc.Execute(context.Background(), id)
@@ -401,7 +412,7 @@ func TestExecuteDurableLocksFinancialStepsYieldsWhenBusyAndAllowsPostTakeRefill(
 	base.actions[id] = []db.BisqAction{{TransactionID: id, Kind: "take", State: "confirmed", Receipt: json.RawMessage(`{"trade_id":"t-1","fiat_amount":500}`)}}
 	base.runs[id].DeadlineAt = time.Now().Add(-time.Minute)
 	svc.Execute(context.Background(), id)
-	if driver.refillCalls != 1 || base.runs[id].Stage != db.BisqStageTaken || store.lockAcquires == 0 {
+	if onTaken != 1 || driver.refillCalls != 1 || base.runs[id].Stage != db.BisqStageTaken || store.lockAcquires == 0 {
 		t.Fatalf("post-take refill after deadline failed: refill=%d stage=%s locks=%d", driver.refillCalls, base.runs[id].Stage, store.lockAcquires)
 	}
 
@@ -416,20 +427,29 @@ func TestExecuteDurableLocksFinancialStepsYieldsWhenBusyAndAllowsPostTakeRefill(
 
 type transientReconcileDriver struct {
 	*recordingRunner
+	kind           string
+	performErr     error
 	reconcileCalls int
 	reconcileErr   error
 }
 
 func (d *transientReconcileDriver) NextBisqStep(_ context.Context, _ tradeflow.Order, actions []db.BisqAction) (*tradeflow.BisqStep, error) {
+	kind := d.kind
+	if kind == "" {
+		kind = "spot_buy"
+	}
 	for _, a := range actions {
-		if a.Kind == "spot_buy" && a.State == "confirmed" {
+		if a.Kind == kind && a.State == "confirmed" {
 			return nil, nil
 		}
 	}
 	return &tradeflow.BisqStep{
-		Kind:    "spot_buy",
+		Kind:    kind,
 		Request: json.RawMessage(`{"amount":0.01}`),
 		Perform: func(context.Context, string) (json.RawMessage, error) {
+			if d.performErr != nil {
+				return nil, d.performErr
+			}
 			return nil, errors.New("timeout")
 		},
 		Reconcile: func(context.Context, db.BisqAction) (json.RawMessage, error) {
@@ -440,6 +460,38 @@ func (d *transientReconcileDriver) NextBisqStep(_ context.Context, _ tradeflow.O
 			return json.RawMessage(`{"order_id":"ord-1"}`), nil
 		},
 	}, nil
+}
+
+func TestOnlyOriginalUnsubmittedBisqSpotCanRetireAdmission(t *testing.T) {
+	for _, cause := range []error{cexaccount.ErrSpotNotSubmitted, context.DeadlineExceeded} {
+		store := newDurableFake()
+		id := seededRun(t, store)
+		driver := &transientReconcileDriver{recordingRunner: &recordingRunner{}, performErr: cause}
+		New(nil, store, nil, driver).WithEnabled(true).Execute(context.Background(), id)
+		if (store.runs[id].Stage == db.BisqStageReviewRequired) != (cause == cexaccount.ErrSpotNotSubmitted) || len(store.actions[id]) != 1 {
+			t.Fatalf("cause=%v stage=%s", cause, store.runs[id].Stage)
+		}
+	}
+}
+
+func TestReconciliationWaitAtDeadlineParksOnce(t *testing.T) {
+	store := newDurableFake()
+	id := seededRun(t, store)
+	store.actions[id] = []db.BisqAction{{TransactionID: id, Kind: "open_hedge", State: "intent", Request: json.RawMessage(`{"amount":0.01}`)}}
+	driver := &transientReconcileDriver{recordingRunner: &recordingRunner{}, kind: "open_hedge", reconcileErr: tradeflow.ErrBisqWaiting}
+	alerts := &fakeBisqAnomaly{}
+	now := store.runs[id].DeadlineAt.Add(-time.Second)
+	svc := New(nil, store, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts).WithNow(func() time.Time { return now })
+	svc.Execute(context.Background(), id)
+	if alerts.calls != 0 {
+		t.Fatal("parked too early")
+	}
+	now = store.runs[id].DeadlineAt
+	svc.Execute(context.Background(), id)
+	svc.Execute(context.Background(), id)
+	if alerts.calls != 1 || driver.reconcileCalls != 2 || store.runs[id].Stage != db.BisqStageReviewRequired {
+		t.Fatal("expired intent did not park once")
+	}
 }
 
 func TestExecuteDurableRetriesTransientReconcileErrorWithoutParking(t *testing.T) {

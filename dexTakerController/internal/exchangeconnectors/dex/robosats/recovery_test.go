@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -125,7 +126,14 @@ func TestRoboSatsReleaseUsesPinnedSessionAndNativeID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	status, posts := StatusFiatSent, 0
+	locked := true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			fmt.Fprintf(w, `{"id":42,"type":0,"is_seller":true,"is_taker":true,"escrow_locked":%t,"status":%d}`, locked, status)
+			return
+		}
+		posts++
 		var body map[string]string
 		if r.Method != "POST" || r.URL.Path != "/api/order/" || r.URL.Query().Get("order_id") != "42" || json.NewDecoder(r.Body).Decode(&body) != nil || body["action"] != "confirm" || r.Header.Get("Authorization") == "" {
 			t.Errorf("wrong confirmation request: %s %s", r.Method, r.URL)
@@ -157,7 +165,17 @@ func TestRoboSatsReleaseUsesPinnedSessionAndNativeID(t *testing.T) {
 			t.Fatalf("unbound release %s", ref)
 		}
 	}
-	if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); err != nil || calls != 1 {
+	for _, status = range []int{StatusCancelled, StatusSendingFiat, StatusExpired, StatusSuccessfulTrade} {
+		if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); err == nil || errors.Is(err, ErrAwaitingBuyerFiatSent) != (status == StatusSendingFiat) || posts != 0 {
+			t.Fatalf("unsafe release status=%d err=%v posts=%d", status, err, posts)
+		}
+	}
+	status, locked = StatusFiatSent, false
+	if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); err == nil || posts != 0 {
+		t.Fatal("unlocked escrow allowed release")
+	}
+	locked = true
+	if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); err != nil || posts != 1 {
 		t.Fatalf("pinned release: %v calls=%d", err, calls)
 	}
 }

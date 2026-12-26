@@ -42,7 +42,7 @@ func TestOptimizeFindsFeasibleFullHedge(t *testing.T) {
 		t.Fatal("expected feasible result")
 	}
 	assertClose(t, res.HedgeRatio, 1)
-	assertClose(t, res.LeverageUsed, 10)
+	assertClose(t, res.LeverageUsed, 5)
 	if res.TransferNotionalEUR <= 0 {
 		t.Fatalf("expected positive transfer notional, got %.2f", res.TransferNotionalEUR)
 	}

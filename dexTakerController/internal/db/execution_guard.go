@@ -91,20 +91,12 @@ func (r *TransactionRepository) WithTradeLimits(limits TradeLimits) *Transaction
 }
 
 // IsNewTradesPaused checks the persistent app_settings switch without
-// requiring a container restart. Missing table/row defaults to unpaused; any
-// unexpected database error fails closed so admission cannot bypass a pause.
+// requiring a container restart. Only an absent setting row (sql.ErrNoRows)
+// defaults to unpaused; any database or schema error fails closed so admission
+// cannot bypass a pause.
 func (r *TransactionRepository) IsNewTradesPaused(ctx context.Context) (bool, error) {
 	if r == nil || r.db == nil {
-		return false, nil
-	}
-	var tableName sql.NullString
-	if err := r.db.WithContext(ctx).Raw(`SELECT to_regclass('app_settings')::text`).Row().Scan(&tableName); err != nil {
-		// Non-Postgres test databases may not implement to_regclass; treat missing
-		// app_settings table as unpaused rather than breaking unrelated unit tests.
-		return false, nil
-	}
-	if !tableName.Valid || strings.TrimSpace(tableName.String) == "" {
-		return false, nil
+		return true, errors.New("pause switch database unavailable")
 	}
 	var raw string
 	err := r.db.WithContext(ctx).Raw(`SELECT value FROM app_settings WHERE key = ?`, SettingPauseNewTrades).Row().Scan(&raw)
@@ -114,7 +106,14 @@ func (r *TransactionRepository) IsNewTradesPaused(ctx context.Context) (bool, er
 	if err != nil {
 		return true, fmt.Errorf("check %s setting: %w", SettingPauseNewTrades, err)
 	}
-	return strings.EqualFold(strings.TrimSpace(raw), "true"), nil
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return true, errors.New("invalid PAUSE_NEW_TRADES value")
+	}
 }
 
 // SetNewTradesPaused persists the immediate Pause new trades switch in

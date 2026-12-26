@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/tradeflow"
 	"github.com/google/uuid"
@@ -30,6 +31,7 @@ type DurableStore interface {
 	GetBisqRun(context.Context, uint) (*db.BisqExecutionRun, []db.BisqAction, error)
 	ListBisqRuns(context.Context) ([]db.BisqExecutionRun, error)
 	ParkBisqRun(context.Context, db.BisqLease, string) error
+	AbortUnsubmittedBisqSpot(context.Context, db.BisqLease, string) error
 	FinishBisqRun(context.Context, db.BisqLease) error
 }
 
@@ -177,7 +179,15 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 			return
 		}
 		if step == nil {
-			if err := withExecLock(func() error { return store.FinishBisqRun(ctx, *lease) }); err != nil {
+			if err := withExecLock(func() error {
+				if err := store.FinishBisqRun(ctx, *lease); err != nil {
+					return err
+				}
+				if s.OnTaken != nil {
+					s.OnTaken(ctx, id)
+				}
+				return nil
+			}); err != nil {
 				if !errors.Is(err, db.ErrExecutionBusy) {
 					slog.Error("bisq: finish", "error", err)
 				}
@@ -225,6 +235,10 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				}
 				return nil
 			})
+			if waiting && !takeConfirmed && !s.now().Before(run.DeadlineAt) {
+				park("Bisq " + step.Kind + " still working at the execution deadline. Reconcile the original order and exposure before continuing.")
+				return
+			}
 			if errors.Is(lockErr, db.ErrExecutionBusy) || waiting || completeFailed {
 				return
 			}
@@ -273,6 +287,15 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 			receipt, perfErr := step.Perform(actionCtx, action.ExternalKey)
 			stop()
 			if perfErr != nil {
+				if step.Kind == "spot_buy" && errors.Is(perfErr, cexaccount.ErrSpotNotSubmitted) {
+					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					defer cancel()
+					if err := store.AbortUnsubmittedBisqSpot(cleanup, *lease, perfErr.Error()); err != nil {
+						slog.Error("bisq: cannot retire unused spot admission", "transaction_id", id, "error", err)
+						return err
+					}
+					return nil
+				}
 				// The persisted intent is deliberately retained. A later worker must
 				// reconcile the request, even when this error looks like a transport failure.
 				slog.Warn("bisq: action needs reconciliation", "transaction_id", id, "kind", step.Kind, "error", perfErr)

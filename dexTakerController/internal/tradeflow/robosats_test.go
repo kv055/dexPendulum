@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/exchangeconnectors/dex/robosats"
@@ -46,6 +47,11 @@ func (r *roboMemory) LoadExecutionQuote(context.Context, string) (*db.ExecutionQ
 }
 func (r *roboMemory) RoboSatsJobs(context.Context) ([]db.RoboSatsJob, error) {
 	return []db.RoboSatsJob{r.job}, nil
+}
+func (r *roboMemory) AbortUnspentRoboSats(ctx context.Context, id uint, reason string) error {
+	r.rows[id].TransactionComplete = true
+	r.rows[id].SetStatus(db.StatusTransactionNeedsReview, reason)
+	return r.SetRoboSatsJob(ctx, id, "done", reason)
 }
 func (r *roboMemory) SetRoboSatsJob(_ context.Context, _ uint, state, reason string) error {
 	r.job.State, r.job.LastError = state, reason
@@ -228,8 +234,12 @@ func TestQueuedRoboSatsRejectsStaleOrMismatchedQuote(t *testing.T) {
 			if err := tf.runRoboSatsJob(context.Background(), r, r.job); err != nil {
 				t.Fatal(err)
 			}
-			if r.job.State != "needs_review" || r.job.LastError == "" || r.only(t).Status != db.StatusTransactionNeedsReview {
-				t.Fatalf("job not parked: %s %q", r.job.State, r.job.LastError)
+			wantState := "needs_review"
+			if name == "expired" {
+				wantState = "done"
+			}
+			if r.job.State != wantState || r.only(t).TransactionComplete != (name == "expired") || r.job.LastError == "" || r.only(t).Status != db.StatusTransactionNeedsReview {
+				t.Fatalf("wrong disposition: %s %q", r.job.State, r.job.LastError)
 			}
 			if svc.preTradeCallCount+svc.spotCallCount+svc.hedgeCallCount+svc.withdrawCallCount != 0 {
 				t.Fatal("invalid job reached preflight or execution")
@@ -259,14 +269,28 @@ func TestQueuedRoboSatsExpiresDuringPreflight(t *testing.T) {
 				if err := tf.runRoboSatsJob(context.Background(), r, r.job); err != nil {
 					t.Fatal(err)
 				}
-				if r.job.State != "needs_review" || !strings.Contains(r.job.LastError, "expired") {
-					t.Fatalf("late start not parked: %s %q", r.job.State, r.job.LastError)
+				if r.job.State != "done" || !r.only(t).TransactionComplete || !strings.Contains(r.job.LastError, "expired") {
+					t.Fatalf("unused admission not retired: %s %q", r.job.State, r.job.LastError)
 				}
 				if svc.spotCallCount+dex.takeCalls+wallet.sendCalls+wallet.payCalls != 0 || r.session.PreparationComplete {
 					t.Fatal("expired job started a financial operation")
 				}
 			})
 		})
+	}
+}
+
+func TestRoboSatsAdmissionRetiresOnlyBeforeSubmission(t *testing.T) {
+	for _, cause := range []error{cexaccount.ErrSpotNotSubmitted, context.DeadlineExceeded} {
+		r, _ := queuedRoboSats(t, persistOrder())
+		svc := happyFake()
+		svc.spotErr = cause
+		tf := New(svc, r).WithHedgelessExecution(&fakeHedgelessDEX{}, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
+		err := tf.runRoboSatsJob(context.Background(), r, r.job)
+		unused := cause == cexaccount.ErrSpotNotSubmitted
+		if svc.spotCallCount != 1 || (r.job.State == "done") != unused || r.only(t).TransactionComplete != unused || svc.hedgeCallCount+svc.withdrawCallCount != 0 {
+			t.Fatalf("cause=%v state=%s err=%v complete=%t", cause, r.job.State, err, r.only(t).TransactionComplete)
+		}
 	}
 }
 

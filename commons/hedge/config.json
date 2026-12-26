@@ -5,7 +5,7 @@
     "http_timeout_seconds": 10
   },
   "optimizer_defaults": {
-    "max_supported_leverage": 10,
+    "max_supported_leverage": 5,
     "stress_move_pct": 0.1,
     "target_hedge_ratio": 1,
     "allow_partial_hedge": false,

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -202,7 +203,7 @@ func (s *EventStore) UpdateStatus(ctx context.Context, id int64, status string, 
 		    matched_transaction_id=COALESCE($2, matched_transaction_id),
 		    error=NULLIF($3,''),
 		    updated_at=CURRENT_TIMESTAMP
-		WHERE id=$4
+		WHERE id=$4 AND ($2::bigint IS NULL OR matched_transaction_id IS NULL OR matched_transaction_id=$2)
 	`, status, matched, errText, id)
 	if err != nil {
 		return fmt.Errorf("payment events: update payment event %d: %w", id, err)
@@ -249,12 +250,19 @@ func (s *EventStore) Confirm(ctx context.Context, event PaymentEvent, eventID in
 		JOIN payment_methods pm ON lower(pm.name)=lower(t.payment_method)
 		JOIN accounts a ON a.id=pm.account_id AND a.is_active
 		WHERE t.id=$1 AND t.deleted_at IS NULL AND pm.is_active
+		  AND t.direction='bid' AND NOT t.transaction_complete
+		FOR UPDATE OF t
 	`, txID).Scan(
 		&accountID, &provider, &channels, &status, &fiatAmount, &fiatCurrency,
 		&dex, &paymentMethod, &counterparty, &pendingSince,
 	)
 	if err != nil {
 		return ConfirmationResult{}, fmt.Errorf("payment events: resolve transaction payment account: %w", err)
+	}
+	// Matching and approval can be minutes apart. Recheck the locked sale
+	// at the write boundary, including manual selection and callbacks.
+	if event.AmountMinor <= 0 || event.AmountMinor != int64(math.Round(fiatAmount*100)) || !sameCurrency(event.Currency, fiatCurrency) {
+		return ConfirmationResult{}, fmt.Errorf("payment events: amount or currency no longer matches transaction %d", txID)
 	}
 	if event.AccountID != nil && *event.AccountID != accountID {
 		return ConfirmationResult{}, fmt.Errorf("payment events: event account %d does not match transaction account %d", *event.AccountID, accountID)
@@ -299,17 +307,29 @@ func (s *EventStore) Confirm(ctx context.Context, event PaymentEvent, eventID in
 			return ConfirmationResult{}, fmt.Errorf("payment events: confirmation request is already handled or does not match")
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `
+	bound, err := tx.ExecContext(ctx, `
 		UPDATE fiat_payment_events
 		SET account_id=$1, matched_transaction_id=$2, updated_at=CURRENT_TIMESTAMP
-		WHERE id=$3
-	`, accountID, txID, eventID); err != nil {
+		WHERE id=$3 AND (account_id IS NULL OR account_id=$1)
+		  AND (matched_transaction_id IS NULL OR matched_transaction_id=$2)
+		  AND source=$4 AND provider=$5 AND source_event_id=$6 AND raw_message_hash=$7
+		  AND amount_minor=$8 AND currency::text=$9
+	`, accountID, txID, eventID, event.Source, NormalizeProvider(event.Provider), event.SourceEventID,
+		event.RawMessageHash, event.AmountMinor, strings.ToUpper(strings.TrimSpace(event.Currency)))
+	if err != nil {
 		return ConfirmationResult{}, fmt.Errorf("payment events: bind payment event to account: %w", err)
+	}
+	if count, err := bound.RowsAffected(); err != nil || count != 1 {
+		return ConfirmationResult{}, fmt.Errorf("payment events: stored event %d does not match the selected payment", eventID)
 	}
 
 	present, otherEvent, err := listConfirmationStateTx(ctx, tx, txID, accountID, event.Source)
 	if err != nil {
 		return ConfirmationResult{}, err
+	}
+	if otherEvent != nil && (otherEvent.AmountMinor != event.AmountMinor || !sameCurrency(otherEvent.Currency, event.Currency) ||
+		!strings.EqualFold(NormalizeProvider(otherEvent.Provider), NormalizeProvider(provider))) {
+		return ConfirmationResult{}, fmt.Errorf("payment events: earlier confirmation no longer matches transaction %d", txID)
 	}
 	if approvalRequestID == 0 {
 		reason, mismatches := manualConfirmationReason(event, otherEvent, required)

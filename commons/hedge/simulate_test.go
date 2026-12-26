@@ -27,9 +27,9 @@ func TestSimulatePositionSizesNotionalAndMargin(t *testing.T) {
 		t.Fatalf("side = %q, want short", sim.Side)
 	}
 	assertClose(t, sim.HedgeRatio, 1.0)
-	assertClose(t, sim.LeverageUsed, 10)
+	assertClose(t, sim.LeverageUsed, 5)
 	assertClose(t, sim.HedgeNotionalEUR, 5000)        // 0.1 BTC * 50000 * 1.0
-	assertClose(t, sim.InitialMarginEUR, 500)         // 5000 / 10
+	assertClose(t, sim.InitialMarginEUR, 1000)        // 5000 / 5
 	assertClose(t, sim.StressLossEUR, 500)            // 5000 * 0.10
 	assertClose(t, sim.MaintenanceRequirementEUR, 50) // 5000 * 0.01
 	assertClose(t, sim.BTCPrice, 50000)
@@ -66,9 +66,12 @@ func TestSimulatePositionLiquidationMoveMatchesLeverage(t *testing.T) {
 	cfg := simulateBaseConfig()
 	sim := SimulatePosition(cfg, 0.1, 50000)
 
-	want := (1.0 / 10) - 0.01 // 1/L - maintenance
+	want := (1.0 / 5) - 0.01 // 1/L - maintenance (capped at 5x)
 	if math.Abs(sim.LiquidationMovePct-want) > 1e-9 {
 		t.Fatalf("liquidation move = %.6f, want %.6f", sim.LiquidationMovePct, want)
+	}
+	if sim.LiquidationMovePct <= cfg.StressMovePct {
+		t.Fatalf("liquidation move %.4f must exceed stress move %.4f", sim.LiquidationMovePct, cfg.StressMovePct)
 	}
 }
 

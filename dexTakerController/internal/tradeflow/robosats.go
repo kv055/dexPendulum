@@ -20,6 +20,7 @@ type roboJobStore interface {
 	LoadExecutionQuote(context.Context, string) (*db.ExecutionQuote, error)
 	RoboSatsJobs(context.Context) ([]db.RoboSatsJob, error)
 	SetRoboSatsJob(context.Context, uint, string, string) error
+	AbortUnspentRoboSats(context.Context, uint, string) error
 	LockRoboSatsExecution(context.Context, uint) (func(), error)
 }
 
@@ -246,6 +247,10 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 		return tf.completeRoboSats(ctx, tx)
 	}
 
+	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.RefundHedge != nil {
+		return nil // Healthcheck monitors the replacement hedge under operator review.
+	}
+
 	var stepErr error
 	var parked, becameComplete bool
 	if job.State == "queued" || (job.State != "needs_review" && isRoboSatsPreFundedStatus(tx.Status)) {
@@ -278,11 +283,22 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				return nil
 			}
 			if job.State == "queued" {
+				// Only this first execution can prove a rejection preceded
+				// all external actions. Never infer absence on recovery.
+				abort := func(cause error) error {
+					parked = true
+					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					defer cancel()
+					return repo.AbortUnspentRoboSats(cleanup, tx.ID, cause.Error())
+				}
 				q, loadErr := repo.LoadExecutionQuote(ctx, order.QuoteID)
 				if loadErr != nil {
 					return loadErr
 				}
 				deadline, checkErr := roboStartDeadline(q, order, time.Now())
+				if errors.Is(checkErr, errRoboQuoteExpired) {
+					return abort(checkErr)
+				}
 				if checkErr != nil {
 					return park(checkErr.Error())
 				}
@@ -291,8 +307,17 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 					return err
 				}
 				_, stepErr = tf.run(ctx, order, true)
-				if errors.Is(stepErr, errRoboQuoteExpired) {
-					return park(stepErr.Error())
+				if errors.Is(stepErr, errRoboQuoteExpired) || errors.Is(stepErr, cexaccount.ErrSpotNotSubmitted) {
+					return abort(stepErr)
+				}
+				if stepErr != nil {
+					fresh, err := tf.store.GetTransaction(tx.ID)
+					if err != nil {
+						return err
+					}
+					if matchesRoboSatsAdmission(fresh, order) {
+						return abort(stepErr)
+					}
 				}
 			} else if job.State != "needs_review" {
 				switch tx.Status {

@@ -27,6 +27,11 @@ const (
 	// overnight, but answers pings. All four venues answer protocol pings.
 	defaultPingInterval = 30 * time.Second
 	writeWait           = 10 * time.Second
+	// defaultMaxPriceAge caps how long a cached ticker price remains usable
+	// without a fresh update (for example if a WebSocket disconnects or goes
+	// silent). Older prices return 0 from Get so callers fail closed instead of
+	// pricing live offers against arbitrarily stale data.
+	defaultMaxPriceAge = 5 * time.Minute
 )
 
 // feedSpec describes one venue's websocket ticker: where to connect, what to
@@ -64,11 +69,14 @@ var feedSpecs = map[string]feedSpec{
 type Manager struct {
 	mu           sync.RWMutex
 	prices       map[string]float64
+	updatedAt    map[string]time.Time
 	feeds        []string
 	onUpdate     func(string)
 	metrics      *Metrics
 	readTimeout  time.Duration
 	pingInterval time.Duration
+	maxAge       time.Duration
+	now          func() time.Time
 }
 
 func NewManager(feeds []string) *Manager {
@@ -79,10 +87,27 @@ func NewManager(feeds []string) *Manager {
 	copy(cp, feeds)
 	return &Manager{
 		prices:       map[string]float64{},
+		updatedAt:    map[string]time.Time{},
 		feeds:        cp,
 		readTimeout:  defaultReadTimeout,
 		pingInterval: defaultPingInterval,
+		maxAge:       defaultMaxPriceAge,
 	}
+}
+
+func (m *Manager) nowTime() time.Time {
+	if m != nil && m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+// SetMaxAge overrides how long a cached price stays valid before Get returns 0.
+// Non-positive disables expiry.
+func (m *Manager) SetMaxAge(d time.Duration) {
+	m.mu.Lock()
+	m.maxAge = d
+	m.mu.Unlock()
 }
 
 func (m *Manager) SetUpdateCallback(fn func(string)) {
@@ -98,12 +123,38 @@ func (m *Manager) SetMetrics(metrics *Metrics) {
 func (m *Manager) Get(cex string) float64 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.prices[cex]
+	price, ok := m.prices[cex]
+	if !ok || price <= 0 {
+		return 0
+	}
+	if m.maxAge > 0 {
+		ts, hasTS := m.updatedAt[cex]
+		if !hasTS || m.nowTime().Sub(ts) > m.maxAge {
+			return 0
+		}
+	}
+	return price
+}
+
+// UpdatedAt returns the timestamp of the last price update for cex, if any.
+func (m *Manager) UpdatedAt(cex string) (time.Time, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	ts, ok := m.updatedAt[cex]
+	return ts, ok
 }
 
 func (m *Manager) Set(cex string, price float64) {
+	now := m.nowTime()
 	m.mu.Lock()
+	if m.prices == nil {
+		m.prices = map[string]float64{}
+	}
+	if m.updatedAt == nil {
+		m.updatedAt = map[string]time.Time{}
+	}
 	m.prices[cex] = price
+	m.updatedAt[cex] = now
 	m.mu.Unlock()
 	m.metrics.observePrice(cex, price)
 	if m.onUpdate != nil {

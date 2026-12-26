@@ -181,6 +181,23 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 	if len(releaser.transactionIDs) != 0 {
 		t.Fatalf("release before operator approval: %v", releaser.transactionIDs)
 	}
+	// A pending operator request cannot bless stale transaction data or a
+	// changed event, even if the original automatic match succeeded.
+	for _, pair := range [][2]string{
+		{"UPDATE transactions SET fiat_amount=19.99 WHERE id=$1", "UPDATE transactions SET fiat_amount=12.34 WHERE id=$1"},
+		{"UPDATE fiat_payment_events SET amount_minor=9999 WHERE matched_transaction_id=$1 AND source='push'", "UPDATE fiat_payment_events SET amount_minor=1234 WHERE matched_transaction_id=$1 AND source='push'"},
+		{"UPDATE fiat_payment_events SET currency=NULL WHERE matched_transaction_id=$1 AND source='email'", "UPDATE fiat_payment_events SET currency='EUR' WHERE matched_transaction_id=$1 AND source='email'"},
+	} {
+		if _, err := db.ExecContext(ctx, pair[0], transactionID); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := processor.DecideConfirmation(ctx, second.Request.ID, "", true); err == nil || len(releaser.transactionIDs) != 0 {
+			t.Fatalf("invalid payment advanced after %s", pair[0])
+		}
+		if _, err := db.ExecContext(ctx, pair[1], transactionID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	approved, _, err := processor.DecideConfirmation(ctx, second.Request.ID, "", true)
 	if err != nil {
 		t.Fatal(err)
@@ -205,6 +222,7 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 		AccountID         int64    `json:"account_id"`
 		AccountProvider   string   `json:"account_provider"`
 		PaymentEventID    int64    `json:"payment_event_id"`
+		ApprovalID        int64    `json:"approval_request_id"`
 		RequiredChannels  []string `json:"required_channels"`
 		ConfirmedChannels []string `json:"confirmed_channels"`
 		MatchedTx         struct {
@@ -215,7 +233,7 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 	if err := json.Unmarshal([]byte(evidenceRaw), &parsedEvidence); err != nil {
 		t.Fatalf("unmarshal dex_fiat_arrival: %v (%s)", err, evidenceRaw)
 	}
-	if parsedEvidence.AccountID != accountID || parsedEvidence.AccountProvider != "WISE" || parsedEvidence.PaymentEventID == 0 ||
+	if parsedEvidence.AccountID != accountID || parsedEvidence.AccountProvider != "WISE" || parsedEvidence.PaymentEventID != emailID || parsedEvidence.ApprovalID != second.Request.ID ||
 		parsedEvidence.MatchedTx.ID != uint(transactionID) || parsedEvidence.MatchedTx.PaymentMethod != method ||
 		!AllChannelsPresent(parsedEvidence.RequiredChannels, parsedEvidence.ConfirmedChannels) {
 		t.Fatalf("unexpected dex_fiat_arrival payload: %+v (%s)", parsedEvidence, evidenceRaw)

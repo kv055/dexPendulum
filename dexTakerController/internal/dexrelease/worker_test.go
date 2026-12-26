@@ -11,6 +11,7 @@ import (
 
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
+	"dexTakerController/internal/testdb"
 )
 
 // fakeStore is an in-memory txStore safe for concurrent use by the
@@ -563,3 +564,89 @@ func TestSuccessResetsFailureCount(t *testing.T) {
 }
 
 func (*fakeStore) LockExecution(context.Context) (func(), error) { return func() {}, nil }
+
+func TestAwaitingBuyerDoesNotCountTowardMaxFailuresUntil24h(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	tx := fiatArrivedTx()
+	tx.UpdatedAt = now
+	store := newFakeStore(tx)
+	rel := &fakeReleaser{err: dexaccount.ErrBisqAwaitingBuyerPaymentStarted}
+	notifier := &recordingNotifier{}
+	w := NewWorker(store, rel).WithAnomalyNotifier(notifier).WithMaxFailures(2)
+	w.maxRetries = 3
+	w.now = func() time.Time { return now }
+
+	// Run 6 sweeps over 1 hour — far past maxFailures=2 — must NOT park.
+	for i := 0; i < 6; i++ {
+		now = now.Add(10 * time.Minute)
+		w.process(context.Background(), tx.ID)
+		if got := store.snapshot(); got.Status != db.StatusDexFiatHasArrived {
+			t.Fatalf("sweep %d prematurely changed status to %q", i, got.Status)
+		}
+		if w.failures[tx.ID] != 0 {
+			t.Fatalf("sweep %d incremented fatal failures to %d", i, w.failures[tx.ID])
+		}
+	}
+	if notifier.count() != 0 {
+		t.Fatalf("unexpected alerts while waiting for buyer: %d", notifier.count())
+	}
+
+	// Restart and rewrite UpdatedAt as production does on each sweep.
+	w = NewWorker(store, rel).WithAnomalyNotifier(notifier)
+	w.now = func() time.Time { return now }
+	row := store.snapshot()
+	row.UpdatedAt = now.Add(24 * time.Hour)
+	if err := store.UpdateTransaction(row); err != nil {
+		t.Fatal(err)
+	}
+	before := rel.callCount()
+	defer func() {
+		if rel.callCount() != before {
+			t.Fatal("retried release after deadline")
+		}
+	}()
+	// Past 24h, it parks for review once and alerts.
+	now = now.Add(24 * time.Hour)
+	w.process(context.Background(), tx.ID)
+	if got := store.snapshot(); got.Status != db.StatusTransactionNeedsReview {
+		t.Fatalf("after 24h status = %q, want TransactionNeedsReview", got.Status)
+	}
+	if notifier.count() != 1 {
+		t.Fatalf("alerts after 24h = %d, want 1", notifier.count())
+	}
+}
+
+// Exercise the real optimistic version update. Each sweep writes an intent and
+// then clears it, so UpdatedAt alone cannot measure the buyer wait.
+func TestBuyerDeadlineSurvivesPostgresWritesAndRestarts(t *testing.T) {
+	database := testdb.Open(t)
+	if err := database.AutoMigrate(&db.Transaction{}); err != nil {
+		t.Fatal(err)
+	}
+	tx := fiatArrivedTx()
+	if err := database.Create(tx).Error; err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC()
+	rel := &fakeReleaser{err: dexaccount.ErrHodlHodlAwaitingBuyerPaid}
+	for _, elapsed := range []time.Duration{0, 13 * time.Hour, 26 * time.Hour} {
+		repo := db.NewTransactionRepository(database)
+		worker := NewWorker(repo, rel)
+		worker.now = func() time.Time { return start.Add(elapsed) }
+		worker.process(context.Background(), tx.ID)
+		row, err := repo.GetTransaction(tx.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := db.ParseDexOfferCreation(row.DexOfferCreation)
+		if err != nil || meta.ReleaseIntent != nil || meta.AwaitingBuyerSince == nil || !meta.AwaitingBuyerSince.Equal(start) || !row.UpdatedAt.After(tx.UpdatedAt) {
+			t.Fatalf("elapsed=%s start=%v updated=%v err=%v", elapsed, meta.AwaitingBuyerSince, row.UpdatedAt, err)
+		}
+		if (row.Status == db.StatusTransactionNeedsReview) != (elapsed >= 24*time.Hour) {
+			t.Fatalf("elapsed=%s status=%s", elapsed, row.Status)
+		}
+	}
+	if rel.callCount() != 2 {
+		t.Fatalf("release requests=%d", rel.callCount())
+	}
+}

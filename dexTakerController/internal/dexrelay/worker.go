@@ -32,8 +32,9 @@ import (
 //   - Swap (robosats): the CEX withdraws to our LND hub; we watch the hub, then pay the
 //     offer's hold invoice over Lightning.
 type Worker struct {
-	repo txStore
-	cex  interface {
+	OnTaken func(context.Context, uint) // called under execution lock after durable take
+	repo    txStore
+	cex     interface {
 		GetWithdrawalStatus(context.Context, string, string, string) (*cexaccount.WithdrawalStatus, error)
 	}
 	btc       cexaccount.FundingSource
@@ -79,6 +80,7 @@ func (w *Worker) notifyReview(tx *db.Transaction, reason, detail string) {
 		log.Printf("dexrelay: tx %d anomaly alert failed: %v", tx.ID, err)
 	}
 }
+
 type invoiceDecoder interface {
 	DecodeInvoice(context.Context, string) (*lnd.DecodedInvoice, error)
 }
@@ -556,7 +558,7 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		if v, ok := meta.Execution["amount_sat"].(int64); ok {
 			relayDetails.AmountSat = v
 		}
-		return w.finishRelay(tx, meta, relayDetails)
+		return w.finishRelay(ctx, tx, meta, relayDetails)
 	}
 	if strings.EqualFold(exchange, "robosats") && meta.Execution != nil && meta.Execution["robosats_funded"] == true {
 		relayDetails.PaymentMethod = "lightning"
@@ -564,7 +566,7 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		if v, ok := meta.Execution["amount_sat"].(int64); ok {
 			relayDetails.AmountSat = v
 		}
-		return w.finishRelay(tx, meta, relayDetails)
+		return w.finishRelay(ctx, tx, meta, relayDetails)
 	}
 
 	// Direct route (bisq v1): the funds are already in our bisq wallet; the daemon funds
@@ -572,7 +574,7 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 	if meta.ResolvedRoute.IsDirect() {
 		relayDetails.DepositAddress = strings.TrimSpace(tx.DestinationAddress)
 		relayDetails.PaymentMethod = "direct"
-		return w.finishRelay(tx, meta, relayDetails)
+		return w.finishRelay(ctx, tx, meta, relayDetails)
 	}
 
 	// Hub/Swap: we must forward from the LND hub. Resolve the per-trade target.
@@ -831,7 +833,7 @@ func (w *Worker) parkTakenFundingReview(tx *db.Transaction, cause error) error {
 }
 
 // finishRelay persists the relay outcome and advances the row to DexPositionTaken.
-func (w *Worker) finishRelay(tx *db.Transaction, meta db.DexOfferMeta, relayDetails db.CexToDexRelayDetails) error {
+func (w *Worker) finishRelay(ctx context.Context, tx *db.Transaction, meta db.DexOfferMeta, relayDetails db.CexToDexRelayDetails) error {
 	relayJSON, err := json.Marshal(relayDetails)
 	if err != nil {
 		return err
@@ -845,7 +847,13 @@ func (w *Worker) finishRelay(tx *db.Transaction, meta db.DexOfferMeta, relayDeta
 	tx.DexOfferCreation = metaRaw
 	tx.SetStatus(db.StatusDexPositionTaken, "")
 	tx.DexOfferTaken = time.Now().UTC()
-	return w.repo.UpdateTransaction(tx)
+	if err := w.repo.UpdateTransaction(tx); err != nil {
+		return err
+	}
+	if w.OnTaken != nil {
+		w.OnTaken(ctx, tx.ID)
+	}
+	return nil
 }
 
 // relayIntentKey is the DexOfferCreation execution field holding the durable
@@ -1011,7 +1019,7 @@ func (w *Worker) completeRelayWithProof(ctx context.Context, tx *db.Transaction,
 	if err := reportVenueBtcSent(ctx, w.taker, exchange, meta.Execution, proof); err != nil {
 		return w.parkBroadcastWithReceipt(tx, meta, relayDetails, err)
 	}
-	if err := w.finishRelay(tx, meta, relayDetails); err != nil {
+	if err := w.finishRelay(ctx, tx, meta, relayDetails); err != nil {
 		return w.parkBroadcastWithReceipt(tx, meta, relayDetails, fmt.Errorf("persist relay receipt: %w", err))
 	}
 	return nil

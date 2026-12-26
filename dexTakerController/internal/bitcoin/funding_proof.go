@@ -32,6 +32,18 @@ type FundingProof struct {
 // When a local Bitcoin Core RPC client is configured, ProveFunding prefers it
 // and falls back to mempool.space if the pruned node does not hold the tx.
 func (ndf *NetworkDataFetcher) ProveFunding(ctx context.Context, txid, address string, minimumSats uint64, confirmations int64) (*FundingProof, error) {
+	return ndf.proveFunding(ctx, txid, address, minimumSats, confirmations, "")
+}
+
+// ProveRefund additionally binds the payment to the trade's escrow deposit.
+func (ndf *NetworkDataFetcher) ProveRefund(ctx context.Context, txid, address string, minimumSats uint64, deposit string) (*FundingProof, error) {
+	if len(deposit) != 64 {
+		return nil, errors.New("missing escrow deposit ID")
+	}
+	return ndf.proveFunding(ctx, txid, address, minimumSats, 1, deposit)
+}
+
+func (ndf *NetworkDataFetcher) proveFunding(ctx context.Context, txid, address string, minimumSats uint64, confirmations int64, deposit string) (*FundingProof, error) {
 	txid = strings.ToLower(strings.TrimSpace(txid))
 	if len(txid) != 64 || minimumSats == 0 || minimumSats > 21_000_000*100_000_000 || confirmations < 1 {
 		return nil, errors.New("invalid funding proof request")
@@ -60,6 +72,11 @@ func (ndf *NetworkDataFetcher) ProveFunding(ctx context.Context, txid, address s
 		}
 		if reader.Len() != 0 || tx.TxHash().String() != txid {
 			return 0, errors.New("funding transaction hash mismatch")
+		}
+		if deposit != "" {
+			if len(tx.TxIn) != 1 || !strings.EqualFold(tx.TxIn[0].PreviousOutPoint.Hash.String(), deposit) {
+				return 0, errors.New("refund does not spend the trade deposit")
+			}
 		}
 		var paid, total uint64
 		for _, out := range tx.TxOut {
