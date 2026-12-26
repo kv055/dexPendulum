@@ -158,7 +158,15 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 		}
 		return nil, fmt.Errorf("binance futures query order: %w", err)
 	}
-	executed, _ := strconv.ParseFloat(resp.Data.GetExecutedQty(), 64)
+	rawExec := strings.TrimSpace(resp.Data.GetExecutedQty())
+	var executed float64
+	if rawExec != "" {
+		parsedExec, parseErr := strconv.ParseFloat(rawExec, 64)
+		if parseErr != nil || math.IsNaN(parsedExec) || math.IsInf(parsedExec, 0) || parsedExec < 0 {
+			return nil, fmt.Errorf("binance futures query order: invalid executedQty %q", rawExec)
+		}
+		executed = parsedExec
+	}
 	return &cex.FuturesOrderStatus{
 		Venue:         "binance_futures",
 		Instrument:    symbol,
@@ -225,6 +233,20 @@ func (c *FuturesClient) CheckPositionMode(ctx context.Context) error {
 	}
 	if resp.Data.GetDualSidePosition() {
 		return fmt.Errorf("binance futures: Hedge Mode (dual-side position) is enabled; switch to One-Way Mode before automated hedging")
+	}
+	return nil
+}
+
+// CheckMultiAssetsMode verifies the Binance Futures account is in Single-Asset
+// Mode (multiAssetsMargin=false). Multi-Assets Mode forbids ISOLATED margin
+// (Binance error -4168) and would cause OpenHedge to fail after the spot fill.
+func (c *FuturesClient) CheckMultiAssetsMode(ctx context.Context) error {
+	resp, err := c.client.RestApi.AccountAPI.GetCurrentMultiAssetsMode(ctx).Execute()
+	if err != nil {
+		return fmt.Errorf("binance futures multi-assets mode check: %w", err)
+	}
+	if resp.Data.GetMultiAssetsMargin() {
+		return fmt.Errorf("binance futures: Multi-Assets Mode is enabled (incompatible with ISOLATED margin); switch to Single-Asset Mode before automated hedging")
 	}
 	return nil
 }
@@ -312,6 +334,9 @@ func (c *FuturesClient) CheckInstrument(ctx context.Context, symbol string, btcS
 	if err := c.CheckPositionMode(ctx); err != nil {
 		return err
 	}
+	if err := c.CheckMultiAssetsMode(ctx); err != nil {
+		return err
+	}
 	info, err := c.client.RestApi.MarketDataAPI.ExchangeInformation(ctx).Execute()
 	if err != nil {
 		return fmt.Errorf("binance futures exchange info (%s): %w", sym, err)
@@ -379,21 +404,49 @@ func (c *FuturesClient) CurrentPosition(ctx context.Context) (cex.HedgePositionU
 	update := cex.HedgePositionUpdate{Venue: "binance_futures", Instrument: sym, Side: "flat", Currency: currency, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
 	var netAmount float64
 	nonZeroRows := 0
+	hasLong := false
+	hasShort := false
 	for _, row := range resp.Data.Items {
 		if !strings.EqualFold(row.GetSymbol(), sym) {
 			continue
 		}
-		amount, _ := strconv.ParseFloat(row.GetPositionAmt(), 64)
+		rawAmt := strings.TrimSpace(row.GetPositionAmt())
+		if rawAmt == "" {
+			return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures position risk: empty positionAmt for %s", sym)
+		}
+		amount, parseErr := strconv.ParseFloat(rawAmt, 64)
+		if parseErr != nil || math.IsNaN(amount) || math.IsInf(amount, 0) {
+			return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures position risk: invalid positionAmt %q for %s", rawAmt, sym)
+		}
 		if amount == 0 {
 			continue
+		}
+		if amount > 0 {
+			hasLong = true
+		} else {
+			hasShort = true
 		}
 		nonZeroRows++
 		netAmount += amount
 		if nonZeroRows == 1 {
-			update.EntryPrice, _ = strconv.ParseFloat(row.GetEntryPrice(), 64)
+			if rawEntry := strings.TrimSpace(row.GetEntryPrice()); rawEntry != "" {
+				entry, entryErr := strconv.ParseFloat(rawEntry, 64)
+				if entryErr != nil || math.IsNaN(entry) || math.IsInf(entry, 0) {
+					return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures position risk: invalid entryPrice %q for %s", rawEntry, sym)
+				}
+				update.EntryPrice = entry
+			}
 		}
-		pnl, _ := strconv.ParseFloat(row.GetUnRealizedProfit(), 64)
-		update.UnrealizedPnL += pnl
+		if rawPnL := strings.TrimSpace(row.GetUnRealizedProfit()); rawPnL != "" {
+			pnl, pnlErr := strconv.ParseFloat(rawPnL, 64)
+			if pnlErr != nil || math.IsNaN(pnl) || math.IsInf(pnl, 0) {
+				return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures position risk: invalid unRealizedProfit %q for %s", rawPnL, sym)
+			}
+			update.UnrealizedPnL += pnl
+		}
+	}
+	if hasLong && hasShort {
+		return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures position risk: opposing long and short positions detected for %s (Hedge Mode)", sym)
 	}
 	if nonZeroRows > 0 {
 		update.SizeBTC = absFloat(netAmount)

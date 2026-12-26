@@ -147,7 +147,9 @@ func NewEngineWithWithdrawalResolver(db *sql.DB, resolver func(cex string, persi
 			return reader.get(ctx, cex)
 		})
 	}
-	cache := newCachedHedgeInput(feeTTL, nil, &reader)
+	// Postgres-backed hedge snapshots match the 1-minute spot/withdrawal cache
+	// so operator hedge_instrument switches and fee refreshes take effect promptly.
+	cache := newCachedHedgeInput(persistedFeeSnapshotCacheTTL, nil, &reader)
 	return &Engine{
 		cexes: cexes,
 		takerFrac: func(cex string) float64 {

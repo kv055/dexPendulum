@@ -207,6 +207,7 @@ func positionUpdateFromKrakenFrameForInstrument(targetInstrument string, frame m
 		currency = "EUR"
 	}
 	update := cex.HedgePositionUpdate{Venue: "kraken_futures", Instrument: targetInstrument, Side: "flat", FundingRate: funding, Currency: currency, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
+	matched := 0
 	for _, p := range positions {
 		pos, ok := p.(map[string]any)
 		if !ok {
@@ -216,7 +217,14 @@ func positionUpdateFromKrakenFrameForInstrument(targetInstrument string, frame m
 		if !strings.EqualFold(instrument, targetInstrument) {
 			continue
 		}
-		balance, _ := floatFromAny(pos["balance"])
+		balance, validBalance := floatFromAny(pos["balance"])
+		if !validBalance {
+			return cex.HedgePositionUpdate{}, false
+		}
+		matched++
+		if matched > 1 {
+			return cex.HedgePositionUpdate{}, false
+		}
 		update.SizeBTC, update.Side = absFloat(balance), sideFromSignedSize(balance)
 		update.EntryPrice, _ = floatFromAny(pos["entry_price"])
 		update.MarkPrice, _ = floatFromAny(pos["mark_price"])
@@ -226,7 +234,6 @@ func positionUpdateFromKrakenFrameForInstrument(targetInstrument string, frame m
 		if pnlCurrency, ok := pos["pnl_currency"].(string); ok && pnlCurrency != "" {
 			update.Currency = pnlCurrency
 		}
-		return update, true
 	}
 	return update, true
 }

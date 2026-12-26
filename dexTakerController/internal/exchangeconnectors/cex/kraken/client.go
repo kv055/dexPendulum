@@ -3,20 +3,49 @@ package kraken
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sharedkraken "commons/cexclient/kraken"
+	spot "github.com/krakenfx/api-go/v2/pkg/spot"
 )
 
-const defaultBaseURL = "https://api.kraken.com"
+const (
+	defaultBaseURL     = "https://api.kraken.com"
+	pairFilterCacheTTL = 15 * time.Minute
+)
+
+// ErrSpotOrderNotFound is returned by QueryOrderByClientID when Kraken reports
+// no matching open or closed order for the given client order id.
+var ErrSpotOrderNotFound = errors.New("kraken spot order not found")
+
+// PairFilter holds the trading status and precision/minimum rules for a Kraken
+// spot pair from GET /0/public/AssetPairs.
+type PairFilter struct {
+	Pair         string
+	Status       string
+	LotDecimals  int
+	PairDecimals int
+	OrderMin     float64
+	CostMin      float64
+}
+
+type cachedPairFilter struct {
+	filter    PairFilter
+	fetchedAt time.Time
+}
 
 // Client represents a client.
 type Client struct {
-	sdk *sharedkraken.Client
+	sdk    *sharedkraken.Client
+	pairMu sync.Mutex
+	pairs  map[string]cachedPairFilter
 }
 
 // DepositMethod represents a deposit method.
@@ -179,6 +208,7 @@ func NewClient(baseURL, apiKey, secretKey string) *Client {
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	return &Client{
 		sdk: sharedkraken.New(apiKey, secretKey, sharedkraken.Options{BaseURL: baseURL}),
 	}
@@ -339,19 +369,158 @@ type AddOrderResult struct {
 	TxID []string `json:"txid"`
 }
 
+// GetAssetPair fetches (and caches for 15 minutes) trading status, lot/price
+// decimals, and minimum order size/cost for pair via the official Kraken SDK.
+func (c *Client) GetAssetPair(ctx context.Context, pair string) (PairFilter, error) {
+	key := strings.ToUpper(strings.TrimSpace(pair))
+	if key == "" {
+		return PairFilter{}, fmt.Errorf("kraken: pair is required")
+	}
+	c.pairMu.Lock()
+	if cached, ok := c.pairs[key]; ok && time.Since(cached.fetchedAt) < pairFilterCacheTTL {
+		c.pairMu.Unlock()
+		return cached.filter, nil
+	}
+	c.pairMu.Unlock()
+
+	resp, err := c.sdk.REST(ctx).AssetPairs(&spot.AssetPairsRequest{Pair: key})
+	if err != nil {
+		return PairFilter{}, fmt.Errorf("kraken: AssetPairs: %w", err)
+	}
+	if apiErr := resp.GetError(); apiErr != nil {
+		return PairFilter{}, fmt.Errorf("kraken: AssetPairs: %w", apiErr)
+	}
+	for name, entry := range resp.Result {
+		f := PairFilter{
+			Pair:         name,
+			Status:       strings.TrimSpace(entry.Status),
+			LotDecimals:  entry.LotDecimals,
+			PairDecimals: entry.PairDecimals,
+		}
+		if entry.OrderMinimum != nil {
+			if v := entry.OrderMinimum.Float64(); v > 0 {
+				f.OrderMin = v
+			}
+		}
+		if entry.CostMinimum != nil {
+			if v := entry.CostMinimum.Float64(); v > 0 {
+				f.CostMin = v
+			}
+		}
+		c.pairMu.Lock()
+		if c.pairs == nil {
+			c.pairs = make(map[string]cachedPairFilter)
+		}
+		c.pairs[key] = cachedPairFilter{filter: f, fetchedAt: time.Now()}
+		c.pairMu.Unlock()
+		return f, nil
+	}
+	return PairFilter{}, fmt.Errorf("kraken: pair %s not found in AssetPairs", key)
+}
+
+// NormalizeOrderQty validates pair trading status and rounds qty UP to the
+// pair's lot_decimals precision so downstream funding/refill is never short.
+func NormalizeOrderQty(qty float64, f PairFilter) (float64, error) {
+	if !(qty > 0) || math.IsNaN(qty) || math.IsInf(qty, 0) {
+		return 0, fmt.Errorf("kraken: order quantity must be positive")
+	}
+	if f.Status != "" && !strings.EqualFold(strings.TrimSpace(f.Status), "online") {
+		return 0, fmt.Errorf("kraken: pair %s is not online (status=%s)", f.Pair, f.Status)
+	}
+	decimals := f.LotDecimals
+	if decimals <= 0 || decimals > 8 {
+		decimals = 8
+	}
+	scale := math.Pow10(decimals)
+	normalized := math.Ceil((qty-1e-12)*scale) / scale
+	if f.OrderMin > 0 && normalized+1e-12 < f.OrderMin {
+		return 0, fmt.Errorf("kraken: quantity %.8f BTC is below %s ordermin %.8f", normalized, f.Pair, f.OrderMin)
+	}
+	return normalized, nil
+}
+
+// NormalizeLimitPrice rounds maxPrice DOWN to the pair's pair_decimals so a
+// limit IOC buy never breaches the caller's price ceiling.
+func NormalizeLimitPrice(maxPrice float64, f PairFilter) (float64, error) {
+	if !(maxPrice > 0) || math.IsNaN(maxPrice) || math.IsInf(maxPrice, 0) {
+		return 0, fmt.Errorf("kraken: limit price must be positive")
+	}
+	decimals := f.PairDecimals
+	if decimals < 0 || decimals > 8 {
+		decimals = 1
+	}
+	scale := math.Pow10(decimals)
+	price := math.Floor((maxPrice+1e-12)*scale) / scale
+	if !(price > 0) {
+		return 0, fmt.Errorf("kraken: normalized limit price must be positive")
+	}
+	return price, nil
+}
+
+// TickerAsk returns the current best ask price for pair via the official Kraken SDK.
+func (c *Client) TickerAsk(ctx context.Context, pair string) (float64, error) {
+	key := strings.ToUpper(strings.TrimSpace(pair))
+	if key == "" {
+		return 0, fmt.Errorf("kraken: pair is required")
+	}
+	resp, err := c.sdk.REST(ctx).Ticker(&spot.TickerRequest{Pair: key})
+	if err != nil {
+		return 0, fmt.Errorf("kraken: Ticker: %w", err)
+	}
+	if apiErr := resp.GetError(); apiErr != nil {
+		return 0, fmt.Errorf("kraken: Ticker: %w", apiErr)
+	}
+	for _, entry := range resp.Result {
+		if len(entry.Ask) == 0 || entry.Ask[0] == nil {
+			continue
+		}
+		ask := entry.Ask[0].Float64()
+		if !(ask > 0) || math.IsNaN(ask) || math.IsInf(ask, 0) {
+			return 0, fmt.Errorf("kraken: invalid ticker ask price %s for %s", entry.Ask[0].String(), key)
+		}
+		return ask, nil
+	}
+	return 0, fmt.Errorf("kraken: pair %s not found in Ticker", key)
+}
+
 // MarketBuy places a market buy order for volumeBTC of the base asset on pair (e.g. "XBTEUR").
 func (c *Client) MarketBuy(ctx context.Context, pair string, volumeBTC float64) (*AddOrderResult, error) {
-	form := url.Values{}
-	form.Set("pair", pair)
-	form.Set("type", "buy")
-	form.Set("ordertype", "market")
-	form.Set("volume", strconv.FormatFloat(volumeBTC, 'f', -1, 64))
+	return c.BuyWithOptions(ctx, pair, volumeBTC, 0, 1, "")
+}
 
-	var resp apiEnvelope[AddOrderResult]
-	if err := c.privateRequest(ctx, "/0/private/AddOrder", form, &resp); err != nil {
-		return nil, err
+// BuyWithOptions places a buy order on pair via the official Kraken Spot SDK
+// with quote-currency fees (fciq) and an optional client order id (cl_ord_id).
+// When maxPrice > 0, it submits a LIMIT + IOC order capped at maxPrice so
+// Kraken's matching engine enforces the maximum execution price.
+func (c *Client) BuyWithOptions(ctx context.Context, pair string, volumeBTC, maxPrice float64, pairDecimals int, clientOrderID string) (*AddOrderResult, error) {
+	req := &spot.AddOrderRequest{
+		Pair:       pair,
+		Type:       "buy",
+		Volume:     strconv.FormatFloat(volumeBTC, 'f', -1, 64),
+		OrderFlags: "fciq",
+		ClOrdId:    strings.TrimSpace(clientOrderID),
 	}
-	return &resp.Result, nil
+	if maxPrice > 0 {
+		if pairDecimals < 0 || pairDecimals > 8 {
+			pairDecimals = 1
+		}
+		req.OrderType = "limit"
+		req.TimeInForce = "IOC"
+		req.Price = strconv.FormatFloat(maxPrice, 'f', pairDecimals, 64)
+	} else {
+		req.OrderType = "market"
+	}
+
+	resp, err := c.sdk.REST(ctx).AddOrder(req)
+	if err != nil {
+		return nil, fmt.Errorf("kraken: AddOrder: %w", err)
+	}
+	if apiErr := resp.GetError(); apiErr != nil {
+		return nil, fmt.Errorf("kraken: AddOrder: %w", apiErr)
+	}
+	out := &AddOrderResult{TxID: resp.Result.ID}
+	out.Descr.Order = resp.Result.Descr.Order
+	return out, nil
 }
 
 // OrderInfo is a single order's status/fill details, as returned by QueryOrders.
@@ -364,42 +533,111 @@ type OrderInfo struct {
 	VolExec string `json:"vol_exec"`
 	// Cost is the total quote-currency cost of the fill, as a decimal string.
 	Cost string `json:"cost"`
-	// Fee is the total fee charged, in quote currency, as a decimal string.
+	// Fee is the total fee charged, as a decimal string (quote currency when fciq).
 	Fee string `json:"fee"`
 	// Price is the volume-weighted average fill price, as a decimal string.
 	Price string `json:"price"`
+	// ClOrdID is the optional client order id attached at submission.
+	ClOrdID string `json:"cl_ord_id"`
+	// OFlags is Kraken's comma-separated order flags (e.g. "fciq" or "fcib").
+	OFlags string `json:"oflags"`
 }
 
-// QueryOrders retrieves order status/fill details for the given transaction id.
-// This is the same endpoint Kraken uses for both still-open and recently-closed
-// orders (closed orders remain queryable here for roughly 50 hours), so polling
-// the tx id returned by AddOrder until its status flips to "closed" is enough to
-// retrieve the executed price/cost/fee for a market order just placed.
-func (c *Client) QueryOrders(ctx context.Context, txID string) (map[string]OrderInfo, error) {
-	form := url.Values{}
-	form.Set("txid", txID)
-
-	var resp apiEnvelope[map[string]OrderInfo]
-	if err := c.privateRequest(ctx, "/0/private/QueryOrders", form, &resp); err != nil {
-		return nil, err
+func orderInfoFromSDK(o *spot.Order) OrderInfo {
+	if o == nil {
+		return OrderInfo{}
 	}
-	return resp.Result, nil
+	decStr := func(d interface{ String() string }, nonNil bool) string {
+		if !nonNil {
+			return ""
+		}
+		return d.String()
+	}
+	return OrderInfo{
+		Status:  o.Status,
+		Vol:     decStr(o.Volume, o.Volume != nil),
+		VolExec: decStr(o.VolumeExecuted, o.VolumeExecuted != nil),
+		Cost:    decStr(o.Cost, o.Cost != nil),
+		Fee:     decStr(o.Fee, o.Fee != nil),
+		Price:   decStr(o.Price, o.Price != nil),
+		ClOrdID: o.ClOrdID,
+		OFlags:  o.OrderFlags,
+	}
 }
 
-// ValidateOrderPermission probes whether the key may place orders by submitting an
-// AddOrder with validate=true. Kraken validates the order WITHOUT placing it, so no
-// funds are spent. A nil error means the key has order-creation permission; a
-// "Permission denied" error means it does not (callers should classify it as denied).
-func (c *Client) ValidateOrderPermission(ctx context.Context, pair string) error {
-	form := url.Values{}
-	form.Set("pair", pair)
-	form.Set("type", "buy")
-	form.Set("ordertype", "market")
-	form.Set("volume", "0.0001")
-	form.Set("validate", "true")
+// QueryOrders retrieves order status/fill details for the given transaction id
+// via the official Kraken Spot SDK.
+func (c *Client) QueryOrders(ctx context.Context, txID string) (map[string]OrderInfo, error) {
+	resp, err := c.sdk.REST(ctx).QueryOrders(&spot.QueryOrdersRequest{TxID: txID})
+	if err != nil {
+		return nil, fmt.Errorf("kraken: QueryOrders: %w", err)
+	}
+	if apiErr := resp.GetError(); apiErr != nil {
+		return nil, fmt.Errorf("kraken: QueryOrders: %w", apiErr)
+	}
+	out := make(map[string]OrderInfo, len(resp.Result))
+	for id, closed := range resp.Result {
+		out[id] = orderInfoFromSDK(closed.Order)
+	}
+	return out, nil
+}
 
-	var resp apiEnvelope[AddOrderResult]
-	return c.privateRequest(ctx, "/0/private/AddOrder", form, &resp)
+// QueryOrderByClientID looks up a spot order by cl_ord_id via the official
+// Kraken Spot SDK's OpenOrders and ClosedOrders endpoints so timed-out Kraken
+// buys can be reconciled without double-buying.
+func (c *Client) QueryOrderByClientID(ctx context.Context, clientOrderID string) (string, OrderInfo, error) {
+	want := strings.TrimSpace(clientOrderID)
+	if want == "" {
+		return "", OrderInfo{}, fmt.Errorf("kraken: client order id is required")
+	}
+	rest := c.sdk.REST(ctx)
+
+	openResp, err := rest.OpenOrders(&spot.OpenOrdersRequest{ClOrdID: want})
+	if err != nil {
+		return "", OrderInfo{}, fmt.Errorf("kraken: OpenOrders: %w", err)
+	}
+	if apiErr := openResp.GetError(); apiErr != nil {
+		return "", OrderInfo{}, fmt.Errorf("kraken: OpenOrders: %w", apiErr)
+	}
+	for txID, o := range openResp.Result.Open {
+		oCopy := o
+		if strings.EqualFold(strings.TrimSpace(oCopy.ClOrdID), want) {
+			return txID, orderInfoFromSDK(&oCopy), nil
+		}
+	}
+
+	closedResp, err := rest.ClosedOrders(&spot.ClosedOrdersRequest{ClOrdID: want})
+	if err != nil {
+		return "", OrderInfo{}, fmt.Errorf("kraken: ClosedOrders: %w", err)
+	}
+	if apiErr := closedResp.GetError(); apiErr != nil {
+		return "", OrderInfo{}, fmt.Errorf("kraken: ClosedOrders: %w", apiErr)
+	}
+	for txID, closed := range closedResp.Result.Closed {
+		if closed.Order != nil && strings.EqualFold(strings.TrimSpace(closed.Order.ClOrdID), want) {
+			return txID, orderInfoFromSDK(closed.Order), nil
+		}
+	}
+	return "", OrderInfo{}, fmt.Errorf("kraken: spot order %q: %w", want, ErrSpotOrderNotFound)
+}
+
+// ValidateOrderPermission probes whether the key may place orders by submitting
+// a validated dry-run order via the official Kraken Spot SDK.
+func (c *Client) ValidateOrderPermission(ctx context.Context, pair string) error {
+	resp, err := c.sdk.REST(ctx).AddOrder(&spot.AddOrderRequest{
+		Pair:      pair,
+		Type:      "buy",
+		OrderType: "market",
+		Volume:    "0.0001",
+		Validate:  true,
+	})
+	if err != nil {
+		return fmt.Errorf("kraken: AddOrder: %w", err)
+	}
+	if apiErr := resp.GetError(); apiErr != nil {
+		return fmt.Errorf("kraken: AddOrder: %w", apiErr)
+	}
+	return nil
 }
 
 func (c *Client) privateRequest(ctx context.Context, path string, form url.Values, out any) error {

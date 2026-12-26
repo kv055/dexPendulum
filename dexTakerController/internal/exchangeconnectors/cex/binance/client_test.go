@@ -262,3 +262,63 @@ func TestGetSymbolFilterNormalizeAndBookTickerAsk(t *testing.T) {
 		t.Fatalf("BookTickerAsk = %v, err=%v; want 65010.50", ask, err)
 	}
 }
+
+func TestBinanceSpotLimitIOCAndQueryOrderFailsClosedOnMyTradesError(t *testing.T) {
+	var gotType, gotTIF, gotPrice string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/exchangeInfo":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"symbols": []map[string]any{{
+					"symbol": "BTCEUR", "status": "TRADING",
+					"filters": []map[string]any{
+						{"filterType": "LOT_SIZE", "minQty": "0.00001000", "maxQty": "100.00000000", "stepSize": "0.00001000"},
+						{"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+						{"filterType": "NOTIONAL", "minNotional": "5.00"},
+					},
+				}},
+			})
+		case "/api/v3/order":
+			if r.Method == http.MethodPost {
+				q := r.URL.Query()
+				gotType, gotTIF, gotPrice = q.Get("type"), q.Get("timeInForce"), q.Get("price")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"symbol": "BTCEUR", "orderId": 777, "clientOrderId": q.Get("newClientOrderId"),
+					"status": "FILLED", "executedQty": "0.00100000", "cummulativeQuoteQty": "65.00",
+				})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"symbol": "BTCEUR", "orderId": 777, "clientOrderId": "tf-1-s1",
+				"status": "FILLED", "executedQty": "0.00100000", "cummulativeQuoteQty": "65.00",
+			})
+		case "/api/v3/myTrades":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":-1000,"msg":"internal error"}`))
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "k", "s")
+	f, err := client.GetSymbolFilter(context.Background(), "BTCEUR")
+	if err != nil || f.TickSize != 0.01 {
+		t.Fatalf("GetSymbolFilter = %+v, err=%v; want TickSize=0.01", f, err)
+	}
+	limitPrice, err := NormalizeLimitPrice(65987.659, f)
+	if err != nil || limitPrice != 65987.65 {
+		t.Fatalf("NormalizeLimitPrice = %v, err=%v; want 65987.65", limitPrice, err)
+	}
+	if _, err := client.LimitIOCBuyWithClientID(context.Background(), "BTCEUR", 0.001, limitPrice, "tf-1-s1"); err != nil {
+		t.Fatalf("LimitIOCBuyWithClientID: %v", err)
+	}
+	if gotType != "LIMIT" || gotTIF != "IOC" || gotPrice != "65987.65" {
+		t.Fatalf("got type=%q tif=%q price=%q, want LIMIT/IOC/65987.65", gotType, gotTIF, gotPrice)
+	}
+	// QueryOrder must fail closed when MyTrades fails on a FILLED order so BTC
+	// commissions are never silently dropped.
+	if _, err := client.QueryOrder(context.Background(), "BTCEUR", "", "tf-1-s1"); err == nil {
+		t.Fatal("expected QueryOrder to fail closed when MyTrades fails on a FILLED order")
+	}
+}

@@ -65,6 +65,10 @@ type Order struct {
 	SecurityDepositBTC float64
 	// HedgeVenue is the futures venue, e.g. "binance_futures".
 	HedgeVenue string
+	// HedgeInstrument optionally pins the perpetual contract (e.g. "BTCUSDC",
+	// "PF_XBTEUR") resolved once at trade start so pre-trade, placement,
+	// confirmation, and crash recovery all target the exact same contract.
+	HedgeInstrument string
 	// HedgeSide is "short" for a bid (we bought spot, now short the perp).
 	HedgeSide string
 	// HedgeNotionalBTC is the BTC notional to hedge.
@@ -244,6 +248,60 @@ type spotSizeNormalizer interface {
 
 type spotOrderQuerier interface {
 	QuerySpotOrder(ctx context.Context, rawProvider, fiatCurrency, orderID, clientOrderID string) (*cexaccount.SpotOrderResult, error)
+}
+
+type pinnedHedgeService interface {
+	ActiveHedgeInstrument(ctx context.Context, venue string) string
+	CheckHedgeInstrumentFor(ctx context.Context, venue, instrument string, size float64) error
+	OpenHedgeInstrument(ctx context.Context, venue, instrument, side string, btcNotional, leverage float64, clientOrderID string) (*cexaccount.HedgeOpenResult, error)
+	QueryHedgeOrderInstrument(ctx context.Context, venue, instrument, orderID, clientOrderID string) (*cexaccount.HedgeOrderStatus, error)
+	LiveHedgePositionForInstrument(ctx context.Context, venue, instrument string) (*cexaccount.HedgeSnapshot, error)
+}
+
+func (tf *TradeFlow) resolveHedgeInstrument(ctx context.Context, venue, current string) string {
+	if inst := strings.ToUpper(strings.TrimSpace(current)); inst != "" {
+		return inst
+	}
+	if pinned, ok := tf.svc.(pinnedHedgeService); ok {
+		return pinned.ActiveHedgeInstrument(ctx, venue)
+	}
+	return ""
+}
+
+func (tf *TradeFlow) checkHedgeInstrument(ctx context.Context, venue, instrument string, size float64) error {
+	if inst := strings.TrimSpace(instrument); inst != "" {
+		if pinned, ok := tf.svc.(pinnedHedgeService); ok {
+			return pinned.CheckHedgeInstrumentFor(ctx, venue, inst, size)
+		}
+	}
+	return tf.svc.CheckHedgeInstrument(ctx, venue, size)
+}
+
+func (tf *TradeFlow) openHedgeOrder(ctx context.Context, venue, instrument, side string, btcNotional, leverage float64, clientOrderID string) (*cexaccount.HedgeOpenResult, error) {
+	if inst := strings.TrimSpace(instrument); inst != "" {
+		if pinned, ok := tf.svc.(pinnedHedgeService); ok {
+			return pinned.OpenHedgeInstrument(ctx, venue, inst, side, btcNotional, leverage, clientOrderID)
+		}
+	}
+	return tf.svc.OpenHedge(ctx, venue, side, btcNotional, leverage, clientOrderID)
+}
+
+func (tf *TradeFlow) queryHedgeOrder(ctx context.Context, venue, instrument, orderID, clientOrderID string) (*cexaccount.HedgeOrderStatus, error) {
+	if inst := strings.TrimSpace(instrument); inst != "" {
+		if pinned, ok := tf.svc.(pinnedHedgeService); ok {
+			return pinned.QueryHedgeOrderInstrument(ctx, venue, inst, orderID, clientOrderID)
+		}
+	}
+	return tf.svc.QueryHedgeOrder(ctx, venue, orderID, clientOrderID)
+}
+
+func (tf *TradeFlow) liveHedgePosition(ctx context.Context, venue, instrument string) (*cexaccount.HedgeSnapshot, error) {
+	if inst := strings.TrimSpace(instrument); inst != "" {
+		if pinned, ok := tf.svc.(pinnedHedgeService); ok {
+			return pinned.LiveHedgePositionForInstrument(ctx, venue, inst)
+		}
+	}
+	return tf.svc.LiveHedgePosition(ctx, venue)
 }
 
 type anomalyAlerter interface {
@@ -700,7 +758,11 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		return nil, err
 	}
 	defer unlock()
-	if err := tf.svc.CheckHedgeInstrument(ctx, order.HedgeVenue, order.HedgeNotionalBTC); err != nil {
+	// Pin the active futures contract once at trade start so pre-trade checks,
+	// margin checks, flat baseline, hedge open, and fill confirmation all target
+	// the exact same instrument even if operator settings change mid-trade.
+	order.HedgeInstrument = tf.resolveHedgeInstrument(ctx, order.HedgeVenue, order.HedgeInstrument)
+	if err := tf.checkHedgeInstrument(ctx, order.HedgeVenue, order.HedgeInstrument, order.HedgeNotionalBTC); err != nil {
 		return nil, err
 	}
 	preTrade := pretrade.Params{
@@ -715,6 +777,7 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		Settlement:               order.ResolvedRouteSettlement(),
 		TradeMode:                order.TradeMode,
 		HedgeVenue:               order.HedgeVenue,
+		HedgeInstrument:          order.HedgeInstrument,
 		RoutingFeeAllowanceSat:   routingFeeLimit(order),
 		LightningLiquiditySource: order.LightningLiquiditySource,
 		QuotedReferencePrice:     quotedReferencePrice(order),
@@ -1046,11 +1109,14 @@ func (tf *TradeFlow) openHedgeWithRetry(ctx context.Context, order Order, txID u
 		return fmt.Sprintf("%s-%d", ephemeralBase, attempt)
 	}
 
+	// Pin the instrument if the caller didn't already resolve it.
+	order.HedgeInstrument = tf.resolveHedgeInstrument(ctx, order.HedgeVenue, order.HedgeInstrument)
+
 	// Baseline: how much is already open on the expected side before we try. A
 	// fresh trade is normally flat, but this also tolerates pre-existing
 	// positions. An unreadable baseline parks immediately: every later delta
 	// check would be meaningless, so no order may be placed.
-	baseline, err := tf.flatHedgeBaseline(ctx, order.HedgeVenue)
+	baseline, err := tf.flatHedgeBaseline(ctx, order.HedgeVenue, order.HedgeInstrument)
 	if err != nil {
 		return nil, fmt.Errorf("hedge baseline unknown on %s (%v); parked for review without placing", order.HedgeVenue, err)
 	}
@@ -1067,12 +1133,12 @@ func (tf *TradeFlow) openHedgeWithRetry(ctx context.Context, order Order, txID u
 		attempt := startAttempt + i
 		clientID := clientIDFor(attempt)
 		if persistAttempts {
-			if err := recordHedgeAttempt(tf.store, txID, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: order.HedgeVenue}); err != nil {
+			if err := recordHedgeAttempt(tf.store, txID, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: order.HedgeVenue, Instrument: order.HedgeInstrument}); err != nil {
 				return nil, fmt.Errorf("hedge attempt %d not logged (client_order_id=%s): %v; parked without placing", attempt, clientID, err)
 			}
 		}
 		attemptStart := time.Now()
-		hedge, err := tf.svc.OpenHedge(ctx, order.HedgeVenue, order.HedgeSide, order.HedgeNotionalBTC, order.Leverage, clientID)
+		hedge, err := tf.openHedgeOrder(ctx, order.HedgeVenue, order.HedgeInstrument, order.HedgeSide, order.HedgeNotionalBTC, order.Leverage, clientID)
 		metrics.OrderDuration.WithLabelValues(order.HedgeVenue, "hedge").Observe(time.Since(attemptStart).Seconds())
 		metrics.OrdersPlaced.WithLabelValues(order.HedgeVenue, "hedge", metrics.Result(err)).Inc()
 		if err == nil {
@@ -1081,7 +1147,10 @@ func (tf *TradeFlow) openHedgeWithRetry(ctx context.Context, order Order, txID u
 				// retry. RecoverHedge reconciles the logged client id later.
 				return nil, fmt.Errorf("hedge attempt %d returned no order id on %s (client_order_id=%s); parked for review", attempt, order.HedgeVenue, clientID)
 			}
-			tf.attachHedgeOrderID(txID, persistAttempts, attempt, clientID, order.HedgeVenue, hedge.OrderID)
+			if strings.TrimSpace(hedge.Instrument) != "" {
+				order.HedgeInstrument = hedge.Instrument
+			}
+			tf.attachHedgeOrderID(txID, persistAttempts, attempt, clientID, order.HedgeVenue, order.HedgeInstrument, hedge.OrderID)
 			// An order id exists, so the position may open at any moment:
 			// confirm THIS order's fill, and park on anything but proof — a
 			// retry here could double the hedge.
@@ -1094,6 +1163,7 @@ func (tf *TradeFlow) openHedgeWithRetry(ctx context.Context, order Order, txID u
 		slog.Warn("tradeflow: hedge attempt failed",
 			"attempt", attempt,
 			"venue", order.HedgeVenue,
+			"instrument", order.HedgeInstrument,
 			"client_order_id", clientID,
 			"err", err,
 		)
@@ -1103,7 +1173,11 @@ func (tf *TradeFlow) openHedgeWithRetry(ctx context.Context, order Order, txID u
 		outcome := tf.reconcileHedgeError(ctx, order, side, baseline, clientID, err)
 		if outcome.hedge != nil {
 			outcome.hedge.SubmittedAt = attemptStart.UTC().Format(time.RFC3339Nano)
-			tf.attachHedgeOrderID(txID, persistAttempts, attempt, clientID, order.HedgeVenue, outcome.hedge.OrderID)
+			inst := outcome.hedge.Instrument
+			if strings.TrimSpace(inst) == "" {
+				inst = order.HedgeInstrument
+			}
+			tf.attachHedgeOrderID(txID, persistAttempts, attempt, clientID, order.HedgeVenue, inst, outcome.hedge.OrderID)
 			return outcome.hedge, nil
 		}
 		if !outcome.retry {
@@ -1127,11 +1201,11 @@ func (tf *TradeFlow) openHedgeWithRetry(ctx context.Context, order Order, txID u
 // proves this trade's fill.
 func (tf *TradeFlow) openRoboHedge(ctx context.Context, order Order, side string, baseline float64, clientID string, attempt int, persistAttempts bool, txID uint) (*cexaccount.HedgeOpenResult, error) {
 	if persistAttempts {
-		if err := recordHedgeAttempt(tf.store, txID, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: order.HedgeVenue}); err != nil {
+		if err := recordHedgeAttempt(tf.store, txID, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: order.HedgeVenue, Instrument: order.HedgeInstrument}); err != nil {
 			return nil, fmt.Errorf("RoboSats hedge attempt not logged (client_order_id=%s): %v; parked without placing", clientID, err)
 		}
 	}
-	hedge, err := tf.svc.OpenHedge(ctx, order.HedgeVenue, order.HedgeSide, order.HedgeNotionalBTC, order.Leverage, clientID)
+	hedge, err := tf.openHedgeOrder(ctx, order.HedgeVenue, order.HedgeInstrument, order.HedgeSide, order.HedgeNotionalBTC, order.Leverage, clientID)
 	if err != nil {
 		if attributed := tf.attributeRoboHedge(ctx, order, side, clientID, attempt, persistAttempts, txID); attributed != nil {
 			return attributed, nil
@@ -1141,7 +1215,10 @@ func (tf *TradeFlow) openRoboHedge(ctx context.Context, order Order, side string
 	if hedge == nil || strings.TrimSpace(hedge.OrderID) == "" {
 		return nil, fmt.Errorf("RoboSats hedge returned no receipt")
 	}
-	tf.attachHedgeOrderID(txID, persistAttempts, attempt, clientID, order.HedgeVenue, hedge.OrderID)
+	if strings.TrimSpace(hedge.Instrument) != "" {
+		order.HedgeInstrument = hedge.Instrument
+	}
+	tf.attachHedgeOrderID(txID, persistAttempts, attempt, clientID, order.HedgeVenue, order.HedgeInstrument, hedge.OrderID)
 	if cerr := tf.confirmHedgeFill(ctx, order, side, baseline, clientID, hedge); cerr != nil {
 		return nil, cerr
 	}
@@ -1153,22 +1230,26 @@ func (tf *TradeFlow) openRoboHedge(ctx context.Context, order Order, side string
 // fill is attributed so the trade can proceed. Anything else returns nil and
 // the caller parks the original error.
 func (tf *TradeFlow) attributeRoboHedge(ctx context.Context, order Order, side, clientID string, attempt int, persistAttempts bool, txID uint) *cexaccount.HedgeOpenResult {
-	status, qerr := tf.svc.QueryHedgeOrder(ctx, order.HedgeVenue, "", clientID)
+	status, qerr := tf.queryHedgeOrder(ctx, order.HedgeVenue, order.HedgeInstrument, "", clientID)
 	if qerr != nil || !hedgeFillEnough(status, side, order.HedgeNotionalBTC) {
 		return nil
 	}
-	snap, perr := tf.svc.LiveHedgePosition(ctx, order.HedgeVenue)
+	inst := status.Instrument
+	if strings.TrimSpace(inst) == "" {
+		inst = order.HedgeInstrument
+	}
+	snap, perr := tf.liveHedgePosition(ctx, order.HedgeVenue, inst)
 	if perr != nil || snap == nil || snap.Side != side || !sameBTC(snap.SizeBTC, status.FilledBTC) {
 		slog.Warn("tradeflow: RoboSats hedge order filled but live position is unreadable or inconsistent; not attributing",
-			"venue", order.HedgeVenue, "client_order_id", clientID, "filled_btc", status.FilledBTC, "err", perr)
+			"venue", order.HedgeVenue, "instrument", inst, "client_order_id", clientID, "filled_btc", status.FilledBTC, "err", perr)
 		return nil
 	}
-	tf.attachHedgeOrderID(txID, persistAttempts, attempt, clientID, order.HedgeVenue, status.OrderID)
+	tf.attachHedgeOrderID(txID, persistAttempts, attempt, clientID, order.HedgeVenue, inst, status.OrderID)
 	slog.Warn("tradeflow: RoboSats hedge call errored but this trade's order filled; attributing",
-		"venue", order.HedgeVenue, "order_id", status.OrderID, "filled_btc", status.FilledBTC)
+		"venue", order.HedgeVenue, "instrument", inst, "order_id", status.OrderID, "filled_btc", status.FilledBTC)
 	return &cexaccount.HedgeOpenResult{
 		Venue:         order.HedgeVenue,
-		Instrument:    status.Instrument,
+		Instrument:    inst,
 		Side:          side,
 		BTCNotional:   status.FilledBTC,
 		OrderID:       status.OrderID,
@@ -1193,8 +1274,12 @@ type hedgeErrorOutcome struct {
 // fill is attributed only when the order AND the live position agree it is this
 // trade's. Every other combination parks.
 func (tf *TradeFlow) reconcileHedgeError(ctx context.Context, order Order, side string, baseline float64, clientID string, placeErr error) hedgeErrorOutcome {
-	status, qerr := tf.svc.QueryHedgeOrder(ctx, order.HedgeVenue, "", clientID)
-	snap, perr := tf.svc.LiveHedgePosition(ctx, order.HedgeVenue)
+	status, qerr := tf.queryHedgeOrder(ctx, order.HedgeVenue, order.HedgeInstrument, "", clientID)
+	inst := order.HedgeInstrument
+	if qerr == nil && status != nil && strings.TrimSpace(status.Instrument) != "" {
+		inst = status.Instrument
+	}
+	snap, perr := tf.liveHedgePosition(ctx, order.HedgeVenue, inst)
 
 	if qerr == nil && hedgeFillEnough(status, side, order.HedgeNotionalBTC) {
 		if perr != nil {
@@ -1245,19 +1330,19 @@ func (tf *TradeFlow) reconcileHedgeError(ctx context.Context, order Order, side 
 // attachHedgeOrderID records the venue's order id against a logged attempt. The
 // client id (logged pre-placement) already suffices for reconciliation, so a
 // failure here is warned, not fatal.
-func (tf *TradeFlow) attachHedgeOrderID(txID uint, persistAttempts bool, attempt int, clientID, venue, orderID string) {
+func (tf *TradeFlow) attachHedgeOrderID(txID uint, persistAttempts bool, attempt int, clientID, venue, instrument, orderID string) {
 	if !persistAttempts || strings.TrimSpace(orderID) == "" {
 		return
 	}
-	if err := recordHedgeAttempt(tf.store, txID, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: venue, OrderID: strings.TrimSpace(orderID)}); err != nil {
+	if err := recordHedgeAttempt(tf.store, txID, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: venue, Instrument: strings.TrimSpace(instrument), OrderID: strings.TrimSpace(orderID)}); err != nil {
 		slog.Warn("tradeflow: failed to attach venue order id to hedge attempt log",
 			"transaction_id", txID, "client_order_id", clientID, "order_id", orderID, "err", err)
 	}
 }
 
 // Trading uses a single active position. Never net against unrelated exposure.
-func (tf *TradeFlow) flatHedgeBaseline(ctx context.Context, venue string) (float64, error) {
-	snap, err := tf.svc.LiveHedgePosition(ctx, venue)
+func (tf *TradeFlow) flatHedgeBaseline(ctx context.Context, venue, instrument string) (float64, error) {
+	snap, err := tf.liveHedgePosition(ctx, venue, instrument)
 	if err != nil {
 		return 0, err
 	}
@@ -1283,6 +1368,10 @@ func liveSizeOnSide(snap *cexaccount.HedgeSnapshot, side string) float64 {
 // for review. A nil return means confirmed.
 func (tf *TradeFlow) confirmHedgeFill(ctx context.Context, order Order, side string, baseline float64, clientOrderID string, hedge *cexaccount.HedgeOpenResult) error {
 	orderID := hedge.OrderID
+	inst := strings.TrimSpace(hedge.Instrument)
+	if inst == "" {
+		inst = strings.TrimSpace(order.HedgeInstrument)
+	}
 	for i := 0; i < hedgeConfirmAttempts; i++ {
 		if i > 0 {
 			select {
@@ -1291,17 +1380,21 @@ func (tf *TradeFlow) confirmHedgeFill(ctx context.Context, order Order, side str
 			case <-time.After(hedgeConfirmInterval):
 			}
 		}
-		status, qerr := tf.svc.QueryHedgeOrder(ctx, order.HedgeVenue, orderID, clientOrderID)
+		status, qerr := tf.queryHedgeOrder(ctx, order.HedgeVenue, inst, orderID, clientOrderID)
 		if qerr != nil {
 			// Not-found right after an acknowledged placement is likely
 			// propagation lag (or a phantom receipt); any query failure just
 			// consumes poll budget and parks at the end, never advances.
 			slog.Warn("tradeflow: hedge fill confirmation query failed",
-				"venue", order.HedgeVenue, "order_id", orderID, "attempt", i+1, "err", qerr)
+				"venue", order.HedgeVenue, "instrument", inst, "order_id", orderID, "attempt", i+1, "err", qerr)
 			continue
 		}
 		if hedgeFillEnough(status, side, order.HedgeNotionalBTC) {
-			snap, perr := tf.svc.LiveHedgePosition(ctx, order.HedgeVenue)
+			posInst := inst
+			if strings.TrimSpace(status.Instrument) != "" {
+				posInst = status.Instrument
+			}
+			snap, perr := tf.liveHedgePosition(ctx, order.HedgeVenue, posInst)
 			if perr != nil {
 				slog.Warn("tradeflow: hedge fill confirmation position check failed",
 					"venue", order.HedgeVenue, "order_id", orderID, "attempt", i+1, "err", perr)

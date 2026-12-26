@@ -55,6 +55,7 @@ type HedgeAttemptMeta struct {
 	ClientOrderID string `json:"client_order_id"`
 	OrderID       string `json:"order_id,omitempty"`
 	Venue         string `json:"venue,omitempty"`
+	Instrument    string `json:"instrument,omitempty"`
 	At            string `json:"at,omitempty"`
 }
 

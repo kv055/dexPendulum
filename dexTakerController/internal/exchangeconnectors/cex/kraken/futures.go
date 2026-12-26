@@ -363,6 +363,84 @@ func (c *FuturesClient) CheckInstrument(ctx context.Context, btc float64) error 
 	return fmt.Errorf("kraken futures: %s unavailable or contract specification changed", inst)
 }
 
+func (c *FuturesClient) restForContext(ctx context.Context) *derivatives.REST {
+	clone := *c.rest
+	clone.Executor = func(req *http.Request) (*http.Response, error) {
+		return c.http.Do(req.WithContext(ctx))
+	}
+	clone.Nonce = c.nonce.Get
+	return &clone
+}
+
+// MarkPrice returns the live mark price for symbol via the official Kraken
+// Derivatives SDK (REST.Tickers).
+func (c *FuturesClient) MarkPrice(ctx context.Context, symbol string) (float64, error) {
+	sym := strings.ToUpper(strings.TrimSpace(symbol))
+	if sym == "" {
+		sym = c.activeInstrument()
+	}
+	resp, err := c.restForContext(ctx).Tickers()
+	if err != nil {
+		return 0, fmt.Errorf("kraken futures tickers (%s): %w", sym, err)
+	}
+	if resp == nil || !strings.EqualFold(strings.TrimSpace(resp.Result.Result), "success") {
+		return 0, fmt.Errorf("kraken futures tickers: result=%q", resp.Result.Result)
+	}
+	for _, t := range resp.Result.Tickers {
+		if !strings.EqualFold(strings.TrimSpace(t.Symbol), sym) {
+			continue
+		}
+		var price float64
+		if t.MarkPrice != nil {
+			price = t.MarkPrice.Float64()
+		}
+		if !(price > 0) && t.Last != nil {
+			price = t.Last.Float64()
+		}
+		if !(price > 0) || math.IsNaN(price) || math.IsInf(price, 0) {
+			return 0, fmt.Errorf("kraken futures: invalid mark price %.8f for %s", price, sym)
+		}
+		return price, nil
+	}
+	return 0, fmt.Errorf("kraken futures: ticker %s not found", sym)
+}
+
+// AvailableMarginUSD returns the multi-collateral flexible-futures available
+// margin (denominated in USD) via the official Kraken Derivatives SDK (REST.Accounts).
+// PF_XBTUSD and PF_XBTEUR are flexible_futures contracts backed by the "flex" account.
+func (c *FuturesClient) AvailableMarginUSD(ctx context.Context) (float64, error) {
+	resp, err := c.restForContext(ctx).Accounts()
+	if err != nil {
+		return 0, fmt.Errorf("kraken futures accounts: %w", err)
+	}
+	if resp == nil || !strings.EqualFold(strings.TrimSpace(resp.Result.Result), "success") {
+		return 0, fmt.Errorf("kraken futures accounts: result=%q", resp.Result.Result)
+	}
+	var flexMap map[string]any
+	if rawFlex, ok := resp.Result.Accounts["flex"].(map[string]any); ok {
+		flexMap = rawFlex
+	} else {
+		for _, acc := range resp.Result.Accounts {
+			m, ok := acc.(map[string]any)
+			if !ok {
+				continue
+			}
+			if typ, _ := m["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "multiCollateralMarginAccount") {
+				flexMap = m
+				break
+			}
+		}
+	}
+	if flexMap == nil {
+		return 0, fmt.Errorf("kraken futures: flex multi-collateral margin account not found")
+	}
+	avail, ok := floatFromAny(flexMap["availableMargin"])
+	if !ok || math.IsNaN(avail) || math.IsInf(avail, 0) || avail < 0 {
+		return 0, fmt.Errorf("kraken futures: invalid availableMargin %v", flexMap["availableMargin"])
+	}
+	return avail, nil
+}
+
 // CurrentPosition uses the official SDK's authenticated request construction for
 // the endpoint that is not modelled by v2.0.0 yet.
 func (c *FuturesClient) CurrentPosition(ctx context.Context) (cex.HedgePositionUpdate, error) {
@@ -389,16 +467,24 @@ func (c *FuturesClient) CurrentPosition(ctx context.Context) (cex.HedgePositionU
 		return cex.HedgePositionUpdate{}, fmt.Errorf("kraken futures: missing open positions")
 	}
 	update := cex.HedgePositionUpdate{Venue: "kraken_futures", Instrument: inst, Side: "flat", Currency: quote, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
+	matched := 0
 	for _, pos := range resp.Result.OpenPositions {
 		if !strings.EqualFold(pos.Symbol, inst) {
 			continue
 		}
-		update.Side, update.EntryPrice = strings.ToLower(pos.Side), pos.Price
-		update.SizeBTC = absFloat(pos.Size)
-		if (update.Side != "long" && update.Side != "short") || !validLinearSize(update.SizeBTC) {
+		if math.IsNaN(pos.Size) || math.IsInf(pos.Size, 0) {
+			return cex.HedgePositionUpdate{}, fmt.Errorf("kraken futures: invalid linear position size")
+		}
+		side := strings.ToLower(strings.TrimSpace(pos.Side))
+		size := absFloat(pos.Size)
+		if (side != "long" && side != "short") || !validLinearSize(size) {
 			return cex.HedgePositionUpdate{}, fmt.Errorf("kraken futures: invalid linear position")
 		}
-		return update, nil
+		matched++
+		if matched > 1 {
+			return cex.HedgePositionUpdate{}, fmt.Errorf("kraken futures: multiple open position rows returned for %s", inst)
+		}
+		update.Side, update.EntryPrice, update.SizeBTC = side, pos.Price, size
 	}
 	return update, nil
 }

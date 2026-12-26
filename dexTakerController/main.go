@@ -646,6 +646,40 @@ func main() {
 			return cexAccountService.StreamHedgePositions(ctx, "coinbase_futures")
 		},
 	})
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		seen := make(map[string]string, 3)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				active := hedgeStreamManager.ActiveVenues()
+				if len(active) == 0 {
+					clear(seen)
+					continue
+				}
+				activeSet := make(map[string]bool, len(active))
+				for _, venue := range active {
+					activeSet[venue] = true
+					inst := cexAccountService.ActiveHedgeInstrument(ctx, venue)
+					if prev, ok := seen[venue]; ok && prev != "" && inst != "" && !strings.EqualFold(prev, inst) {
+						log.Printf("hedgestream: active instrument for %s changed %s -> %s; restarting stream", venue, prev, inst)
+						if err := hedgeStreamManager.Reset(venue); err != nil {
+							log.Printf("hedgestream: reset %s failed: %v", venue, err)
+						}
+					}
+					seen[venue] = inst
+				}
+				for venue := range seen {
+					if !activeSet[venue] {
+						delete(seen, venue)
+					}
+				}
+			}
+		}
+	}()
 	tradeFlow := tradeflow.New(cexAccountService, repo).
 		WithDirectDestinationResolver(dexaccount.NewDirectResolver(bq)).
 		WithChainConfirmationSource(btc).

@@ -111,9 +111,13 @@ func TestMarketBuySubmitsOrder(t *testing.T) {
 	if len(res.TxID) != 1 || res.TxID[0] != "OABCDE-12345-FGHIJK" {
 		t.Fatalf("txid = %v, want one entry", res.TxID)
 	}
-	for _, want := range []string{"pair=XBTEUR", "type=buy", "ordertype=market", "volume=0.01"} {
-		if !strings.Contains(gotBody, want) {
-			t.Fatalf("body %q missing %q", gotBody, want)
+	var bodyMap map[string]any
+	if err := json.Unmarshal([]byte(gotBody), &bodyMap); err != nil {
+		t.Fatalf("decode SDK JSON body %q: %v", gotBody, err)
+	}
+	for k, want := range map[string]any{"pair": "XBTEUR", "type": "buy", "ordertype": "market", "volume": "0.01", "oflags": "fciq"} {
+		if bodyMap[k] != want {
+			t.Fatalf("body[%q] = %#v, want %#v (body=%s)", k, bodyMap[k], want, gotBody)
 		}
 	}
 }
@@ -179,9 +183,13 @@ func TestValidateOrderPermissionSendsValidateFlag(t *testing.T) {
 	if err := client.ValidateOrderPermission(context.Background(), "XBTEUR"); err != nil {
 		t.Fatalf("ValidateOrderPermission: %v", err)
 	}
-	for _, want := range []string{"validate=true", "type=buy", "ordertype=market", "pair=XBTEUR"} {
-		if !strings.Contains(gotBody, want) {
-			t.Fatalf("body %q missing %q", gotBody, want)
+	var bodyMap map[string]any
+	if err := json.Unmarshal([]byte(gotBody), &bodyMap); err != nil {
+		t.Fatalf("decode SDK JSON body %q: %v", gotBody, err)
+	}
+	for k, want := range map[string]any{"validate": true, "type": "buy", "ordertype": "market", "pair": "XBTEUR"} {
+		if bodyMap[k] != want {
+			t.Fatalf("body[%q] = %#v, want %#v (body=%s)", k, bodyMap[k], want, gotBody)
 		}
 	}
 }
@@ -225,5 +233,96 @@ func TestBalanceSignsRequest(t *testing.T) {
 	}
 	if balance["XXBT"] != "0.1" {
 		t.Fatalf("XXBT balance = %q, want 0.1", balance["XXBT"])
+	}
+}
+
+func TestKrakenSpotPairRulesIOCBuyAndClientIDQuery(t *testing.T) {
+	var gotAddOrder string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/0/public/AssetPairs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": []string{},
+				"result": map[string]any{
+					"XXBTZEUR": map[string]any{
+						"status": "online", "lot_decimals": 8, "pair_decimals": 1,
+						"ordermin": "0.0001", "costmin": "0.5",
+					},
+				},
+			})
+		case "/0/public/Ticker":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": []string{},
+				"result": map[string]any{
+					"XXBTZEUR": map[string]any{"a": []string{"65010.5", "1", "1.000"}},
+				},
+			})
+		case "/0/private/AddOrder":
+			body, _ := io.ReadAll(r.Body)
+			gotAddOrder = string(body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":  []string{},
+				"result": map[string]any{"txid": []string{"OKRAKEN-IOC-1"}},
+			})
+		case "/0/private/OpenOrders":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":  []string{},
+				"result": map[string]any{"open": map[string]any{}},
+			})
+		case "/0/private/ClosedOrders":
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "missing-id") {
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": []string{}, "result": map[string]any{"closed": map[string]any{}}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": []string{},
+				"result": map[string]any{
+					"closed": map[string]any{
+						"OKRAKEN-IOC-1": map[string]any{
+							"status": "closed", "vol": "0.001", "vol_exec": "0.001",
+							"cost": "65.01", "fee": "0.16", "price": "65010.0",
+							"cl_ord_id": "tf-9-s1", "oflags": "fciq",
+						},
+					},
+				},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "k", base64.StdEncoding.EncodeToString([]byte("secret")))
+	f, err := client.GetAssetPair(context.Background(), "XBTEUR")
+	if err != nil || f.PairDecimals != 1 || f.OrderMin != 0.0001 {
+		t.Fatalf("GetAssetPair = %+v, err=%v", f, err)
+	}
+	ask, err := client.TickerAsk(context.Background(), "XBTEUR")
+	if err != nil || ask != 65010.5 {
+		t.Fatalf("TickerAsk = %v, err=%v", ask, err)
+	}
+	limitPrice, err := NormalizeLimitPrice(65985.67, f)
+	if err != nil || limitPrice != 65985.6 {
+		t.Fatalf("NormalizeLimitPrice = %v, err=%v; want 65985.6", limitPrice, err)
+	}
+	if _, err := client.BuyWithOptions(context.Background(), "XBTEUR", 0.001, limitPrice, f.PairDecimals, "tf-9-s1"); err != nil {
+		t.Fatalf("BuyWithOptions: %v", err)
+	}
+	var orderMap map[string]any
+	if err := json.Unmarshal([]byte(gotAddOrder), &orderMap); err != nil {
+		t.Fatalf("decode SDK AddOrder JSON %q: %v", gotAddOrder, err)
+	}
+	for k, want := range map[string]any{"ordertype": "limit", "timeinforce": "IOC", "price": "65985.6", "oflags": "fciq", "cl_ord_id": "tf-9-s1"} {
+		if orderMap[k] != want {
+			t.Fatalf("AddOrder[%q] = %#v, want %#v (body=%s)", k, orderMap[k], want, gotAddOrder)
+		}
+	}
+	txID, info, err := client.QueryOrderByClientID(context.Background(), "tf-9-s1")
+	if err != nil || txID != "OKRAKEN-IOC-1" || info.VolExec != "0.001" {
+		t.Fatalf("QueryOrderByClientID = %q %+v err=%v", txID, info, err)
+	}
+	if _, _, err := client.QueryOrderByClientID(context.Background(), "missing-id"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected ErrSpotOrderNotFound for missing-id, got %v", err)
 	}
 }

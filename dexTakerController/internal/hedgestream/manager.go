@@ -102,6 +102,55 @@ func (m *Manager) run(venue string, vs *venueState, ch <-chan cex.HedgePositionU
 	}
 }
 
+// ActiveVenues returns the venue names that currently have at least one subscriber.
+func (m *Manager) ActiveVenues() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.venues))
+	for venue, vs := range m.venues {
+		if len(vs.subscribers) > 0 {
+			out = append(out, venue)
+		}
+	}
+	return out
+}
+
+// Reset cancels the active upstream stream for venue (if any) and seamlessly
+// restarts it for existing subscribers while clearing any stale cached snapshot.
+// Call this when the operator changes the venue's active hedge_instrument so
+// open dashboards switch contracts immediately without disconnecting.
+func (m *Manager) Reset(venue string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	vs := m.venues[venue]
+	if vs == nil {
+		return nil
+	}
+	vs.cancel()
+	if len(vs.subscribers) == 0 {
+		delete(m.venues, venue)
+		return nil
+	}
+	src, ok := m.sources[venue]
+	if !ok {
+		delete(m.venues, venue)
+		return fmt.Errorf("unsupported hedge venue %q", venue)
+	}
+	next := &venueState{subscribers: vs.subscribers}
+	ctx, cancel := context.WithCancel(context.Background())
+	next.cancel = cancel
+	ch, err := src(ctx)
+	if err != nil {
+		cancel()
+		delete(m.venues, venue)
+		return err
+	}
+	m.venues[venue] = next
+	go m.run(venue, next, ch)
+	return nil
+}
+
 func (m *Manager) unsubscribe(venue string, sub chan cex.HedgePositionUpdate) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -194,17 +194,22 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 
 	side := strings.ToLower(strings.TrimSpace(rc.order.HedgeSide))
 	var filled *cexaccount.HedgeOrderStatus
+	var filledInst string
 	for _, attempt := range attempts {
 		if strings.TrimSpace(attempt.ClientOrderID) == "" && strings.TrimSpace(attempt.OrderID) == "" {
 			return nil
 		}
-		status, qerr := tf.svc.QueryHedgeOrder(ctx, rc.order.HedgeVenue, attempt.OrderID, attempt.ClientOrderID)
+		attemptInst := strings.TrimSpace(attempt.Instrument)
+		if attemptInst == "" {
+			attemptInst = strings.TrimSpace(rc.order.HedgeInstrument)
+		}
+		status, qerr := tf.queryHedgeOrder(ctx, rc.order.HedgeVenue, attemptInst, attempt.OrderID, attempt.ClientOrderID)
 		if qerr != nil {
 			// One ambiguous attempt poisons the verdict: it may have filled
 			// alongside (or instead of) the others, so no fill can be safely
 			// attributed until every attempt resolves.
 			slog.Warn("tradeflow recovery: hedge order query inconclusive; leaving for manual review",
-				"transaction_id", tx.ID, "client_order_id", attempt.ClientOrderID, "err", qerr)
+				"transaction_id", tx.ID, "instrument", attemptInst, "client_order_id", attempt.ClientOrderID, "err", qerr)
 			return nil
 		}
 		if hedgeFillEnough(status, side, rc.order.HedgeNotionalBTC) {
@@ -214,6 +219,10 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 				return nil
 			}
 			filled = status
+			filledInst = strings.TrimSpace(status.Instrument)
+			if filledInst == "" {
+				filledInst = attemptInst
+			}
 		} else if !hedgeOrderDead(status) {
 			// An open or partially filled sibling could add exposure.
 			return nil
@@ -225,7 +234,7 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 		return nil
 	}
 
-	snap, err := tf.svc.LiveHedgePosition(ctx, rc.order.HedgeVenue)
+	snap, err := tf.liveHedgePosition(ctx, rc.order.HedgeVenue, filledInst)
 	if err != nil {
 		slog.Warn("tradeflow recovery: hedge order filled but live position unreadable; leaving for manual review",
 			"transaction_id", tx.ID, "order_id", filled.OrderID, "err", err)

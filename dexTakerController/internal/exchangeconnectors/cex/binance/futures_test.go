@@ -220,12 +220,15 @@ func TestBinanceFuturesCurrentPositionScansAllRowsAndSupportsBTCUSDC(t *testing.
 
 func TestBinanceFuturesPositionModeMarginAndCheckInstrument(t *testing.T) {
 	dualMode := true
+	multiAssets := true
 	marginCode := -4046
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/fapi/v1/positionSide/dual":
 			_ = json.NewEncoder(w).Encode(map[string]any{"dualSidePosition": dualMode})
+		case "/fapi/v1/multiAssetsMargin":
+			_ = json.NewEncoder(w).Encode(map[string]any{"multiAssetsMargin": multiAssets})
 		case "/fapi/v1/marginType":
 			if marginCode == -4046 {
 				w.WriteHeader(http.StatusBadRequest)
@@ -270,6 +273,10 @@ func TestBinanceFuturesPositionModeMarginAndCheckInstrument(t *testing.T) {
 	}
 
 	dualMode = false
+	if err := client.CheckInstrument(context.Background(), "BTCUSDC", 0.002); err == nil || !strings.Contains(err.Error(), "Multi-Assets") {
+		t.Fatalf("expected Multi-Assets Mode error before spot buy, got %v", err)
+	}
+	multiAssets = false
 	if err := client.CheckInstrument(context.Background(), "BTCUSDC", 0.001); err == nil || !strings.Contains(err.Error(), "below minimum") {
 		t.Fatalf("0.001 BTC * 70000 = 70 USDC should fail MIN_NOTIONAL 100, got %v", err)
 	}
@@ -282,5 +289,25 @@ func TestBinanceFuturesPositionModeMarginAndCheckInstrument(t *testing.T) {
 	avail, err := client.AvailableMargin(context.Background(), "USDC")
 	if err != nil || avail != 450.50 {
 		t.Fatalf("AvailableMargin(USDC) = %v, err=%v; want 450.50", avail, err)
+	}
+}
+
+func TestBinanceFuturesCurrentPositionRejectsMalformedAndOpposingRows(t *testing.T) {
+	for name, payload := range map[string]string{
+		"unreadable": `[{"symbol":"BTCUSDT","positionAmt":"bad"}]`,
+		"empty":      `[{"symbol":"BTCUSDT","positionAmt":""}]`,
+		"opposing":   `[{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.001"},{"symbol":"BTCUSDT","positionSide":"SHORT","positionAmt":"-0.001"}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(payload))
+			}))
+			defer srv.Close()
+			snap, err := NewFuturesClientWithBaseURL(srv.URL, "k", "s").CurrentPosition(context.Background())
+			if err == nil {
+				t.Fatalf("expected error for %s, got snap=%+v", name, snap)
+			}
+		})
 	}
 }

@@ -32,6 +32,10 @@ type Params struct {
 	Settlement           string
 	TradeMode            string
 	HedgeVenue           string
+	// HedgeInstrument optionally pins the perpetual contract (e.g. BTCUSDC)
+	// resolved at trade start so pre-trade margin checks and execution always
+	// inspect the same contract even if operator policy changes mid-trade.
+	HedgeInstrument      string
 	RequiredBTCLiquidity float64
 	// RoutingFeeAllowanceSat is reserved in addition to the expected invoice
 	// amount so a zero-fee Lightning payment cannot slip through pre-trade.

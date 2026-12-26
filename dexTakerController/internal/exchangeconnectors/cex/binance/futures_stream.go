@@ -214,7 +214,9 @@ func applyAccountUpdate(data map[string]any, snap *snapshot) bool {
 	return applyAccountUpdateForSymbol(hedgeSymbol, data, snap)
 }
 
-// applyAccountUpdateForSymbol merges an ACCOUNT_UPDATE event's matching symbol position into snap.
+// applyAccountUpdateForSymbol merges all matching symbol positions in an
+// ACCOUNT_UPDATE event into snap. Malformed or opposing (Hedge-Mode) rows
+// reject the frame rather than falsely reporting flat.
 func applyAccountUpdateForSymbol(symbol string, data map[string]any, snap *snapshot) bool {
 	account, ok := data["a"].(map[string]any)
 	if !ok {
@@ -224,6 +226,11 @@ func applyAccountUpdateForSymbol(symbol string, data map[string]any, snap *snaps
 	if !ok {
 		return false
 	}
+	matched := false
+	nonZero := 0
+	hasLong := false
+	hasShort := false
+	var netAmount, entryPrice, unrealized, margin float64
 	for _, p := range positions {
 		pos, ok := p.(map[string]any)
 		if !ok {
@@ -232,16 +239,37 @@ func applyAccountUpdateForSymbol(symbol string, data map[string]any, snap *snaps
 		if sym, _ := pos["s"].(string); !strings.EqualFold(sym, symbol) {
 			continue
 		}
-		amount := parseStringFloat(pos["pa"])
-		snap.sizeBTC = absFloat(amount)
-		snap.side = sideFromSignedSize(amount)
-		snap.entryPrice = parseStringFloat(pos["ep"])
-		snap.unrealized = parseStringFloat(pos["up"])
-		snap.margin = parseStringFloat(pos["iw"])
-		snap.seenPos = true
-		return true
+		amount, validAmt := parseStringFloatStrict(pos["pa"])
+		if !validAmt {
+			return false
+		}
+		matched = true
+		if amount == 0 {
+			continue
+		}
+		if amount > 0 {
+			hasLong = true
+		} else {
+			hasShort = true
+		}
+		nonZero++
+		netAmount += amount
+		if nonZero == 1 {
+			entryPrice = parseStringFloat(pos["ep"])
+		}
+		unrealized += parseStringFloat(pos["up"])
+		margin += parseStringFloat(pos["iw"])
 	}
-	return false
+	if !matched || (hasLong && hasShort) {
+		return false
+	}
+	snap.sizeBTC = absFloat(netAmount)
+	snap.side = sideFromSignedSize(netAmount)
+	snap.entryPrice = entryPrice
+	snap.unrealized = unrealized
+	snap.margin = margin
+	snap.seenPos = true
+	return true
 }
 
 // applyMarkPrice merges a markPriceUpdate event for the default symbol into snap.
@@ -282,15 +310,24 @@ func updateFromSnapshotForSymbol(symbol string, snap snapshot) cex.HedgePosition
 	}
 }
 
-func parseStringFloat(v any) float64 {
+func parseStringFloatStrict(v any) (float64, bool) {
 	s, ok := v.(string)
 	if !ok {
-		return 0
+		return 0, false
 	}
-	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	raw := strings.TrimSpace(s)
+	if raw == "" {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
-		return 0
+		return 0, false
 	}
+	return f, true
+}
+
+func parseStringFloat(v any) float64 {
+	f, _ := parseStringFloatStrict(v)
 	return f
 }
 

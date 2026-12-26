@@ -291,6 +291,90 @@ func TestSendMoneyUsesStableUUIDAndSelfHostedTravelRule(t *testing.T) {
 	}
 }
 
+func TestCoinbaseSpotProductRulesIOCBuyAndClientIDQuery(t *testing.T) {
+	var gotOrderBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/brokerage/products/BTC-EUR":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"product_id":       "BTC-EUR",
+				"status":           "online",
+				"trading_disabled": false,
+				"cancel_only":      false,
+				"base_increment":   "0.00000001",
+				"quote_increment":  "0.01",
+				"base_min_size":    "0.00001",
+				"base_max_size":    "100",
+				"quote_min_size":   "1.00",
+				"price":            "65000.00",
+			})
+		case "/api/v3/brokerage/best_bid_ask":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"pricebooks": []map[string]any{{
+					"product_id": "BTC-EUR",
+					"asks":       []map[string]string{{"price": "65010.25", "size": "1.0"}},
+				}},
+			})
+		case "/api/v3/brokerage/orders":
+			_ = json.NewDecoder(r.Body).Decode(&gotOrderBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true,
+				"success_response": map[string]string{
+					"order_id":   "cb-ioc-1",
+					"product_id": "BTC-EUR",
+					"side":       "BUY",
+				},
+			})
+		case "/api/v3/brokerage/orders/historical/batch":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"orders": []map[string]any{{
+					"order_id":             "cb-ioc-1",
+					"client_order_id":      "tf-12-s1",
+					"status":               "FILLED",
+					"filled_size":          "0.001",
+					"average_filled_price": "65010.25",
+					"total_fees":           "0.39",
+				}},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "organizations/org/apiKeys/key", testECPrivateKeyPEM(t))
+	f, err := client.GetProduct(context.Background(), "BTC-EUR")
+	if err != nil || f.QuoteIncrement != 0.01 {
+		t.Fatalf("GetProduct = %+v, err=%v", f, err)
+	}
+	ask, err := client.BestAsk(context.Background(), "BTC-EUR")
+	if err != nil || ask != 65010.25 {
+		t.Fatalf("BestAsk = %v, err=%v", ask, err)
+	}
+	limitPrice, err := NormalizeLimitPrice(65985.409, f)
+	if err != nil || limitPrice != 65985.40 {
+		t.Fatalf("NormalizeLimitPrice = %v, err=%v; want 65985.40", limitPrice, err)
+	}
+	if _, err := client.BuyWithOptions(context.Background(), "BTC-EUR", 0.001, limitPrice, "tf-12-s1"); err != nil {
+		t.Fatalf("BuyWithOptions: %v", err)
+	}
+	if gotOrderBody["client_order_id"] != "tf-12-s1" {
+		t.Fatalf("client_order_id = %v, want tf-12-s1", gotOrderBody["client_order_id"])
+	}
+	cfg, _ := gotOrderBody["order_configuration"].(map[string]any)
+	ioc, _ := cfg["limit_limit_ioc"].(map[string]any)
+	if ioc["limit_price"] != "65985.4" || ioc["base_size"] != "0.001" {
+		t.Fatalf("limit_limit_ioc = %#v", ioc)
+	}
+	found, err := client.QueryOrderByClientID(context.Background(), "BTC-EUR", "tf-12-s1")
+	if err != nil || found.OrderID != "cb-ioc-1" {
+		t.Fatalf("QueryOrderByClientID = %+v err=%v", found, err)
+	}
+	if _, err := client.QueryOrderByClientID(context.Background(), "BTC-EUR", "missing-id"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected ErrSpotOrderNotFound, got %v", err)
+	}
+}
+
 func testECPrivateKeyPEM(t *testing.T) string {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

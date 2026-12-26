@@ -228,6 +228,13 @@ func (c *BidChecker) Run(ctx context.Context, p Params) Report {
 	}})
 	if !isHedgeless && c.hedgeMargin != nil && strings.TrimSpace(p.HedgeVenue) != "" && p.HedgeNotionalBTC > 0 {
 		appendResult(&report, namedCheck{"hedge_margin", "Futures hedge margin", func() error {
+			if strings.TrimSpace(p.HedgeInstrument) != "" {
+				if pinned, ok := c.hedgeMargin.(interface {
+					CheckHedgeMarginFor(ctx context.Context, venue, instrument string, notionalBTC, leverage, refPrice float64) error
+				}); ok {
+					return pinned.CheckHedgeMarginFor(ctx, p.HedgeVenue, p.HedgeInstrument, p.HedgeNotionalBTC, p.HedgeLeverage, p.QuotedReferencePrice)
+				}
+			}
 			return c.hedgeMargin.CheckHedgeMargin(ctx, p.HedgeVenue, p.HedgeNotionalBTC, p.HedgeLeverage, p.QuotedReferencePrice)
 		}})
 	}

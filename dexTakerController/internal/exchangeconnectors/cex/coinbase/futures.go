@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -296,6 +298,132 @@ func floatField(obj map[string]any, keys ...string) float64 {
 		}
 	}
 	return 0
+}
+
+// CheckInstrument verifies the Coinbase INTX instrument is actively TRADING
+// and that btcSize satisfies its base_increment / minimum lot rules before spot
+// capital is spent. Retired or view-only INTX instruments fail closed here.
+func (c *FuturesClient) CheckInstrument(ctx context.Context, instrument string, btcSize float64) error {
+	inst := strings.ToUpper(strings.TrimSpace(instrument))
+	if inst == "" {
+		inst = hedgeInstrument
+	}
+	if !(btcSize > 0) || math.IsNaN(btcSize) || math.IsInf(btcSize, 0) {
+		return fmt.Errorf("coinbase intx: hedge size must be positive")
+	}
+	raw, err := c.signedGet(ctx, "/api/v1/instruments/"+url.PathEscape(inst))
+	if err != nil {
+		return fmt.Errorf("coinbase intx instrument (%s): %w", inst, err)
+	}
+	var payload struct {
+		Symbol        string `json:"symbol"`
+		TradingState  string `json:"trading_state"`
+		BaseIncrement string `json:"base_increment"`
+		MinSize       string `json:"min_size"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return fmt.Errorf("coinbase intx instrument (%s) decode: %w", inst, err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(payload.TradingState), "TRADING") {
+		return fmt.Errorf("coinbase intx: %s is not TRADING (trading_state=%q)", inst, payload.TradingState)
+	}
+	if rawInc := strings.TrimSpace(payload.BaseIncrement); rawInc != "" {
+		inc, parseErr := strconv.ParseFloat(rawInc, 64)
+		if parseErr != nil || !(inc > 0) {
+			return fmt.Errorf("coinbase intx: invalid base_increment %q for %s", rawInc, inst)
+		}
+		steps := btcSize / inc
+		if math.Abs(steps-math.Round(steps)) > 1e-6 {
+			return fmt.Errorf("coinbase intx: %s requires whole %.8f BTC lots (got %.8f BTC)", inst, inc, btcSize)
+		}
+		if btcSize+1e-12 < inc {
+			return fmt.Errorf("coinbase intx: hedge size %.8f BTC is below %s base_increment %.8f", btcSize, inst, inc)
+		}
+	}
+	if rawMin := strings.TrimSpace(payload.MinSize); rawMin != "" {
+		minSize, parseErr := strconv.ParseFloat(rawMin, 64)
+		if parseErr == nil && minSize > 0 && btcSize+1e-12 < minSize {
+			return fmt.Errorf("coinbase intx: hedge size %.8f BTC is below %s min_size %.8f", btcSize, inst, minSize)
+		}
+	}
+	return nil
+}
+
+// MarkPrice fetches the live mark price for instrument from Coinbase INTX.
+func (c *FuturesClient) MarkPrice(ctx context.Context, instrument string) (float64, error) {
+	inst := strings.ToUpper(strings.TrimSpace(instrument))
+	if inst == "" {
+		inst = hedgeInstrument
+	}
+	raw, err := c.signedGet(ctx, "/api/v1/instruments/"+url.PathEscape(inst)+"/quote")
+	if err != nil {
+		return 0, fmt.Errorf("coinbase intx quote (%s): %w", inst, err)
+	}
+	var payload struct {
+		MarkPrice string `json:"mark_price"`
+		BestAsk   string `json:"best_ask_price"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return 0, fmt.Errorf("coinbase intx quote (%s) decode: %w", inst, err)
+	}
+	priceStr := strings.TrimSpace(payload.MarkPrice)
+	if priceStr == "" {
+		priceStr = strings.TrimSpace(payload.BestAsk)
+	}
+	price, err := strconv.ParseFloat(priceStr, 64)
+	if err != nil || !(price > 0) || math.IsNaN(price) || math.IsInf(price, 0) {
+		return 0, fmt.Errorf("coinbase intx: invalid mark price %q for %s", priceStr, inst)
+	}
+	return price, nil
+}
+
+// AvailableMarginUSD fetches available USD/USDC margin from the portfolio summary.
+func (c *FuturesClient) AvailableMarginUSD(ctx context.Context) (float64, error) {
+	portfolioID, err := c.fetchPortfolioID(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("coinbase intx portfolio: %w", err)
+	}
+	raw, err := c.signedGet(ctx, "/api/v1/portfolios/"+url.PathEscape(portfolioID)+"/summary")
+	if err != nil {
+		return 0, fmt.Errorf("coinbase intx portfolio summary: %w", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return 0, fmt.Errorf("coinbase intx portfolio summary decode: %w", err)
+	}
+	if summary, ok := obj["summary"].(map[string]any); ok {
+		obj = summary
+	}
+	for _, key := range []string{"buying_power", "available_margin", "collateral"} {
+		if rawVal, exists := obj[key]; exists {
+			if val, ok := strictFloatAny(rawVal); ok && val >= 0 {
+				return val, nil
+			}
+		}
+	}
+	return 0, fmt.Errorf("coinbase intx: portfolio summary missing available margin")
+}
+
+func strictFloatAny(v any) (float64, bool) {
+	switch t := v.(type) {
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return 0, false
+		}
+		return t, true
+	case json.Number:
+		f, err := t.Float64()
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	case string:
+		raw := strings.TrimSpace(t)
+		if raw == "" {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(raw, 64)
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	default:
+		return 0, false
+	}
 }
 
 // CurrentPosition fetches the live BTC-PERP position synchronously (a one-shot of
