@@ -32,6 +32,9 @@ func (p *pinningCEXService) CheckHedgeInstrumentFor(_ context.Context, _, inst s
 	return nil
 }
 func (p *pinningCEXService) CheckSpotSize(float64) error { return nil }
+func (p *pinningCEXService) CheckBinanceWithdrawal(context.Context, float64, float64, float64) error {
+	return nil
+}
 func (p *pinningCEXService) PreTradeCheck(_ context.Context, params pretrade.Params) (*pretrade.Report, error) {
 	p.marginCheckInst = params.HedgeInstrument
 	if p.flipAfterPre {
@@ -111,4 +114,9 @@ func TestTradeFlowPinsHedgeInstrumentAcrossMidTradePolicySwitch(t *testing.T) {
 			t.Fatalf("livePosInsts[%d] = %q, want BTCUSDT", i, inst)
 		}
 	}
+}
+
+func (*pinningCEXService) PreviewSpotBuy(context.Context, float64, pretrade.Params) error { return nil }
+func (*pinningCEXService) CheckHedgeSize(context.Context, string, string, float64, float64, float64) error {
+	return nil
 }

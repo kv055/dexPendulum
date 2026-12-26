@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
@@ -185,13 +188,12 @@ func TestRoboSatsPreparationPreservesListingAndChecksCoordinator(t *testing.T) {
 	}
 }
 
-func TestQueuedRoboSatsStartsMatchingAdmissionOnce(t *testing.T) {
+func queuedRoboSats(t *testing.T, o Order) (*roboMemory, Order) {
+	t.Helper()
 	r := &roboMemory{fakeStore: newFakeStore(), session: &robosats.Session{}}
-	svc := happyFake()
-	svc.spotResult.Execution.FilledBTC = 0.01
-	o := persistOrder()
 	o.Dex = "robosats"
 	o.QuoteID = "q"
+	o.ResolvedRoute.ResolvedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	o.SelectedOffer = json.RawMessage(`{"venue_coordinator_id":"lake","quote_id":"q"}`)
 	meta, err := db.MarshalDexOfferCreation(db.DexOfferMeta{SelectedOffer: o.SelectedOffer})
 	if err != nil {
@@ -206,14 +208,79 @@ func TestQueuedRoboSatsStartsMatchingAdmissionOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.job = db.RoboSatsJob{TransactionID: tx.ID, State: "queued", OrderData: raw}
+	r.quote = &db.ExecutionQuote{ID: o.QuoteID, TransactionID: tx.ID, Exchange: o.Dex, OfferID: o.OfferID,
+		CoordinatorID: "lake", Route: o.ResolvedRoute, ExpiresAt: time.Now().Add(time.Minute)}
+	return r, o
+}
+
+func TestQueuedRoboSatsRejectsStaleOrMismatchedQuote(t *testing.T) {
+	for name, change := range map[string]func(*db.ExecutionQuote){
+		"expired":           func(q *db.ExecutionQuote) { q.ExpiresAt = time.Now() },
+		"wrong transaction": func(q *db.ExecutionQuote) { q.TransactionID++ },
+		"wrong coordinator": func(q *db.ExecutionQuote) { q.CoordinatorID = "other" },
+		"missing route":     func(q *db.ExecutionQuote) { q.Route = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := queuedRoboSats(t, persistOrder())
+			change(r.quote)
+			svc := happyFake()
+			tf := New(svc, r).WithHedgelessExecution(&fakeHedgelessDEX{}, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
+			if err := tf.runRoboSatsJob(context.Background(), r, r.job); err != nil {
+				t.Fatal(err)
+			}
+			if r.job.State != "needs_review" || r.job.LastError == "" || r.only(t).Status != db.StatusTransactionNeedsReview {
+				t.Fatalf("job not parked: %s %q", r.job.State, r.job.LastError)
+			}
+			if svc.preTradeCallCount+svc.spotCallCount+svc.hedgeCallCount+svc.withdrawCallCount != 0 {
+				t.Fatal("invalid job reached preflight or execution")
+			}
+		})
+	}
+}
+
+type slowRoboPreflight struct{ *fakeHedgelessDEX }
+
+func (d slowRoboPreflight) CheckRoboSats(context.Context, dexaccount.OfferInput) error {
+	time.Sleep(time.Second)
+	return nil
+}
+
+func TestQueuedRoboSatsExpiresDuringPreflight(t *testing.T) {
+	for _, mode := range []string{"hedgefull_single_collateral", "hedgeless_double_collateral"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				o := persistOrder()
+				o.TradeMode, o.ResolvedRoute.TradeMode = mode, mode
+				o.RequiredBTCLiquidity = o.BTCAmount
+				r, _ := queuedRoboSats(t, o)
+				r.quote.ExpiresAt = time.Now().Add(time.Second)
+				svc, dex, wallet := hedgelessService(), &fakeHedgelessDEX{}, &fakeHedgelessWallet{}
+				tf := New(svc, r).WithHedgelessExecution(slowRoboPreflight{dex}, wallet).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
+				if err := tf.runRoboSatsJob(context.Background(), r, r.job); err != nil {
+					t.Fatal(err)
+				}
+				if r.job.State != "needs_review" || !strings.Contains(r.job.LastError, "expired") {
+					t.Fatalf("late start not parked: %s %q", r.job.State, r.job.LastError)
+				}
+				if svc.spotCallCount+dex.takeCalls+wallet.sendCalls+wallet.payCalls != 0 || r.session.PreparationComplete {
+					t.Fatal("expired job started a financial operation")
+				}
+			})
+		})
+	}
+}
+
+func TestQueuedRoboSatsStartsMatchingAdmissionOnce(t *testing.T) {
+	r, o := queuedRoboSats(t, persistOrder())
+	svc := happyFake()
 	tf := New(svc, r).WithHedgelessExecution(&fakeHedgelessDEX{}, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
 	if err := tf.runRoboSatsJob(context.Background(), r, r.job); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.only(t); got.Status != db.StatusCexCryptoWithdrawalInitiated || got.ID != tx.ID {
+	if got := r.only(t); got.Status != db.StatusCexCryptoWithdrawalInitiated || got.ID != r.job.TransactionID {
 		t.Fatalf("wrong admission after execution: %d %s", got.ID, got.Status)
 	}
-	o.TransactionID = tx.ID
+	o.TransactionID = r.job.TransactionID
 	if _, err := tf.Run(context.Background(), o); err != nil {
 		t.Fatal(err)
 	}

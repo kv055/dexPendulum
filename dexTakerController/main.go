@@ -626,7 +626,7 @@ func main() {
 	}).WithPeach(peachFactory)
 	preTradeChecker.SetDexConnections(dexConnections)
 	preTradeChecker.SetPaymentNotificationPolicy(preTradeSettingsRepo)
-	preTradeChecker.SetHedgeMargin(pretrade.HedgeMarginCheckerFunc(cexAccountService.CheckHedgeMargin))
+	preTradeChecker.SetHedgeMargin(cexAccountService)
 	cexAccountService.WithPreTradeChecker(preTradeChecker)
 	dexRelayWorker := dexrelay.NewWorker(repo, cexAccountService, btc, dexTaker, dexPaymentResolver).
 		WithAnomalyNotifier(anomalyNotifier)
@@ -681,6 +681,7 @@ func main() {
 		}
 	}()
 	tradeFlow := tradeflow.New(cexAccountService, repo).
+		WithTradeLimits(limits).
 		WithDirectDestinationResolver(dexaccount.NewDirectResolver(bq)).
 		WithChainConfirmationSource(btc).
 		WithCapabilities(capabilityStore).
@@ -1651,11 +1652,12 @@ func venuePolicyFromEnv() api.VenuePolicy {
 	return api.VenuePolicy{
 		Enforce: true,
 		AllowedDEX: map[string]bool{
-			string(db.DexBisq):     true,
-			string(db.DexRoboSats): true,
-			string(db.DexHodlHodl): enabled("ENABLE_HODLHODL_EXECUTION"),
-			string(db.DexMostro):   enabled("ENABLE_MOSTRO_EXECUTION"),
-			string(db.DexBisq2):    enabled("ENABLE_BISQ2_EXECUTION"),
+			string(db.DexBisq):         true,
+			string(db.DexRoboSats):     true,
+			string(db.DexHodlHodl):     enabled("ENABLE_HODLHODL_EXECUTION"),
+			string(db.DexMostro):       enabled("ENABLE_MOSTRO_EXECUTION"),
+			string(db.DexPeachBitcoin): enabled("ENABLE_PEACH_EXECUTION"),
+			string(db.DexBisq2):        enabled("ENABLE_BISQ2_EXECUTION"),
 		},
 		AllowedSpot: map[string]bool{
 			"binance":  true,

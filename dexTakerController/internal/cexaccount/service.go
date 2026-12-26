@@ -473,7 +473,7 @@ func marketBuyLimit() float64 {
 // CheckSpotSize checks the gross buy before a DEX or wallet commitment.
 func (s *Service) CheckSpotSize(amount float64) error {
 	if !(amount > 0 && amount <= marketBuyLimit()) {
-		return fmt.Errorf("spot purchase outside configured BTC limits")
+		return fmt.Errorf("spot purchase %.8f BTC outside configured BTC limits (maximum %.8f BTC)", amount, marketBuyLimit())
 	}
 	return nil
 }
@@ -504,6 +504,34 @@ func spotMaxSlippagePct(provider string) float64 {
 		return v
 	}
 	return defaultSpotMaxSlippagePct
+}
+
+// CheckBinanceWithdrawal checks the planned buy before committing wallet
+// funds, including the case where Binance charges its commission in BTC.
+func (s *Service) CheckBinanceWithdrawal(ctx context.Context, amountBTC, maxCommissionBTC, maxNetworkFeeBTC float64) error {
+	commission, err := withdrawalSats(maxCommissionBTC)
+	if err != nil {
+		return fmt.Errorf("invalid Binance commission reserve: %w", err)
+	}
+	fee, err := withdrawalSats(maxNetworkFeeBTC)
+	if err != nil {
+		return fmt.Errorf("invalid Binance withdrawal fee reserve: %w", err)
+	}
+	return s.checkBinanceWithdrawal(ctx, amountBTC, &binance.WithdrawalBudget{MaxCommissionSat: commission, MaxNetworkFeeSat: fee})
+}
+
+// Check using the withdrawal credentials, which may differ from the spot key.
+func (s *Service) checkBinanceWithdrawal(ctx context.Context, amountBTC float64, budget *binance.WithdrawalBudget) error {
+	_, key, err := s.spotAPIKeyFor(ctx, "Binance", PermWithdraw)
+	if err != nil {
+		return err
+	}
+	client := binance.NewClient(s.cfg.BinanceBaseURL, key.APIKey, key.APISecret)
+	sats, err := withdrawalSats(amountBTC)
+	if err != nil {
+		return err
+	}
+	return client.CheckBTCWithdrawal(ctx, sats, budget)
 }
 
 // NormalizeSpotSize rounds a spot BTC buy quantity UP to the venue's lot step
@@ -716,8 +744,7 @@ func (s *Service) PreTradeCheck(ctx context.Context, p PreTradeParams) (*Report,
 	return &report, nil
 }
 
-// MarketBuyBTC places a market buy order for btcAmount of BTC on the given CEX provider,
-// pairing BTC against fiatCurrency. It is the trade-tracing "Start trade" action.
+// MarketBuyBTC places a price-bounded IOC buy for the approved BTC lot.
 //
 // Pre-trade validation is performed by TradeFlow before calling this execution
 // primitive. Keeping orchestration there makes this service responsible only
@@ -733,7 +760,39 @@ func (s *Service) MarketBuyBTCForRefill(ctx context.Context, btcAmount float64, 
 	return s.marketBuyBTC(ctx, btcAmount, p, false)
 }
 
-func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTradeParams, runPreTrade bool) (*SpotOrderResult, error) {
+// PreviewSpotBuy applies the same live lot, withdrawal, ask and limit checks
+// as submission, without posting an order. Submission repeats all checks.
+func (s *Service) PreviewSpotBuy(ctx context.Context, amount float64, p PreTradeParams) error {
+	_, err := s.marketBuyBTC(ctx, amount, p, true)
+	return err
+}
+
+func spotLimitPrice(provider, pair string, qty, ask float64, p PreTradeParams, normalize func(float64) (float64, error)) (float64, error) {
+	b := p.SpotBudget
+	ref := p.QuotedReferencePrice
+	if !(ref > 0 && ask > 0) || math.IsInf(ref, 0) || math.IsInf(ask, 0) {
+		return 0, fmt.Errorf("%s spot buy requires a valid reference price and ask", provider)
+	}
+	slippage := spotMaxSlippagePct(provider)
+	ceiling := ref * (1 + slippage/100)
+	if ask > ceiling {
+		return 0, fmt.Errorf("%s spot live ask %.2f on %s exceeds quoted reference price %.2f by more than %.2f%%", provider, ask, pair, ref, slippage)
+	}
+	if !(b.MaxPrice > 0 && b.MaxDebitFiat > 0 && qty > 0 && math.Abs(qty-b.QuantityBTC) < 1e-12) || math.IsInf(b.MaxPrice, 0) || math.IsInf(b.MaxDebitFiat, 0) {
+		return 0, fmt.Errorf("%s spot order is missing a budget for the normalized %.8f BTC lot", provider, qty)
+	}
+	ceiling = min(ceiling, b.MaxPrice, b.MaxDebitFiat/qty)
+	limit, err := normalize(ceiling)
+	if err != nil {
+		return 0, err
+	}
+	if !(limit > 0 && limit <= ceiling+1e-9 && ask <= limit) {
+		return 0, fmt.Errorf("%s spot live ask %.8f on %s cannot be filled within the approved price limit %.8f", provider, ask, pair, ceiling)
+	}
+	return limit, nil
+}
+
+func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTradeParams, preview bool) (*SpotOrderResult, error) {
 	if btcAmount <= 0 {
 		return nil, fmt.Errorf("btc_amount must be greater than zero")
 	}
@@ -743,15 +802,6 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 	if p.RequiredCapital <= 0 {
 		return nil, fmt.Errorf("required_capital must be greater than zero")
 	}
-	if runPreTrade {
-		if s.preTradeChecker == nil {
-			return nil, fmt.Errorf("pre-trade checker not configured")
-		}
-		if err := s.preTradeChecker.RunAll(ctx, p); err != nil {
-			return nil, err
-		}
-	}
-
 	provider, key, err := s.spotAPIKeyFor(ctx, p.Provider, PermSpotTrading)
 	if err != nil {
 		return nil, err
@@ -788,21 +838,14 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		if filter.CostMin > 0 && qty*ask+1e-6 < filter.CostMin {
 			return nil, fmt.Errorf("kraken spot notional %.2f %s on %s is below minimum cost %.2f %s", qty*ask, quoteAsset, pair, filter.CostMin, quoteAsset)
 		}
-		var maxLimitPrice float64
-		if p.QuotedReferencePrice > 0 {
-			maxSlippagePct := spotMaxSlippagePct(provider)
-			maxAsk := p.QuotedReferencePrice * (1.0 + maxSlippagePct/100.0)
-			if ask > maxAsk {
-				return nil, fmt.Errorf("kraken spot live ask %.2f on %s exceeds quoted reference price %.2f by more than %.2f%%", ask, pair, p.QuotedReferencePrice, maxSlippagePct)
-			}
-			limitPrice, normErr := kraken.NormalizeLimitPrice(maxAsk, filter)
-			if normErr != nil {
-				return nil, normErr
-			}
-			if ask > limitPrice {
-				return nil, fmt.Errorf("kraken spot live ask %.2f on %s exceeds normalized max limit price %.2f", ask, pair, limitPrice)
-			}
-			maxLimitPrice = limitPrice
+		maxLimitPrice, err := spotLimitPrice(provider, pair, qty, ask, p, func(ceiling float64) (float64, error) {
+			return kraken.NormalizeLimitPrice(ceiling, filter)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if preview {
+			return nil, nil
 		}
 		result.RequestedBTC = qty
 		result.ClientOrderID = strings.TrimSpace(p.SpotClientOrderID)
@@ -832,6 +875,10 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		if cap := marketBuyLimit(); !(qty <= cap) {
 			return nil, fmt.Errorf("normalized btc_amount %.8f exceeds the configured per-order cap of %.8f BTC", qty, cap)
 		}
+		// A refill or resumed Bisq buy can run long after the original plan.
+		if err := s.CheckBinanceWithdrawal(ctx, qty, p.SpotBudget.MaxCommissionBTC, p.SpotBudget.MaxNetworkFeeBTC); err != nil {
+			return nil, err
+		}
 		ask, err := client.BookTickerAsk(ctx, pair)
 		if err != nil {
 			return nil, fmt.Errorf("binance spot live ask (%s): %w", pair, err)
@@ -839,31 +886,20 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		if filter.MinNotional > 0 && qty*ask+1e-6 < filter.MinNotional {
 			return nil, fmt.Errorf("binance spot notional %.2f %s on %s is below minimum notional %.2f %s", qty*ask, quoteAsset, pair, filter.MinNotional, quoteAsset)
 		}
-		var maxLimitPrice float64
-		if p.QuotedReferencePrice > 0 {
-			maxSlippagePct := spotMaxSlippagePct(provider)
-			maxAsk := p.QuotedReferencePrice * (1.0 + maxSlippagePct/100.0)
-			if ask > maxAsk {
-				return nil, fmt.Errorf("binance spot live ask %.2f on %s exceeds quoted reference price %.2f by more than %.2f%%", ask, pair, p.QuotedReferencePrice, maxSlippagePct)
-			}
-			if filter.TickSize > 0 {
-				limitPrice, normErr := binance.NormalizeLimitPrice(maxAsk, filter)
-				if normErr != nil {
-					return nil, normErr
-				}
-				if ask > limitPrice {
-					return nil, fmt.Errorf("binance spot live ask %.2f on %s exceeds normalized max limit price %.2f", ask, pair, limitPrice)
-				}
-				maxLimitPrice = limitPrice
-			}
+		if !(filter.TickSize > 0) {
+			return nil, fmt.Errorf("binance spot price tick unavailable for %s", pair)
+		}
+		maxLimitPrice, err := spotLimitPrice(provider, pair, qty, ask, p, func(ceiling float64) (float64, error) {
+			return binance.NormalizeLimitPrice(ceiling, filter)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if preview {
+			return nil, nil
 		}
 		result.RequestedBTC = qty
-		var order *binance.OrderResponse
-		if maxLimitPrice > 0 {
-			order, err = client.LimitIOCBuyWithClientID(ctx, pair, qty, maxLimitPrice, p.SpotClientOrderID)
-		} else {
-			order, err = client.MarketBuyWithClientID(ctx, pair, qty, p.SpotClientOrderID)
-		}
+		order, err := client.LimitIOCBuyWithClientID(ctx, pair, qty, maxLimitPrice, p.SpotClientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -903,21 +939,17 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		if filter.QuoteMinSize > 0 && qty*ask+1e-6 < filter.QuoteMinSize {
 			return nil, fmt.Errorf("coinbase spot notional %.2f %s on %s is below minimum notional %.2f %s", qty*ask, quoteAsset, pair, filter.QuoteMinSize, quoteAsset)
 		}
-		var maxLimitPrice float64
-		if p.QuotedReferencePrice > 0 {
-			maxSlippagePct := spotMaxSlippagePct(provider)
-			maxAsk := p.QuotedReferencePrice * (1.0 + maxSlippagePct/100.0)
-			if ask > maxAsk {
-				return nil, fmt.Errorf("coinbase spot live ask %.2f on %s exceeds quoted reference price %.2f by more than %.2f%%", ask, pair, p.QuotedReferencePrice, maxSlippagePct)
-			}
-			limitPrice, normErr := coinbase.NormalizeLimitPrice(maxAsk, filter)
-			if normErr != nil {
-				return nil, normErr
-			}
-			if ask > limitPrice {
-				return nil, fmt.Errorf("coinbase spot live ask %.2f on %s exceeds normalized max limit price %.2f", ask, pair, limitPrice)
-			}
-			maxLimitPrice = limitPrice
+		if !(filter.QuoteIncrement > 0) {
+			return nil, fmt.Errorf("coinbase spot price increment unavailable for %s", pair)
+		}
+		maxLimitPrice, err := spotLimitPrice(provider, pair, qty, ask, p, func(ceiling float64) (float64, error) {
+			return coinbase.NormalizeLimitPrice(ceiling, filter)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if preview {
+			return nil, nil
 		}
 		result.RequestedBTC = qty
 		result.ClientOrderID = strings.TrimSpace(p.SpotClientOrderID)
@@ -1181,6 +1213,9 @@ func executionFromBinance(order binance.OrderResponse) (ExecutionDetail, error) 
 			AverageRate: avgRate,
 			FilledFiat:  filledFiat,
 			OrderStatus: status,
+			// A FILLED summary without trades cannot prove commission.
+			// Retain totals for review, but never withdraw against it.
+			PollIncomplete: status == "filled",
 		}, nil
 	}
 
@@ -1337,6 +1372,26 @@ var supportedHedgeVenues = map[string]bool{
 	"kraken_futures":   true,
 	"coinbase_futures": true,
 	"binance_futures":  true,
+}
+
+// CheckHedgeSize checks a proposed quote without modifying the futures account.
+// For a 1:1 hedge, the spot lot and trade exposure must also fit after reserves.
+func (s *Service) CheckHedgeSize(ctx context.Context, venue, instrument string, size, available, spotOverhead float64) error {
+	capBTC := math.Min(maxHedgeBTC(), available)
+	if spotOverhead >= 0 {
+		capBTC = math.Min(capBTC, marketBuyLimit()-spotOverhead)
+	}
+	if strings.EqualFold(venue, "binance_futures") {
+		if instrument == "" {
+			instrument = s.ActiveHedgeInstrument(ctx, venue)
+		}
+		client := binance.NewFuturesClientWithBaseURL(s.cfg.BinanceFuturesBaseURL, "", "")
+		return client.CheckSizeWithin(ctx, instrument, size, capBTC)
+	}
+	if !(size > 0 && size <= capBTC) {
+		return fmt.Errorf("hedge %.8f BTC exceeds remaining allowance %.8f BTC", size, capBTC)
+	}
+	return s.CheckHedgeInstrumentFor(ctx, venue, instrument, size)
 }
 
 // CheckHedgeInstrument rejects an unusable hedge before committing spot capital.
@@ -2242,6 +2297,14 @@ func (s *Service) WithdrawSpotToLND(ctx context.Context, rawProvider string, amo
 	switch strings.ToLower(provider) {
 	case "binance":
 		client := binance.NewClient(s.cfg.BinanceBaseURL, key.APIKey, key.APISecret)
+		// A BTC-denominated commission can reduce the withdrawal after the fill.
+		sats, err := withdrawalSats(amountBTC)
+		if err != nil {
+			return nil, err
+		}
+		if err := client.CheckBTCWithdrawal(ctx, sats, nil); err != nil {
+			return nil, err
+		}
 		bridge := lnd.NewWalletExchangeBridge(s.lnd, lnd.NewBinanceBridge(client))
 		return bridge.WithdrawFromExchangeToLND(ctx, lnd.WithdrawFromExchangeRequest{
 			Coin:            "BTC",

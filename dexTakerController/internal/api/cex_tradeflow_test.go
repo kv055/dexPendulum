@@ -17,6 +17,8 @@ import (
 )
 
 type fakeTradeFlowRunner struct {
+	previewErr      error
+	previewOrder    tradeflow.Order
 	gotOrder        tradeflow.Order
 	result          *tradeflow.Result
 	err             error
@@ -354,5 +356,23 @@ func TestHandlePoolRefillReconcile(t *testing.T) {
 	s.handlePoolRefillReconcile(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func (f *fakeTradeFlowRunner) CheckFeasibility(_ context.Context, o tradeflow.Order, _ *pretrade.Report) error {
+	f.previewOrder = o
+	return f.previewErr
+}
+
+func TestInfeasibleQuoteBlocksConfirmation(t *testing.T) {
+	runner := &fakeTradeFlowRunner{previewErr: tradeflow.RouteProblem("no feasible hedge")}
+	route := authoritativeTestRoute(cexaccount.TradeModeHedgefullSingleCollateral, "onchain_hub")
+	s := withTestQuote((&Server{}).WithTradeFlow(runner).WithCexAccount(cexaccount.NewService(nil, cexaccount.Config{}).WithPreTradeChecker(&fakePreTradeChecker{})), route)
+	req := httptest.NewRequest(http.MethodPost, "/api/cex/pre-trade-check", strings.NewReader(`{"dex":"hodlhodl","quote_id":"q1","payment_method":"SEPA"}`))
+	rec := httptest.NewRecorder()
+	s.handleCexPreTradeCheck(rec, req)
+	var report pretrade.Report
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &report) != nil || report.OK || len(report.Checks) != 1 || !report.Checks[0].Blocking() || runner.previewOrder.HedgeNotionalBTC != route.HedgeNotional || runner.previewOrder.QuoteID != "q1" {
+		t.Fatalf("preflight %d %s", rec.Code, rec.Body.String())
 	}
 }

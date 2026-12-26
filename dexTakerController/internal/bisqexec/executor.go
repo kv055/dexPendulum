@@ -161,6 +161,11 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		}
 		step, err := driver.NextBisqStep(ctx, order, actions)
 		if errors.Is(err, tradeflow.ErrBisqWaiting) {
+			// A funding wait has no next action, so it never reaches the
+			// spending deadline check below. Funds may already be in transit.
+			if !takeConfirmed && !s.now().Before(run.DeadlineAt) {
+				park("Bisq funding confirmation deadline expired. Reconcile the transfer and any open hedge before continuing.")
+			}
 			return
 		}
 		if err != nil {

@@ -649,6 +649,7 @@ services:
       - ROBOSATS_ENABLED=${ROBOSATS_ENABLED:-false}
       - ROBOSATS_COORDINATORS=${ROBOSATS_COORDINATORS:-}
       - ROBOSATS_FEDERATION_URL=${ROBOSATS_FEDERATION_URL:-https://raw.githubusercontent.com/RoboSats/robosats/main/frontend/static/federation.json}
+      - ENABLE_PEACH_EXECUTION=${ENABLE_PEACH_EXECUTION:-false}
       - PEACH_API_URL=${PEACH_API_URL:-https://api.peachbitcoin.com}
       - PEACH_NETWORK=${PEACH_NETWORK:-mainnet}
       - PEACH_MNEMONIC=${PEACH_MNEMONIC:-}

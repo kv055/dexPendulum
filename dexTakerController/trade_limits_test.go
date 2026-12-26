@@ -29,3 +29,14 @@ func TestLiveTradingRequiresBothGatesAndValidLimits(t *testing.T) {
 		t.Fatal("accepted invalid count")
 	}
 }
+
+func TestPeachPolicyRequiresExplicitOptIn(t *testing.T) {
+	for _, value := range []string{"", "false", "invalid", "true"} {
+		t.Setenv("ENABLE_PEACH_EXECUTION", value)
+		policy := venuePolicyFromEnv()
+		allowed, configured := policy.AllowedDEX["peachbitcoin"]
+		if !configured || !policy.Enforce || allowed != (value == "true") {
+			t.Fatalf("unexpected Peach execution policy for %q: %+v", value, policy)
+		}
+	}
+}

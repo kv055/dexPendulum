@@ -147,7 +147,7 @@ func connect() (*gorm.DB, *db.TransactionRepository) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	repo := db.NewTransactionRepository(conn).WithTradeLimits(db.TradeLimits{Enabled: true, MaxBTC: .02, MaxTrades24h: 100})
+	repo := db.NewTransactionRepository(conn).WithTradeLimits(simulationLimits())
 	return conn, repo
 }
 func main() {
@@ -187,4 +187,8 @@ func main() {
 	}
 	log.Printf("Simulation only · http://%s · Ctrl+C removes the disposable database", addr)
 	log.Fatal(server.ListenAndServe())
+}
+
+func simulationLimits() db.TradeLimits {
+	return db.TradeLimits{Enabled: true, MaxBTC: .02, MaxTrades24h: 100}
 }

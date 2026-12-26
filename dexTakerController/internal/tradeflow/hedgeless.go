@@ -201,23 +201,14 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 		preTrade.PaymentMethod = order.PaymentMethod
 	}
 
-	plannedBuy := math.Max(order.BTCAmount, order.RequiredBTCLiquidity-order.SecurityDepositBTC) + order.CEXWithdrawalFeeBTC
 	if report.SwapRequired {
-		swapOverheadSat := report.ExpectedLockupSat + report.EstimatedFundingFeeSat - report.SwapShortfallSat
-		if swapOverheadSat > 0 {
-			order.SwapOverheadSat = swapOverheadSat
-			plannedBuy += float64(swapOverheadSat) / 1e8
-		}
+		order.SwapOverheadSat = max(0, report.ExpectedLockupSat+report.EstimatedFundingFeeSat-report.SwapShortfallSat)
 	}
-	plannedBuy += spotFeeReserveBTC(order, plannedBuy)
-	if normalizer, ok := tf.svc.(spotSizeNormalizer); ok {
-		normalized, normErr := normalizer.NormalizeSpotSize(ctx, order.Provider, order.FiatCurrency, plannedBuy)
-		if normErr != nil {
-			return nil, normErr
-		}
-		plannedBuy = normalized
+	plannedBuy, err := tf.plannedSpot(ctx, order, report)
+	if err != nil {
+		return nil, err
 	}
-	if err := tf.svc.CheckSpotSize(plannedBuy); err != nil {
+	if err := tf.previewSpot(ctx, order, plannedBuy); err != nil {
 		return nil, err
 	}
 	poolTarget, err := hc.LNDPoolBalanceBTC(ctx, order.Dex)
@@ -249,6 +240,9 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Minute)
 	defer cancelExec()
 
+	if order.roboQuoteExpired() {
+		return nil, errRoboQuoteExpired
+	}
 	if report.SwapRequired {
 		reservationID := fmt.Sprintf("trade-%d", txID)
 		if tf.liquidity == nil {
@@ -676,6 +670,11 @@ func (tf *TradeFlow) startRefill(ctx context.Context, txID uint, order Order, pr
 	if preTrade.QuotedReferencePrice <= 0 {
 		preTrade.QuotedReferencePrice = quotedReferencePrice(order)
 	}
+	budget, err := spotBudget(order, amountBTC)
+	if err != nil {
+		return nil, nil, err
+	}
+	preTrade.SpotBudget = budget
 	spot, err := hc.MarketBuyBTCForRefill(ctx, amountBTC, preTrade)
 	if err != nil {
 		return nil, nil, err

@@ -53,7 +53,7 @@ func (s *hedgelessFakeService) LNDPoolBalanceBTC(context.Context, string) (float
 func (s *hedgelessFakeService) MarketBuyBTCForRefill(_ context.Context, amount float64, _ pretrade.Params) (*cexaccount.SpotOrderResult, error) {
 	s.refillCalls++
 	s.refillAmounts = append(s.refillAmounts, amount)
-	return &cexaccount.SpotOrderResult{Provider: "binance", OrderID: "refill-1", Status: "filled", Execution: &cexaccount.ExecutionDetail{FilledBTC: amount, Fees: s.refillFees}}, nil
+	return &cexaccount.SpotOrderResult{Provider: "binance", OrderID: "refill-1", Status: "filled", Execution: &cexaccount.ExecutionDetail{FilledBTC: amount, FilledFiat: amount * 50000, Fees: s.refillFees}}, nil
 }
 
 type fakeHedgelessDEX struct {
@@ -249,7 +249,8 @@ func TestRunHedgelessBisqPlanFundsDepositAndFees(t *testing.T) {
 	wallet := &fakeHedgelessWallet{}
 	resolver := &fakeBisqResolver{}
 	order := hedgelessOrder("bisq")
-	order.BisqPlan = &db.BisqExecutionPlan{
+	order.ResolvedRoute = &ResolvedRoute{ConfigVersion: 1, Provider: "binance", Settlement: "onchain_direct", BTCAmount: .01, RequiredCapital: 510, FiatAmount: 550, NetPremiumPercent: 6, CostInputs: db.RouteCostInputs{ReferencePrice: 50000}}
+	order.BisqPlan = &db.BisqExecutionPlan{MaxCexFiatSpend: 1200,
 		TradeAmountSats:     1_000_000,
 		SecurityDepositSats: 150_000,
 		TakerFeeSats:        8_000,

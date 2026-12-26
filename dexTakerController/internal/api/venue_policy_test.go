@@ -200,3 +200,37 @@ func TestBisqAndResolvedRouteHedgeEnforceVenuePolicy(t *testing.T) {
 		t.Fatalf("bisq accept disabled spot/hedge status = %d, want 403; body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+type failedVenueLookup struct {
+	*fakeBisqPolicyStore
+	bisqexec.DurableStore
+	reads int
+}
+
+func (s *failedVenueLookup) GetBisqExecutionQuote(ctx context.Context, id string) (*db.BisqExecutionQuote, error) {
+	s.reads++
+	if s.reads == 1 {
+		return nil, context.DeadlineExceeded
+	}
+	return s.fakeBisqPolicyStore.GetBisqExecutionQuote(ctx, id)
+}
+func (s *failedVenueLookup) GetBisqExecutionQuoteByIdempotency(context.Context, string) (*db.BisqExecutionQuote, error) {
+	panic("a failed venue lookup must not reach Accept")
+}
+
+func TestBisqFailedPolicyReadStopsBothAcceptanceEndpoints(t *testing.T) {
+	for _, endpoint := range []string{"/api/bisq/execution/accept", "/api/cex/tradeflow"} {
+		store := &failedVenueLookup{fakeBisqPolicyStore: &fakeBisqPolicyStore{}}
+		s := (&Server{}).WithTradeFlow(&fakeTradeFlowRunner{}).WithBisqExec(bisqexec.New(fakeBisqPolicyDaemon{}, store, nil, nil)).WithVenuePolicy(VenuePolicy{Enforce: true, AllowedDEX: map[string]bool{"bisq": true}})
+		req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(`{"dex":"bisq","quote_id":"q","idempotency_key":"test-key"}`))
+		rec := httptest.NewRecorder()
+		if endpoint == "/api/cex/tradeflow" {
+			s.handleCexTradeflow(rec, req)
+		} else {
+			s.handleBisqExecutionAccept(rec, req)
+		}
+		if rec.Code < 400 || store.reads != 1 {
+			t.Fatalf("%s: status=%d reads=%d", endpoint, rec.Code, store.reads)
+		}
+	}
+}

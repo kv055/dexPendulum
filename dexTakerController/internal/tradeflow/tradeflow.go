@@ -89,6 +89,8 @@ type Order struct {
 	SelectedOffer []byte
 	// QuoteID is the Unified API execution quote bound to this trade.
 	QuoteID string
+	// roboStartBefore is set only for the first worker pass, never persisted.
+	roboStartBefore time.Time
 	// PaymentMethod is the canonical offer payment method the operator will use to pay the maker.
 	PaymentMethod string
 	// PaymentMethods is the offer's full accepted-method list; when PaymentMethod
@@ -185,8 +187,11 @@ type WithdrawalResult struct {
 
 // Service is the subset of cexaccount.Service used by TradeFlow.
 type Service interface {
+	PreviewSpotBuy(context.Context, float64, pretrade.Params) error
+	CheckHedgeSize(ctx context.Context, venue, instrument string, size, available, spotOverhead float64) error
 	CheckHedgeInstrument(context.Context, string, float64) error
 	CheckSpotSize(float64) error
+	CheckBinanceWithdrawal(ctx context.Context, grossBTC, maxCommissionBTC, maxNetworkFeeBTC float64) error
 	PreTradeCheck(ctx context.Context, p pretrade.Params) (*pretrade.Report, error)
 	MarketBuyBTC(ctx context.Context, btcAmount float64, p pretrade.Params) (*cexaccount.SpotOrderResult, error)
 	OpenHedge(ctx context.Context, venue, side string, btcNotional, leverage float64, clientOrderID string) (*cexaccount.HedgeOpenResult, error)
@@ -310,6 +315,7 @@ type anomalyAlerter interface {
 
 // TradeFlow orchestrates the CEX trade leg of a DEX arbitrage cycle.
 type TradeFlow struct {
+	maxTradeBTC       float64
 	svc               Service
 	store             transactionStore
 	directResolver    DirectDestinationResolver
@@ -671,12 +677,34 @@ func spotFeeReserveBTC(order Order, netRequiredBTC float64) float64 {
 	if feeBTC <= 0 || order.BTCAmount <= 0 || netRequiredBTC <= 0 {
 		return 0
 	}
-	rate := feeBTC / order.BTCAmount
+	rate := quotedSpotFeeRate(order)
 	if rate <= 0 || rate >= 0.1 || math.IsNaN(rate) || math.IsInf(rate, 0) {
 		return 0
 	}
 	reserve := netRequiredBTC * rate / (1.0 - rate)
 	return math.Ceil(reserve*1e8) / 1e8
+}
+
+// Keep the pre-buy withdrawal check and the receipt check on the same
+// commission ceiling, including the existing one-satoshi tolerance.
+func maxSpotCommissionBTC(order Order, gross float64) float64 {
+	if reserve := spotFeeReserveBTC(order, gross); reserve > 0 {
+		return reserve + 1e-8
+	}
+	return 0
+}
+
+func (tf *TradeFlow) checkSpotSize(ctx context.Context, order Order, gross float64) error {
+	if tf.maxTradeBTC > 0 && !(gross <= tf.maxTradeBTC) {
+		return fmt.Errorf("normalized spot purchase %.8f BTC exceeds trade limit %.8f BTC", gross, tf.maxTradeBTC)
+	}
+	if err := tf.svc.CheckSpotSize(gross); err != nil {
+		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(order.Provider), "binance") {
+		return tf.svc.CheckBinanceWithdrawal(ctx, gross, maxSpotCommissionBTC(order, gross), order.CEXWithdrawalFeeBTC)
+	}
+	return nil
 }
 
 // spotWithdrawal derives spendable BTC from the exchange receipt. Unbudgeted
@@ -693,12 +721,14 @@ func spotWithdrawal(spot *cexaccount.SpotOrderResult, order Order) (float64, err
 			return 0, fmt.Errorf("invalid spot commission")
 		}
 	}
+	if err := validateSpotCost(order, spot); err != nil {
+		return 0, err
+	}
 	gross := spot.Execution.FilledBTC
 	btcCommission := spot.FeeInCurrency("BTC")
 	net := gross - btcCommission
 	if btcCommission > 0 {
-		allowed := spotFeeReserveBTC(order, gross)
-		if allowed <= 0 || btcCommission > allowed+1e-8 {
+		if btcCommission > maxSpotCommissionBTC(order, gross) {
 			return 0, fmt.Errorf("BTC commission leaves %.8f BTC from %.8f BTC. Reconcile the shortfall before continuing", net, gross)
 		}
 	}
@@ -814,33 +844,14 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		"withdraw_target", target,
 	)
 
-	// Include the quoted withdrawal reserve. Coinbase charges it separately,
-	// while fee-deducting venues receive the gross withdrawal request.
-	spotAmountBTC := order.BTCAmount
-	if order.ResolvedRoute.UsesLightning() && order.RequiredBTCLiquidity > spotAmountBTC {
-		spotAmountBTC = order.RequiredBTCLiquidity
-	}
-	if order.BisqPlan != nil && order.BisqPlan.TotalToPaySats > 0 {
-		// Bisq needs principal + seller deposit + trading/mining fees in its wallet.
-		spotAmountBTC = dexaccount.SatsToBTC(int64(order.BisqPlan.TotalToPaySats))
-	}
-	if report.SwapRequired {
-		swapOverhead := float64(report.ExpectedLockupSat+report.EstimatedFundingFeeSat-report.SwapShortfallSat) / 1e8
-		spotAmountBTC += swapOverhead + order.SwapSafetyHeadroomBTC
-	}
-	spotAmountBTC += order.CEXWithdrawalFeeBTC
-	spotAmountBTC += spotFeeReserveBTC(order, spotAmountBTC)
-	if normalizer, ok := tf.svc.(spotSizeNormalizer); ok {
-		normalized, normErr := normalizer.NormalizeSpotSize(ctx, order.Provider, order.FiatCurrency, spotAmountBTC)
-		if normErr != nil {
-			return nil, normErr
-		}
-		spotAmountBTC = normalized
-	}
-	if err := tf.svc.CheckSpotSize(spotAmountBTC); err != nil {
+	spotAmountBTC, err := tf.plannedSpot(ctx, order, report)
+	if err != nil {
 		return nil, err
 	}
-
+	preTrade.SpotBudget, err = spotBudget(order, spotAmountBTC)
+	if err != nil {
+		return nil, err
+	}
 	var txID uint
 	if persist {
 		txID, err = createTradeflowRow(tf.store, order, target, settlement)
@@ -868,6 +879,9 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 	execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
 	defer cancelExec()
 
+	if order.roboQuoteExpired() {
+		return nil, errRoboQuoteExpired
+	}
 	spotStart := time.Now()
 	spot, err := tf.svc.MarketBuyBTC(execCtx, spotAmountBTC, preTrade)
 	metrics.OrderDuration.WithLabelValues(order.Provider, "spot").Observe(time.Since(spotStart).Seconds())

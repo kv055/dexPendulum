@@ -15,6 +15,40 @@ import (
 	lnd "dexTakerController/internal/wallethub"
 )
 
+type blockedBinanceService struct {
+	*hedgelessFakeService
+	gross, commission, fee float64
+}
+
+func (s *blockedBinanceService) CheckBinanceWithdrawal(_ context.Context, gross, commission, fee float64) error {
+	s.gross, s.commission, s.fee = gross, commission, fee
+	return errors.New("BTC withdrawals suspended")
+}
+
+func TestBinanceWithdrawalFailureStopsBeforeCommitment(t *testing.T) {
+	for _, mode := range []string{"hedgefull_single_collateral", "hedgeless_double_collateral"} {
+		t.Run(mode, func(t *testing.T) {
+			order := persistOrder()
+			order.TradeMode, order.ResolvedRoute.TradeMode = mode, mode
+			order.RequiredBTCLiquidity = order.BTCAmount
+			order.CEXWithdrawalFeeBTC = 0.00002
+			order.ResolvedRoute.CostInputs.SpotTakerFeeBTC = 0.00001
+			svc := &blockedBinanceService{hedgelessFakeService: hedgelessService()}
+			store, dex, wallet := newFakeStore(), &fakeHedgelessDEX{}, &fakeHedgelessWallet{}
+			tf := New(svc, store).WithHedgelessExecution(dex, wallet)
+			if _, err := tf.Run(context.Background(), order); err == nil || !strings.Contains(err.Error(), "withdrawals suspended") {
+				t.Fatalf("withdrawal check failed to stop execution: %v", err)
+			}
+			if svc.gross <= order.BTCAmount+order.CEXWithdrawalFeeBTC || svc.commission <= 0 || svc.fee != order.CEXWithdrawalFeeBTC {
+				t.Fatalf("wrong withdrawal budget: gross=%v commission=%v fee=%v", svc.gross, svc.commission, svc.fee)
+			}
+			if svc.spotCallCount+svc.hedgeCallCount+svc.withdrawCallCount+svc.refillCalls+dex.takeCalls+wallet.sendCalls+wallet.payCalls+len(store.rows) != 0 {
+				t.Fatal("blocked withdrawal led to a financial commitment")
+			}
+		})
+	}
+}
+
 // fakeService is a controllable Service for unit tests.
 type fakeService struct {
 	preTradeReport *pretrade.Report
@@ -532,6 +566,7 @@ func TestRun_UnsupportedMarketSideRejected(t *testing.T) {
 func TestRun_BisqPlanFundsDepositAndFees(t *testing.T) {
 	svc := happyFake()
 	svc.spotResult.Execution.FilledBTC = 0.0116
+	svc.spotResult.Execution.FilledFiat = 579.75
 	order := persistOrder()
 	order.Dex = "bisq"
 	order.BTCAmount = 0.01
@@ -539,7 +574,11 @@ func TestRun_BisqPlanFundsDepositAndFees(t *testing.T) {
 	order.HedgeNotionalBTC = 0.01
 	order.ResolvedRoute.Settlement = "onchain_direct"
 	order.ResolvedRoute.NeedsHub = false
-	order.BisqPlan = &db.BisqExecutionPlan{
+	order.ResolvedRoute.CostInputs.ReferencePrice = 50000
+	order.ResolvedRoute.FiatAmount = 550
+	order.ResolvedRoute.NetPremiumPercent = 6
+	order.ResolvedRoute.RequiredCapital = 700
+	order.BisqPlan = &db.BisqExecutionPlan{MaxCexFiatSpend: 700,
 		TradeAmountSats:     1_000_000,
 		SecurityDepositSats: 150_000,
 		TakerFeeSats:        8_000,
@@ -586,7 +625,11 @@ func TestRun_BisqShortFillDoesNotChangeTakeAmount(t *testing.T) {
 	order.Dex = "bisq"
 	order.ResolvedRoute.Settlement = "onchain_direct"
 	order.ResolvedRoute.NeedsHub = false
-	order.BisqPlan = &db.BisqExecutionPlan{TotalToPaySats: 1_160_000, TradeAmountSats: 1_000_000, FundingAddress: "bc1qdesignated"}
+	order.ResolvedRoute.CostInputs.ReferencePrice = 50000
+	order.ResolvedRoute.FiatAmount = 550
+	order.ResolvedRoute.NetPremiumPercent = 6
+	order.ResolvedRoute.RequiredCapital = 700
+	order.BisqPlan = &db.BisqExecutionPlan{MaxCexFiatSpend: 700, TotalToPaySats: 1_160_000, TradeAmountSats: 1_000_000, FundingAddress: "bc1qdesignated"}
 	_, err := New(svc, newFakeStore()).Run(context.Background(), order)
 	if err == nil {
 		t.Fatal("expected short-fill review error")
@@ -1364,7 +1407,10 @@ func (*fakeStore) LockExecution(context.Context) (func(), error)       { return 
 func (*fakeStore) BeginTrade(context.Context, float64) (func(), error) { return func() {}, nil }
 
 func (*fakeService) CheckHedgeInstrument(context.Context, string, float64) error { return nil }
-func (*fakeService) CheckSpotSize(float64) error                                 { return nil }
+func (*fakeService) CheckBinanceWithdrawal(context.Context, float64, float64, float64) error {
+	return nil
+}
+func (*fakeService) CheckSpotSize(float64) error { return nil }
 
 type unavailableHedge struct{ *fakeService }
 
@@ -1398,4 +1444,9 @@ func TestAdmissionBlocksSpotAndWalletSpend(t *testing.T) {
 	if svc.preTradeCallCount+svc.spotCallCount+wallet.sendCalls+wallet.payCalls+dex.takeCalls+len(store.rows) != 0 {
 		t.Fatal("operation performed before admission")
 	}
+}
+
+func (*fakeService) PreviewSpotBuy(context.Context, float64, pretrade.Params) error { return nil }
+func (*fakeService) CheckHedgeSize(context.Context, string, string, float64, float64, float64) error {
+	return nil
 }

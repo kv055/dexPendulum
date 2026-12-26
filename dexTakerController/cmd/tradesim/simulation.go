@@ -276,7 +276,7 @@ func (s *simulation) advance(ctx context.Context) error {
 func (s *simulation) wire(repo *db.TransactionRepository) {
 	s.repo = repo
 	v := s.Venue
-	s.flow = tradeflow.New(v, repo).WithHedgelessExecution(v, v).WithChainConfirmationSource(v)
+	s.flow = tradeflow.New(v, repo).WithTradeLimits(simulationLimits()).WithHedgelessExecution(v, v).WithChainConfirmationSource(v)
 	s.relay = dexrelay.NewSimulationWorker(repo, v)
 	s.release = dexrelease.NewWorker(repo, v)
 	s.health = healthcheck.NewSimulationChecker(repo, s.flow, v)

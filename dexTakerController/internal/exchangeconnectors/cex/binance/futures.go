@@ -337,6 +337,12 @@ func (c *FuturesClient) CheckInstrument(ctx context.Context, symbol string, btcS
 	if err := c.CheckMultiAssetsMode(ctx); err != nil {
 		return err
 	}
+	return c.CheckSizeWithin(ctx, sym, btcSize, math.Inf(1))
+}
+
+// CheckSizeWithin intersects live market-lot and notional rules with the
+// remaining BTC allowance for this quote. It never rounds a hedge up.
+func (c *FuturesClient) CheckSizeWithin(ctx context.Context, sym string, btcSize, capBTC float64) error {
 	info, err := c.client.RestApi.MarketDataAPI.ExchangeInformation(ctx).Execute()
 	if err != nil {
 		return fmt.Errorf("binance futures exchange info (%s): %w", sym, err)
@@ -367,27 +373,32 @@ func (c *FuturesClient) CheckInstrument(ctx context.Context, symbol string, btcS
 				}
 			}
 		}
-		if minQty > 0 && btcSize+1e-12 < minQty {
-			return fmt.Errorf("binance futures: hedge size %.8f BTC is below %s minQty %.8f BTC", btcSize, sym, minQty)
-		}
-		if maxQty > 0 && btcSize-1e-12 > maxQty {
-			return fmt.Errorf("binance futures: hedge size %.8f BTC exceeds %s maxQty %.8f BTC", btcSize, sym, maxQty)
-		}
-		if stepSize > 0 {
-			steps := btcSize / stepSize
-			if math.Abs(steps-math.Round(steps)) > 1e-6 {
-				return fmt.Errorf("binance futures: %s requires whole %.8f BTC lots (got %.8f BTC)", sym, stepSize, btcSize)
-			}
+		if !(minQty > 0 && maxQty >= minQty && stepSize > 0) || math.IsInf(stepSize, 0) {
+			return fmt.Errorf("binance futures: incomplete %s lot rules", sym)
 		}
 		if minNotional > 0 {
 			mark, err := c.MarkPrice(ctx, sym)
 			if err != nil {
 				return err
 			}
-			notional := btcSize * mark
-			if notional+1e-6 < minNotional {
-				return fmt.Errorf("binance futures: %s notional %.2f %s is below minimum %.2f %s", sym, notional, quoteAssetForSymbol(sym), minNotional, quoteAssetForSymbol(sym))
+			if !(mark > 0) || math.IsInf(mark, 0) {
+				return fmt.Errorf("binance futures: invalid %s mark price", sym)
 			}
+			minQty = math.Max(minQty, minNotional/mark)
+		}
+		lower := math.Ceil((minQty-1e-12)/stepSize) * stepSize
+		upper := math.Floor((math.Min(maxQty, capBTC)+1e-12)/stepSize) * stepSize
+		if !(lower > 0 && lower <= upper) {
+			return fmt.Errorf("binance futures: no feasible %s hedge for this quote. Minimum %.8f BTC, available after reserves %.8f BTC, lot %.8f BTC", sym, lower, math.Max(0, capBTC), stepSize)
+		}
+		if !(btcSize+1e-12 >= lower) {
+			return fmt.Errorf("binance futures: %s hedge %.8f BTC is below minimum %.8f BTC (maximum %.8f, lot %.8f)", sym, btcSize, lower, upper, stepSize)
+		}
+		if btcSize-1e-12 > upper {
+			return fmt.Errorf("binance futures: %s hedge %.8f BTC exceeds maximum %.8f BTC (minimum %.8f, lot %.8f)", sym, btcSize, upper, lower, stepSize)
+		}
+		if steps := btcSize / stepSize; math.Abs(steps-math.Round(steps)) > 1e-6 {
+			return fmt.Errorf("binance futures: %s requires whole %.8f BTC lots (got %.8f BTC)", sym, stepSize, btcSize)
 		}
 		return nil
 	}

@@ -12,6 +12,7 @@ import (
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
+	"dexTakerController/internal/dexrelay"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/pretrade"
 	lnd "dexTakerController/internal/wallethub"
@@ -226,6 +227,7 @@ func TestProductionBisqDriverHedgefullFullCycleAndReconciliation(t *testing.T) {
 		PaymentMethod:        "SEPA",
 		TradeMode:            cexaccount.TradeModeHedgefullSingleCollateral,
 		ResolvedRoute: &ResolvedRoute{
+			CostInputs: db.RouteCostInputs{ReferencePrice: 50000}, TotalCostBTC: 0.0004, NetPremiumPercent: 6,
 			ConfigVersion: 1, SnapshotRevision: 1, ResolvedAt: time.Now().UTC().Format(time.RFC3339),
 			TradeMode: cexaccount.TradeModeHedgefullSingleCollateral, TargetDirection: "bid", MarketSide: "bid",
 			Provider: "binance", Settlement: "onchain_direct", FiatCurrency: "EUR", FiatAmount: 550,
@@ -244,7 +246,7 @@ func TestProductionBisqDriverHedgefullFullCycleAndReconciliation(t *testing.T) {
 	baseSvc := hedgelessService()
 	baseSvc.spotResult = &cexaccount.SpotOrderResult{
 		Provider: "binance", OrderID: "spot-1", Status: "filled", RequestedBTC: 0.0116,
-		Execution: &cexaccount.ExecutionDetail{OrderStatus: "filled", FilledBTC: 0.0116},
+		Execution: &cexaccount.ExecutionDetail{OrderStatus: "filled", FilledBTC: 0.0116, FilledFiat: 580},
 	}
 	baseSvc.hedgeResult = &cexaccount.HedgeOpenResult{Venue: "binance_futures", Side: "short", OrderID: "hedge-1", Instrument: "BTCUSDT", Status: "filled", BTCNotional: 0.01}
 	baseSvc.livePositions = []*cexaccount.HedgeSnapshot{
@@ -362,6 +364,7 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 		PaymentMethod:        "SEPA",
 		TradeMode:            cexaccount.TradeModeHedgelessDoubleCollateral,
 		ResolvedRoute: &ResolvedRoute{
+			CostInputs: db.RouteCostInputs{ReferencePrice: 50000}, TotalCostBTC: 0.0004, NetPremiumPercent: 6,
 			ConfigVersion: 1, SnapshotRevision: 1, ResolvedAt: time.Now().UTC().Format(time.RFC3339),
 			TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral, TargetDirection: "bid", MarketSide: "bid",
 			Provider: "binance", Settlement: "onchain_direct", FiatCurrency: "EUR", FiatAmount: 550,
@@ -383,7 +386,7 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 	baseSvc := hedgelessService()
 	baseSvc.balances = []float64{0.05, 0.05}
 	svc := &fakeBisqCexService{hedgelessFakeService: baseSvc, refillErr: errors.New("binance temporary 503")}
-	wallet := &fakeLabeledWallet{sendTxID: strings.Repeat("c", 64), foundTxID: strings.Repeat("c", 64), found: true}
+	wallet := &fakePreparedFundingWallet{leaseDuration: 10 * time.Minute, fakeLabeledWallet: fakeLabeledWallet{foundTxID: strings.Repeat("d", 64), found: true}}
 	chain := &fakeBisqChainSource{err: bitcoin.ErrFundingUnconfirmed}
 	daemon := &fakeBisqDaemon{
 		walletSats: 1_160_000,
@@ -507,3 +510,45 @@ func TestProductionBisqDriverPreparedFundingCaps4HourPlanDeadlineFor10MinLNDLeas
 		t.Fatalf("PrepareFunding deadline too far out (%v); would fail real 10m LND lease", time.Until(wallet.prepareDeadline))
 	}
 }
+
+func TestBisqFundingNeverFallsBackToEstimatedSend(t *testing.T) {
+	plan := sampleBisqPlan()
+	store := newFakeStore()
+	tx := &db.Transaction{Dex: db.DexBisq, Status: db.StatusHedgelessTradeStarted}
+	if err := store.CreateTransaction(tx); err != nil {
+		t.Fatal(err)
+	}
+	order := Order{TransactionID: tx.ID, BisqPlan: plan, TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral}
+	legacy := &fakeLabeledWallet{}
+	tf := New(hedgelessService(), store).WithHedgelessExecution(&fakeHedgelessDEX{}, legacy).WithChainConfirmationSource(&fakeBisqChainSource{})
+	driver := &ProductionBisqStepDriver{TF: tf, Bisq: &fakeBisqDaemon{}}
+	if err := driver.Ready(context.Background(), order); err == nil {
+		t.Fatal("admitted a wallet without prepared funding")
+	}
+	step, err := driver.lndFundBisqStep(order, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := step.Perform(context.Background(), "test"); err == nil || legacy.sendCalls != 0 {
+		t.Fatal("legacy send was allowed")
+	}
+	wallet := &fakePreparedFundingWallet{leaseDuration: 10 * time.Minute}
+	tf.WithHedgelessExecution(&fakeHedgelessDEX{}, wallet)
+	for _, cap := range []uint64{400, 0} {
+		plan.MaxFundingFeeSats = cap
+		step, err := driver.lndFundBisqStep(order, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := step.Perform(context.Background(), "test"); err == nil || wallet.lastLabel != "" || wallet.sendCalls != 0 {
+			t.Fatalf("published with fee cap %d", cap)
+		}
+	}
+	if wallet.prepareDeadline.IsZero() {
+		t.Fatal("over-budget test never reached preparation")
+	}
+}
+
+// Both the fee-capped send and the read-only recovery method must survive
+// the production wallet adapter.
+var _ preparedFundingSender = dexrelay.LNDAdapter{}

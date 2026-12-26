@@ -62,6 +62,7 @@ type WhitelistFetcher interface {
 
 type Runner interface {
 	Run(ctx context.Context, order tradeflow.Order) (*tradeflow.Result, error)
+	CheckFeasibility(context.Context, tradeflow.Order, *pretrade.Report) error
 }
 
 // QuoteRequest is the operator-facing quote input.
@@ -205,9 +206,15 @@ func (s *Service) QuoteVenues(ctx context.Context, quoteID string) (provider, tr
 	if err != nil {
 		return "", "", "", false, err
 	}
+	if q == nil {
+		return "", "", "", false, db.ErrBisqQuoteNotFound
+	}
 	var route db.ResolvedRoute
 	if err := json.Unmarshal(q.ResolvedRoute, &route); err != nil {
 		return "", "", "", q.TransactionID != nil, fmt.Errorf("parse stored resolved_route: %w", err)
+	}
+	if q.TransactionID == nil && (q.TradeMode != route.TradeMode || (q.TradeMode != pretrade.TradeModeHedgefullSingleCollateral && q.TradeMode != pretrade.TradeModeHedgelessDoubleCollateral)) {
+		return "", "", "", false, quoteMismatch(errors.New("invalid or inconsistent stored Bisq trade mode"))
 	}
 	hedge := route.HedgeVenue
 	if strings.EqualFold(strings.TrimSpace(q.TradeMode), "hedgeless_double_collateral") {
@@ -363,9 +370,12 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*QuoteResult, er
 	if err != nil {
 		return nil, err
 	}
+	if route == nil {
+		return nil, quoteMismatch(errors.New("missing authoritative route"))
+	}
 	exactFiat := float64(daemonQuote.VolumeAsLong) / 1e4
 	fiatMatches := math.Abs(route.FiatAmount-exactFiat) <= 0.00001 || math.Abs(route.FiatAmount-fiat) <= 0.00001
-	if route == nil || route.ValidateAuthoritativeSnapshot() != nil || !strings.EqualFold(route.Provider, req.Provider) || route.TradeMode != req.TradeMode || route.MarketSide != "bid" || route.Settlement != "onchain_direct" ||
+	if route.ValidateAuthoritativeSnapshot() != nil || !strings.EqualFold(route.Provider, req.Provider) || route.TradeMode != req.TradeMode || route.MarketSide != "bid" || route.Settlement != "onchain_direct" ||
 		!strings.EqualFold(route.FiatCurrency, currency) || dexaccount.BTCToSats(route.BTCAmount) != int64(daemonQuote.TradeAmountSats) || !fiatMatches || route.RequiredCapital <= 0 || math.IsNaN(route.RequiredCapital) || math.IsInf(route.RequiredCapital, 0) {
 		return nil, quoteMismatch(errors.New("authoritative route does not match daemon quote"))
 	}
@@ -413,6 +423,16 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*QuoteResult, er
 		FundingAddress:   dest.Address,
 		ExpiresAt:        s.now().UTC().Add(quoteTTL),
 		CreatedAt:        s.now().UTC(),
+	}
+	_, order, err := planFromQuote(row)
+	if err != nil {
+		return nil, err
+	}
+	if s.runner == nil {
+		return nil, ErrAutomatedDisabled
+	}
+	if err := s.runner.CheckFeasibility(ctx, order, nil); err != nil {
+		return nil, limitExceeded(err, "Bisq trade cannot be executed within the current limits. %s", err.Error())
 	}
 	if err := s.store.CreateBisqExecutionQuote(ctx, row); err != nil {
 		return nil, err
