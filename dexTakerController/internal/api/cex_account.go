@@ -26,6 +26,7 @@ import (
 // TradeFlowRunner executes a full bid-side CEX trade cycle.
 type TradeFlowRunner interface {
 	Run(ctx context.Context, order tradeflow.Order) (*tradeflow.Result, error)
+	CheckFeasibility(context.Context, tradeflow.Order, *pretrade.Report) error
 }
 
 type poolRefillReconciler interface {
@@ -415,7 +416,7 @@ func applyStoredQuote(req *tradeflowRequest, quote *db.ExecutionQuote, now time.
 			Event   string `json:"source_event_id"`
 			Version int    `json:"protocol_version"`
 		}
-		if json.Unmarshal(quote.NativeTerms, &terms) != nil || terms.Node == "" || terms.Event == "" || terms.Version <= 0 {
+		if json.Unmarshal(quote.NativeTerms, &terms) != nil || terms.Node == "" || terms.Event == "" || terms.Version < 0 {
 			return quoteMismatch("Mostro listing")
 		}
 		authoritative["venue_node_pubkey"] = terms.Node
@@ -454,7 +455,16 @@ func (s *Server) acceptBisqTradeflow(w http.ResponseWriter, r *http.Request, req
 		writeError(w, http.StatusServiceUnavailable, apierror.New(CodeBisqDisabled, "Automated Bisq trading is not set up on this Taker Controller, so Bisq offers can't be taken. Check the Bisq settings in its configuration and restart it."))
 		return
 	}
-	if provider, _, hedgeVenue, alreadyAccepted, err := s.bisqExec.QuoteVenues(r.Context(), quoteID); err == nil && !alreadyAccepted {
+	provider, mode, hedgeVenue, alreadyAccepted, err := s.bisqExec.QuoteVenues(r.Context(), quoteID)
+	if err != nil {
+		writeBisqExecError(w, err)
+		return
+	}
+	if !alreadyAccepted {
+		if strings.TrimSpace(provider) == "" || (mode != pretrade.TradeModeHedgelessDoubleCollateral && strings.TrimSpace(hedgeVenue) == "") {
+			writeError(w, http.StatusConflict, tradeflow.RouteProblem("stored Bisq quote is missing its execution venues"))
+			return
+		}
 		if err := s.checkVenueAllowed("bisq", provider, hedgeVenue); err != nil {
 			writeError(w, http.StatusForbidden, err)
 			return
@@ -622,6 +632,7 @@ func (s *Server) handleCexPreTradeCheck(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		req.ResolvedRoute = bound.ResolvedRoute
+		req.Dex, req.QuoteID = bound.Dex, bound.QuoteID
 		req.PaymentMethod = bound.PaymentMethod
 	}
 	if req.ResolvedRoute == nil {
@@ -662,6 +673,10 @@ func (s *Server) handleCexPreTradeCheck(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, fmt.Errorf("routing_fee_allowance_sat must be greater than zero for Swap_main2lightning routes"))
 		return
 	}
+	if err := s.checkVenueAllowed(dex, canonical, route.HedgeVenue); err != nil {
+		writeError(w, http.StatusForbidden, err)
+		return
+	}
 	if err := s.requireCEXCapabilities(r.Context(), canonical, tradeMode, route.HedgeVenue); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -672,6 +687,10 @@ func (s *Server) handleCexPreTradeCheck(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var instrument string
+	if tradeMode == pretrade.TradeModeHedgefullSingleCollateral {
+		instrument = s.cexAccount.ActiveHedgeInstrument(r.Context(), route.HedgeVenue)
+	}
 	report, err := s.cexAccount.PreTradeCheck(r.Context(), pretrade.Params{
 		Provider:                 provider,
 		FiatCurrency:             route.FiatCurrency,
@@ -683,6 +702,7 @@ func (s *Server) handleCexPreTradeCheck(w http.ResponseWriter, r *http.Request) 
 		Settlement:               route.Settlement,
 		TradeMode:                tradeMode,
 		HedgeVenue:               strings.TrimSpace(route.HedgeVenue),
+		HedgeInstrument:          instrument,
 		RequiredBTCLiquidity:     route.RequiredBTCLiquidity,
 		RoutingFeeAllowanceSat:   route.RoutingFeeAllowanceSat,
 		LightningLiquiditySource: lightningSource,
@@ -693,6 +713,17 @@ func (s *Server) handleCexPreTradeCheck(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
+	}
+	// Bisq gets a separate check on the exact daemon quote, after payment-method resolution.
+	if report != nil && s.tradeFlow != nil && !strings.EqualFold(dex, "bisq") && marketSide == "bid" {
+		order := tradeflow.OrderForPreview(dex, req.QuoteID, route)
+		order.HedgeInstrument = instrument
+		check := pretrade.CheckResult{Name: "trade_feasibility", Label: "Trade size and spot budget", Passed: true, Status: "passed"}
+		if err := s.tradeFlow.CheckFeasibility(r.Context(), order, report); err != nil {
+			check.Passed, check.Status, check.Message = false, "failed", err.Error()
+			report.OK = false
+		}
+		report.Checks = append(report.Checks, check)
 	}
 	writeJSON(w, http.StatusOK, report)
 }

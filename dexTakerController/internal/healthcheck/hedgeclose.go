@@ -54,7 +54,16 @@ type instrumentHedgeCloseSource interface {
 	LiveHedgePositionForInstrument(ctx context.Context, venue, instrument string) (*cexaccount.HedgeSnapshot, error)
 }
 
+type accountHedgeCloseSource interface {
+	CloseHedgeForAccount(ctx context.Context, venue, instrument, side string, btcNotional float64, clientOrderID string, account *db.HedgeAccountIdentity) (*cexaccount.HedgeCloseResult, error)
+	QueryHedgeOrderForAccount(ctx context.Context, venue, instrument, orderID, clientOrderID string, account *db.HedgeAccountIdentity) (*cexaccount.HedgeOrderStatus, error)
+	LiveHedgePositionForAccount(ctx context.Context, venue, instrument string, account *db.HedgeAccountIdentity) (*cexaccount.HedgeSnapshot, error)
+}
+
 func (h *HealthChecker) closeHedgeLeg(ctx context.Context, leg *hedgeOpenLeg, side string, btcNotional float64, clientOrderID string) (*cexaccount.HedgeCloseResult, error) {
+	if acctSrc, ok := h.hedge.(accountHedgeCloseSource); ok && leg != nil {
+		return acctSrc.CloseHedgeForAccount(ctx, leg.venue, leg.instrument, side, btcNotional, clientOrderID, leg.account)
+	}
 	if instSrc, ok := h.hedge.(instrumentHedgeCloseSource); ok && leg != nil && strings.TrimSpace(leg.instrument) != "" {
 		return instSrc.CloseHedgeInstrument(ctx, leg.venue, leg.instrument, side, btcNotional, clientOrderID)
 	}
@@ -62,6 +71,9 @@ func (h *HealthChecker) closeHedgeLeg(ctx context.Context, leg *hedgeOpenLeg, si
 }
 
 func (h *HealthChecker) queryHedgeLegOrder(ctx context.Context, leg *hedgeOpenLeg, orderID, clientOrderID string) (*cexaccount.HedgeOrderStatus, error) {
+	if acctSrc, ok := h.hedge.(accountHedgeCloseSource); ok && leg != nil {
+		return acctSrc.QueryHedgeOrderForAccount(ctx, leg.venue, leg.instrument, orderID, clientOrderID, leg.account)
+	}
 	if instSrc, ok := h.hedge.(instrumentHedgeCloseSource); ok && leg != nil && strings.TrimSpace(leg.instrument) != "" {
 		return instSrc.QueryHedgeOrderInstrument(ctx, leg.venue, leg.instrument, orderID, clientOrderID)
 	}
@@ -69,6 +81,9 @@ func (h *HealthChecker) queryHedgeLegOrder(ctx context.Context, leg *hedgeOpenLe
 }
 
 func (h *HealthChecker) liveHedgeLegPosition(ctx context.Context, leg *hedgeOpenLeg) (*cexaccount.HedgeSnapshot, error) {
+	if acctSrc, ok := h.hedge.(accountHedgeCloseSource); ok && leg != nil {
+		return acctSrc.LiveHedgePositionForAccount(ctx, leg.venue, leg.instrument, leg.account)
+	}
 	if instSrc, ok := h.hedge.(instrumentHedgeCloseSource); ok && leg != nil && strings.TrimSpace(leg.instrument) != "" {
 		return instSrc.LiveHedgePositionForInstrument(ctx, leg.venue, leg.instrument)
 	}
@@ -95,23 +110,25 @@ type hedgeOpenLeg struct {
 	instrument string
 	side       string // open side: "short" (bid) or "long" (ask)
 	sizeBTC    float64
+	account    *db.HedgeAccountIdentity
 }
 
 // hedgeCloseDetails is the audit record persisted to
 // CexCounterPositionCloseDetails once the close is verified.
 type hedgeCloseDetails struct {
-	Venue       string   `json:"venue"`
-	Instrument  string   `json:"instrument,omitempty"`
-	OpenSide    string   `json:"open_side"`
-	CloseSide   string   `json:"close_side"`
-	OpenSizeBTC float64  `json:"open_size_btc"`
-	ClosedBTC   float64  `json:"closed_btc"`
-	ResidualBTC float64  `json:"residual_btc"`
-	Proof       string   `json:"proof"`
-	OrderIDs    []string `json:"order_ids,omitempty"`
-	LiveSide    string   `json:"live_side,omitempty"`
-	LiveSizeBTC float64  `json:"live_size_btc,omitempty"`
-	VerifiedAt  string   `json:"verified_at"`
+	Venue       string                   `json:"venue"`
+	Instrument  string                   `json:"instrument,omitempty"`
+	Account     *db.HedgeAccountIdentity `json:"account,omitempty"`
+	OpenSide    string                   `json:"open_side"`
+	CloseSide   string                   `json:"close_side"`
+	OpenSizeBTC float64                  `json:"open_size_btc"`
+	ClosedBTC   float64                  `json:"closed_btc"`
+	ResidualBTC float64                  `json:"residual_btc"`
+	Proof       string                   `json:"proof"`
+	OrderIDs    []string                 `json:"order_ids,omitempty"`
+	LiveSide    string                   `json:"live_side,omitempty"`
+	LiveSizeBTC float64                  `json:"live_size_btc,omitempty"`
+	VerifiedAt  string                   `json:"verified_at"`
 }
 
 // completeReleasedTransaction marks a DEX-verified row complete — but only
@@ -148,6 +165,9 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 	if leg == nil {
 		return true, nil // no hedge to unwind
 	}
+	if hedgeCloseVerified(tx) {
+		return true, nil // already closed and reconciled flat on an earlier tick
+	}
 	if h.hedge == nil {
 		return false, fmt.Errorf("hedge close is not configured")
 	}
@@ -161,6 +181,9 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 	if hedgeResidualFlat(leg.sizeBTC - closed) {
 		live, err := h.liveHedgeLegPosition(ctx, leg)
 		if err != nil {
+			if errors.Is(err, cexaccount.ErrHedgeAccountIdentityMismatch) {
+				return false, h.parkHedgeClose(ctx, tx, "hedge_account_identity_mismatch", err.Error())
+			}
 			return false, err
 		}
 		if !hedgeLiveFlat(live) {
@@ -171,6 +194,9 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 	}
 
 	live, liveErr := h.liveHedgeLegPosition(ctx, leg)
+	if liveErr != nil && errors.Is(liveErr, cexaccount.ErrHedgeAccountIdentityMismatch) {
+		return false, h.parkHedgeClose(ctx, tx, "hedge_account_identity_mismatch", liveErr.Error())
+	}
 	if liveErr == nil && hedgeLiveFlat(live) {
 		h.recordCloseProof(tx, leg, closed, "live_flat", live)
 		if err := h.repo.UpdateTransaction(tx); err != nil {
@@ -203,6 +229,9 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 	}
 
 	if err := h.placeHedgeClose(ctx, tx, leg, size); err != nil {
+		if errors.Is(err, cexaccount.ErrHedgeAccountIdentityMismatch) {
+			return false, h.parkHedgeClose(ctx, tx, "hedge_account_identity_mismatch", err.Error())
+		}
 		var park *hedgeClosePark
 		if errors.As(err, &park) {
 			return false, h.parkHedgeClose(ctx, tx, park.kind, park.reason)
@@ -221,6 +250,9 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 	if hedgeResidualFlat(leg.sizeBTC - closed) {
 		live, err := h.liveHedgeLegPosition(ctx, leg)
 		if err != nil {
+			if errors.Is(err, cexaccount.ErrHedgeAccountIdentityMismatch) {
+				return false, h.parkHedgeClose(ctx, tx, "hedge_account_identity_mismatch", err.Error())
+			}
 			return false, err
 		}
 		if !hedgeLiveFlat(live) {
@@ -229,7 +261,9 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 		h.recordCloseProof(tx, leg, closed, "order_fills", live)
 		return true, h.repo.UpdateTransaction(tx)
 	}
-	if live, liveErr := h.liveHedgeLegPosition(ctx, leg); liveErr == nil && hedgeLiveFlat(live) {
+	if live, liveErr := h.liveHedgeLegPosition(ctx, leg); liveErr != nil && errors.Is(liveErr, cexaccount.ErrHedgeAccountIdentityMismatch) {
+		return false, h.parkHedgeClose(ctx, tx, "hedge_account_identity_mismatch", liveErr.Error())
+	} else if liveErr == nil && hedgeLiveFlat(live) {
 		h.recordCloseProof(tx, leg, closed, "live_flat", live)
 		if err := h.repo.UpdateTransaction(tx); err != nil {
 			return false, fmt.Errorf("persist hedge close verification: %w", err)
@@ -311,18 +345,25 @@ func (h *HealthChecker) placeHedgeClose(ctx context.Context, tx *db.Transaction,
 		}
 	}
 	clientID := hedgeCloseClientOrderID(tx.ID, attempt)
-	if err := h.recordHedgeCloseAttempt(tx, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: leg.venue}); err != nil {
+	if err := h.recordHedgeCloseAttempt(tx, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: leg.venue, Instrument: leg.instrument, Account: leg.account}); err != nil {
 		return fmt.Errorf("hedge close attempt %d not logged (client_order_id=%s): %v; parked without placing", attempt, clientID, err)
 	}
 
 	res, err := h.closeHedgeLeg(ctx, leg, hedgeCloseSide(leg.side), sizeBTC, clientID)
 	if err != nil {
+		if errors.Is(err, cexaccount.ErrHedgeAccountIdentityMismatch) {
+			return err
+		}
 		return h.reconcileCloseError(ctx, tx, leg, attempt, clientID, err)
 	}
 	if res == nil || strings.TrimSpace(res.OrderID) == "" {
 		return &hedgeClosePark{kind: "hedge_close_no_receipt", reason: fmt.Sprintf("hedge close attempt %d returned no order id on %s (client_order_id=%s); parked for review", attempt, leg.venue, clientID)}
 	}
-	_ = h.recordHedgeCloseAttempt(tx, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: leg.venue, OrderID: strings.TrimSpace(res.OrderID)})
+	acct := leg.account
+	if res.Account != nil && res.Account.IsPinned() {
+		acct = res.Account
+	}
+	_ = h.recordHedgeCloseAttempt(tx, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: leg.venue, Instrument: leg.instrument, Account: acct, OrderID: strings.TrimSpace(res.OrderID)})
 	h.confirmCloseFill(ctx, leg, clientID, res.OrderID)
 	return nil
 }
@@ -389,6 +430,12 @@ func (h *HealthChecker) recordHedgeCloseAttempt(tx *db.Transaction, attempt db.H
 			if strings.TrimSpace(attempt.Venue) != "" {
 				meta.HedgeCloseAttempts[i].Venue = strings.TrimSpace(attempt.Venue)
 			}
+			if strings.TrimSpace(attempt.Instrument) != "" {
+				meta.HedgeCloseAttempts[i].Instrument = strings.TrimSpace(attempt.Instrument)
+			}
+			if attempt.Account != nil && attempt.Account.IsPinned() {
+				meta.HedgeCloseAttempts[i].Account = attempt.Account
+			}
 			updated = true
 			break
 		}
@@ -412,6 +459,7 @@ func (h *HealthChecker) recordCloseProof(tx *db.Transaction, leg *hedgeOpenLeg, 
 	details := hedgeCloseDetails{
 		Venue:       leg.venue,
 		Instrument:  leg.instrument,
+		Account:     leg.account,
 		OpenSide:    leg.side,
 		CloseSide:   hedgeCloseSide(leg.side),
 		OpenSizeBTC: leg.sizeBTC,
@@ -419,6 +467,9 @@ func (h *HealthChecker) recordCloseProof(tx *db.Transaction, leg *hedgeOpenLeg, 
 		ResidualBTC: leg.sizeBTC - closedBTC,
 		Proof:       proof,
 		VerifiedAt:  verifiedAt.Format(time.RFC3339),
+	}
+	if details.Account == nil && live != nil && live.Account != nil && live.Account.IsPinned() {
+		details.Account = live.Account
 	}
 	if details.ResidualBTC < 0 {
 		details.ResidualBTC = 0
@@ -456,10 +507,11 @@ func hedgeOpenLegOf(tx *db.Transaction) (*hedgeOpenLeg, error) {
 	var instrument string
 	if hasOpen {
 		var open struct {
-			Instrument  string  `json:"instrument"`
-			Venue       string  `json:"venue"`
-			Side        string  `json:"side"`
-			BTCNotional float64 `json:"btc_notional"`
+			Instrument  string                   `json:"instrument"`
+			Venue       string                   `json:"venue"`
+			Side        string                   `json:"side"`
+			BTCNotional float64                  `json:"btc_notional"`
+			Account     *db.HedgeAccountIdentity `json:"account,omitempty"`
 		}
 		if err := json.Unmarshal(tx.CexCounterPositionOpenDetails, &open); err != nil {
 			return nil, fmt.Errorf("hedge open details are not parseable: %w", err)
@@ -469,6 +521,29 @@ func hedgeOpenLegOf(tx *db.Transaction) (*hedgeOpenLeg, error) {
 		leg.venue = strings.ToLower(strings.TrimSpace(open.Venue))
 		leg.side = strings.ToLower(strings.TrimSpace(open.Side))
 		leg.sizeBTC = open.BTCNotional
+		if open.Account != nil && open.Account.IsPinned() {
+			leg.account = open.Account
+		}
+	}
+	if leg.account == nil {
+		if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil {
+			if len(meta.TradeflowOrder) > 0 {
+				var snap struct {
+					HedgeAccount *db.HedgeAccountIdentity `json:"hedge_account,omitempty"`
+				}
+				if json.Unmarshal(meta.TradeflowOrder, &snap) == nil && snap.HedgeAccount != nil && snap.HedgeAccount.IsPinned() {
+					leg.account = snap.HedgeAccount
+				}
+			}
+			if leg.account == nil {
+				for i := len(meta.HedgeAttempts) - 1; i >= 0; i-- {
+					if meta.HedgeAttempts[i].Account != nil && meta.HedgeAttempts[i].Account.IsPinned() {
+						leg.account = meta.HedgeAttempts[i].Account
+						break
+					}
+				}
+			}
+		}
 	}
 	if leg.venue == "" {
 		leg.venue = hedgeVenueFromCex(tx.CexHedgingPosition)
@@ -532,6 +607,25 @@ func hedgeResidualFlat(residualBTC float64) bool {
 
 func hedgeLiveFlat(live *cexaccount.HedgeSnapshot) bool {
 	return live != nil && strings.EqualFold(live.Side, "flat") && live.SizeBTC == 0
+}
+
+// hedgeCloseVerified reports whether CexCounterPositionCloseDetails already
+// holds a durable verified hedge-close proof for this transaction.
+func hedgeCloseVerified(tx *db.Transaction) bool {
+	if tx == nil {
+		return false
+	}
+	raw := strings.TrimSpace(string(tx.CexCounterPositionCloseDetails))
+	if raw == "" || raw == "null" || raw == "{}" {
+		return false
+	}
+	var details hedgeCloseDetails
+	if err := json.Unmarshal(tx.CexCounterPositionCloseDetails, &details); err != nil {
+		return false
+	}
+	return (details.Proof == "order_fills" || details.Proof == "live_flat") &&
+		strings.TrimSpace(details.VerifiedAt) != "" &&
+		hedgeResidualFlat(details.ResidualBTC)
 }
 
 // hedgeCloseFillProven reports whether the venue confirms a close order

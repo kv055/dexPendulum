@@ -33,6 +33,7 @@ import (
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq2"
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
+	hhescrow "dexTakerController/internal/exchangeconnectors/dex/hodlhodl/escrow"
 	"dexTakerController/internal/exchangeconnectors/dex/mostro"
 	"dexTakerController/internal/exchangeconnectors/dex/robosats"
 	"dexTakerController/internal/healthcheck"
@@ -89,7 +90,7 @@ func main() {
 	hhEscrowPaymentPassword := envOr("HODLHODL_ESCROW_PAYMENT_PASSWORD", "")
 	mostroMnemonic := envOr("MOSTRO_MNEMONIC", "")
 	mostroIdentityLabel := envOr("MOSTRO_IDENTITY_LABEL", "default")
-	mostroRelays := splitCSV(envOr("MOSTRO_RELAYS", "wss://relay.mostro.network,wss://relay.mostro.services,wss://mostro-p2p.tech"))
+	mostroRelays := splitCSV(envOr("MOSTRO_RELAYS", "wss://relay.mostro.network,wss://nos.lol,wss://mostro-p2p.tech,wss://relay.damus.io,wss://relay.snort.social,wss://relay.primal.net"))
 	dexReleaseToken := envOr("DEX_RELEASE_WEBHOOK_TOKEN", "")
 	binanceBaseURL := envOr("BINANCE_API_BASE_URL", "")
 	binanceFuturesBaseURL := envOr("BINANCE_FUTURES_API_BASE_URL", "")
@@ -244,6 +245,9 @@ func main() {
 		log.Printf("warning: failed to load HodlHodl credentials from database: %v", err)
 		hh = hodlhodl.NewClient(hhBaseURL, "")
 	}
+	hh.WithCredentialLoader(func(loadCtx context.Context) (string, string, error) {
+		return hodlHodlCredentialsFromDB(loadCtx, repo)
+	})
 
 	// ── Bisq / RoboSats ──────────────────────────────────────────────────────
 	bq := bisq.NewClient(bisqGRPCHost, bisqAPIPassword)
@@ -611,10 +615,18 @@ func main() {
 			return nil, err
 		}
 		return client, nil
+	}).WithHodlHodlEscrowCheck(func() error {
+		if strings.TrimSpace(hhEscrowSeed) == "" || strings.TrimSpace(hhEscrowPaymentPassword) == "" {
+			return fmt.Errorf("HodlHodl escrow release secrets (HODLHODL_ESCROW_SEED / HODLHODL_ESCROW_PAYMENT_PASSWORD) are not configured")
+		}
+		if _, err := hhescrow.DecryptSeed(hhEscrowSeed, hhEscrowPaymentPassword); err != nil {
+			return fmt.Errorf("HodlHodl escrow seed could not be decrypted with HODLHODL_ESCROW_PAYMENT_PASSWORD: %w", err)
+		}
+		return nil
 	}).WithPeach(peachFactory)
 	preTradeChecker.SetDexConnections(dexConnections)
 	preTradeChecker.SetPaymentNotificationPolicy(preTradeSettingsRepo)
-	preTradeChecker.SetHedgeMargin(pretrade.HedgeMarginCheckerFunc(cexAccountService.CheckHedgeMargin))
+	preTradeChecker.SetHedgeMargin(cexAccountService)
 	cexAccountService.WithPreTradeChecker(preTradeChecker)
 	dexRelayWorker := dexrelay.NewWorker(repo, cexAccountService, btc, dexTaker, dexPaymentResolver).
 		WithAnomalyNotifier(anomalyNotifier)
@@ -634,7 +646,42 @@ func main() {
 			return cexAccountService.StreamHedgePositions(ctx, "coinbase_futures")
 		},
 	})
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		seen := make(map[string]string, 3)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				active := hedgeStreamManager.ActiveVenues()
+				if len(active) == 0 {
+					clear(seen)
+					continue
+				}
+				activeSet := make(map[string]bool, len(active))
+				for _, venue := range active {
+					activeSet[venue] = true
+					inst := cexAccountService.ActiveHedgeInstrument(ctx, venue)
+					if prev, ok := seen[venue]; ok && prev != "" && inst != "" && !strings.EqualFold(prev, inst) {
+						log.Printf("hedgestream: active instrument for %s changed %s -> %s; restarting stream", venue, prev, inst)
+						if err := hedgeStreamManager.Reset(venue); err != nil {
+							log.Printf("hedgestream: reset %s failed: %v", venue, err)
+						}
+					}
+					seen[venue] = inst
+				}
+				for venue := range seen {
+					if !activeSet[venue] {
+						delete(seen, venue)
+					}
+				}
+			}
+		}
+	}()
 	tradeFlow := tradeflow.New(cexAccountService, repo).
+		WithTradeLimits(limits).
 		WithDirectDestinationResolver(dexaccount.NewDirectResolver(bq)).
 		WithChainConfirmationSource(btc).
 		WithCapabilities(capabilityStore).
@@ -1108,7 +1155,11 @@ func main() {
 		startWorker(func() { tradeFlow.RunRefillWorker(ctx, healthcheckInterval) })
 		startWorker(func() { bisqExec.RunPeriodic(ctx, healthcheckInterval) })
 		if !limits.Enabled {
-			log.Println("new live trades paused (ENABLE_LIVE_TRADING=false); settlement and recovery workers remain active for drain mode")
+			if limits.MaxBTC <= 0 || limits.MaxTrades24h <= 0 {
+				log.Println("WARNING: new live trades blocked because MAX_TRADE_BTC or MAX_TRADES_24H is invalid; settlement and recovery workers remain active for existing exposure")
+			} else {
+				log.Println("new live trades paused (ENABLE_LIVE_TRADING=false); settlement and recovery workers remain active for drain mode")
+			}
 		}
 	} else {
 		log.Println("live trading and execution workers disabled; check ENABLE_AUTOMATED_TRADEFLOW_WORKERS, ENABLE_LIVE_TRADING, and exposure limits")
@@ -1328,19 +1379,27 @@ type exchangeAPIKeyRepo interface {
 	GetActiveAPIKeysForProvider(ctx context.Context, provider string) ([]db.APIKey, error)
 }
 
-func hodlHodlClientFromDB(ctx context.Context, repo exchangeAPIKeyRepo, baseURL string) (*hodlhodl.Client, error) {
+func hodlHodlCredentialsFromDB(ctx context.Context, repo exchangeAPIKeyRepo) (string, string, error) {
 	keys, err := repo.GetActiveAPIKeysForProvider(ctx, "HodlHodl")
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
 	for _, key := range keys {
 		apiKey := strings.TrimSpace(key.APIKey)
 		signatureKey := strings.TrimSpace(key.APISecret)
 		if apiKey != "" && signatureKey != "" {
-			return hodlhodl.NewClient(baseURL, apiKey).WithSignatureKey(signatureKey), nil
+			return apiKey, signatureKey, nil
 		}
 	}
-	return nil, fmt.Errorf("no active HodlHodl API credentials configured")
+	return "", "", fmt.Errorf("no active HodlHodl API credentials configured")
+}
+
+func hodlHodlClientFromDB(ctx context.Context, repo exchangeAPIKeyRepo, baseURL string) (*hodlhodl.Client, error) {
+	apiKey, signatureKey, err := hodlHodlCredentialsFromDB(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	return hodlhodl.NewClient(baseURL, apiKey).WithSignatureKey(signatureKey), nil
 }
 
 func robosatsAuthTokenFromDB(ctx context.Context, repo exchangeAPIKeyRepo) (string, error) {
@@ -1597,11 +1656,12 @@ func venuePolicyFromEnv() api.VenuePolicy {
 	return api.VenuePolicy{
 		Enforce: true,
 		AllowedDEX: map[string]bool{
-			string(db.DexBisq):     true,
-			string(db.DexRoboSats): true,
-			string(db.DexHodlHodl): enabled("ENABLE_HODLHODL_EXECUTION"),
-			string(db.DexMostro):   enabled("ENABLE_MOSTRO_EXECUTION"),
-			string(db.DexBisq2):    enabled("ENABLE_BISQ2_EXECUTION"),
+			string(db.DexBisq):         true,
+			string(db.DexRoboSats):     true,
+			string(db.DexHodlHodl):     enabled("ENABLE_HODLHODL_EXECUTION"),
+			string(db.DexMostro):       enabled("ENABLE_MOSTRO_EXECUTION"),
+			string(db.DexPeachBitcoin): enabled("ENABLE_PEACH_EXECUTION"),
+			string(db.DexBisq2):        enabled("ENABLE_BISQ2_EXECUTION"),
 		},
 		AllowedSpot: map[string]bool{
 			"binance":  true,
@@ -1621,9 +1681,16 @@ func tradeLimits() db.TradeLimits {
 	cap, err := strconv.ParseFloat(envOr("MAX_TRADE_BTC", "0.001"), 64)
 	count, countErr := strconv.Atoi(envOr("MAX_TRADES_24H", "3"))
 	valid := err == nil && countErr == nil && cap > 0 && !math.IsInf(cap, 0) && count > 0
-	workers := valid && enabled("ENABLE_AUTOMATED_TRADEFLOW_WORKERS")
+	// Keep settlement and recovery workers decoupled from exposure-limit
+	// validity so a config typo fails new trade admission closed without
+	// abandoning open hedges, pending BTC releases, or withdrawal recovery.
+	workers := enabled("ENABLE_AUTOMATED_TRADEFLOW_WORKERS")
+	if !valid {
+		cap = 0
+		count = 0
+	}
 	return db.TradeLimits{
-		Enabled:        workers && enabled("ENABLE_LIVE_TRADING"),
+		Enabled:        valid && workers && enabled("ENABLE_LIVE_TRADING"),
 		WorkersEnabled: workers,
 		MaxBTC:         cap,
 		MaxTrades24h:   count,

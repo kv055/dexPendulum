@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
 func TestRefreshLiveHubLoadsCompleteMultiFiatBookAndRetainsItOnFailure(t *testing.T) {
@@ -918,8 +918,7 @@ func TestInternalLiveOffersWSGate(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/internal/ws/live_offers"
 
 	// Missing header → 401 before the WS upgrade.
-	dialer := websocket.Dialer{}
-	_, resp, err := dialer.Dial(wsURL, nil)
+	_, resp, err := websocket.Dial(context.Background(), wsURL, nil)
 	if err == nil {
 		t.Fatalf("missing secret: dial succeeded, want failure")
 	}
@@ -929,7 +928,9 @@ func TestInternalLiveOffersWSGate(t *testing.T) {
 	resp.Body.Close()
 
 	// Wrong header → 401.
-	_, resp, err = dialer.Dial(wsURL, http.Header{"X-Internal-Secret": {"wrong"}})
+	_, resp, err = websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"X-Internal-Secret": {"wrong"}},
+	})
 	if err == nil {
 		t.Fatalf("wrong secret: dial succeeded, want failure")
 	}
@@ -939,14 +940,16 @@ func TestInternalLiveOffersWSGate(t *testing.T) {
 	resp.Body.Close()
 
 	// Correct header → upgrade completes (HTTP 101) and the connection is live.
-	conn, resp, err := dialer.Dial(wsURL, http.Header{"X-Internal-Secret": {"topsecret"}})
+	conn, resp, err := websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"X-Internal-Secret": {"topsecret"}},
+	})
 	if err != nil {
 		t.Fatalf("correct secret: dial failed: %v", err)
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("correct secret: status = %d, want %d", resp.StatusCode, http.StatusSwitchingProtocols)
 	}
-	conn.Close()
+	_ = conn.Close(websocket.StatusNormalClosure, "")
 
 	// Wait for the upgraded handler itself to return before cleanup restores
 	// globals. Subscriber-count polling can observe the initial zero value and

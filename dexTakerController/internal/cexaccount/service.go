@@ -473,82 +473,234 @@ func marketBuyLimit() float64 {
 // CheckSpotSize checks the gross buy before a DEX or wallet commitment.
 func (s *Service) CheckSpotSize(amount float64) error {
 	if !(amount > 0 && amount <= marketBuyLimit()) {
-		return fmt.Errorf("spot purchase outside configured BTC limits")
+		return fmt.Errorf("spot purchase %.8f BTC outside configured BTC limits (maximum %.8f BTC)", amount, marketBuyLimit())
 	}
 	return nil
 }
 
-const defaultBinanceSpotMaxSlippagePct = 1.5
+const defaultSpotMaxSlippagePct = 1.5
 
-func binanceSpotMaxSlippagePct() float64 {
-	raw := strings.TrimSpace(os.Getenv("BINANCE_SPOT_MAX_SLIPPAGE_PCT"))
-	if raw == "" {
-		return defaultBinanceSpotMaxSlippagePct
+func spotMaxSlippagePct(provider string) float64 {
+	var keys []string
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "binance":
+		keys = []string{"BINANCE_SPOT_MAX_SLIPPAGE_PCT", "SPOT_MAX_SLIPPAGE_PCT"}
+	case "kraken":
+		keys = []string{"KRAKEN_SPOT_MAX_SLIPPAGE_PCT", "SPOT_MAX_SLIPPAGE_PCT"}
+	case "coinbase":
+		keys = []string{"COINBASE_SPOT_MAX_SLIPPAGE_PCT", "SPOT_MAX_SLIPPAGE_PCT"}
+	default:
+		keys = []string{"SPOT_MAX_SLIPPAGE_PCT"}
 	}
-	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || !(v > 0) || math.IsInf(v, 0) {
-		return defaultBinanceSpotMaxSlippagePct
+	for _, key := range keys {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			continue
+		}
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || !(v > 0) || math.IsNaN(v) || math.IsInf(v, 0) {
+			return defaultSpotMaxSlippagePct
+		}
+		return v
 	}
-	return v
+	return defaultSpotMaxSlippagePct
 }
 
-// NormalizeSpotSize rounds a spot BTC buy quantity UP to the venue's LOT_SIZE
-// step increment (currently Binance) so the order size passed to CheckSpotSize
-// and MarketBuyBTC matches the exact quantity Binance will fill.
+// CheckBinanceWithdrawal checks the planned buy before committing wallet
+// funds, including the case where Binance charges its commission in BTC.
+func (s *Service) CheckBinanceWithdrawal(ctx context.Context, amountBTC, maxCommissionBTC, maxNetworkFeeBTC float64) error {
+	commission, err := withdrawalSats(maxCommissionBTC)
+	if err != nil {
+		return fmt.Errorf("invalid Binance commission reserve: %w", err)
+	}
+	fee, err := withdrawalSats(maxNetworkFeeBTC)
+	if err != nil {
+		return fmt.Errorf("invalid Binance withdrawal fee reserve: %w", err)
+	}
+	return s.checkBinanceWithdrawal(ctx, amountBTC, &binance.WithdrawalBudget{MaxCommissionSat: commission, MaxNetworkFeeSat: fee})
+}
+
+// Check using the withdrawal credentials, which may differ from the spot key.
+func (s *Service) checkBinanceWithdrawal(ctx context.Context, amountBTC float64, budget *binance.WithdrawalBudget) error {
+	_, key, err := s.spotAPIKeyFor(ctx, "Binance", PermWithdraw)
+	if err != nil {
+		return err
+	}
+	client := binance.NewClient(s.cfg.BinanceBaseURL, key.APIKey, key.APISecret)
+	sats, err := withdrawalSats(amountBTC)
+	if err != nil {
+		return err
+	}
+	return client.CheckBTCWithdrawal(ctx, sats, budget)
+}
+
+// NormalizeSpotSize rounds a spot BTC buy quantity UP to the venue's lot step
+// increment across all supported spot CEXs (Binance, Kraken, Coinbase) so the
+// order size passed to CheckSpotSize and MarketBuyBTC matches what the venue fills.
 func (s *Service) NormalizeSpotSize(ctx context.Context, rawProvider, fiatCurrency string, btcAmount float64) (float64, error) {
 	provider, err := CanonicalProvider(rawProvider)
 	if err != nil {
 		return 0, err
 	}
-	if !strings.EqualFold(provider, "binance") {
+	pair := marketBuyPair(provider, fiatCurrency)
+	switch strings.ToLower(provider) {
+	case "binance":
+		_, key, err := s.spotAPIKeyFor(ctx, provider, PermSpotTrading)
+		if err != nil {
+			return 0, err
+		}
+		client := binance.NewClient(s.cfg.BinanceBaseURL, key.APIKey, key.APISecret)
+		filter, err := client.GetSymbolFilter(ctx, pair)
+		if err != nil {
+			return 0, err
+		}
+		return binance.NormalizeOrderQty(btcAmount, filter)
+	case "kraken":
+		client := kraken.NewClient(s.cfg.KrakenBaseURL, "", "")
+		filter, err := client.GetAssetPair(ctx, pair)
+		if err != nil {
+			return 0, err
+		}
+		return kraken.NormalizeOrderQty(btcAmount, filter)
+	case "coinbase":
+		_, key, err := s.spotAPIKeyFor(ctx, provider, PermSpotTrading)
+		if err != nil {
+			return 0, err
+		}
+		client := coinbase.NewClient(s.cfg.CoinbaseBaseURL, key.APIKey, key.APISecret)
+		filter, err := client.GetProduct(ctx, pair)
+		if err != nil {
+			return 0, err
+		}
+		return coinbase.NormalizeOrderQty(btcAmount, filter)
+	default:
 		return btcAmount, nil
 	}
-	_, key, err := s.spotAPIKeyFor(ctx, provider, PermSpotTrading)
-	if err != nil {
-		return 0, err
-	}
-	pair := marketBuyPair(provider, fiatCurrency)
-	client := binance.NewClient(s.cfg.BinanceBaseURL, key.APIKey, key.APISecret)
-	filter, err := client.GetSymbolFilter(ctx, pair)
-	if err != nil {
-		return 0, err
-	}
-	return binance.NormalizeOrderQty(btcAmount, filter)
 }
 
 // QuerySpotOrder queries a previously submitted spot order by exchange order id
 // or client order id so recovery can confirm ambiguous timeouts without
-// double-buying. Currently implemented for Binance.
+// double-buying. Supported for Binance, Kraken, and Coinbase.
 func (s *Service) QuerySpotOrder(ctx context.Context, rawProvider, fiatCurrency, orderID, clientOrderID string) (*SpotOrderResult, error) {
 	provider, key, err := s.spotAPIKeyFor(ctx, rawProvider, PermSpotTrading)
 	if err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(provider, "binance") {
-		return nil, fmt.Errorf("spot order query by client id is not supported for %s", provider)
-	}
 	pair := marketBuyPair(provider, fiatCurrency)
-	client := binance.NewClient(s.cfg.BinanceBaseURL, key.APIKey, key.APISecret)
-	order, err := client.QueryOrder(ctx, pair, orderID, clientOrderID)
-	if err != nil {
-		return nil, err
+	quoteAsset := normalizeFiat(fiatCurrency)
+	orderID = strings.TrimSpace(orderID)
+	clientOrderID = strings.TrimSpace(clientOrderID)
+	if orderID == "" && clientOrderID == "" {
+		return nil, fmt.Errorf("spot order id or client order id is required")
 	}
-	exec, execErr := executionFromBinance(*order)
-	if execErr != nil {
-		exec = ExecutionDetail{OrderStatus: "unknown", PollIncomplete: true}
+
+	switch strings.ToLower(provider) {
+	case "binance":
+		client := binance.NewClient(s.cfg.BinanceBaseURL, key.APIKey, key.APISecret)
+		order, err := client.QueryOrder(ctx, pair, orderID, clientOrderID)
+		if err != nil {
+			return nil, err
+		}
+		exec, execErr := executionFromBinance(*order)
+		if execErr != nil {
+			exec = ExecutionDetail{OrderStatus: "unknown", PollIncomplete: true}
+		}
+		raw, _ := json.Marshal(order)
+		return &SpotOrderResult{
+			Provider:      provider,
+			Pair:          pair,
+			Side:          "BUY",
+			RequestedBTC:  exec.FilledBTC,
+			OrderID:       strconv.FormatInt(order.OrderID, 10),
+			ClientOrderID: order.ClientOrderID,
+			Status:        strings.ToLower(order.Status),
+			Execution:     &exec,
+			Raw:           raw,
+		}, nil
+	case "kraken":
+		client := kraken.NewClient(s.cfg.KrakenBaseURL, key.APIKey, key.APISecret)
+		var (
+			txID string
+			info kraken.OrderInfo
+		)
+		if orderID != "" {
+			orders, err := client.QueryOrders(ctx, orderID)
+			if err != nil {
+				return nil, err
+			}
+			got, ok := orders[orderID]
+			if !ok {
+				return nil, fmt.Errorf("kraken: spot order %q: %w", orderID, kraken.ErrSpotOrderNotFound)
+			}
+			txID, info = orderID, got
+		} else {
+			gotID, got, err := client.QueryOrderByClientID(ctx, clientOrderID)
+			if err != nil {
+				return nil, err
+			}
+			txID, info = gotID, got
+		}
+		exec, execErr := executionFromKraken(info, quoteAsset)
+		if execErr != nil {
+			exec = ExecutionDetail{OrderStatus: "unknown", PollIncomplete: true}
+		}
+		reqBTC := exec.FilledBTC
+		if parsedVol, pErr := parseKrakenFloat(info.Vol); pErr == nil && parsedVol > 0 {
+			reqBTC = parsedVol
+		}
+		raw, _ := json.Marshal(info)
+		cid := strings.TrimSpace(info.ClOrdID)
+		if cid == "" {
+			cid = clientOrderID
+		}
+		return &SpotOrderResult{
+			Provider:      provider,
+			Pair:          pair,
+			Side:          "BUY",
+			RequestedBTC:  reqBTC,
+			OrderID:       txID,
+			ClientOrderID: cid,
+			Status:        exec.OrderStatus,
+			Execution:     &exec,
+			Raw:           raw,
+		}, nil
+	case "coinbase":
+		client := coinbase.NewClient(s.cfg.CoinbaseBaseURL, key.APIKey, key.APISecret)
+		var (
+			order *coinbase.Order
+			qerr  error
+		)
+		if orderID != "" {
+			order, qerr = client.GetOrder(ctx, orderID)
+		} else {
+			order, qerr = client.QueryOrderByClientID(ctx, pair, clientOrderID)
+		}
+		if qerr != nil {
+			return nil, qerr
+		}
+		exec, execErr := executionFromCoinbase(*order, quoteAsset)
+		if execErr != nil {
+			exec = ExecutionDetail{OrderStatus: "unknown", PollIncomplete: true}
+		}
+		raw, _ := json.Marshal(order)
+		cid := strings.TrimSpace(order.ClientOrderID)
+		if cid == "" {
+			cid = clientOrderID
+		}
+		return &SpotOrderResult{
+			Provider:      provider,
+			Pair:          pair,
+			Side:          "BUY",
+			RequestedBTC:  exec.FilledBTC,
+			OrderID:       order.OrderID,
+			ClientOrderID: cid,
+			Status:        exec.OrderStatus,
+			Execution:     &exec,
+			Raw:           raw,
+		}, nil
+	default:
+		return nil, fmt.Errorf("spot order query is not supported for %s", provider)
 	}
-	raw, _ := json.Marshal(order)
-	return &SpotOrderResult{
-		Provider:      provider,
-		Pair:          pair,
-		Side:          "BUY",
-		RequestedBTC:  exec.FilledBTC,
-		OrderID:       strconv.FormatInt(order.OrderID, 10),
-		ClientOrderID: order.ClientOrderID,
-		Status:        strings.ToLower(order.Status),
-		Execution:     &exec,
-		Raw:           raw,
-	}, nil
 }
 
 // normalizeFiat upper-cases fiatCurrency and defaults it to "EUR" when blank.
@@ -592,8 +744,7 @@ func (s *Service) PreTradeCheck(ctx context.Context, p PreTradeParams) (*Report,
 	return &report, nil
 }
 
-// MarketBuyBTC places a market buy order for btcAmount of BTC on the given CEX provider,
-// pairing BTC against fiatCurrency. It is the trade-tracing "Start trade" action.
+// MarketBuyBTC places a price-bounded IOC buy for the approved BTC lot.
 //
 // Pre-trade validation is performed by TradeFlow before calling this execution
 // primitive. Keeping orchestration there makes this service responsible only
@@ -609,7 +760,39 @@ func (s *Service) MarketBuyBTCForRefill(ctx context.Context, btcAmount float64, 
 	return s.marketBuyBTC(ctx, btcAmount, p, false)
 }
 
-func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTradeParams, runPreTrade bool) (*SpotOrderResult, error) {
+// PreviewSpotBuy applies the same live lot, withdrawal, ask and limit checks
+// as submission, without posting an order. Submission repeats all checks.
+func (s *Service) PreviewSpotBuy(ctx context.Context, amount float64, p PreTradeParams) error {
+	_, err := s.marketBuyBTC(ctx, amount, p, true)
+	return err
+}
+
+func spotLimitPrice(provider, pair string, qty, ask float64, p PreTradeParams, normalize func(float64) (float64, error)) (float64, error) {
+	b := p.SpotBudget
+	ref := p.QuotedReferencePrice
+	if !(ref > 0 && ask > 0) || math.IsInf(ref, 0) || math.IsInf(ask, 0) {
+		return 0, fmt.Errorf("%s spot buy requires a valid reference price and ask", provider)
+	}
+	slippage := spotMaxSlippagePct(provider)
+	ceiling := ref * (1 + slippage/100)
+	if ask > ceiling {
+		return 0, fmt.Errorf("%s spot live ask %.2f on %s exceeds quoted reference price %.2f by more than %.2f%%", provider, ask, pair, ref, slippage)
+	}
+	if !(b.MaxPrice > 0 && b.MaxDebitFiat > 0 && qty > 0 && math.Abs(qty-b.QuantityBTC) < 1e-12) || math.IsInf(b.MaxPrice, 0) || math.IsInf(b.MaxDebitFiat, 0) {
+		return 0, fmt.Errorf("%s spot order is missing a budget for the normalized %.8f BTC lot", provider, qty)
+	}
+	ceiling = min(ceiling, b.MaxPrice, b.MaxDebitFiat/qty)
+	limit, err := normalize(ceiling)
+	if err != nil {
+		return 0, err
+	}
+	if !(limit > 0 && limit <= ceiling+1e-9 && ask <= limit) {
+		return 0, fmt.Errorf("%s spot live ask %.8f on %s cannot be filled within the approved price limit %.8f", provider, ask, pair, ceiling)
+	}
+	return limit, nil
+}
+
+func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTradeParams, preview bool) (*SpotOrderResult, error) {
 	if btcAmount <= 0 {
 		return nil, fmt.Errorf("btc_amount must be greater than zero")
 	}
@@ -619,15 +802,6 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 	if p.RequiredCapital <= 0 {
 		return nil, fmt.Errorf("required_capital must be greater than zero")
 	}
-	if runPreTrade {
-		if s.preTradeChecker == nil {
-			return nil, fmt.Errorf("pre-trade checker not configured")
-		}
-		if err := s.preTradeChecker.RunAll(ctx, p); err != nil {
-			return nil, err
-		}
-	}
-
 	provider, key, err := s.spotAPIKeyFor(ctx, p.Provider, PermSpotTrading)
 	if err != nil {
 		return nil, err
@@ -646,7 +820,36 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 	switch strings.ToLower(provider) {
 	case "kraken":
 		client := kraken.NewClient(s.cfg.KrakenBaseURL, key.APIKey, key.APISecret)
-		order, err := client.MarketBuy(ctx, pair, btcAmount)
+		filter, err := client.GetAssetPair(ctx, pair)
+		if err != nil {
+			return nil, fmt.Errorf("kraken spot pair rules (%s): %w", pair, err)
+		}
+		qty, err := kraken.NormalizeOrderQty(btcAmount, filter)
+		if err != nil {
+			return nil, err
+		}
+		if cap := marketBuyLimit(); !(qty <= cap) {
+			return nil, fmt.Errorf("normalized btc_amount %.8f exceeds the configured per-order cap of %.8f BTC", qty, cap)
+		}
+		ask, err := client.TickerAsk(ctx, pair)
+		if err != nil {
+			return nil, fmt.Errorf("kraken spot live ask (%s): %w", pair, err)
+		}
+		if filter.CostMin > 0 && qty*ask+1e-6 < filter.CostMin {
+			return nil, fmt.Errorf("kraken spot notional %.2f %s on %s is below minimum cost %.2f %s", qty*ask, quoteAsset, pair, filter.CostMin, quoteAsset)
+		}
+		maxLimitPrice, err := spotLimitPrice(provider, pair, qty, ask, p, func(ceiling float64) (float64, error) {
+			return kraken.NormalizeLimitPrice(ceiling, filter)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if preview {
+			return nil, nil
+		}
+		result.RequestedBTC = qty
+		result.ClientOrderID = strings.TrimSpace(p.SpotClientOrderID)
+		order, err := client.BuyWithOptions(ctx, pair, qty, maxLimitPrice, filter.PairDecimals, p.SpotClientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -672,6 +875,10 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		if cap := marketBuyLimit(); !(qty <= cap) {
 			return nil, fmt.Errorf("normalized btc_amount %.8f exceeds the configured per-order cap of %.8f BTC", qty, cap)
 		}
+		// A refill or resumed Bisq buy can run long after the original plan.
+		if err := s.CheckBinanceWithdrawal(ctx, qty, p.SpotBudget.MaxCommissionBTC, p.SpotBudget.MaxNetworkFeeBTC); err != nil {
+			return nil, err
+		}
 		ask, err := client.BookTickerAsk(ctx, pair)
 		if err != nil {
 			return nil, fmt.Errorf("binance spot live ask (%s): %w", pair, err)
@@ -679,15 +886,20 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		if filter.MinNotional > 0 && qty*ask+1e-6 < filter.MinNotional {
 			return nil, fmt.Errorf("binance spot notional %.2f %s on %s is below minimum notional %.2f %s", qty*ask, quoteAsset, pair, filter.MinNotional, quoteAsset)
 		}
-		if p.QuotedReferencePrice > 0 {
-			maxSlippagePct := binanceSpotMaxSlippagePct()
-			maxAsk := p.QuotedReferencePrice * (1.0 + maxSlippagePct/100.0)
-			if ask > maxAsk {
-				return nil, fmt.Errorf("binance spot live ask %.2f on %s exceeds quoted reference price %.2f by more than %.2f%%", ask, pair, p.QuotedReferencePrice, maxSlippagePct)
-			}
+		if !(filter.TickSize > 0) {
+			return nil, fmt.Errorf("binance spot price tick unavailable for %s", pair)
+		}
+		maxLimitPrice, err := spotLimitPrice(provider, pair, qty, ask, p, func(ceiling float64) (float64, error) {
+			return binance.NormalizeLimitPrice(ceiling, filter)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if preview {
+			return nil, nil
 		}
 		result.RequestedBTC = qty
-		order, err := client.MarketBuyWithClientID(ctx, pair, qty, p.SpotClientOrderID)
+		order, err := client.LimitIOCBuyWithClientID(ctx, pair, qty, maxLimitPrice, p.SpotClientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -705,7 +917,43 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		result.Execution = &exec
 	case "coinbase":
 		client := coinbase.NewClient(s.cfg.CoinbaseBaseURL, key.APIKey, key.APISecret)
-		order, err := client.MarketBuy(ctx, pair, btcAmount)
+		filter, err := client.GetProduct(ctx, pair)
+		if err != nil {
+			return nil, fmt.Errorf("coinbase spot product rules (%s): %w", pair, err)
+		}
+		qty, err := coinbase.NormalizeOrderQty(btcAmount, filter)
+		if err != nil {
+			return nil, err
+		}
+		if cap := marketBuyLimit(); !(qty <= cap) {
+			return nil, fmt.Errorf("normalized btc_amount %.8f exceeds the configured per-order cap of %.8f BTC", qty, cap)
+		}
+		ask, err := client.BestAsk(ctx, pair)
+		if err != nil {
+			if filter.Price > 0 {
+				ask = filter.Price
+			} else {
+				return nil, fmt.Errorf("coinbase spot live ask (%s): %w", pair, err)
+			}
+		}
+		if filter.QuoteMinSize > 0 && qty*ask+1e-6 < filter.QuoteMinSize {
+			return nil, fmt.Errorf("coinbase spot notional %.2f %s on %s is below minimum notional %.2f %s", qty*ask, quoteAsset, pair, filter.QuoteMinSize, quoteAsset)
+		}
+		if !(filter.QuoteIncrement > 0) {
+			return nil, fmt.Errorf("coinbase spot price increment unavailable for %s", pair)
+		}
+		maxLimitPrice, err := spotLimitPrice(provider, pair, qty, ask, p, func(ceiling float64) (float64, error) {
+			return coinbase.NormalizeLimitPrice(ceiling, filter)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if preview {
+			return nil, nil
+		}
+		result.RequestedBTC = qty
+		result.ClientOrderID = strings.TrimSpace(p.SpotClientOrderID)
+		order, err := client.BuyWithOptions(ctx, pair, qty, maxLimitPrice, p.SpotClientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -771,8 +1019,8 @@ func (s *Service) LNDPoolBalanceBTC(ctx context.Context, dex string) (float64, e
 // already been placed by this point, so exhausting the budget never fails the
 // overall request.
 const (
-	marketBuyPollMaxAttempts = 5
-	marketBuyPollDelay       = 400 * time.Millisecond
+	marketBuyPollMaxAttempts = 10
+	marketBuyPollDelay       = 500 * time.Millisecond
 )
 
 // pollUntilTerminal calls fetch repeatedly (up to maxAttempts times, sleeping delay
@@ -917,7 +1165,14 @@ func executionFromKraken(order kraken.OrderInfo, quoteAsset string) (ExecutionDe
 		OrderStatus: status,
 	}
 	if fee > 0 {
-		exec.Fees = []FeeLine{{Asset: quoteAsset, Amount: fee}}
+		feeAsset := quoteAsset
+		for _, flag := range strings.Split(strings.ToLower(order.OFlags), ",") {
+			if strings.TrimSpace(flag) == "fcib" {
+				feeAsset = "BTC"
+				break
+			}
+		}
+		exec.Fees = []FeeLine{{Asset: feeAsset, Amount: fee}}
 	}
 	return exec, nil
 }
@@ -958,6 +1213,9 @@ func executionFromBinance(order binance.OrderResponse) (ExecutionDetail, error) 
 			AverageRate: avgRate,
 			FilledFiat:  filledFiat,
 			OrderStatus: status,
+			// A FILLED summary without trades cannot prove commission.
+			// Retain totals for review, but never withdraw against it.
+			PollIncomplete: status == "filled",
 		}, nil
 	}
 
@@ -1016,11 +1274,15 @@ func executionFromCoinbase(order coinbase.Order, quoteAsset string) (ExecutionDe
 		return ExecutionDetail{}, err
 	}
 
+	status := normalizeOrderStatus(order.Status)
+	if status == "filled" && filledBTC == 0 {
+		status = "unknown"
+	}
 	exec := ExecutionDetail{
 		FilledBTC:   filledBTC,
 		AverageRate: avgRate,
 		FilledFiat:  avgRate * filledBTC,
-		OrderStatus: normalizeOrderStatus(order.Status),
+		OrderStatus: status,
 	}
 	if fee > 0 {
 		exec.Fees = []FeeLine{{Asset: quoteAsset, Amount: fee}}
@@ -1073,6 +1335,12 @@ func maxHedgeBTC() float64 {
 // A missing order may still be propagating and never authorizes a retry.
 var ErrHedgeOrderNotFound = cex.ErrFuturesOrderNotFound
 
+// ErrHedgeAccountIdentityMismatch is returned when the active API keys for a
+// futures venue cannot be proven to belong to the trade's pinned exchange
+// account. Settlement and recovery must park rather than inspect or close on a
+// different account.
+var ErrHedgeAccountIdentityMismatch = errors.New("hedge exchange account identity mismatch")
+
 // HedgeOpenResult is the normalized result of opening a perpetual hedge position.
 type HedgeOpenResult struct {
 	Venue       string  `json:"venue"`
@@ -1083,10 +1351,11 @@ type HedgeOpenResult struct {
 	// ClientOrderID is the per-trade idempotency key sent at placement. It is
 	// persisted with the trade so an ambiguous placement can be reconciled by
 	// id (QueryHedgeOrder) instead of by aggregate position size.
-	ClientOrderID string          `json:"client_order_id,omitempty"`
-	Status        string          `json:"status"`
-	SubmittedAt   string          `json:"submitted_at"`
-	Raw           json.RawMessage `json:"raw,omitempty"`
+	ClientOrderID string                   `json:"client_order_id,omitempty"`
+	Account       *db.HedgeAccountIdentity `json:"account,omitempty"`
+	Status        string                   `json:"status"`
+	SubmittedAt   string                   `json:"submitted_at"`
+	Raw           json.RawMessage          `json:"raw,omitempty"`
 }
 
 // HedgeOrderStatus is the normalized, order-level state of one hedge order: the
@@ -1112,28 +1381,74 @@ var supportedHedgeVenues = map[string]bool{
 	"binance_futures":  true,
 }
 
+// CheckHedgeSize checks a proposed quote without modifying the futures account.
+// For a 1:1 hedge, the spot lot and trade exposure must also fit after reserves.
+func (s *Service) CheckHedgeSize(ctx context.Context, venue, instrument string, size, available, spotOverhead float64) error {
+	capBTC := math.Min(maxHedgeBTC(), available)
+	if spotOverhead >= 0 {
+		capBTC = math.Min(capBTC, marketBuyLimit()-spotOverhead)
+	}
+	if strings.EqualFold(venue, "binance_futures") {
+		if instrument == "" {
+			instrument = s.ActiveHedgeInstrument(ctx, venue)
+		}
+		client := binance.NewFuturesClientWithBaseURL(s.cfg.BinanceFuturesBaseURL, "", "")
+		return client.CheckSizeWithin(ctx, instrument, size, capBTC)
+	}
+	if !(size > 0 && size <= capBTC) {
+		return fmt.Errorf("hedge %.8f BTC exceeds remaining allowance %.8f BTC", size, capBTC)
+	}
+	return s.CheckHedgeInstrumentFor(ctx, venue, instrument, size)
+}
+
 // CheckHedgeInstrument rejects an unusable hedge before committing spot capital.
 func (s *Service) CheckHedgeInstrument(ctx context.Context, venue string, size float64) error {
+	return s.CheckHedgeInstrumentFor(ctx, venue, "", size)
+}
+
+// CheckHedgeInstrumentFor validates a specific pinned futures instrument (or the
+// venue's active instrument when blank) and verifies the account is flat.
+func (s *Service) CheckHedgeInstrumentFor(ctx context.Context, venue, instrument string, size float64) error {
+	return s.CheckHedgeInstrumentForAccount(ctx, venue, instrument, size, nil)
+}
+
+// CheckHedgeInstrumentForAccount validates a specific pinned futures instrument
+// and verifies the pinned exchange account is flat before buying spot.
+func (s *Service) CheckHedgeInstrumentForAccount(ctx context.Context, venue, instrument string, size float64, account *db.HedgeAccountIdentity) error {
 	venue = strings.ToLower(strings.TrimSpace(venue))
+	if !supportedHedgeVenues[venue] {
+		return fmt.Errorf("unsupported hedge venue %q", venue)
+	}
 	if !(size > 0 && size <= maxHedgeBTC()) {
 		return fmt.Errorf("hedge size outside configured cap")
 	}
-	instrument := s.ActiveHedgeInstrument(ctx, venue)
+	resolvedInstrument := strings.ToUpper(strings.TrimSpace(instrument))
+	if resolvedInstrument == "" {
+		resolvedInstrument = s.ActiveHedgeInstrument(ctx, venue)
+	}
 	switch venue {
 	case "kraken_futures":
-		if err := kraken.NewFuturesClientWithBaseURL(s.cfg.KrakenFuturesBaseURL, "", "").WithInstrument(instrument).CheckInstrument(ctx, size); err != nil {
+		if err := kraken.NewFuturesClientWithBaseURL(s.cfg.KrakenFuturesBaseURL, "", "").WithInstrument(resolvedInstrument).CheckInstrument(ctx, size); err != nil {
 			return err
 		}
 	case "binance_futures":
-		key, err := s.futuresKey(ctx, venue)
+		key, _, err := s.resolveFuturesKeyForAccount(ctx, venue, account, false, false)
 		if err != nil {
 			return err
 		}
-		if err := binance.NewFuturesClientWithBaseURL(s.cfg.BinanceFuturesBaseURL, key.APIKey, key.APISecret).WithSymbol(instrument).CheckInstrument(ctx, instrument, size); err != nil {
+		if err := binance.NewFuturesClientWithBaseURL(s.cfg.BinanceFuturesBaseURL, key.APIKey, key.APISecret).WithSymbol(resolvedInstrument).CheckInstrument(ctx, resolvedInstrument, size); err != nil {
+			return err
+		}
+	case "coinbase_futures":
+		key, _, err := s.resolveFuturesKeyForAccount(ctx, venue, account, false, false)
+		if err != nil {
+			return err
+		}
+		if err := coinbase.NewFuturesClientWithBaseURL(s.cfg.CoinbaseINTXBaseURL, key.APIKey, key.APISecret, key.Passphrase).CheckInstrument(ctx, resolvedInstrument, size); err != nil {
 			return err
 		}
 	}
-	live, err := s.LiveHedgePositionForInstrument(ctx, venue, instrument)
+	live, err := s.liveHedgePosition(ctx, venue, resolvedInstrument, account, false)
 	if err != nil {
 		return err
 	}
@@ -1143,59 +1458,135 @@ func (s *Service) CheckHedgeInstrument(ctx context.Context, venue string, size f
 	return nil
 }
 
-// binanceFuturesMarginCushion multiplies initial margin by 1.15 to ensure
-// maintenance margin and funding headroom before opening a hedge.
-const binanceFuturesMarginCushion = 1.15
+// futuresMarginCushion multiplies initial margin by 1.15 to ensure maintenance
+// margin and funding headroom before opening a hedge on any futures venue.
+const futuresMarginCushion = 1.15
 
 // CheckHedgeMargin verifies the futures wallet has enough available margin for
 // the active hedge instrument before spot capital is spent in hedgefull mode.
-func (s *Service) CheckHedgeMargin(ctx context.Context, venue string, notionalBTC, leverage, _ float64) error {
-	venue = strings.ToLower(strings.TrimSpace(venue))
-	if venue != "binance_futures" || notionalBTC <= 0 {
-		return nil
-	}
-	key, err := s.futuresKey(ctx, venue)
-	if err != nil {
-		return err
-	}
-	instrument := s.ActiveHedgeInstrument(ctx, venue)
-	quoteAsset := "USDT"
-	if strings.HasSuffix(strings.ToUpper(instrument), "USDC") {
-		quoteAsset = "USDC"
-	}
-	client := binance.NewFuturesClientWithBaseURL(s.cfg.BinanceFuturesBaseURL, key.APIKey, key.APISecret).WithSymbol(instrument)
-	markPrice, err := client.MarkPrice(ctx, instrument)
-	if err != nil {
-		return err
-	}
-	available, err := client.AvailableMargin(ctx, quoteAsset)
-	if err != nil {
-		return err
-	}
-	// Match OpenHedge's integer leverage truncation (Binance Futures accepts
-	// integer leverage only) so pre-trade margin checks never pass on a
-	// fractional leverage that OpenHedge rounds down.
-	levInt := int(leverage)
-	if levInt < 1 {
-		levInt = 1
-	}
-	lev := float64(levInt)
-	required := (notionalBTC * markPrice / lev) * binanceFuturesMarginCushion
-	if available < required {
-		return fmt.Errorf("insufficient Binance Futures %s margin for %s: available %.2f %s, required %.2f %s (%.8f BTC @ %.2f / %.0fx + 15%% cushion)",
-			quoteAsset, instrument, available, quoteAsset, required, quoteAsset, notionalBTC, markPrice, lev)
-	}
-	return nil
+func (s *Service) CheckHedgeMargin(ctx context.Context, venue string, notionalBTC, leverage, refPrice float64) error {
+	return s.CheckHedgeMarginFor(ctx, venue, "", notionalBTC, leverage, refPrice)
 }
 
-// OpenHedge opens a perpetual hedge position on the given futures venue.
-// venue must be one of "kraken_futures", "coinbase_futures", "binance_futures".
-// side must be "short" or "long". btcNotional is the BTC amount to hedge.
-// clientOrderID is the caller's per-trade idempotency key: it is sent to the
-// venue (which enforces its uniqueness) and echoed back on the result so an
-// ambiguous placement — timeout, lost confirmation — can later be reconciled
-// by id instead of by aggregate position size.
+// CheckHedgeMarginFor verifies available futures margin for a pinned instrument
+// (or the active instrument when blank) across all supported futures venues.
+func (s *Service) CheckHedgeMarginFor(ctx context.Context, venue, instrument string, notionalBTC, leverage, refPrice float64) error {
+	return s.CheckHedgeMarginForAccount(ctx, venue, instrument, notionalBTC, leverage, refPrice, nil)
+}
+
+// CheckHedgeMarginForAccount verifies available futures margin on the exact
+// pinned exchange account (when supplied) before spot capital is spent.
+func (s *Service) CheckHedgeMarginForAccount(ctx context.Context, venue, instrument string, notionalBTC, leverage, _ float64, account *db.HedgeAccountIdentity) error {
+	venue = strings.ToLower(strings.TrimSpace(venue))
+	if notionalBTC <= 0 {
+		return nil
+	}
+	if !supportedHedgeVenues[venue] {
+		return fmt.Errorf("unsupported hedge venue %q for margin check", venue)
+	}
+	key, _, err := s.resolveFuturesKeyForAccount(ctx, venue, account, false, false)
+	if err != nil {
+		return err
+	}
+	resolvedInstrument := strings.ToUpper(strings.TrimSpace(instrument))
+	if resolvedInstrument == "" {
+		resolvedInstrument = s.ActiveHedgeInstrument(ctx, venue)
+	}
+	switch venue {
+	case "binance_futures":
+		quoteAsset := "USDT"
+		if strings.HasSuffix(resolvedInstrument, "USDC") {
+			quoteAsset = "USDC"
+		}
+		client := binance.NewFuturesClientWithBaseURL(s.cfg.BinanceFuturesBaseURL, key.APIKey, key.APISecret).WithSymbol(resolvedInstrument)
+		markPrice, err := client.MarkPrice(ctx, resolvedInstrument)
+		if err != nil {
+			return err
+		}
+		available, err := client.AvailableMargin(ctx, quoteAsset)
+		if err != nil {
+			return err
+		}
+		// Match OpenHedge's integer leverage truncation (Binance Futures accepts
+		// integer leverage only) so pre-trade margin checks never pass on a
+		// fractional leverage that OpenHedge rounds down.
+		levInt := int(leverage)
+		if levInt < 1 {
+			levInt = 1
+		}
+		lev := float64(levInt)
+		required := (notionalBTC * markPrice / lev) * futuresMarginCushion
+		if available < required {
+			return fmt.Errorf("insufficient Binance Futures %s margin for %s: available %.2f %s, required %.2f %s (%.8f BTC @ %.2f / %.0fx + 15%% cushion)",
+				quoteAsset, resolvedInstrument, available, quoteAsset, required, quoteAsset, notionalBTC, markPrice, lev)
+		}
+		return nil
+
+	case "kraken_futures":
+		client := kraken.NewFuturesClientWithBaseURL(s.cfg.KrakenFuturesBaseURL, key.APIKey, key.APISecret).WithInstrument(resolvedInstrument)
+		// Kraken's multi-collateral flexible-futures wallet reports availableMargin
+		// in USD, so price notional BTC against PF_XBTUSD (USD mark price).
+		usdMarkPrice, err := client.MarkPrice(ctx, "PF_XBTUSD")
+		if err != nil {
+			return err
+		}
+		availableUSD, err := client.AvailableMarginUSD(ctx)
+		if err != nil {
+			return err
+		}
+		lev := leverage
+		if lev < 1 {
+			lev = 1
+		}
+		requiredUSD := (notionalBTC * usdMarkPrice / lev) * futuresMarginCushion
+		if availableUSD < requiredUSD {
+			return fmt.Errorf("insufficient Kraken Futures USD margin for %s: available %.2f USD, required %.2f USD (%.8f BTC @ %.2f USD / %.2fx + 15%% cushion)",
+				resolvedInstrument, availableUSD, requiredUSD, notionalBTC, usdMarkPrice, lev)
+		}
+		return nil
+
+	case "coinbase_futures":
+		client := coinbase.NewFuturesClientWithBaseURL(s.cfg.CoinbaseINTXBaseURL, key.APIKey, key.APISecret, key.Passphrase)
+		markPrice, err := client.MarkPrice(ctx, resolvedInstrument)
+		if err != nil {
+			return err
+		}
+		availableUSD, err := client.AvailableMarginUSD(ctx)
+		if err != nil {
+			return err
+		}
+		lev := leverage
+		if lev < 1 {
+			lev = 1
+		}
+		requiredUSD := (notionalBTC * markPrice / lev) * futuresMarginCushion
+		if availableUSD < requiredUSD {
+			return fmt.Errorf("insufficient Coinbase Futures USD margin for %s: available %.2f USD, required %.2f USD (%.8f BTC @ %.2f USD / %.2fx + 15%% cushion)",
+				resolvedInstrument, availableUSD, requiredUSD, notionalBTC, markPrice, lev)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported hedge venue %q for margin check", venue)
+	}
+}
+
+// OpenHedge opens a perpetual hedge position on the given futures venue using
+// the venue's active hedge instrument.
 func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional, leverage float64, clientOrderID string) (*HedgeOpenResult, error) {
+	return s.OpenHedgeInstrument(ctx, venue, "", side, btcNotional, leverage, clientOrderID)
+}
+
+// OpenHedgeInstrument opens a perpetual hedge position on the specified pinned
+// instrument (or the venue's active instrument when instrument is blank).
+func (s *Service) OpenHedgeInstrument(ctx context.Context, venue, instrument, side string, btcNotional, leverage float64, clientOrderID string) (*HedgeOpenResult, error) {
+	return s.OpenHedgeForAccount(ctx, venue, instrument, side, btcNotional, leverage, clientOrderID, nil)
+}
+
+// OpenHedgeForAccount opens a perpetual hedge position on the exact pinned
+// instrument and exchange account (or resolves and pins the preferred futures
+// account when account is nil). The returned HedgeOpenResult always records
+// the pinned account identity used to place the order.
+func (s *Service) OpenHedgeForAccount(ctx context.Context, venue, instrument, side string, btcNotional, leverage float64, clientOrderID string, account *db.HedgeAccountIdentity) (*HedgeOpenResult, error) {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	side = strings.ToLower(strings.TrimSpace(side))
 	clientOrderID = strings.TrimSpace(clientOrderID)
@@ -1212,24 +1603,28 @@ func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional
 	if cap := maxHedgeBTC(); !(btcNotional <= cap) {
 		return nil, fmt.Errorf("btc_notional %.8f exceeds the configured per-order cap of %.8f BTC", btcNotional, cap)
 	}
-	key, err := s.futuresKey(ctx, venue)
+	key, resolvedAccount, err := s.resolveFuturesKeyForAccount(ctx, venue, account, false, true)
 	if err != nil {
 		return nil, err
 	}
-	instrument := s.ActiveHedgeInstrument(ctx, venue)
+	resolvedInstrument := strings.ToUpper(strings.TrimSpace(instrument))
+	if resolvedInstrument == "" {
+		resolvedInstrument = s.ActiveHedgeInstrument(ctx, venue)
+	}
 
 	result := &HedgeOpenResult{
 		Venue:         venue,
 		Side:          side,
 		BTCNotional:   btcNotional,
 		ClientOrderID: clientOrderID,
+		Account:       resolvedAccount,
 		SubmittedAt:   time.Now().UTC().Format(time.RFC3339),
 	}
 
 	switch venue {
 	case "kraken_futures":
-		client := kraken.NewFuturesClientWithBaseURL(s.cfg.KrakenFuturesBaseURL, key.APIKey, key.APISecret).WithInstrument(instrument)
-		order, err := client.PlaceOrder(ctx, instrument, side, btcNotional, clientOrderID)
+		client := kraken.NewFuturesClientWithBaseURL(s.cfg.KrakenFuturesBaseURL, key.APIKey, key.APISecret).WithInstrument(resolvedInstrument)
+		order, err := client.PlaceOrder(ctx, resolvedInstrument, side, btcNotional, clientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -1240,7 +1635,7 @@ func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional
 
 	case "coinbase_futures":
 		client := coinbase.NewFuturesClientWithBaseURL(s.cfg.CoinbaseINTXBaseURL, key.APIKey, key.APISecret, key.Passphrase)
-		order, err := client.PlaceOrder(ctx, instrument, side, btcNotional, clientOrderID)
+		order, err := client.PlaceOrder(ctx, resolvedInstrument, side, btcNotional, clientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -1250,18 +1645,18 @@ func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional
 		result.Raw = order.Raw
 
 	case "binance_futures":
-		client := binance.NewFuturesClientWithBaseURL(s.cfg.BinanceFuturesBaseURL, key.APIKey, key.APISecret).WithSymbol(instrument)
+		client := binance.NewFuturesClientWithBaseURL(s.cfg.BinanceFuturesBaseURL, key.APIKey, key.APISecret).WithSymbol(resolvedInstrument)
 		if err := client.CheckPositionMode(ctx); err != nil {
 			return nil, err
 		}
-		if err := client.EnsureIsolatedMargin(ctx, instrument); err != nil {
+		if err := client.EnsureIsolatedMargin(ctx, resolvedInstrument); err != nil {
 			return nil, err
 		}
 		lev := int(leverage)
 		if lev <= 0 {
 			lev = 1
 		}
-		order, err := client.PlaceOrder(ctx, instrument, side, btcNotional, lev, clientOrderID)
+		order, err := client.PlaceOrder(ctx, resolvedInstrument, side, btcNotional, lev, clientOrderID)
 		if err != nil {
 			return nil, err
 		}
@@ -1291,9 +1686,10 @@ type HedgeCloseResult struct {
 	OrderID     string  `json:"order_id"`
 	// ClientOrderID is the per-trade idempotency key sent at placement, echoed
 	// back so an ambiguous close can be reconciled by id (QueryHedgeOrder).
-	ClientOrderID string `json:"client_order_id,omitempty"`
-	Status        string `json:"status"`
-	SubmittedAt   string `json:"submitted_at"`
+	ClientOrderID string                   `json:"client_order_id,omitempty"`
+	Account       *db.HedgeAccountIdentity `json:"account,omitempty"`
+	Status        string                   `json:"status"`
+	SubmittedAt   string                   `json:"submitted_at"`
 	// ReduceOnly is always true: a close must only shrink the position, never
 	// grow or flip it — even when the requested size overshoots the live
 	// position (partial fills, another trade's close, manual intervention).
@@ -1313,6 +1709,14 @@ func (s *Service) CloseHedge(ctx context.Context, venue, side string, btcNotiona
 // instrument (or the venue's active instrument when instrument is blank) with a
 // reduce-only market order.
 func (s *Service) CloseHedgeInstrument(ctx context.Context, venue, instrument, side string, btcNotional float64, clientOrderID string) (*HedgeCloseResult, error) {
+	return s.CloseHedgeForAccount(ctx, venue, instrument, side, btcNotional, clientOrderID, nil)
+}
+
+// CloseHedgeForAccount closes a perpetual hedge position on the exact pinned
+// instrument and exchange account. If multiple active futures credentials exist
+// and no pinned account identity is supplied, it fails closed rather than
+// closing on an arbitrary account.
+func (s *Service) CloseHedgeForAccount(ctx context.Context, venue, instrument, side string, btcNotional float64, clientOrderID string, account *db.HedgeAccountIdentity) (*HedgeCloseResult, error) {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	side = strings.ToLower(strings.TrimSpace(side))
 	clientOrderID = strings.TrimSpace(clientOrderID)
@@ -1326,7 +1730,7 @@ func (s *Service) CloseHedgeInstrument(ctx context.Context, venue, instrument, s
 	if btcNotional <= 0 {
 		return nil, fmt.Errorf("btc_notional must be greater than zero")
 	}
-	key, err := s.futuresKey(ctx, venue)
+	key, resolvedAccount, err := s.resolveFuturesKeyForAccount(ctx, venue, account, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1340,6 +1744,7 @@ func (s *Service) CloseHedgeInstrument(ctx context.Context, venue, instrument, s
 		Side:          side,
 		BTCNotional:   btcNotional,
 		ClientOrderID: clientOrderID,
+		Account:       resolvedAccount,
 		SubmittedAt:   time.Now().UTC().Format(time.RFC3339),
 		ReduceOnly:    true,
 	}
@@ -1399,6 +1804,12 @@ func (s *Service) QueryHedgeOrder(ctx context.Context, venue, orderID, clientOrd
 // QueryHedgeOrderInstrument queries one hedge order on the specified instrument
 // (or the venue's active instrument when instrument is blank).
 func (s *Service) QueryHedgeOrderInstrument(ctx context.Context, venue, instrument, orderID, clientOrderID string) (*HedgeOrderStatus, error) {
+	return s.QueryHedgeOrderForAccount(ctx, venue, instrument, orderID, clientOrderID, nil)
+}
+
+// QueryHedgeOrderForAccount queries one hedge order on the pinned instrument
+// and exchange account.
+func (s *Service) QueryHedgeOrderForAccount(ctx context.Context, venue, instrument, orderID, clientOrderID string, account *db.HedgeAccountIdentity) (*HedgeOrderStatus, error) {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	if !supportedHedgeVenues[venue] {
 		return nil, fmt.Errorf("unsupported hedge venue %q", venue)
@@ -1406,7 +1817,7 @@ func (s *Service) QueryHedgeOrderInstrument(ctx context.Context, venue, instrume
 	if strings.TrimSpace(orderID) == "" && strings.TrimSpace(clientOrderID) == "" {
 		return nil, fmt.Errorf("order id or client order id is required")
 	}
-	key, err := s.futuresKey(ctx, venue)
+	key, _, err := s.resolveFuturesKeyForAccount(ctx, venue, account, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1445,9 +1856,10 @@ func (s *Service) QueryHedgeOrderInstrument(ctx context.Context, venue, instrume
 // venue. Unlike HedgePositions (which reads our own DB), this reflects the venue's
 // own books — so it can detect a position our records don't yet know about.
 type HedgeSnapshot struct {
-	Venue   string  `json:"venue"`
-	Side    string  `json:"side"` // long|short|flat
-	SizeBTC float64 `json:"size_btc"`
+	Venue   string                   `json:"venue"`
+	Side    string                   `json:"side"` // long|short|flat
+	SizeBTC float64                  `json:"size_btc"`
+	Account *db.HedgeAccountIdentity `json:"account,omitempty"`
 }
 
 // LiveHedgePosition queries the venue directly for the current hedge position
@@ -1459,11 +1871,23 @@ func (s *Service) LiveHedgePosition(ctx context.Context, venue string) (*HedgeSn
 // LiveHedgePositionForInstrument queries the venue directly for the current
 // hedge position on the specified instrument (or active instrument if blank).
 func (s *Service) LiveHedgePositionForInstrument(ctx context.Context, venue, instrument string) (*HedgeSnapshot, error) {
+	return s.LiveHedgePositionForAccount(ctx, venue, instrument, nil)
+}
+
+// LiveHedgePositionForAccount queries the venue directly for the current hedge
+// position on the pinned instrument and exchange account. When multiple active
+// futures keys exist and no pinned account is supplied, it fails closed so
+// settlement cannot misread a flat balance from another account.
+func (s *Service) LiveHedgePositionForAccount(ctx context.Context, venue, instrument string, account *db.HedgeAccountIdentity) (*HedgeSnapshot, error) {
+	return s.liveHedgePosition(ctx, venue, instrument, account, true)
+}
+
+func (s *Service) liveHedgePosition(ctx context.Context, venue, instrument string, account *db.HedgeAccountIdentity, requireUniqueIfUnpinned bool) (*HedgeSnapshot, error) {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	if !supportedHedgeVenues[venue] {
 		return nil, fmt.Errorf("unsupported hedge venue %q", venue)
 	}
-	key, err := s.futuresKey(ctx, venue)
+	key, resolvedAccount, err := s.resolveFuturesKeyForAccount(ctx, venue, account, requireUniqueIfUnpinned, requireUniqueIfUnpinned)
 	if err != nil {
 		return nil, err
 	}
@@ -1491,7 +1915,7 @@ func (s *Service) LiveHedgePositionForInstrument(ctx context.Context, venue, ins
 	if side == "" {
 		side = "flat"
 	}
-	return &HedgeSnapshot{Venue: venue, Side: side, SizeBTC: update.SizeBTC}, nil
+	return &HedgeSnapshot{Venue: venue, Side: side, SizeBTC: update.SizeBTC, Account: resolvedAccount}, nil
 }
 
 // StreamHedgePositions starts a venue position stream using the active
@@ -1518,6 +1942,22 @@ func (s *Service) StreamHedgePositions(ctx context.Context, venue string) (<-cha
 	}
 }
 
+// ResolveHedgeAccount resolves and pins the active futures API key and
+// underlying exchange account identity (when retrievable) for venue. Callers
+// should call this once at trade admission and thread the returned identity
+// through pre-trade checks, hedge open, recovery, and hedge close.
+func (s *Service) ResolveHedgeAccount(ctx context.Context, venue string) (*db.HedgeAccountIdentity, error) {
+	venue = strings.ToLower(strings.TrimSpace(venue))
+	if !supportedHedgeVenues[venue] {
+		return nil, fmt.Errorf("unsupported hedge venue %q", venue)
+	}
+	_, identity, err := s.resolveFuturesKeyForAccount(ctx, venue, nil, false, true)
+	if err != nil {
+		return nil, err
+	}
+	return identity, nil
+}
+
 func (s *Service) futuresKey(ctx context.Context, venue string) (db.APIKey, error) {
 	switch venue {
 	case "kraken_futures":
@@ -1531,6 +1971,218 @@ func (s *Service) futuresKey(ctx context.Context, venue string) (db.APIKey, erro
 	default:
 		return db.APIKey{}, fmt.Errorf("unsupported hedge venue %q", venue)
 	}
+}
+
+func (s *Service) eligibleFuturesKeys(ctx context.Context, venue string) ([]db.APIKey, error) {
+	var provider string
+	switch venue {
+	case "kraken_futures":
+		provider = "Kraken"
+	case "binance_futures":
+		provider = "Binance"
+	case "coinbase_futures":
+		provider = "Coinbase"
+	default:
+		return nil, fmt.Errorf("unsupported hedge venue %q", venue)
+	}
+	keys, err := s.repo.GetActiveAPIKeysForProvider(ctx, provider)
+	if err != nil {
+		return nil, err
+	}
+	var granted, fallback []db.APIKey
+	for _, key := range keys {
+		if strings.TrimSpace(key.APIKey) == "" || strings.TrimSpace(key.APISecret) == "" {
+			continue
+		}
+		if venue == "coinbase_futures" && strings.TrimSpace(key.Passphrase) == "" {
+			continue
+		}
+		perms := keyPermissionsMap(key)
+		if perms != nil {
+			if perms[PermHedgePositions] == PermGranted {
+				granted = append(granted, key)
+				continue
+			}
+			// Explicitly denied keys cannot trade futures on this venue; ignore
+			// complementary spot-only keys when checking futures key uniqueness.
+			if perms[PermHedgePositions] == PermDenied {
+				continue
+			}
+		}
+		fallback = append(fallback, key)
+	}
+	if len(granted) > 0 {
+		return granted, nil
+	}
+	return fallback, nil
+}
+
+func (s *Service) probeFuturesAccountIdentity(ctx context.Context, venue string, key db.APIKey) (string, string, error) {
+	switch venue {
+	case "kraken_futures":
+		info, err := kraken.NewFuturesClientWithBaseURL(s.cfg.KrakenFuturesBaseURL, key.APIKey, key.APISecret).CheckAPIKey(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		if uid := strings.TrimSpace(info.AccountUID); uid != "" {
+			return "kraken:" + uid, "kraken_futures_check", nil
+		}
+		return "", "", nil
+	case "coinbase_futures":
+		ids, err := coinbase.NewFuturesClientWithBaseURL(s.cfg.CoinbaseINTXBaseURL, key.APIKey, key.APISecret, key.Passphrase).ListPortfolios(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		if len(ids) > 0 && strings.TrimSpace(ids[0]) != "" {
+			return "coinbase_intx:" + strings.TrimSpace(ids[0]), "coinbase_intx_portfolio", nil
+		}
+		return "", "", nil
+	case "binance_futures":
+		// Binance USD-M Futures (/fapi/*) does not expose an account UID; only
+		// Spot /api/v3/account returns uid. Avoid calling production Binance
+		// Spot when tests configure only a mock Binance Futures base URL.
+		if strings.TrimSpace(s.cfg.BinanceBaseURL) == "" && strings.TrimSpace(s.cfg.BinanceFuturesBaseURL) != "" {
+			return "", "", nil
+		}
+		info, err := binance.NewClient(s.cfg.BinanceBaseURL, key.APIKey, key.APISecret).AccountInfo(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		if info != nil && info.UID > 0 {
+			return fmt.Sprintf("binance:%d", info.UID), "binance_spot_account", nil
+		}
+		return "", "", nil
+	default:
+		return "", "", fmt.Errorf("unsupported hedge venue %q", venue)
+	}
+}
+
+func (s *Service) identityForKey(ctx context.Context, venue string, key db.APIKey) *db.HedgeAccountIdentity {
+	id := &db.HedgeAccountIdentity{
+		APIKeyID:       key.ID,
+		KeyFingerprint: db.APIKeyFingerprint(key.APIKey),
+	}
+	if accountID, source, err := s.probeFuturesAccountIdentity(ctx, venue, key); err == nil && accountID != "" {
+		id.AccountID = accountID
+		id.AccountIDSource = source
+	}
+	return id
+}
+
+func (s *Service) resolveFuturesKeyForAccount(ctx context.Context, venue string, pinned *db.HedgeAccountIdentity, requireUniqueIfUnpinned, probeIdentity bool) (db.APIKey, *db.HedgeAccountIdentity, error) {
+	if pinned == nil || !pinned.IsPinned() {
+		if requireUniqueIfUnpinned {
+			eligible, err := s.eligibleFuturesKeys(ctx, venue)
+			if err != nil {
+				return db.APIKey{}, nil, err
+			}
+			if len(eligible) > 1 {
+				// Multiple active futures keys exist and the trade did not pin
+				// an account identity. Only proceed if every key proves the
+				// exact same underlying exchange account.
+				var commonAccountID, commonSource string
+				for i, k := range eligible {
+					accountID, source, probeErr := s.probeFuturesAccountIdentity(ctx, venue, k)
+					if probeErr != nil || accountID == "" {
+						return db.APIKey{}, nil, fmt.Errorf("%w: %d active %s futures keys exist and trade has no pinned account identity (unable to verify keys share one underlying account)", ErrHedgeAccountIdentityMismatch, len(eligible), venue)
+					}
+					if i == 0 {
+						commonAccountID, commonSource = accountID, source
+					} else if accountID != commonAccountID {
+						return db.APIKey{}, nil, fmt.Errorf("%w: %d active %s futures keys belong to different exchange accounts (%s vs %s) and trade has no pinned account identity", ErrHedgeAccountIdentityMismatch, len(eligible), venue, commonAccountID, accountID)
+					}
+				}
+				return eligible[0], &db.HedgeAccountIdentity{
+					APIKeyID:        eligible[0].ID,
+					KeyFingerprint:  db.APIKeyFingerprint(eligible[0].APIKey),
+					AccountID:       commonAccountID,
+					AccountIDSource: commonSource,
+				}, nil
+			}
+		}
+		key, err := s.futuresKey(ctx, venue)
+		if err != nil {
+			return db.APIKey{}, nil, err
+		}
+		if !probeIdentity {
+			return key, &db.HedgeAccountIdentity{
+				APIKeyID:       key.ID,
+				KeyFingerprint: db.APIKeyFingerprint(key.APIKey),
+			}, nil
+		}
+		return key, s.identityForKey(ctx, venue, key), nil
+	}
+
+	eligible, err := s.eligibleFuturesKeys(ctx, venue)
+	if err != nil {
+		return db.APIKey{}, nil, err
+	}
+	if len(eligible) == 0 {
+		return db.APIKey{}, nil, fmt.Errorf("%w: no active %s futures API keys available for pinned account", ErrHedgeAccountIdentityMismatch, venue)
+	}
+
+	pinnedFP := strings.TrimSpace(pinned.KeyFingerprint)
+	pinnedAccountID := strings.TrimSpace(pinned.AccountID)
+
+	// 1. Prefer the exact pinned API key (verifying its fingerprint if recorded
+	// so an in-place credential overwrite cannot silently switch accounts).
+	for _, key := range eligible {
+		keyMatch := false
+		if pinned.APIKeyID > 0 {
+			keyMatch = key.ID == pinned.APIKeyID
+			if keyMatch && pinnedFP != "" && db.APIKeyFingerprint(key.APIKey) != pinnedFP {
+				keyMatch = false
+			}
+		} else if pinnedFP != "" {
+			keyMatch = db.APIKeyFingerprint(key.APIKey) == pinnedFP
+		}
+		if !keyMatch {
+			continue
+		}
+		if pinnedAccountID != "" {
+			accountID, source, probeErr := s.probeFuturesAccountIdentity(ctx, venue, key)
+			if probeErr != nil || accountID == "" {
+				return db.APIKey{}, nil, fmt.Errorf("%w: cannot verify underlying %s account identity for pinned key %d (expected %s): %v", ErrHedgeAccountIdentityMismatch, venue, key.ID, pinnedAccountID, probeErr)
+			}
+			if accountID != pinnedAccountID {
+				return db.APIKey{}, nil, fmt.Errorf("%w: pinned %s key %d resolved to account %s, expected %s", ErrHedgeAccountIdentityMismatch, venue, key.ID, accountID, pinnedAccountID)
+			}
+			return key, &db.HedgeAccountIdentity{
+				APIKeyID:        key.ID,
+				KeyFingerprint:  db.APIKeyFingerprint(key.APIKey),
+				AccountID:       accountID,
+				AccountIDSource: source,
+			}, nil
+		}
+		return key, &db.HedgeAccountIdentity{
+			APIKeyID:        key.ID,
+			KeyFingerprint:  db.APIKeyFingerprint(key.APIKey),
+			AccountID:       pinned.AccountID,
+			AccountIDSource: pinned.AccountIDSource,
+		}, nil
+	}
+
+	// 2. Pinned key was rotated/deactivated/overwritten: allow a replacement
+	// key ONLY when both the trade and the replacement key prove the exact same
+	// underlying exchange account identity.
+	if pinnedAccountID == "" {
+		return db.APIKey{}, nil, fmt.Errorf("%w: pinned %s API key %d is no longer active and no verified underlying account identity was recorded; refusing to switch credentials", ErrHedgeAccountIdentityMismatch, venue, pinned.APIKeyID)
+	}
+	for _, key := range eligible {
+		accountID, source, probeErr := s.probeFuturesAccountIdentity(ctx, venue, key)
+		if probeErr != nil || accountID == "" {
+			continue
+		}
+		if accountID == pinnedAccountID {
+			return key, &db.HedgeAccountIdentity{
+				APIKeyID:        key.ID,
+				KeyFingerprint:  db.APIKeyFingerprint(key.APIKey),
+				AccountID:       accountID,
+				AccountIDSource: source,
+			}, nil
+		}
+	}
+	return db.APIKey{}, nil, fmt.Errorf("%w: no active %s API key matches pinned account %s; refusing to operate on a different account", ErrHedgeAccountIdentityMismatch, venue, pinnedAccountID)
 }
 
 // coinbaseFuturesKey prefers an INTX passphrase key that granted hedge_positions on
@@ -1924,6 +2576,14 @@ func (s *Service) WithdrawSpotToLND(ctx context.Context, rawProvider string, amo
 	switch strings.ToLower(provider) {
 	case "binance":
 		client := binance.NewClient(s.cfg.BinanceBaseURL, key.APIKey, key.APISecret)
+		// A BTC-denominated commission can reduce the withdrawal after the fill.
+		sats, err := withdrawalSats(amountBTC)
+		if err != nil {
+			return nil, err
+		}
+		if err := client.CheckBTCWithdrawal(ctx, sats, nil); err != nil {
+			return nil, err
+		}
 		bridge := lnd.NewWalletExchangeBridge(s.lnd, lnd.NewBinanceBridge(client))
 		return bridge.WithdrawFromExchangeToLND(ctx, lnd.WithdrawFromExchangeRequest{
 			Coin:            "BTC",

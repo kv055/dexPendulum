@@ -133,15 +133,59 @@ type counterpartyEnvelope struct {
 func (p *PaymentResolver) FetchCounterparty(ctx context.Context, exchange string, execution map[string]any) (json.RawMessage, error) {
 	switch styleFor(exchange) {
 	case styleStructured:
-		if db.DexPlatformFromSlug(exchange) == db.DexPeachBitcoin {
+		switch db.DexPlatformFromSlug(exchange) {
+		case db.DexPeachBitcoin:
 			return p.fetchPeach(ctx, exchange, execution)
+		case db.DexHodlHodl:
+			return p.fetchHodlHodl(ctx, exchange, execution)
+		case db.DexBisq:
+			return p.fetchBisq(ctx, exchange, execution)
+		default:
+			return nil, fmt.Errorf("dexaccount: structured counterparty fetch unsupported for exchange %q", exchange)
 		}
-		return p.fetchBisq(ctx, exchange, execution)
 	case styleChat:
 		return nil, fmt.Errorf("dexaccount: %q uses the chat flow; call CaptureChatPayment", exchange)
 	default:
 		return nil, fmt.Errorf("dexaccount: counterparty payment fetch unsupported for exchange %q", exchange)
 	}
+}
+
+func (p *PaymentResolver) fetchHodlHodl(ctx context.Context, exchange string, execution map[string]any) (json.RawMessage, error) {
+	if p.hodlhodl == nil {
+		return nil, fmt.Errorf("hodlhodl client is not configured")
+	}
+	contractID := StringField(execution, "contract_id")
+	if contractID == "" {
+		return nil, fmt.Errorf("hodlhodl: contract_id missing from execution")
+	}
+	contract, err := p.hodlhodl.GetContract(ctx, contractID)
+	if err != nil {
+		return nil, fmt.Errorf("hodlhodl: get contract %s: %w", contractID, err)
+	}
+	if contract == nil {
+		return nil, fmt.Errorf("hodlhodl: contract %s not found", contractID)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"contract_id":   contract.ID,
+		"status":        contract.Status,
+		"value":         contract.Value,
+		"currency_code": contract.CurrencyCode,
+		"counterparty": map[string]any{
+			"login":         contract.Counterparty.Login,
+			"online_status": contract.Counterparty.OnlineStatus,
+			"rating":        contract.Counterparty.Rating,
+			"trades_count":  contract.Counterparty.TradesCount,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(counterpartyEnvelope{
+		Exchange:  exchange,
+		Source:    "hodlhodl_contract",
+		FetchedAt: time.Now().UTC(),
+		Raw:       raw,
+	})
 }
 
 func (p *PaymentResolver) fetchBisq(ctx context.Context, exchange string, execution map[string]any) (json.RawMessage, error) {

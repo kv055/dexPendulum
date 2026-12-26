@@ -11,6 +11,7 @@ import (
 
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
+	"dexTakerController/internal/pretrade"
 	"dexTakerController/internal/tradeflow"
 )
 
@@ -144,7 +145,11 @@ func (w fakeWhitelist) WhitelistedBTCAddresses(context.Context, string) ([]strin
 	return w.addrs, nil
 }
 
-type recordingRunner struct{ orders []tradeflow.Order }
+type recordingRunner struct {
+	orders     []tradeflow.Order
+	preview    tradeflow.Order
+	previewErr error
+}
 
 func (r *recordingRunner) Run(_ context.Context, order tradeflow.Order) (*tradeflow.Result, error) {
 	r.orders = append(r.orders, order)
@@ -193,6 +198,9 @@ func TestQuoteAndAcceptUseDaemonAmounts(t *testing.T) {
 	}
 	if quoted.TotalToPaySats != 1_160_000 || quoted.FiatAmount != 550 {
 		t.Fatalf("quote = %+v", quoted)
+	}
+	if runner.preview.BisqPlan == nil || runner.preview.BisqPlan.TotalToPaySats != 1160000 || runner.preview.BisqPlan.MaxCexFiatSpend != 725 || runner.preview.RequiredBTCLiquidity != .0116 {
+		t.Fatalf("preview missed the authoritative Bisq funding plan: %+v", runner.preview)
 	}
 	if quoted.Limits.MaxCexFiatSpend != 725 {
 		t.Fatalf("client capital was trusted: %+v", quoted.Limits)
@@ -358,4 +366,44 @@ func TestQuoteRejectsUnsyncedDaemonAndSizesDynamicHedgelessFee(t *testing.T) {
 	if q.HedgelessFeeSats != 7500 || q.Limits.MaxFundingFeeSats != 7500 {
 		t.Fatalf("dynamic hedgeless fee = %d / %d, want 7500", q.HedgelessFeeSats, q.Limits.MaxFundingFeeSats)
 	}
+}
+
+func TestQuoteAccepts4DecimalVolumeAsLongFromRequoteBisq(t *testing.T) {
+	store := newFakeStore()
+	store.mapping = &db.BisqPaymentAccountMapping{LocalAccountID: 7, BisqPaymentAccountID: "acct-9", PaymentMethodName: "SEPA", Currency: "EUR"}
+	store.dest = &db.BisqFundingDestination{Address: "bc1qdesignated", IsActive: true}
+	// VolumeAsLong=5_000_051 -> RequoteBisq returns 500.0051, while FiatAmountFromVolumeAsLong rounds to 500.01.
+	daemon := &fakeDaemon{
+		capable:  true,
+		accounts: []bisq.PaymentAccount{{ID: "acct-9", PaymentMethodID: "SEPA", TradeCurrency: "EUR"}},
+		quote: &bisq.TakeOfferQuote{
+			OfferID: "offer-subcent", PaymentAccountID: "acct-9", CurrencyCode: "EUR", IsBuyOffer: true, IsCurrencyForTakerFeeBtc: true,
+			TradeAmountSats: 1_000_000, SecurityDepositSats: 150_000, TakerFeeSats: 8_000,
+			MiningFeeSats: 2_000, TotalToPaySats: 1_160_000, VolumeAsLong: 5_000_051, Volume: "500.0051 EUR",
+		},
+	}
+	runner := &recordingRunner{}
+	svc := New(daemon, store, fakeWhitelist{addrs: []string{"bc1qdesignated"}}, runner).
+		WithRouteQuoter(fakeRouteQuoter{})
+	req := QuoteRequest{
+		OfferID: "offer-subcent", BTCAmountSats: 1_000_000, TradeMode: "hedgefull_single_collateral",
+		PaymentMethod: "SEPA", FiatCurrency: "EUR", Provider: "binance", ResolvedRoute: testRoute(),
+	}
+	runner.previewErr = errors.New("no feasible hedge")
+	if _, err := svc.Quote(t.Context(), req); err == nil || !strings.Contains(err.Error(), "no feasible hedge") || len(store.quotes) != 0 {
+		t.Fatalf("infeasible Bisq quote persisted or returned: %v", err)
+	}
+	runner.previewErr = nil
+	q, err := svc.Quote(t.Context(), req)
+	if err != nil {
+		t.Fatalf("Quote rejected valid 4-decimal VolumeAsLong: %v", err)
+	}
+	if q.FiatAmount != 500.01 {
+		t.Fatalf("FiatAmount = %.4f, want 500.01", q.FiatAmount)
+	}
+}
+
+func (r *recordingRunner) CheckFeasibility(_ context.Context, o tradeflow.Order, _ *pretrade.Report) error {
+	r.preview = o
+	return r.previewErr
 }

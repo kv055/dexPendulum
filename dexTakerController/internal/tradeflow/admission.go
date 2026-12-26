@@ -16,10 +16,18 @@ func BeginTrade(ctx context.Context, gate TradeGate, order Order) (func(), error
 	if gate == nil || order.TransactionID != 0 {
 		return func() {}, nil
 	}
+	size, err := tradeExposure(order)
+	if err != nil {
+		return nil, err
+	}
+	return gate.BeginTrade(ctx, size)
+}
+
+func tradeExposure(order Order) (float64, error) {
 	size := order.BTCAmount
 	for _, v := range []float64{order.BTCAmount, order.RequiredBTCLiquidity, order.SecurityDepositBTC, order.HedgeNotionalBTC, order.CEXWithdrawalFeeBTC, order.SwapSafetyHeadroomBTC} {
 		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil, fmt.Errorf("invalid trade exposure")
+			return 0, fmt.Errorf("invalid trade exposure")
 		}
 	}
 	size = math.Max(size+order.SecurityDepositBTC, order.RequiredBTCLiquidity)
@@ -28,10 +36,10 @@ func BeginTrade(ctx context.Context, gate TradeGate, order Order) (func(), error
 	}
 	if order.ResolvedRoute != nil && order.ResolvedRoute.UsesLightning() {
 		if routingFeeLimit(order) < 0 {
-			return nil, fmt.Errorf("invalid routing fee limit")
+			return 0, fmt.Errorf("invalid routing fee limit")
 		}
 		size += float64(routingFeeLimit(order)) / 1e8
 	}
 	size += order.CEXWithdrawalFeeBTC + order.SwapSafetyHeadroomBTC
-	return gate.BeginTrade(ctx, math.Max(size, order.HedgeNotionalBTC))
+	return math.Max(size, order.HedgeNotionalBTC), nil
 }

@@ -74,15 +74,26 @@ type PeachPayoutStore interface {
 
 // Service computes connection status.
 type Service struct {
-	store    Store
-	bisq     BisqAccounts
-	hodlhodl HodlHodlFactory
-	peach    PeachFactory
+	store             Store
+	bisq              BisqAccounts
+	hodlhodl          HodlHodlFactory
+	hodlhodlEscrowChk func() error
+	peach             PeachFactory
 }
 
 // New creates a Service. bisq and hodlhodl may be nil when not configured.
 func New(store Store, bisqAccounts BisqAccounts, hodlhodlFactory HodlHodlFactory) *Service {
 	return &Service{store: store, bisq: bisqAccounts, hodlhodl: hodlhodlFactory}
+}
+
+// WithHodlHodlEscrowCheck attaches a pre-trade validator ensuring the local
+// HodlHodl escrow seed and payment password are configured and decryptable
+// before a trade commits CEX/escrow funds.
+func (s *Service) WithHodlHodlEscrowCheck(fn func() error) *Service {
+	if s != nil {
+		s.hodlhodlEscrowChk = fn
+	}
+	return s
 }
 
 // WithPeach attaches the Peach Bitcoin client factory used to check Peach
@@ -639,6 +650,11 @@ func (s *Service) CheckConnection(ctx context.Context, dex, method, currency str
 			return fmt.Errorf("%s", problem)
 		}
 	case db.DexHodlHodl:
+		if s.hodlhodlEscrowChk != nil {
+			if err := s.hodlhodlEscrowChk(); err != nil {
+				return err
+			}
+		}
 		mapping, err := s.store.GetHodlHodlInstructionMapping(ctx, method)
 		if err != nil {
 			return err

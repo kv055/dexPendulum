@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -104,11 +105,23 @@ func positionUpdateFromCoinbase(raw []byte) (cex.HedgePositionUpdate, error) {
 		Connected:  true,
 	}
 
+	matched := 0
 	for _, pos := range positions {
 		if !strings.EqualFold(pos.Symbol, hedgeInstrument) {
 			continue
 		}
-		netSize := parseCBFloat(pos.NetSize)
+		rawSize := strings.TrimSpace(pos.NetSize)
+		if rawSize == "" {
+			return cex.HedgePositionUpdate{}, fmt.Errorf("coinbase intx positions: empty net_size for %s", hedgeInstrument)
+		}
+		netSize, parseErr := strconv.ParseFloat(rawSize, 64)
+		if parseErr != nil || math.IsNaN(netSize) || math.IsInf(netSize, 0) {
+			return cex.HedgePositionUpdate{}, fmt.Errorf("coinbase intx positions: invalid net_size %q for %s", rawSize, hedgeInstrument)
+		}
+		matched++
+		if matched > 1 {
+			return cex.HedgePositionUpdate{}, fmt.Errorf("coinbase intx positions: multiple rows returned for %s", hedgeInstrument)
+		}
 		update.SizeBTC = absFloat(netSize)
 		update.Side = sideFromSignedSize(netSize)
 		update.EntryPrice = parseCBFloat(pos.EntryVWAP)
@@ -116,7 +129,6 @@ func positionUpdateFromCoinbase(raw []byte) (cex.HedgePositionUpdate, error) {
 		update.UnrealizedPnL = parseCBFloat(pos.UnrealizedPnL)
 		update.LiquidationPrice = parseCBFloat(pos.LiquidationPrice)
 		update.Margin = parseCBFloat(pos.IMContribution)
-		return update, nil
 	}
 	return update, nil
 }

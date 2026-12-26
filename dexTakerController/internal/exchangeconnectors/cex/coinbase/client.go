@@ -5,12 +5,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"commons/coinbaseauth"
@@ -18,9 +21,34 @@ import (
 )
 
 const (
-	defaultBaseURL = "https://api.coinbase.com"
-	requestHost    = "api.coinbase.com"
+	defaultBaseURL        = "https://api.coinbase.com"
+	requestHost           = "api.coinbase.com"
+	productFilterCacheTTL = 15 * time.Minute
 )
+
+// ErrSpotOrderNotFound is returned by QueryOrderByClientID when Coinbase
+// historical orders contain no match for the requested client order id.
+var ErrSpotOrderNotFound = errors.New("coinbase spot order not found")
+
+// ProductFilter holds trading status and increment/minimum rules for a Coinbase
+// Advanced Trade spot product from GET /api/v3/brokerage/products/{product_id}.
+type ProductFilter struct {
+	ProductID       string
+	Status          string
+	TradingDisabled bool
+	CancelOnly      bool
+	BaseIncrement   float64
+	QuoteIncrement  float64
+	BaseMinSize     float64
+	BaseMaxSize     float64
+	QuoteMinSize    float64
+	Price           float64
+}
+
+type cachedProductFilter struct {
+	filter    ProductFilter
+	fetchedAt time.Time
+}
 
 // Client represents a client.
 type Client struct {
@@ -28,6 +56,8 @@ type Client struct {
 	keyName    string
 	privateKey string
 	httpClient *http.Client
+	productMu  sync.Mutex
+	products   map[string]cachedProductFilter
 }
 
 // NewClient creates a client.
@@ -383,18 +413,178 @@ type OrderResult struct {
 	} `json:"error_response"`
 }
 
+// GetProduct fetches (and caches for 15 minutes) trading status and size/price
+// increments for productID from GET /api/v3/brokerage/products/{product_id}.
+func (c *Client) GetProduct(ctx context.Context, productID string) (ProductFilter, error) {
+	pid := strings.ToUpper(strings.TrimSpace(productID))
+	if pid == "" {
+		return ProductFilter{}, fmt.Errorf("coinbase: product_id is required")
+	}
+	c.productMu.Lock()
+	if cached, ok := c.products[pid]; ok && time.Since(cached.fetchedAt) < productFilterCacheTTL {
+		c.productMu.Unlock()
+		return cached.filter, nil
+	}
+	c.productMu.Unlock()
+
+	var raw struct {
+		ProductID       string `json:"product_id"`
+		Status          string `json:"status"`
+		TradingDisabled bool   `json:"trading_disabled"`
+		CancelOnly      bool   `json:"cancel_only"`
+		BaseIncrement   string `json:"base_increment"`
+		QuoteIncrement  string `json:"quote_increment"`
+		BaseMinSize     string `json:"base_min_size"`
+		BaseMaxSize     string `json:"base_max_size"`
+		QuoteMinSize    string `json:"quote_min_size"`
+		Price           string `json:"price"`
+	}
+	if err := c.getJSON(ctx, http.MethodGet, "/api/v3/brokerage/products/"+url.PathEscape(pid), nil, &raw); err != nil {
+		return ProductFilter{}, err
+	}
+	f := ProductFilter{
+		ProductID:       strings.TrimSpace(raw.ProductID),
+		Status:          strings.TrimSpace(raw.Status),
+		TradingDisabled: raw.TradingDisabled,
+		CancelOnly:      raw.CancelOnly,
+	}
+	if f.ProductID == "" {
+		f.ProductID = pid
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(raw.BaseIncrement), 64); err == nil && v > 0 {
+		f.BaseIncrement = v
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(raw.QuoteIncrement), 64); err == nil && v > 0 {
+		f.QuoteIncrement = v
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(raw.BaseMinSize), 64); err == nil && v > 0 {
+		f.BaseMinSize = v
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(raw.BaseMaxSize), 64); err == nil && v > 0 {
+		f.BaseMaxSize = v
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(raw.QuoteMinSize), 64); err == nil && v > 0 {
+		f.QuoteMinSize = v
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(raw.Price), 64); err == nil && v > 0 {
+		f.Price = v
+	}
+
+	c.productMu.Lock()
+	if c.products == nil {
+		c.products = make(map[string]cachedProductFilter)
+	}
+	c.products[pid] = cachedProductFilter{filter: f, fetchedAt: time.Now()}
+	c.productMu.Unlock()
+	return f, nil
+}
+
+// NormalizeOrderQty validates product trading status and rounds qty UP to
+// base_increment so downstream funding/refill is never short.
+func NormalizeOrderQty(qty float64, f ProductFilter) (float64, error) {
+	if !(qty > 0) || math.IsNaN(qty) || math.IsInf(qty, 0) {
+		return 0, fmt.Errorf("coinbase: order quantity must be positive")
+	}
+	if f.TradingDisabled || f.CancelOnly || (f.Status != "" && !strings.EqualFold(strings.TrimSpace(f.Status), "online")) {
+		return 0, fmt.Errorf("coinbase: product %s is not tradeable (status=%s disabled=%v cancel_only=%v)", f.ProductID, f.Status, f.TradingDisabled, f.CancelOnly)
+	}
+	normalized := qty
+	if f.BaseIncrement > 0 {
+		steps := math.Ceil((qty - 1e-12) / f.BaseIncrement)
+		if steps < 1 {
+			steps = 1
+		}
+		normalized = math.Round(steps*f.BaseIncrement*1e8) / 1e8
+	}
+	if f.BaseMinSize > 0 && normalized+1e-12 < f.BaseMinSize {
+		return 0, fmt.Errorf("coinbase: quantity %.8f BTC is below %s base_min_size %.8f", normalized, f.ProductID, f.BaseMinSize)
+	}
+	if f.BaseMaxSize > 0 && normalized-1e-12 > f.BaseMaxSize {
+		return 0, fmt.Errorf("coinbase: quantity %.8f BTC exceeds %s base_max_size %.8f", normalized, f.ProductID, f.BaseMaxSize)
+	}
+	return normalized, nil
+}
+
+// NormalizeLimitPrice rounds maxPrice DOWN to quote_increment so a limit IOC
+// buy never breaches the caller's price ceiling.
+func NormalizeLimitPrice(maxPrice float64, f ProductFilter) (float64, error) {
+	if !(maxPrice > 0) || math.IsNaN(maxPrice) || math.IsInf(maxPrice, 0) {
+		return 0, fmt.Errorf("coinbase: limit price must be positive")
+	}
+	if f.QuoteIncrement <= 0 {
+		return math.Floor(maxPrice*1e2) / 1e2, nil
+	}
+	ticks := math.Floor((maxPrice + 1e-12) / f.QuoteIncrement)
+	if ticks < 1 {
+		return 0, fmt.Errorf("coinbase: limit price %.8f is below %s quote_increment %.8f", maxPrice, f.ProductID, f.QuoteIncrement)
+	}
+	return math.Round(ticks*f.QuoteIncrement*1e8) / 1e8, nil
+}
+
+// BestAsk returns the live top-of-book ask price for productID from
+// GET /api/v3/brokerage/best_bid_ask.
+func (c *Client) BestAsk(ctx context.Context, productID string) (float64, error) {
+	pid := strings.ToUpper(strings.TrimSpace(productID))
+	if pid == "" {
+		return 0, fmt.Errorf("coinbase: product_id is required")
+	}
+	var resp struct {
+		Pricebooks []struct {
+			ProductID string `json:"product_id"`
+			Asks      []struct {
+				Price string `json:"price"`
+			} `json:"asks"`
+		} `json:"pricebooks"`
+	}
+	path := "/api/v3/brokerage/best_bid_ask?product_ids=" + url.QueryEscape(pid)
+	if err := c.getJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return 0, err
+	}
+	for _, book := range resp.Pricebooks {
+		if !strings.EqualFold(strings.TrimSpace(book.ProductID), pid) || len(book.Asks) == 0 {
+			continue
+		}
+		ask, err := strconv.ParseFloat(strings.TrimSpace(book.Asks[0].Price), 64)
+		if err != nil || !(ask > 0) || math.IsNaN(ask) || math.IsInf(ask, 0) {
+			return 0, fmt.Errorf("coinbase: invalid best ask price %q for %s", book.Asks[0].Price, pid)
+		}
+		return ask, nil
+	}
+	return 0, fmt.Errorf("coinbase: no ask liquidity reported for %s", pid)
+}
+
 // MarketBuy places a market IOC buy order for baseSizeBTC of the base asset on
 // productID (e.g. "BTC-EUR").
 func (c *Client) MarketBuy(ctx context.Context, productID string, baseSizeBTC float64) (*OrderResult, error) {
-	payload := map[string]any{
-		"client_order_id": randomHex(16),
-		"product_id":      productID,
-		"side":            "BUY",
-		"order_configuration": map[string]any{
-			"market_market_ioc": map[string]any{
-				"base_size": strconv.FormatFloat(baseSizeBTC, 'f', -1, 64),
-			},
+	return c.BuyWithOptions(ctx, productID, baseSizeBTC, 0, "")
+}
+
+// BuyWithOptions places an IOC buy order on productID using a deterministic
+// clientOrderID when supplied. When maxPrice > 0, it submits limit_limit_ioc
+// capped at maxPrice so Coinbase's matching engine enforces the max execution price.
+func (c *Client) BuyWithOptions(ctx context.Context, productID string, baseSizeBTC, maxPrice float64, clientOrderID string) (*OrderResult, error) {
+	cid := strings.TrimSpace(clientOrderID)
+	if cid == "" {
+		cid = randomHex(16)
+	}
+	orderConfig := map[string]any{
+		"market_market_ioc": map[string]any{
+			"base_size": strconv.FormatFloat(baseSizeBTC, 'f', -1, 64),
 		},
+	}
+	if maxPrice > 0 {
+		orderConfig = map[string]any{
+			"limit_limit_ioc": map[string]any{
+				"base_size":   strconv.FormatFloat(baseSizeBTC, 'f', -1, 64),
+				"limit_price": strconv.FormatFloat(maxPrice, 'f', -1, 64),
+			},
+		}
+	}
+	payload := map[string]any{
+		"client_order_id":     cid,
+		"product_id":          productID,
+		"side":                "BUY",
+		"order_configuration": orderConfig,
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -413,7 +603,7 @@ func (c *Client) MarketBuy(ctx context.Context, productID string, baseSizeBTC fl
 		if reason == "" {
 			reason = "order rejected"
 		}
-		return &resp, fmt.Errorf("coinbase: market buy rejected: %s", reason)
+		return &resp, fmt.Errorf("coinbase: buy rejected: %s", reason)
 	}
 	return &resp, nil
 }
@@ -422,6 +612,8 @@ func (c *Client) MarketBuy(ctx context.Context, productID string, baseSizeBTC fl
 type Order struct {
 	// OrderID is the exchange-assigned order id.
 	OrderID string `json:"order_id"`
+	// ClientOrderID is the caller-supplied idempotency key.
+	ClientOrderID string `json:"client_order_id"`
 	// Status is the order status: "OPEN", "FILLED", "CANCELLED", "EXPIRED", "FAILED".
 	Status string `json:"status"`
 	// AverageFilledPrice is the volume-weighted average fill price, as a decimal string.
@@ -443,6 +635,32 @@ func (c *Client) GetOrder(ctx context.Context, orderID string) (*Order, error) {
 		return nil, err
 	}
 	return &resp.Order, nil
+}
+
+// QueryOrderByClientID searches recent Advanced Trade orders for productID
+// matching clientOrderID so timed-out Coinbase buys can be reconciled by id.
+func (c *Client) QueryOrderByClientID(ctx context.Context, productID, clientOrderID string) (*Order, error) {
+	want := strings.TrimSpace(clientOrderID)
+	if want == "" {
+		return nil, fmt.Errorf("coinbase: client order id is required")
+	}
+	path := "/api/v3/brokerage/orders/historical/batch?limit=50"
+	if pid := strings.ToUpper(strings.TrimSpace(productID)); pid != "" {
+		path += "&product_id=" + url.QueryEscape(pid)
+	}
+	var resp struct {
+		Orders []Order `json:"orders"`
+	}
+	if err := c.getJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	for i := range resp.Orders {
+		if strings.EqualFold(strings.TrimSpace(resp.Orders[i].ClientOrderID), want) {
+			order := resp.Orders[i]
+			return &order, nil
+		}
+	}
+	return nil, fmt.Errorf("coinbase: spot order %q: %w", want, ErrSpotOrderNotFound)
 }
 
 func (c *Client) getJSON(ctx context.Context, method, path string, body io.Reader, dest any) error {

@@ -420,6 +420,9 @@ func TestExecutionFromBinance(t *testing.T) {
 	if fallback.FilledBTC != 0.01 || fallback.FilledFiat != 650.00 || fallback.AverageRate != 65000.00 {
 		t.Fatalf("unexpected fallback execution: %#v", fallback)
 	}
+	if !fallback.PollIncomplete {
+		t.Fatal("missing per-fill commissions must require reconciliation")
+	}
 	if len(fallback.Fees) != 0 {
 		t.Fatalf("expected no fees in fallback path, got %#v", fallback.Fees)
 	}

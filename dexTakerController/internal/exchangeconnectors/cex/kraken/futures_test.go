@@ -301,3 +301,51 @@ func TestLinearHedgeQuantityUnaffectedByPrice(t *testing.T) {
 		t.Fatalf("open=%s close=%s", open, closeSize)
 	}
 }
+
+func TestKrakenFuturesMarginMarkPriceAndDuplicatePositionRejection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/derivatives/api/v3/tickers":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": "success",
+				"tickers": []map[string]any{
+					{"symbol": "PF_XBTUSD", "markPrice": 70000.0},
+				},
+			})
+		case "/derivatives/api/v3/accounts":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": "success",
+				"accounts": map[string]any{
+					"flex": map[string]any{
+						"type":            "multiCollateralMarginAccount",
+						"availableMargin": 325.50,
+					},
+				},
+			})
+		case "/derivatives/api/v3/openpositions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": "success",
+				"openPositions": []map[string]any{
+					{"symbol": "PF_XBTUSD", "side": "short", "size": 0.001, "price": 70000},
+					{"symbol": "PF_XBTUSD", "side": "long", "size": 0.001, "price": 70000},
+				},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewFuturesClientWithBaseURL(srv.URL, "k", base64.StdEncoding.EncodeToString([]byte("secret")))
+	mark, err := c.MarkPrice(context.Background(), "PF_XBTUSD")
+	if err != nil || mark != 70000 {
+		t.Fatalf("MarkPrice = %v, err=%v", mark, err)
+	}
+	avail, err := c.AvailableMarginUSD(context.Background())
+	if err != nil || avail != 325.50 {
+		t.Fatalf("AvailableMarginUSD = %v, err=%v", avail, err)
+	}
+	if _, err := c.CurrentPosition(context.Background()); err == nil || !strings.Contains(err.Error(), "multiple") {
+		t.Fatalf("expected duplicate position rows to fail closed, got %v", err)
+	}
+}

@@ -8,34 +8,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
-// wsUpgrader upgrades inbound browser connections. The origin is restricted to
-// same-origin (Origin host must equal the request Host) so a page on another site
-// can't open the hedge-stream relay using the visitor's session cookie
-// (cross-site WebSocket hijacking). A missing Origin header (non-browser clients
-// like the e2e harness) is allowed.
-var wsUpgrader = websocket.Upgrader{
-	CheckOrigin: sameOriginWS,
-}
-
-func sameOriginWS(r *http.Request) bool {
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		return true
-	}
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(u.Host, r.Host)
-}
-
 // ForwardWebSocket relays a WebSocket connection to the market-maker controller. It
-// upgrades the inbound browser request, dials taker-controller at the equivalent ws(s)
-// URL (BaseURL's http scheme mapped to ws, with path + query carried through), and
-// pumps frames in both directions until either side closes.
+// dials taker-controller at the equivalent ws(s) URL (BaseURL's http scheme mapped
+// to ws, with path + query carried through), upgrades the inbound browser request
+// (enforcing same-origin via coder/websocket's default Accept policy), and pumps
+// frames in both directions until either side closes.
 func (p *Proxy) ForwardWebSocket(w http.ResponseWriter, r *http.Request, path string) {
 	target, err := p.wsTargetURL(path, r.URL.RawQuery)
 	if err != nil {
@@ -47,11 +27,13 @@ func (p *Proxy) ForwardWebSocket(w http.ResponseWriter, r *http.Request, path st
 	// before we hijack the inbound connection.
 	dialCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	var dialHeader http.Header
+	var dialOpts *websocket.DialOptions
 	if p.InternalSecret != "" {
-		dialHeader = http.Header{"X-Internal-Secret": {p.InternalSecret}}
+		dialOpts = &websocket.DialOptions{
+			HTTPHeader: http.Header{"X-Internal-Secret": {p.InternalSecret}},
+		}
 	}
-	upstream, resp, err := websocket.DefaultDialer.DialContext(dialCtx, target, dialHeader)
+	upstream, resp, err := websocket.Dial(dialCtx, target, dialOpts)
 	if err != nil {
 		if resp != nil {
 			resp.Body.Close()
@@ -59,15 +41,19 @@ func (p *Proxy) ForwardWebSocket(w http.ResponseWriter, r *http.Request, path st
 		writeUnreachable(w, err, 0)
 		return
 	}
-	defer upstream.Close()
+	defer upstream.CloseNow()
+	upstream.SetReadLimit(16 << 20)
 
-	client, err := wsUpgrader.Upgrade(w, r, nil)
+	// Accept enforces same-origin by default (request host is authorized;
+	// missing Origin for non-browser clients is allowed; cross-origin rejected).
+	client, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
-	defer client.Close()
+	defer client.CloseNow()
+	client.SetReadLimit(16 << 20)
 
-	pumpBidirectional(client, upstream)
+	pumpBidirectional(r.Context(), client, upstream)
 }
 
 func (p *Proxy) wsTargetURL(path, rawQuery string) (string, error) {
@@ -92,14 +78,18 @@ func (p *Proxy) wsTargetURL(path, rawQuery string) (string, error) {
 }
 
 // pumpBidirectional copies messages between the browser client and taker-controller
-// upstream until either connection errors, then unblocks the other direction by
-// closing both connections.
-func pumpBidirectional(client, upstream *websocket.Conn) {
+// upstream until either connection errors, then cancels the shared context and
+// closes both connections.
+func pumpBidirectional(parent context.Context, client, upstream *websocket.Conn) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+
 	var once sync.Once
 	closeBoth := func() {
 		once.Do(func() {
-			client.Close()
-			upstream.Close()
+			cancel()
+			_ = client.CloseNow()
+			_ = upstream.CloseNow()
 		})
 	}
 
@@ -107,24 +97,24 @@ func pumpBidirectional(client, upstream *websocket.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		copyMessages(upstream, client)
+		copyMessages(ctx, upstream, client)
 		closeBoth()
 	}()
 	go func() {
 		defer wg.Done()
-		copyMessages(client, upstream)
+		copyMessages(ctx, client, upstream)
 		closeBoth()
 	}()
 	wg.Wait()
 }
 
-func copyMessages(dst, src *websocket.Conn) {
+func copyMessages(ctx context.Context, dst, src *websocket.Conn) {
 	for {
-		messageType, payload, err := src.ReadMessage()
+		messageType, payload, err := src.Read(ctx)
 		if err != nil {
 			return
 		}
-		if err := dst.WriteMessage(messageType, payload); err != nil {
+		if err := dst.Write(ctx, messageType, payload); err != nil {
 			return
 		}
 	}

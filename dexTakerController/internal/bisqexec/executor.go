@@ -152,11 +152,27 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		if err != nil {
 			return
 		}
+		takeConfirmed := false
+		for i := range actions {
+			if actions[i].Kind == "take" && actions[i].State == "confirmed" {
+				takeConfirmed = true
+				break
+			}
+		}
 		step, err := driver.NextBisqStep(ctx, order, actions)
 		if errors.Is(err, tradeflow.ErrBisqWaiting) {
+			// A funding wait has no next action, so it never reaches the
+			// spending deadline check below. Funds may already be in transit.
+			if !takeConfirmed && !s.now().Before(run.DeadlineAt) {
+				park("Bisq funding confirmation deadline expired. Reconcile the transfer and any open hedge before continuing.")
+			}
 			return
 		}
 		if err != nil {
+			if isTransientReconcileErr(err) && (takeConfirmed || s.now().Before(run.DeadlineAt)) {
+				slog.Warn("bisq: transient step-resolution error; will retry on next tick", "transaction_id", id, "error", err)
+				return
+			}
 			park(err.Error())
 			return
 		}
@@ -176,13 +192,6 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		for i := range actions {
 			if actions[i].Kind == step.Kind {
 				previous = &actions[i]
-				break
-			}
-		}
-		takeConfirmed := false
-		for i := range actions {
-			if actions[i].Kind == "take" && actions[i].State == "confirmed" {
-				takeConfirmed = true
 				break
 			}
 		}
@@ -314,5 +323,8 @@ func isTransientReconcileErr(err error) bool {
 		strings.Contains(lower, "503 service unavailable") ||
 		strings.Contains(lower, "504 gateway timeout") ||
 		strings.Contains(lower, "connection refused") ||
-		strings.Contains(lower, "connection reset")
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "resourceexhausted")
 }

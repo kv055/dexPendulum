@@ -1,0 +1,114 @@
+package tradeflow
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strings"
+
+	"dexTakerController/internal/db"
+	"dexTakerController/internal/pretrade"
+)
+
+func (tf *TradeFlow) WithTradeLimits(limits db.TradeLimits) *TradeFlow {
+	tf.maxTradeBTC = limits.MaxBTC
+	tf.tradeLimitsConfigured = true
+	return tf
+}
+
+// Use the same sizing calculation for confirmation, the initial buy, and
+// the pre-funded wallet's replacement purchase. No hedge is rounded up.
+func (tf *TradeFlow) normalizedSpot(ctx context.Context, order Order, report *pretrade.Report) (float64, error) {
+	amount := order.BTCAmount
+	hedgeless := order.TradeMode == pretrade.TradeModeHedgelessDoubleCollateral
+	if hedgeless {
+		amount = math.Max(amount, order.RequiredBTCLiquidity-order.SecurityDepositBTC)
+		if plan := order.BisqPlan; plan != nil {
+			// Reserve the LND send and the return of the seller deposit.
+			amount += float64(plan.MaxFundingFeeSats) / 1e8
+			if plan.SecurityDepositSats > 0 {
+				amount += float64(max(plan.MiningFeeSats, plan.MaxFundingFeeSats)) / 1e8
+			}
+		}
+	} else if plan := order.BisqPlan; plan != nil && plan.TotalToPaySats > 0 {
+		amount = float64(plan.TotalToPaySats) / 1e8
+	} else if order.ResolvedRoute != nil && order.ResolvedRoute.UsesLightning() {
+		amount = math.Max(amount, order.RequiredBTCLiquidity)
+	}
+	if report != nil && report.SwapRequired {
+		amount += float64(max(0, report.ExpectedLockupSat+report.EstimatedFundingFeeSat-report.SwapShortfallSat)) / 1e8
+		if !hedgeless {
+			amount += order.SwapSafetyHeadroomBTC
+		}
+	}
+	amount += order.CEXWithdrawalFeeBTC
+	amount += spotFeeReserveBTC(order, amount)
+	if normalizer, ok := tf.svc.(spotSizeNormalizer); ok {
+		return normalizer.NormalizeSpotSize(ctx, order.Provider, order.FiatCurrency, amount)
+	}
+	return amount, nil
+}
+
+func (tf *TradeFlow) plannedSpot(ctx context.Context, order Order, report *pretrade.Report) (float64, error) {
+	amount, err := tf.normalizedSpot(ctx, order, report)
+	if err != nil {
+		return 0, err
+	}
+	return amount, tf.checkSpotSize(ctx, order, amount)
+}
+
+// CheckFeasibility is read-only. The locked admission and execution checks
+// still run because limits, filters, network fees and prices can change.
+func (tf *TradeFlow) CheckFeasibility(ctx context.Context, order Order, report *pretrade.Report) error {
+	if pauser, ok := tf.store.(interface {
+		IsNewTradesPaused(context.Context) (bool, error)
+	}); ok {
+		if paused, err := pauser.IsNewTradesPaused(ctx); err != nil {
+			return err
+		} else if paused {
+			return db.ErrNewTradesPaused
+		}
+	}
+	if !positiveFinite(tf.maxTradeBTC) || order.ResolvedRoute == nil || !positiveFinite(order.BTCAmount) {
+		return fmt.Errorf("trade size or exposure limit unavailable")
+	}
+	exposure, err := tradeExposure(order)
+	if err != nil {
+		return err
+	}
+	gross, err := tf.normalizedSpot(ctx, order, report)
+	if err != nil {
+		return err
+	}
+	if order.TradeMode != pretrade.TradeModeHedgelessDoubleCollateral {
+		available, overhead := tf.maxTradeBTC, -1.0
+		if sameBTC(order.BTCAmount, order.HedgeNotionalBTC) {
+			available -= math.Max(0, exposure-order.BTCAmount)
+			overhead = math.Max(0, gross-order.BTCAmount)
+		}
+		instrument := tf.resolveHedgeInstrument(ctx, order.HedgeVenue, order.HedgeInstrument)
+		if err := tf.svc.CheckHedgeSize(ctx, order.HedgeVenue, instrument, order.HedgeNotionalBTC, available, overhead); err != nil {
+			return err
+		}
+	}
+	if !(exposure <= tf.maxTradeBTC && gross <= tf.maxTradeBTC) {
+		return fmt.Errorf("trade needs %.8f BTC including reserves and lot rounding, above the %.8f BTC cap", math.Max(gross, exposure), tf.maxTradeBTC)
+	}
+	if err := tf.checkSpotSize(ctx, order, gross); err != nil {
+		return err
+	}
+	return tf.previewSpot(ctx, order, gross)
+}
+
+// The generic listing shown before the daemon quote does not include Bisq's
+// exact funding amount. Only check that amount once the daemon has supplied it.
+func OrderForPreview(dex, quoteID string, r *db.ResolvedRoute) Order {
+	return Order{
+		Dex: strings.ToLower(strings.TrimSpace(dex)), QuoteID: quoteID, ResolvedRoute: r,
+		Provider: r.Provider, MarketSide: r.MarketSide, TradeMode: r.TradeMode,
+		BTCAmount: r.BTCAmount, FiatCurrency: r.FiatCurrency, FiatAmount: r.FiatAmount,
+		RequiredCapital: r.RequiredCapital, RequiredBTCLiquidity: r.RequiredBTCLiquidity, SecurityDepositBTC: r.SecurityDepositBTC,
+		HedgeVenue: r.HedgeVenue, HedgeNotionalBTC: r.HedgeNotional, HedgeSide: r.HedgeSide, Leverage: r.Leverage,
+		RoutingFeeAllowanceSat: r.RoutingFeeAllowanceSat, CEXWithdrawalFeeBTC: r.CEXWithdrawalFeeBTC, SwapSafetyHeadroomBTC: r.SwapSafetyHeadroomBTC,
+	}
+}

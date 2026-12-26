@@ -2,8 +2,9 @@ package pushpush
 
 import (
 	"regexp"
-	"strconv"
 	"strings"
+
+	"github.com/shopspring/decimal"
 )
 
 // amountRe matches a fiat amount with optional leading/trailing currency symbol
@@ -31,13 +32,14 @@ func isASCIILetter(b byte) bool {
 }
 
 // parseLocaleDecimal parses US ("1,234.56"), European ("1.234,56", "1,00"),
-// and 1-decimal ("10.5", "10,5") numeric strings without misinterpreting
-// comma decimals as thousands separators.
-func parseLocaleDecimal(raw string) (float64, bool) {
+// and 1-decimal ("10.5", "10,5") numeric strings into an exact decimal without
+// floating-point rounding drift or misinterpreting comma decimals as thousands
+// separators.
+func parseLocaleDecimal(raw string) (decimal.Decimal, bool) {
 	raw = strings.TrimSpace(raw)
 	raw = strings.TrimRight(raw, ".,")
 	if raw == "" {
-		return 0, false
+		return decimal.Zero, false
 	}
 	lastComma := strings.LastIndex(raw, ",")
 	lastDot := strings.LastIndex(raw, ".")
@@ -59,28 +61,28 @@ func parseLocaleDecimal(raw string) (float64, bool) {
 			normalized = strings.NewReplacer(",", "", ".", "").Replace(raw)
 		}
 	}
-	v, err := strconv.ParseFloat(normalized, 64)
+	v, err := decimal.NewFromString(normalized)
 	if err != nil {
-		return 0, false
+		return decimal.Zero, false
 	}
 	return v, true
 }
 
-// parseAmount extracts a plausible numeric amount from text and its currency
-// code (uppercased) if determinable. Returns (0, "") when no amount is found.
+// parseAmountDecimal extracts an exact decimal amount and uppercased currency
+// code from text, returning (decimal.Zero, "") when no amount is found.
 //
 // It scans all candidate matches and prefers one carrying a currency symbol or
 // ISO code (e.g. "€1,00", "100.00 EUR", "100,00 €"). Digit runs glued to a
 // preceding letter ("N26", "IBAN123") and non-USD prefixed dollar signs
 // ("MX$100", "AR$100", "COP$100") are skipped.
-func parseAmount(text string) (float64, string) {
+func parseAmountDecimal(text string) (decimal.Decimal, string) {
 	matches := amountRe.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
-		return 0, ""
+		return decimal.Zero, ""
 	}
 
 	type cand struct {
-		amount   float64
+		amount   decimal.Decimal
 		currency string
 	}
 
@@ -171,9 +173,16 @@ func parseAmount(text string) (float64, string) {
 		chosen = fallback
 	}
 	if chosen == nil {
-		return 0, ""
+		return decimal.Zero, ""
 	}
 	return chosen.amount, chosen.currency
+}
+
+// parseAmount returns the float64 representation of parseAmountDecimal for
+// audit/log display callers.
+func parseAmount(text string) (float64, string) {
+	amount, currency := parseAmountDecimal(text)
+	return amount.InexactFloat64(), currency
 }
 
 // parseSenderName extracts the first "First Last" proper name from text, or "" if none.

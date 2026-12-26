@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	gorillaws "github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
 func TestParsers(t *testing.T) {
@@ -83,16 +83,15 @@ func TestParsers(t *testing.T) {
 
 // wsServer starts a websocket server that hands each connection to handle and
 // returns its ws:// URL.
-func wsServer(t *testing.T, handle func(*gorillaws.Conn)) string {
+func wsServer(t *testing.T, handle func(context.Context, *websocket.Conn)) string {
 	t.Helper()
-	var up gorillaws.Upgrader
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := up.Upgrade(w, r, nil)
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 		if err != nil {
 			return
 		}
-		defer c.Close()
-		handle(c)
+		defer c.CloseNow()
+		handle(r.Context(), c)
 	}))
 	t.Cleanup(srv.Close)
 	return "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -109,7 +108,7 @@ func TestConsumeDropsSilentConnection(t *testing.T) {
 	// The server never reads, so it never answers pings, and never writes:
 	// the same symptom as a socket that died without a FIN/RST.
 	stop := make(chan struct{})
-	url := wsServer(t, func(*gorillaws.Conn) { <-stop })
+	url := wsServer(t, func(context.Context, *websocket.Conn) { <-stop })
 	t.Cleanup(func() { close(stop) })
 
 	m := testManager(200*time.Millisecond, 50*time.Millisecond)
@@ -124,11 +123,11 @@ func TestConsumeDropsSilentConnection(t *testing.T) {
 }
 
 func TestConsumeKeepsQuietConnectionThatAnswersPings(t *testing.T) {
-	// The server sends no data but keeps reading, so gorilla's default
-	// handler answers our pings, like Bitstamp's trade channel overnight.
-	url := wsServer(t, func(c *gorillaws.Conn) {
+	// The server sends no data but keeps reading, so coder/websocket answers
+	// our pings, like Bitstamp's trade channel overnight.
+	url := wsServer(t, func(ctx context.Context, c *websocket.Conn) {
 		for {
-			if _, _, err := c.ReadMessage(); err != nil {
+			if _, _, err := c.Read(ctx); err != nil {
 				return
 			}
 		}
@@ -160,16 +159,16 @@ func TestConsumeKeepsQuietConnectionThatAnswersPings(t *testing.T) {
 
 func TestConsumeSubscribesAndSetsPrice(t *testing.T) {
 	subscribed := make(chan string, 1)
-	url := wsServer(t, func(c *gorillaws.Conn) {
-		_, sub, err := c.ReadMessage()
+	url := wsServer(t, func(ctx context.Context, c *websocket.Conn) {
+		_, sub, err := c.Read(ctx)
 		if err != nil {
 			return
 		}
 		subscribed <- string(sub)
-		_ = c.WriteMessage(gorillaws.TextMessage, []byte(`{"result":null,"id":1}`))
-		_ = c.WriteMessage(gorillaws.TextMessage, []byte(`{"e":"24hrMiniTicker","E":1797339937705,"s":"BTCEUR","c":"42753.93000000"}`))
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"result":null,"id":1}`))
+		_ = c.Write(ctx, websocket.MessageText, []byte(`{"e":"24hrMiniTicker","E":1797339937705,"s":"BTCEUR","c":"42753.93000000"}`))
 		for {
-			if _, _, err := c.ReadMessage(); err != nil {
+			if _, _, err := c.Read(ctx); err != nil {
 				return
 			}
 		}

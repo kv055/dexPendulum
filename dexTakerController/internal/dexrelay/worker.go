@@ -140,6 +140,11 @@ func moneyMayHaveMoved(err error) bool {
 	return errors.As(err, &movement) && movement.MayHaveMovedFunds()
 }
 
+func liquiditySettlementPending(err error) bool {
+	var pending interface{ IsSettlementPending() bool }
+	return errors.As(err, &pending) && pending.IsSettlementPending()
+}
+
 // txStore is the transaction-row access the worker needs (satisfied by
 // *db.TransactionRepository).
 type txStore interface {
@@ -432,7 +437,7 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 			return fmt.Errorf("lightning liquidity preparation is not configured")
 		}
 		if err := w.liquidity.PrepareOutbound(ctx, reservationID, tx.ID, paymentSat, routingFeeSat); err != nil {
-			if moneyMayHaveMoved(err) {
+			if !liquiditySettlementPending(err) && moneyMayHaveMoved(err) {
 				tx.SetStatus(db.StatusLiquidityPreparationNeedsReview, err.Error())
 				if persistErr := w.repo.UpdateTransaction(tx); persistErr != nil {
 					return fmt.Errorf("prepare RoboSats outbound liquidity: %v; persist review status: %w", err, persistErr)
@@ -580,6 +585,12 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		var resolveErr error
 		depositAddr, invoice, resolveErr = w.taker.ResolveDeposit(ctx, exchange, meta.Execution)
 		if resolveErr != nil {
+			// Pending escrow provisioning (e.g. HodlHodl waiting for a human
+			// maker's payment password) is retryable across periodic sweeps
+			// without holding the global execution lock or parking the trade.
+			if errors.Is(resolveErr, dexaccount.ErrDepositPending) {
+				return resolveErr
+			}
 			return w.parkTakenFundingReview(tx, resolveErr)
 		}
 		if depositAddr != "" {
@@ -587,6 +598,14 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		}
 		if invoice != "" {
 			meta.Execution["invoice"] = invoice
+		}
+	}
+	if strings.EqualFold(exchange, "hodlhodl") && meta.Execution != nil {
+		if volSat, ok := int64FromAny(meta.Execution["volume_sat"]); ok && volSat > 0 {
+			maxAllowed := int64(math.Ceil(float64(relayDetails.AmountSat) * 1.005))
+			if volSat <= maxAllowed {
+				relayDetails.AmountSat = volSat
+			}
 		}
 	}
 
@@ -1104,4 +1123,24 @@ func maxSatFromSelectedOffer(raw json.RawMessage, field string, fallback int64) 
 		}
 	}
 	return fallback
+}
+
+func int64FromAny(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	case float64:
+		return int64(math.Round(x)), true
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n, true
+		}
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
 }

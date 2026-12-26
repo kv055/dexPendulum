@@ -215,6 +215,12 @@ func buildEvidence(event PaymentEvent, candidate Candidate) json.RawMessage {
 			"id": candidate.ID, "payment_method": candidate.PaymentMethod,
 		},
 	}
+	if candidate.AccountID > 0 {
+		document["account_id"] = candidate.AccountID
+	}
+	if strings.TrimSpace(candidate.AccountProvider) != "" {
+		document["account_provider"] = candidate.AccountProvider
+	}
 	raw, err := json.Marshal(document)
 	if err != nil {
 		return json.RawMessage(`{}`)

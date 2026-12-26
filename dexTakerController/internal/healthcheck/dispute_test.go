@@ -242,18 +242,19 @@ func TestRoboSatsReleaseVerification(t *testing.T) {
 		status       int
 		wantComplete bool
 		wantAlert    string
+		wantReview   bool
 	}{
 		{name: "successful trade", status: robosats.StatusSuccessfulTrade, wantComplete: true},
 		{name: "sending sats", status: robosats.StatusSendingSats},
-		{name: "failed buyer invoice", status: robosats.StatusFailedLightning},
+		{name: "failed buyer invoice", status: robosats.StatusFailedLightning, wantAlert: "robosats buyer lightning payout failed after seller escrow settled"},
 		{name: "fiat sent", status: robosats.StatusFiatSent},
-		{name: "in dispute", status: robosats.StatusInDispute, wantAlert: "robosats order in dispute after release"},
-		{name: "wait dispute resolution", status: robosats.StatusWaitDisputeResolution, wantAlert: "robosats order in dispute after release"},
-		{name: "maker lost dispute", status: robosats.StatusMakerLostDispute, wantAlert: "robosats order in dispute after release"},
-		{name: "taker lost dispute", status: robosats.StatusTakerLostDispute, wantAlert: "robosats order in dispute after release"},
-		{name: "expired", status: robosats.StatusExpired, wantAlert: "robosats order expired or cancelled after release"},
-		{name: "cancelled", status: robosats.StatusCancelled, wantAlert: "robosats order expired or cancelled after release"},
-		{name: "collaborative cancel", status: robosats.StatusCollaborativeCancel, wantAlert: "robosats order expired or cancelled after release"},
+		{name: "in dispute", status: robosats.StatusInDispute, wantAlert: "robosats order in dispute after release", wantReview: true},
+		{name: "wait dispute resolution", status: robosats.StatusWaitDisputeResolution, wantAlert: "robosats order in dispute after release", wantReview: true},
+		{name: "maker lost dispute", status: robosats.StatusMakerLostDispute, wantAlert: "robosats order in dispute after release", wantReview: true},
+		{name: "taker lost dispute", status: robosats.StatusTakerLostDispute, wantAlert: "robosats order in dispute after release", wantReview: true},
+		{name: "expired", status: robosats.StatusExpired, wantAlert: "robosats order expired or cancelled after release", wantReview: true},
+		{name: "cancelled", status: robosats.StatusCancelled, wantAlert: "robosats order expired or cancelled after release", wantReview: true},
+		{name: "collaborative cancel", status: robosats.StatusCollaborativeCancel, wantAlert: "robosats order expired or cancelled after release", wantReview: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -294,8 +295,12 @@ func TestRoboSatsReleaseVerification(t *testing.T) {
 			if len(notifier.calls) != 1 || notifier.calls[0].reason != tc.wantAlert {
 				t.Fatalf("alerts = %+v, want one %q", notifier.calls, tc.wantAlert)
 			}
-			if len(reviews.calls) != 1 || reviews.calls[0].expected != db.StatusDexPositionReleased {
-				t.Fatalf("review flags = %+v", reviews.calls)
+			if tc.wantReview {
+				if len(reviews.calls) != 1 || reviews.calls[0].expected != db.StatusDexPositionReleased {
+					t.Fatalf("review flags = %+v", reviews.calls)
+				}
+			} else if len(reviews.calls) != 0 {
+				t.Fatalf("unexpected review flags = %+v", reviews.calls)
 			}
 		})
 	}

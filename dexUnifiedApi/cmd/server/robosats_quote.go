@@ -25,10 +25,11 @@ type roboNativeTerms struct {
 	BondPercent   string    `json:"bond_percent"`
 	TakerFee      string    `json:"taker_fee"`
 	PrincipalSat  int64     `json:"principal_sat"`
-	MaxBondSat    int64     `json:"max_bond_sat"`
-	MaxEscrowSat  int64     `json:"max_escrow_sat"`
-	NodePubKey    string    `json:"node_pubkey"`
-	ExpiresAt     time.Time `json:"expires_at"`
+	MaxBondSat       int64     `json:"max_bond_sat"`
+	MaxEscrowSat     int64     `json:"max_escrow_sat"`
+	MaxPriceDriftBps int64     `json:"max_price_drift_bps,omitempty"`
+	NodePubKey       string    `json:"node_pubkey"`
+	ExpiresAt        time.Time `json:"expires_at"`
 }
 
 // relayControllerError passes the Taker Controller's own explanation through,

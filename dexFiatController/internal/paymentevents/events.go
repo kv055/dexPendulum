@@ -359,9 +359,7 @@ func (s *EventStore) Confirm(ctx context.Context, event PaymentEvent, eventID in
 		return result, nil
 	}
 	result.Ready = true
-	if len(evidence) == 0 {
-		evidence = json.RawMessage(`{}`)
-	}
+	evidence = enrichFiatArrivalEvidence(evidence, event, eventID, candidate, present, required, approvalRequestID)
 	res, err := tx.ExecContext(ctx, `
 		UPDATE transactions
 		SET status=$1, status_reason=NULL, dex_fiat_arrival=$2, updated_at=CURRENT_TIMESTAMP
@@ -414,4 +412,67 @@ func AllChannelsPresent(required, present []string) bool {
 		}
 	}
 	return len(required) > 0
+}
+
+func enrichFiatArrivalEvidence(
+	raw json.RawMessage,
+	event PaymentEvent,
+	eventID int64,
+	candidate Candidate,
+	present []string,
+	required []string,
+	approvalRequestID int64,
+) json.RawMessage {
+	document := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &document)
+	}
+	if _, ok := document["source"]; !ok || strings.TrimSpace(fmt.Sprint(document["source"])) == "" {
+		document["source"] = event.Source
+	}
+	if _, ok := document["provider"]; !ok || strings.TrimSpace(fmt.Sprint(document["provider"])) == "" {
+		document["provider"] = event.Provider
+	}
+	if _, ok := document["source_event_id"]; !ok && strings.TrimSpace(event.SourceEventID) != "" {
+		document["source_event_id"] = event.SourceEventID
+	}
+	if _, ok := document["raw_message_hash"]; !ok && strings.TrimSpace(event.RawMessageHash) != "" {
+		document["raw_message_hash"] = event.RawMessageHash
+	}
+	if _, ok := document["amount_minor"]; !ok && event.AmountMinor > 0 {
+		document["amount_minor"] = event.AmountMinor
+	}
+	if _, ok := document["currency"]; !ok && strings.TrimSpace(event.Currency) != "" {
+		document["currency"] = event.Currency
+	}
+	if eventID > 0 {
+		document["payment_event_id"] = eventID
+	}
+	if candidate.AccountID > 0 {
+		document["account_id"] = candidate.AccountID
+	}
+	if strings.TrimSpace(candidate.AccountProvider) != "" {
+		document["account_provider"] = candidate.AccountProvider
+	}
+	if len(required) > 0 {
+		document["required_channels"] = required
+	}
+	if len(present) > 0 {
+		document["confirmed_channels"] = present
+	}
+	if approvalRequestID > 0 {
+		document["approval_request_id"] = approvalRequestID
+	}
+	document["matched_tx"] = map[string]any{
+		"id":             candidate.ID,
+		"payment_method": candidate.PaymentMethod,
+	}
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		if len(raw) > 0 {
+			return raw
+		}
+		return json.RawMessage(`{}`)
+	}
+	return encoded
 }

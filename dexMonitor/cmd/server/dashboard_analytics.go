@@ -219,40 +219,35 @@ func loadGeneralStatsContextForParams(p dashboardAnalyticsParams) (generalStatsC
 		generalStatsCache.Unlock()
 		return ctx, nil
 	}
-	if inflight, ok := generalStatsCache.inFlight[key]; ok {
-		generalStatsCache.Unlock()
-		<-inflight.done
-		if inflight.err != nil {
-			return generalStatsContext{}, inflight.err
-		}
-		return inflight.ctx, nil
-	}
-	if generalStatsCache.inFlight == nil {
-		generalStatsCache.inFlight = make(map[string]*generalStatsInFlightEntry)
-	}
-	inflight := &generalStatsInFlightEntry{done: make(chan struct{})}
-	generalStatsCache.inFlight[key] = inflight
 	generalStatsCache.Unlock()
 
-	ctx, err := loadGeneralStatsContextUncachedForParams(p)
-	inflight.ctx = ctx
-	inflight.err = err
+	val, err, _ := generalStatsCache.group.Do(key, func() (any, error) {
+		now := time.Now()
+		generalStatsCache.Lock()
+		if entry, ok := generalStatsCache.entries[key]; ok && now.Before(entry.expiry) {
+			ctx := entry.ctx
+			generalStatsCache.Unlock()
+			return ctx, nil
+		}
+		generalStatsCache.Unlock()
 
-	generalStatsCache.Lock()
-	delete(generalStatsCache.inFlight, key)
-	if err == nil {
+		ctx, err := loadGeneralStatsContextUncachedForParams(p)
+		if err != nil {
+			return generalStatsContext{}, err
+		}
+		generalStatsCache.Lock()
 		if generalStatsCache.entries == nil {
 			generalStatsCache.entries = make(map[string]generalStatsCacheEntry)
 		}
 		sweepGeneralStatsCache(now)
 		generalStatsCache.entries[key] = generalStatsCacheEntry{ctx: ctx, expiry: now.Add(dashboardCacheTTL)}
-	}
-	generalStatsCache.Unlock()
-	close(inflight.done)
+		generalStatsCache.Unlock()
+		return ctx, nil
+	})
 	if err != nil {
 		return generalStatsContext{}, err
 	}
-	return ctx, nil
+	return val.(generalStatsContext), nil
 }
 
 func loadGeneralStatsContextUncachedForParams(p dashboardAnalyticsParams) (generalStatsContext, error) {

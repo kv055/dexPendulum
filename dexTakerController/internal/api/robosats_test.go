@@ -9,6 +9,7 @@ import (
 
 	internalapi "dexTakerController/internal/api/gen/internalapi"
 	"dexTakerController/internal/exchangeconnectors/dex/robosats"
+	"dexTakerController/internal/pretrade"
 	"dexTakerController/internal/tradeflow"
 )
 
@@ -43,4 +44,8 @@ func TestGeneratedTradeflowContractAcceptsAdmissionWithoutFill(t *testing.T) {
 	if w.Code != 202 {
 		t.Fatalf("admission contract rejected: %d %s", w.Code, w.Body.String())
 	}
+}
+
+func (quoteOnlyRunner) CheckFeasibility(context.Context, tradeflow.Order, *pretrade.Report) error {
+	return nil
 }

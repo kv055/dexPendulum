@@ -28,6 +28,7 @@ import (
 	"commons/logging"
 	"commons/metrics"
 	"commons/mmcapabilities"
+	"golang.org/x/sync/singleflight"
 	"commons/tracing"
 	"commons/tradecost"
 	"dexmonitor/internal/appsettings"
@@ -103,19 +104,13 @@ ORDER BY last_seen DESC
 
 var generalStatsCache struct {
 	sync.Mutex
-	entries  map[string]generalStatsCacheEntry
-	inFlight map[string]*generalStatsInFlightEntry
+	entries map[string]generalStatsCacheEntry
+	group   singleflight.Group
 }
 
 type generalStatsCacheEntry struct {
 	ctx    generalStatsContext
 	expiry time.Time
-}
-
-type generalStatsInFlightEntry struct {
-	done chan struct{}
-	ctx  generalStatsContext
-	err  error
 }
 
 // sweepGeneralStatsCache drops expired entries. Caller must hold the lock. These
@@ -718,40 +713,35 @@ func loadGeneralStatsContext(r *http.Request) (generalStatsContext, error) {
 		generalStatsCache.Unlock()
 		return ctx, nil
 	}
-	if inflight, ok := generalStatsCache.inFlight[key]; ok {
-		generalStatsCache.Unlock()
-		<-inflight.done
-		if inflight.err != nil {
-			return generalStatsContext{}, inflight.err
-		}
-		return inflight.ctx, nil
-	}
-	if generalStatsCache.inFlight == nil {
-		generalStatsCache.inFlight = make(map[string]*generalStatsInFlightEntry)
-	}
-	inflight := &generalStatsInFlightEntry{done: make(chan struct{})}
-	generalStatsCache.inFlight[key] = inflight
 	generalStatsCache.Unlock()
 
-	ctx, err := loadGeneralStatsContextUncached(r)
-	inflight.ctx = ctx
-	inflight.err = err
+	val, err, _ := generalStatsCache.group.Do(key, func() (any, error) {
+		now := time.Now()
+		generalStatsCache.Lock()
+		if entry, ok := generalStatsCache.entries[key]; ok && now.Before(entry.expiry) {
+			ctx := entry.ctx
+			generalStatsCache.Unlock()
+			return ctx, nil
+		}
+		generalStatsCache.Unlock()
 
-	generalStatsCache.Lock()
-	delete(generalStatsCache.inFlight, key)
-	if err == nil {
+		ctx, err := loadGeneralStatsContextUncached(r)
+		if err != nil {
+			return generalStatsContext{}, err
+		}
+		generalStatsCache.Lock()
 		if generalStatsCache.entries == nil {
 			generalStatsCache.entries = make(map[string]generalStatsCacheEntry)
 		}
 		sweepGeneralStatsCache(now)
 		generalStatsCache.entries[key] = generalStatsCacheEntry{ctx: ctx, expiry: now.Add(dashboardCacheTTL)}
-	}
-	generalStatsCache.Unlock()
-	close(inflight.done)
+		generalStatsCache.Unlock()
+		return ctx, nil
+	})
 	if err != nil {
 		return generalStatsContext{}, err
 	}
-	return ctx, nil
+	return val.(generalStatsContext), nil
 }
 
 func loadGeneralStatsContextUncached(r *http.Request) (generalStatsContext, error) {

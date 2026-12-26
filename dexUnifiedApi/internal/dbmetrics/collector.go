@@ -509,7 +509,7 @@ func (c *Collector) scanLifecycleRows(ctx context.Context, s *snapshot) {
 
 func (c *Collector) scanAccounts(ctx context.Context, s *snapshot) {
 	rows, err := c.db.QueryContext(ctx, `
-		SELECT provider, COALESCE(category, 'unknown'),
+		SELECT provider::text, COALESCE(category::text, 'unknown'),
 		       (CASE WHEN is_healthy THEN 1 ELSE 0 END)::float8,
 		       EXTRACT(EPOCH FROM (now() - last_health_check))::float8
 		FROM accounts`)

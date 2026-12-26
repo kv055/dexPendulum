@@ -91,6 +91,10 @@ func (v *venue) CheckSpotSize(amount float64) error {
 	return nil
 }
 
+func (v *venue) CheckBinanceWithdrawal(context.Context, float64, float64, float64) error {
+	return errors.New("Binance withdrawals are not simulated")
+}
+
 func (v *venue) MarketBuyBTCForRefill(ctx context.Context, amount float64, p pretrade.Params) (*cexaccount.SpotOrderResult, error) {
 	if v.full() || v.Balances.EscrowSat != tradesim.PrincipalSat {
 		return nil, errors.New("refill without funded escrow")
@@ -451,4 +455,14 @@ func (v *venue) ConfirmedBalanceForAddress(_ context.Context, address string) (i
 		return 0, errors.New("unknown address")
 	}
 	return v.Balances.PoolSat, nil
+}
+
+func (v *venue) PreviewSpotBuy(_ context.Context, amount float64, p pretrade.Params) error {
+	if p.SpotBudget.MaxPrice < tradesim.PriceEUR || p.SpotBudget.QuantityBTC != amount {
+		return errors.New("simulated buy exceeds spot budget")
+	}
+	return v.CheckSpotSize(amount)
+}
+func (v *venue) CheckHedgeSize(ctx context.Context, venue, _ string, size, _, _ float64) error {
+	return v.CheckHedgeInstrument(ctx, venue, size)
 }

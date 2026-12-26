@@ -82,3 +82,32 @@ func TestBinanceUserStreamError(t *testing.T) {
 		t.Fatal("expected listen-key expiration error")
 	}
 }
+
+func TestApplyAccountUpdateMultiRowMalformedAndOpposing(t *testing.T) {
+	// Zero LONG row + non-zero SHORT row must report short, not flat.
+	var snap snapshot
+	if !applyAccountUpdate(map[string]any{"a": map[string]any{"P": []any{
+		map[string]any{"s": "BTCUSDT", "pa": "0"},
+		map[string]any{"s": "BTCUSDT", "pa": "-0.002", "ep": "65000"},
+	}}}, &snap) {
+		t.Fatal("expected multi-row update to apply")
+	}
+	if snap.side != "short" || snap.sizeBTC != 0.002 {
+		t.Fatalf("got %s/%v, want short/0.002", snap.side, snap.sizeBTC)
+	}
+
+	// Malformed positionAmt must be rejected, never silently flattened.
+	if applyAccountUpdate(map[string]any{"a": map[string]any{"P": []any{
+		map[string]any{"s": "BTCUSDT", "pa": "not-a-number"},
+	}}}, &snap) {
+		t.Fatal("malformed positionAmt should be rejected")
+	}
+
+	// Opposing Hedge-Mode rows must be rejected, never netted to flat.
+	if applyAccountUpdate(map[string]any{"a": map[string]any{"P": []any{
+		map[string]any{"s": "BTCUSDT", "pa": "0.001"},
+		map[string]any{"s": "BTCUSDT", "pa": "-0.001"},
+	}}}, &snap) {
+		t.Fatal("opposing Hedge-Mode rows should be rejected")
+	}
+}

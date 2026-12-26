@@ -19,13 +19,35 @@ func TestLiveTradingRequiresBothGatesAndValidLimits(t *testing.T) {
 	}
 	for _, value := range []string{"0", "-1", "NaN", "Infinity", "invalid"} {
 		t.Setenv("MAX_TRADE_BTC", value)
-		if tradeLimits().Enabled {
+		limits := tradeLimits()
+		if limits.Enabled {
 			t.Fatalf("accepted cap %q", value)
+		}
+		if !limits.WorkersEnabled {
+			t.Fatalf("invalid MAX_TRADE_BTC=%q must not disable recovery workers", value)
+		}
+		if limits.MaxBTC != 0 || limits.MaxTrades24h != 0 {
+			t.Fatalf("invalid MAX_TRADE_BTC=%q did not zero limits: %+v", value, limits)
 		}
 	}
 	t.Setenv("MAX_TRADE_BTC", ".001")
 	t.Setenv("MAX_TRADES_24H", "0")
-	if tradeLimits().Enabled {
+	limits := tradeLimits()
+	if limits.Enabled {
 		t.Fatal("accepted invalid count")
+	}
+	if !limits.WorkersEnabled {
+		t.Fatal("invalid MAX_TRADES_24H must not disable recovery workers")
+	}
+}
+
+func TestPeachPolicyRequiresExplicitOptIn(t *testing.T) {
+	for _, value := range []string{"", "false", "invalid", "true"} {
+		t.Setenv("ENABLE_PEACH_EXECUTION", value)
+		policy := venuePolicyFromEnv()
+		allowed, configured := policy.AllowedDEX["peachbitcoin"]
+		if !configured || !policy.Enforce || allowed != (value == "true") {
+			t.Fatalf("unexpected Peach execution policy for %q: %+v", value, policy)
+		}
 	}
 }

@@ -3,12 +3,12 @@ package peach
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 
@@ -19,7 +19,6 @@ import (
 	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
-	"golang.org/x/crypto/ripemd160"
 )
 
 const (
@@ -107,10 +106,7 @@ func (g *MemoryNonceGuard) ClaimNonceSession(s NonceSession) error {
 }
 
 func hash160(b []byte) []byte {
-	s := sha256.Sum256(b)
-	r := ripemd160.New()
-	_, _ = r.Write(s[:])
-	return r.Sum(nil)
+	return btcutil.Hash160(b)
 }
 
 func buildEscrowV4LeafScript(secretHash []byte, pubKey *btcec.PublicKey) ([]byte, error) {
@@ -217,15 +213,10 @@ func BuildEscrowV4(keys EscrowV4Keys, net Network) (*EscrowV4Output, error) {
 // sortCompressedPubKeys sorts secp256k1 public keys in lexicographical order of
 // their 33-byte compressed encoding (BIP-327 KeySort).
 func sortCompressedPubKeys(keys []*btcec.PublicKey) []*btcec.PublicKey {
-	out := make([]*btcec.PublicKey, len(keys))
-	copy(out, keys)
-	for i := 0; i < len(out); i++ {
-		for j := i + 1; j < len(out); j++ {
-			if bytes.Compare(out[j].SerializeCompressed(), out[i].SerializeCompressed()) < 0 {
-				out[i], out[j] = out[j], out[i]
-			}
-		}
-	}
+	out := slices.Clone(keys)
+	slices.SortFunc(out, func(a, b *btcec.PublicKey) int {
+		return bytes.Compare(a.SerializeCompressed(), b.SerializeCompressed())
+	})
 	return out
 }
 
@@ -936,37 +927,8 @@ func BuildEscrowV4LeafSpendTx(funding FundingStatus, payoutAddress string, feeRa
 	return build(miningFee)
 }
 
-// SignEscrowV4Leaf signs every input of a leaf-spend transaction with the
-// untweaked leaf private key (BIP-342 script-path SIGHASH_DEFAULT) and returns
-// one 64-byte Schnorr signature hex per input.
-func SignEscrowV4Leaf(tx *wire.MsgTx, escrowOutputScript []byte, amounts []int64, leafHash chainhash.Hash, leafPrivKey *btcec.PrivateKey) ([]string, error) {
-	if len(amounts) != len(tx.TxIn) {
-		return nil, errors.New("peach: MISSING_DATA: amounts length mismatch")
-	}
-	prevOuts := make(map[wire.OutPoint]*wire.TxOut, len(tx.TxIn))
-	for i, in := range tx.TxIn {
-		prevOuts[in.PreviousOutPoint] = wire.NewTxOut(amounts[i], escrowOutputScript)
-	}
-	fetcher := txscript.NewMultiPrevOutFetcher(prevOuts)
-	sigHashes := txscript.NewTxSigHashes(tx, fetcher)
-	sigs := make([]string, len(tx.TxIn))
-	for i := range tx.TxIn {
-		// Compute BIP-342 sighash directly using the exact leafHash.
-		hash, err := calcTapscriptSighashFromLeafHash(sigHashes, tx, i, fetcher, leafHash)
-		if err != nil {
-			return nil, fmt.Errorf("peach: calc leaf sighash input %d: %w", i, err)
-		}
-		sig, err := schnorr.Sign(leafPrivKey, hash)
-		if err != nil {
-			return nil, fmt.Errorf("peach: schnorr sign leaf input %d: %w", i, err)
-		}
-		sigs[i] = hex.EncodeToString(sig.Serialize())
-	}
-	return sigs, nil
-}
-
 // SignEscrowV4LeafWithScript signs every input of a leaf-spend transaction
-// using the actual leaf script (preferred helper for btcd's CalcTapscriptSignaturehash).
+// using btcd's official txscript.CalcTapscriptSignaturehash (BIP-342).
 func SignEscrowV4LeafWithScript(tx *wire.MsgTx, escrowOutputScript []byte, amounts []int64, leafScript []byte, leafPrivKey *btcec.PrivateKey) ([]string, error) {
 	if len(amounts) != len(tx.TxIn) {
 		return nil, errors.New("peach: MISSING_DATA: amounts length mismatch")
@@ -991,48 +953,6 @@ func SignEscrowV4LeafWithScript(tx *wire.MsgTx, escrowOutputScript []byte, amoun
 		sigs[i] = hex.EncodeToString(sig.Serialize())
 	}
 	return sigs, nil
-}
-
-// calcTapscriptSighashFromLeafHash implements BIP-342 tapscript sighash using a
-// precomputed leaf hash (matching txscript.CalcTapscriptSignaturehash).
-func calcTapscriptSighashFromLeafHash(sigHashes *txscript.TxSigHashes, tx *wire.MsgTx, idx int, fetcher txscript.PrevOutputFetcher, leafHash chainhash.Hash) ([]byte, error) {
-	// Rebuild via Tapscript ext flag = 1: tagHash("TapSighash", 0x00 || common || leafHash || 0x00 || 0xffffffff).
-	// Compute common taproot sighash bytes by building the BIP-341 preimage directly.
-	var sigMsg bytes.Buffer
-	sigMsg.WriteByte(0x00) // epoch 0
-	sigMsg.WriteByte(byte(txscript.SigHashDefault))
-	var tmp4 [4]byte
-	tmp4[0] = byte(tx.Version)
-	tmp4[1] = byte(tx.Version >> 8)
-	tmp4[2] = byte(tx.Version >> 16)
-	tmp4[3] = byte(tx.Version >> 24)
-	sigMsg.Write(tmp4[:])
-	tmp4[0] = byte(tx.LockTime)
-	tmp4[1] = byte(tx.LockTime >> 8)
-	tmp4[2] = byte(tx.LockTime >> 16)
-	tmp4[3] = byte(tx.LockTime >> 24)
-	sigMsg.Write(tmp4[:])
-
-	sigMsg.Write(sigHashes.HashPrevOutsV1[:])
-	sigMsg.Write(sigHashes.HashInputAmountsV1[:])
-	sigMsg.Write(sigHashes.HashInputScriptsV1[:])
-	sigMsg.Write(sigHashes.HashSequenceV1[:])
-	sigMsg.Write(sigHashes.HashOutputsV1[:])
-
-	sigMsg.WriteByte(0x02) // spend_type = (ext_flag=1 << 1) | annex_present=0
-	tmp4[0] = byte(idx)
-	tmp4[1] = byte(idx >> 8)
-	tmp4[2] = byte(idx >> 16)
-	tmp4[3] = byte(idx >> 24)
-	sigMsg.Write(tmp4[:])
-
-	// BIP-342 extension: leaf_hash(32) || key_version(0x00) || codesep_pos(0xffffffff)
-	sigMsg.Write(leafHash[:])
-	sigMsg.WriteByte(0x00)
-	sigMsg.Write([]byte{0xff, 0xff, 0xff, 0xff})
-
-	tagged := chainhash.TaggedHash(chainhash.TagTapSighash, sigMsg.Bytes())
-	return tagged[:], nil
 }
 
 // BuyOfferTradeDetails is the canonical JSON signed by both traders on a

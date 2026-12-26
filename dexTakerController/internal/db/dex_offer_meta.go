@@ -1,6 +1,8 @@
 package db
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -47,15 +49,46 @@ type DexOfferMeta struct {
 	HedgeCloseAttempts []HedgeAttemptMeta `json:"hedge_close_attempts,omitempty"`
 }
 
+// HedgeAccountIdentity pins the exchange API key and (when supported by the
+// venue) the verified underlying exchange account/portfolio that owns a
+// trade's futures hedge. Settlement and recovery must target this exact
+// account rather than whatever API key happens to be preferred later.
+type HedgeAccountIdentity struct {
+	APIKeyID        uint   `json:"api_key_id,omitempty"`
+	KeyFingerprint  string `json:"key_fingerprint,omitempty"`
+	AccountID       string `json:"account_id,omitempty"`
+	AccountIDSource string `json:"account_id_source,omitempty"`
+}
+
+// IsPinned reports whether any exchange credential or account identity field is set.
+func (h *HedgeAccountIdentity) IsPinned() bool {
+	if h == nil {
+		return false
+	}
+	return h.APIKeyID > 0 || strings.TrimSpace(h.KeyFingerprint) != "" || strings.TrimSpace(h.AccountID) != ""
+}
+
+// APIKeyFingerprint returns a non-secret deterministic fingerprint of an API key.
+func APIKeyFingerprint(apiKey string) string {
+	trimmed := strings.TrimSpace(apiKey)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:16])
+}
+
 // HedgeAttemptMeta records one hedge placement attempt for order-level
 // reconciliation. ClientOrderID is written before placement; OrderID is
 // attached when the venue acknowledges the order.
 type HedgeAttemptMeta struct {
-	Attempt       int    `json:"attempt"`
-	ClientOrderID string `json:"client_order_id"`
-	OrderID       string `json:"order_id,omitempty"`
-	Venue         string `json:"venue,omitempty"`
-	At            string `json:"at,omitempty"`
+	Attempt       int                   `json:"attempt"`
+	ClientOrderID string                `json:"client_order_id"`
+	OrderID       string                `json:"order_id,omitempty"`
+	Venue         string                `json:"venue,omitempty"`
+	Instrument    string                `json:"instrument,omitempty"`
+	Account       *HedgeAccountIdentity `json:"account,omitempty"`
+	At            string                `json:"at,omitempty"`
 }
 
 // ResolvedRoute is the immutable execution route selected by Unified API and

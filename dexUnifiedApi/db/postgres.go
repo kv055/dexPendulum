@@ -3,6 +3,7 @@ package dbutil
 import (
 	"context"
 	"database/sql"
+	"strconv"
 	"strings"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -147,7 +148,7 @@ func rebind(query string) string {
 				continue
 			}
 			out.WriteByte('$')
-			out.WriteString(strconvItoa(argIndex))
+			out.WriteString(strconv.Itoa(argIndex))
 			argIndex++
 		default:
 			out.WriteByte(ch)
@@ -155,19 +156,4 @@ func rebind(query string) string {
 	}
 
 	return out.String()
-}
-
-func strconvItoa(v int) string {
-	if v == 0 {
-		return "0"
-	}
-
-	var buf [20]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + (v % 10))
-		v /= 10
-	}
-	return string(buf[i:])
 }

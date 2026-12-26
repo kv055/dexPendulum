@@ -3,6 +3,7 @@ package tradeflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -25,6 +26,35 @@ type roboJobStore interface {
 type roboPreparer interface {
 	PrepareRoboSats(context.Context, dexaccount.OfferInput) (*robosats.Session, error)
 	QuoteRoboSats(context.Context, robosats.QuoteInput) (*robosats.NativeTerms, error)
+}
+
+var errRoboQuoteExpired = errors.New("RoboSats quote expired before execution started")
+
+// Only the queued worker sets this deadline. Never apply it to a recovery
+// or interrupt later legs after the first financial commitment.
+func (o Order) roboQuoteExpired() bool {
+	return !o.roboStartBefore.IsZero() && !time.Now().Before(o.roboStartBefore)
+}
+
+func roboStartDeadline(q *db.ExecutionQuote, order Order, now time.Time) (time.Time, error) {
+	if q == nil || !isRoboOrder(order) || q.ID != order.QuoteID || q.TransactionID != order.TransactionID ||
+		q.Exchange != "robosats" || q.OfferID != order.OfferID || q.CoordinatorID == "" ||
+		q.CoordinatorID != stringFromOfferJSON(order.SelectedOffer, "venue_coordinator_id") ||
+		q.Route == nil || order.ResolvedRoute == nil || *q.Route != *order.ResolvedRoute {
+		return time.Time{}, errors.New("queued RoboSats job does not match its bound quote")
+	}
+	resolved, err := time.Parse(time.RFC3339Nano, q.Route.ResolvedAt)
+	if err != nil || resolved.After(now.Add(5*time.Second)) {
+		return time.Time{}, errors.New("invalid RoboSats route timestamp")
+	}
+	deadline := q.ExpiresAt
+	if routeExpiry := resolved.Add(time.Minute); routeExpiry.Before(deadline) {
+		deadline = routeExpiry
+	}
+	if !now.Before(deadline) {
+		return time.Time{}, errRoboQuoteExpired
+	}
+	return deadline, nil
 }
 
 // WithRoboSats installs one durable owner for both funding modes. Admission is
@@ -144,9 +174,10 @@ func (tf *TradeFlow) runRoboSatsOnce(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		// A bounded pass survives HTTP disconnects, yet yields regularly for
-		// shutdown and restarts. Coordinator payments recover by hash next pass.
-		pass, cancel := context.WithTimeout(ctx, 45*time.Second)
+		// A bounded pass survives HTTP disconnects while giving LND's 75s
+		// HoldPayment router attempt room to complete without premature timeout.
+		// Coordinator payments recover by hash and Boltz swaps resume next pass.
+		pass, cancel := context.WithTimeout(ctx, 95*time.Second)
 		err := tf.runRoboSatsJob(pass, repo, job)
 		cancel()
 		if err != nil {
@@ -247,10 +278,22 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				return nil
 			}
 			if job.State == "queued" {
+				q, loadErr := repo.LoadExecutionQuote(ctx, order.QuoteID)
+				if loadErr != nil {
+					return loadErr
+				}
+				deadline, checkErr := roboStartDeadline(q, order, time.Now())
+				if checkErr != nil {
+					return park(checkErr.Error())
+				}
+				order.roboStartBefore = deadline
 				if err := repo.SetRoboSatsJob(ctx, tx.ID, "running", ""); err != nil {
 					return err
 				}
 				_, stepErr = tf.run(ctx, order, true)
+				if errors.Is(stepErr, errRoboQuoteExpired) {
+					return park(stepErr.Error())
+				}
 			} else if job.State != "needs_review" {
 				switch tx.Status {
 				case db.StatusTransactionNeedsReview:

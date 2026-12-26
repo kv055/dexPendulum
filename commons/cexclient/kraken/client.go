@@ -25,8 +25,9 @@ type Options struct {
 // Client executes authenticated Kraken Spot requests. Authentication, nonce
 // generation, and request signing are entirely delegated to Kraken's SDK.
 type Client struct {
-	rest  *spot.REST
-	nonce atomic.Int64
+	rest       *spot.REST
+	httpClient *http.Client
+	nonce      atomic.Int64
 }
 
 func New(apiKey, apiSecret string, opts Options) *Client {
@@ -47,7 +48,7 @@ func New(apiKey, apiSecret string, opts Options) *Client {
 	rest.PublicKey = apiKey
 	rest.PrivateKey = apiSecret
 	rest.Executor = httpClient.Do
-	client := &Client{rest: rest}
+	client := &Client{rest: rest, httpClient: httpClient}
 	client.nonce.Store(time.Now().UnixMicro())
 	rest.Nonce = func() string {
 		now := time.Now().UnixMicro()
@@ -63,6 +64,22 @@ func New(apiKey, apiSecret string, opts Options) *Client {
 		}
 	}
 	return client
+}
+
+// REST returns a context-bound clone of the official Kraken Spot SDK client
+// sharing this client's monotonic nonce generator and HTTP transport.
+func (c *Client) REST(ctx context.Context) *spot.REST {
+	clone := *c.rest
+	clone.Executor = func(req *http.Request) (*http.Response, error) {
+		return c.httpClient.Do(req.WithContext(ctx))
+	}
+	return &clone
+}
+
+// BumpNonce advances the monotonic nonce generator after an EAPI:Invalid nonce
+// response so a read-only retry succeeds.
+func (c *Client) BumpNonce() {
+	c.nonce.Add(1000)
 }
 
 // PrivatePOST uses the SDK's generic authenticated request path. It is used for

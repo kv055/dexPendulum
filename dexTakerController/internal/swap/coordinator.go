@@ -91,6 +91,40 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	if c.Provider == nil || c.Wallet == nil || c.Store == nil || c.Sealer == nil {
 		return Record{}, fmt.Errorf("submarine swap execution is not configured")
 	}
+	// Resume any existing in-flight swap for this exact trade+reservation instead
+	// of broadcasting a duplicate Boltz lockup across periodic worker passes.
+	if incomplete, incErr := c.Store.Incomplete(ctx); incErr == nil {
+		for i := range incomplete {
+			existing := incomplete[i]
+			if existing.TradeID != tradeID || existing.ReservationID != reservationID {
+				continue
+			}
+			switch existing.State {
+			case StateFunded:
+				if !c.claim(existing.ID) {
+					return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Pending: true, Err: fmt.Errorf("%w: swap %s already active", ErrSettlementPending, existing.ID)}
+				}
+				err := c.wait(ctx, &existing)
+				c.unclaim(existing.ID)
+				if err != nil {
+					if existing.State == StateFunded && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+						return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Pending: true, Err: fmt.Errorf("%w: %v", ErrSettlementPending, err)}
+					}
+					return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Err: err}
+				}
+				if existing.State == StateRefunded {
+					_ = c.Store.ReleaseReservation(context.WithoutCancel(ctx), reservationID)
+					return existing, nil
+				}
+				if err = c.Store.FinalizeReservation(ctx, reservationID, time.Now().Add(15*time.Minute)); err != nil {
+					return existing, &ExecutionError{Stage: "reservation_finalize", FundsMayHaveMoved: true, Err: fmt.Errorf("finalize outbound reservation: %w", err)}
+				}
+				return existing, nil
+			default:
+				return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Err: fmt.Errorf("existing submarine swap %s is in state %s", existing.ID, existing.State)}
+			}
+		}
+	}
 	quote, err := c.Provider.Quote(ctx, outputSat)
 	if err != nil {
 		return Record{}, fmt.Errorf("get Boltz quote: %w", err)
@@ -179,6 +213,9 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	rec.LockupTxID = txid
 	keepReservation = true
 	if err = c.wait(ctx, &rec); err != nil {
+		if rec.State == StateFunded && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			return rec, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Pending: true, Err: fmt.Errorf("%w: %v", ErrSettlementPending, err)}
+		}
 		return rec, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Err: err}
 	}
 	if rec.State == StateRefunded {

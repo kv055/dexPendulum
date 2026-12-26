@@ -26,7 +26,7 @@ const (
 // confirms the order does not exist (code -2013).
 var ErrSpotOrderNotFound = errors.New("binance spot order not found")
 
-// SymbolFilter holds the trading status and quantity/notional rules for a
+// SymbolFilter holds the trading status and quantity/price/notional rules for a
 // Binance spot trading pair from GET /api/v3/exchangeInfo.
 type SymbolFilter struct {
 	Symbol      string
@@ -34,6 +34,7 @@ type SymbolFilter struct {
 	MinQty      float64
 	MaxQty      float64
 	StepSize    float64
+	TickSize    float64
 	MinNotional float64
 }
 
@@ -195,6 +196,8 @@ type SpotBalance struct {
 
 // AccountInfo reports Binance account permissions and balances.
 type AccountInfo struct {
+	// UID is Binance's numeric account identifier when returned by /api/v3/account.
+	UID int64 `json:"uid,omitempty"`
 	// CanTrade is the can trade value for the account info.
 	CanTrade bool `json:"canTrade"`
 	// CanWithdraw preserves additional source data for the account info.
@@ -292,7 +295,12 @@ func (c *Client) AccountInfo(ctx context.Context) (*AccountInfo, error) {
 		return nil, sharedbinance.WrapError("account info", false, err)
 	}
 	data := resp.Data
+	var uid int64
+	if rawUID, ok := data.GetUidOk(); ok && rawUID != nil && *rawUID > 0 {
+		uid = *rawUID
+	}
 	return &AccountInfo{
+		UID:         uid,
 		CanTrade:    data.GetCanTrade(),
 		CanWithdraw: data.GetCanWithdraw(),
 		CanDeposit:  data.GetCanDeposit(),
@@ -467,6 +475,11 @@ func (c *Client) GetSymbolFilter(ctx context.Context, symbol string) (SymbolFilt
 					f.MinNotional = v
 				}
 			}
+			if rawFilter.PriceFilter != nil {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(rawFilter.PriceFilter.GetTickSize()), 64); err == nil && v > 0 {
+					f.TickSize = v
+				}
+			}
 		}
 		c.filterMu.Lock()
 		if c.filters == nil {
@@ -554,6 +567,47 @@ func (c *Client) MarketBuyWithClientID(ctx context.Context, symbol string, quant
 	return mapOrderResponse(resp.Data), nil
 }
 
+// NormalizeLimitPrice rounds maxPrice DOWN to the symbol's PRICE_FILTER
+// tickSize so an IOC limit buy never breaches the caller's price ceiling.
+func NormalizeLimitPrice(maxPrice float64, f SymbolFilter) (float64, error) {
+	if !(maxPrice > 0) || math.IsNaN(maxPrice) || math.IsInf(maxPrice, 0) {
+		return 0, fmt.Errorf("binance: limit price must be positive")
+	}
+	if f.TickSize <= 0 {
+		return math.Floor(maxPrice*1e8) / 1e8, nil
+	}
+	ticks := math.Floor((maxPrice + 1e-12) / f.TickSize)
+	if ticks < 1 {
+		return 0, fmt.Errorf("binance: limit price %.8f is below %s tickSize %.8f", maxPrice, f.Symbol, f.TickSize)
+	}
+	return math.Round(ticks*f.TickSize*1e8) / 1e8, nil
+}
+
+// LimitIOCBuyWithClientID places a LIMIT + IOC buy order capped at maxPrice so
+// Binance's matching engine enforces the caller's maximum execution price even
+// if the order book moves between the live-ask check and order submission.
+func (c *Client) LimitIOCBuyWithClientID(ctx context.Context, symbol string, quantityBTC, maxPrice float64, clientOrderID string) (*OrderResponse, error) {
+	if !(maxPrice > 0) || math.IsNaN(maxPrice) || math.IsInf(maxPrice, 0) {
+		return nil, fmt.Errorf("binance: limit IOC buy requires a positive maxPrice")
+	}
+	call := c.spot.RestApi.TradeAPI.NewOrder(ctx).
+		Symbol(symbol).
+		Side(spotmodels.NewOrderSideParameterBuy).
+		Type(spotmodels.NewOrderTypeParameterLimit).
+		TimeInForce(spotmodels.NewOrderTimeInForceParameterIoc).
+		Quantity(quantityBTC).
+		Price(maxPrice).
+		NewOrderRespType(spotmodels.NewOrderNewOrderRespTypeParameterFull)
+	if id := strings.TrimSpace(clientOrderID); id != "" {
+		call = call.NewClientOrderId(id)
+	}
+	resp, err := call.Execute()
+	if err != nil {
+		return nil, sharedbinance.WrapError("limit ioc buy", true, err)
+	}
+	return mapOrderResponse(resp.Data), nil
+}
+
 // QueryOrder retrieves a spot order by exchange orderId or origClientOrderId
 // (GET /api/v3/order) and enriches filled orders with per-fill commission data
 // from GET /api/v3/myTrades so BTC commissions are visible during recovery.
@@ -590,19 +644,23 @@ func (c *Client) QueryOrder(ctx context.Context, symbol, orderID, origClientOrde
 		CummulativeQuoteQty: resp.Data.GetCummulativeQuoteQty(),
 	}
 	if out.OrderID > 0 && strings.EqualFold(out.Status, "FILLED") {
-		if tradesResp, tradesErr := c.spot.RestApi.AccountAPI.MyTrades(ctx).Symbol(sym).OrderId(out.OrderID).Execute(); tradesErr == nil {
-			fills := make([]OrderFill, 0, len(tradesResp.Data.Items))
-			for _, tr := range tradesResp.Data.Items {
-				fills = append(fills, OrderFill{
-					Price:           tr.GetPrice(),
-					Qty:             tr.GetQty(),
-					Commission:      tr.GetCommission(),
-					CommissionAsset: tr.GetCommissionAsset(),
-					TradeID:         tr.GetId(),
-				})
-			}
-			out.Fills = fills
+		tradesResp, tradesErr := c.spot.RestApi.AccountAPI.MyTrades(ctx).Symbol(sym).OrderId(out.OrderID).Execute()
+		if tradesErr != nil {
+			// Fail closed: silently dropping MyTrades would lose BTC-denominated
+			// commission fills and cause downstream withdrawals to overshoot balance.
+			return nil, sharedbinance.WrapError("query order fills", false, tradesErr)
 		}
+		fills := make([]OrderFill, 0, len(tradesResp.Data.Items))
+		for _, tr := range tradesResp.Data.Items {
+			fills = append(fills, OrderFill{
+				Price:           tr.GetPrice(),
+				Qty:             tr.GetQty(),
+				Commission:      tr.GetCommission(),
+				CommissionAsset: tr.GetCommissionAsset(),
+				TradeID:         tr.GetId(),
+			})
+		}
+		out.Fills = fills
 	}
 	return out, nil
 }

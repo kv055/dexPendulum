@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // onChainSwap withdraws BTC on-chain from the CEX into our LND, then converts it to
@@ -191,7 +193,7 @@ type boltzFeeCache struct {
 	value     boltzFees
 	fetchedAt time.Time
 	ttl       time.Duration
-	inflight  chan struct{}
+	group     singleflight.Group
 }
 
 func newBoltzFeeCache(ttl time.Duration) *boltzFeeCache { return &boltzFeeCache{ttl: ttl} }
@@ -203,41 +205,39 @@ func (c *boltzFeeCache) get() boltzFees {
 		c.mu.Unlock()
 		return v
 	}
-	if c.inflight != nil {
-		ch := c.inflight
-		c.mu.Unlock()
-		<-ch
-		c.mu.Lock()
-		v := c.value
-		c.mu.Unlock()
-		return v
-	}
-	ch := make(chan struct{})
-	c.inflight = ch
 	c.mu.Unlock()
 
-	v, err := fetchBoltzSubmarineFees()
-	c.mu.Lock()
-	if err == nil {
-		c.value = v
-		c.fetchedAt = time.Now()
-		fmt.Printf("[routing] boltz submarine fees updated: service=%.4f%% miner=%.0f sats (live)\n", v.serviceFrac*100, v.minerSats)
-	} else {
-		if c.fetchedAt.IsZero() {
-			c.value = boltzFees{serviceFrac: boltzServiceFracFallback, minerSats: boltzMinerSatsFallback}
-			fmt.Printf("[routing] boltz submarine fees fetch failed (%v), using fallback service=%.4f%% miner=%.0f sats\n",
-				err, c.value.serviceFrac*100, c.value.minerSats)
-		} else {
-			fmt.Printf("[routing] boltz submarine fees refresh failed (%v), keeping cached\n", err)
+	val, _, _ := c.group.Do("boltz-fees", func() (any, error) {
+		c.mu.Lock()
+		if !c.fetchedAt.IsZero() && time.Since(c.fetchedAt) < c.ttl {
+			v := c.value
+			c.mu.Unlock()
+			return v, nil
 		}
-		// Stamp fetchedAt even on failure so we don't retry every call for the TTL.
-		c.fetchedAt = time.Now()
-	}
-	result := c.value
-	close(ch)
-	c.inflight = nil
-	c.mu.Unlock()
-	return result
+		c.mu.Unlock()
+
+		v, err := fetchBoltzSubmarineFees()
+		c.mu.Lock()
+		if err == nil {
+			c.value = v
+			c.fetchedAt = time.Now()
+			fmt.Printf("[routing] boltz submarine fees updated: service=%.4f%% miner=%.0f sats (live)\n", v.serviceFrac*100, v.minerSats)
+		} else {
+			if c.fetchedAt.IsZero() {
+				c.value = boltzFees{serviceFrac: boltzServiceFracFallback, minerSats: boltzMinerSatsFallback}
+				fmt.Printf("[routing] boltz submarine fees fetch failed (%v), using fallback service=%.4f%% miner=%.0f sats\n",
+					err, c.value.serviceFrac*100, c.value.minerSats)
+			} else {
+				fmt.Printf("[routing] boltz submarine fees refresh failed (%v), keeping cached\n", err)
+			}
+			// Stamp fetchedAt even on failure so we don't retry every call for the TTL.
+			c.fetchedAt = time.Now()
+		}
+		result := c.value
+		c.mu.Unlock()
+		return result, nil
+	})
+	return val.(boltzFees)
 }
 
 // This read-only shared cost estimator consumes public fee metadata. Swap

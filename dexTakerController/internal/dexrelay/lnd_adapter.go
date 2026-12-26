@@ -3,6 +3,7 @@ package dexrelay
 import (
 	"context"
 	"fmt"
+	"time"
 
 	lnd "dexTakerController/internal/wallethub"
 )
@@ -80,4 +81,20 @@ func (a LNDAdapter) LookupLightningPayment(ctx context.Context, paymentHash stri
 		return "", false, fmt.Errorf("LND client is not configured")
 	}
 	return a.Client.LookupLightningPayment(ctx, paymentHash)
+}
+
+// PrepareFunding and PublishPreparedFundingWithLabel keep the absolute miner
+// fee check and the durable action label on the same wallet as reconciliation.
+func (a LNDAdapter) PrepareFunding(ctx context.Context, address string, amount, maxFee, rate uint64, deadline time.Time) (*lnd.PreparedFunding, error) {
+	if a.Client == nil {
+		return nil, fmt.Errorf("LND client is not configured")
+	}
+	return a.Client.PrepareFunding(ctx, address, amount, maxFee, rate, deadline)
+}
+
+func (a LNDAdapter) PublishPreparedFundingWithLabel(ctx context.Context, funding lnd.PreparedFunding, label string, deadline time.Time) error {
+	if a.Client == nil {
+		return fmt.Errorf("LND client is not configured")
+	}
+	return a.Client.PublishPreparedFundingWithLabel(ctx, funding, label, deadline)
 }

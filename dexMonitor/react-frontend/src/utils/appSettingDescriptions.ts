@@ -72,8 +72,12 @@ export const appSettingDescriptions: Record<string, string> = {
   RCLONE_CONFIG_PROTON_USERNAME: 'The Proton Mail account rclone logs in with for backup uploads.',
   RCLONE_CONFIG_PROTON_PASSWORD:
     'The Proton account password — must be rclone-obscured (run rclone obscure), not plaintext.',
+  PAUSE_NEW_TRADES:
+    'Emergency stop for new trades: immediately blocks new trade admission without restarting containers, while hedge closure, BTC release, and recovery workers continue settling open positions.',
+  ENABLE_LIVE_TRADING:
+    'Startup master gate for admitting new live trades. Turning this off enters drain mode so open trades still settle while no new trades start.',
   ENABLE_AUTOMATED_TRADEFLOW_WORKERS:
-    'Master switch for all automation that moves money on its own: recovery, DEX relay and hedgeless execution/refill workers. Keep off until everything passed testing.',
+    'Enables settlement, hedge closure, BTC release, DEX relay, and recovery workers. Keep enabled during drain mode so open positions finish safely.',
   SCRAPING_ENABLED:
     "Enables scraping fiat providers' websites as a last-resort way to detect incoming payments. Push notifications from your phone remain the primary path.",
   BISQ_FIAT_ESCALATION_AFTER:

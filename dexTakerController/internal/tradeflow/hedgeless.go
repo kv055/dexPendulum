@@ -201,19 +201,14 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 		preTrade.PaymentMethod = order.PaymentMethod
 	}
 
-	plannedBuy := math.Max(order.BTCAmount, order.RequiredBTCLiquidity-order.SecurityDepositBTC) + order.CEXWithdrawalFeeBTC
 	if report.SwapRequired {
-		plannedBuy += math.Max(0, float64(report.ExpectedLockupSat+report.EstimatedFundingFeeSat-report.SwapShortfallSat)/1e8)
+		order.SwapOverheadSat = max(0, report.ExpectedLockupSat+report.EstimatedFundingFeeSat-report.SwapShortfallSat)
 	}
-	plannedBuy += spotFeeReserveBTC(order, plannedBuy)
-	if normalizer, ok := tf.svc.(spotSizeNormalizer); ok {
-		normalized, normErr := normalizer.NormalizeSpotSize(ctx, order.Provider, order.FiatCurrency, plannedBuy)
-		if normErr != nil {
-			return nil, normErr
-		}
-		plannedBuy = normalized
+	plannedBuy, err := tf.plannedSpot(ctx, order, report)
+	if err != nil {
+		return nil, err
 	}
-	if err := tf.svc.CheckSpotSize(plannedBuy); err != nil {
+	if err := tf.previewSpot(ctx, order, plannedBuy); err != nil {
 		return nil, err
 	}
 	poolTarget, err := hc.LNDPoolBalanceBTC(ctx, order.Dex)
@@ -245,6 +240,9 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Minute)
 	defer cancelExec()
 
+	if order.roboQuoteExpired() {
+		return nil, errRoboQuoteExpired
+	}
 	if report.SwapRequired {
 		reservationID := fmt.Sprintf("trade-%d", txID)
 		if tf.liquidity == nil {
@@ -672,6 +670,11 @@ func (tf *TradeFlow) startRefill(ctx context.Context, txID uint, order Order, pr
 	if preTrade.QuotedReferencePrice <= 0 {
 		preTrade.QuotedReferencePrice = quotedReferencePrice(order)
 	}
+	budget, err := spotBudget(order, amountBTC)
+	if err != nil {
+		return nil, nil, err
+	}
+	preTrade.SpotBudget = budget
 	spot, err := hc.MarketBuyBTCForRefill(ctx, amountBTC, preTrade)
 	if err != nil {
 		return nil, nil, err
@@ -1140,6 +1143,9 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 				return parkRefillReview("RoboSats escrow or fee accounting exceeded approved refill bounds")
 			}
 			deficit = float64(escrow+fees) / 1e8
+			if rc.order.SwapOverheadSat > 0 {
+				deficit += float64(rc.order.SwapOverheadSat) / 1e8
+			}
 		}
 		deficit += rc.order.CEXWithdrawalFeeBTC
 		deficit += spotFeeReserveBTC(rc.order, deficit)
@@ -1226,7 +1232,11 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 		return err
 	}
 	if current+1e-8 >= refillTarget {
-		if securityDepositBTC > 0 && !depositReturnObserved {
+		// Never mark the pool restored while a security deposit is still locked:
+		// for RoboSats, "initiated" only means release succeeded — the bond HTLC
+		// unlock is asynchronous, so wait in refillAwaitingDeposit until current
+		// actually reaches BTCPoolTargetBTC.
+		if securityDepositBTC > 0 && (!depositReturnObserved || current+1e-8 < tx.BTCPoolTargetBTC) {
 			return mutateRow(tf.store, tx.ID, func(row *db.Transaction) {
 				row.BTCPoolRefillStatus = refillAwaitingDeposit
 			})

@@ -2,13 +2,9 @@ package paymentemail
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime"
-	"mime/multipart"
-	"mime/quotedprintable"
 	"net/mail"
 	"regexp"
 	"strconv"
@@ -16,7 +12,9 @@ import (
 	"time"
 
 	"dexFiatController/internal/paymentevents"
-	messagecharset "github.com/emersion/go-message/charset"
+	_ "github.com/emersion/go-message/charset"
+	gomail "github.com/emersion/go-message/mail"
+	"github.com/emersion/go-msgauth/authres"
 	"golang.org/x/net/html"
 )
 
@@ -51,7 +49,7 @@ var paymentMailTemplates = []mailTemplate{
 }
 
 type decodedMail struct {
-	Header      mail.Header
+	FromHeader  string
 	Subject     string
 	Plain       string
 	HTMLText    string
@@ -158,104 +156,82 @@ func decodePaymentMail(raw []byte) (decodedMail, error) {
 	if len(raw) > maxPaymentEmailBytes {
 		return decodedMail{}, fmt.Errorf("message exceeds %d bytes", maxPaymentEmailBytes)
 	}
-	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	mr, err := gomail.CreateReader(bytes.NewReader(raw))
 	if err != nil {
 		return decodedMail{}, fmt.Errorf("read MIME message: %w", err)
 	}
-	decoder := &mime.WordDecoder{CharsetReader: messagecharset.Reader}
-	subject, err := decoder.DecodeHeader(msg.Header.Get("Subject"))
+	defer mr.Close()
+
+	subject, err := mr.Header.Subject()
 	if err != nil {
 		return decodedMail{}, fmt.Errorf("decode subject: %w", err)
 	}
-	plain, htmlText, err := readMailParts(msg.Header, msg.Body, int64(maxPaymentEmailBytes))
-	if err != nil {
-		return decodedMail{}, err
+
+	var plain, htmlText string
+	remaining := int64(maxPaymentEmailBytes)
+	for {
+		part, nextErr := mr.NextPart()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			return decodedMail{}, fmt.Errorf("read MIME part: %w", nextErr)
+		}
+		inlineHeader, ok := part.Header.(*gomail.InlineHeader)
+		if !ok {
+			// Ignore attachment parts so attacker-controlled attachments cannot
+			// masquerade as payment notifications.
+			continue
+		}
+		mediaType, _, parseErr := inlineHeader.ContentType()
+		if parseErr != nil {
+			return decodedMail{}, fmt.Errorf("parse content type: %w", parseErr)
+		}
+		if mediaType == "" {
+			mediaType = "text/plain"
+		}
+		data, readErr := io.ReadAll(io.LimitReader(part.Body, remaining+1))
+		if readErr != nil {
+			return decodedMail{}, fmt.Errorf("read MIME body: %w", readErr)
+		}
+		if int64(len(data)) > remaining {
+			return decodedMail{}, fmt.Errorf("decoded message exceeds size limit")
+		}
+		remaining -= int64(len(data))
+
+		switch strings.ToLower(mediaType) {
+		case "text/plain":
+			if plain == "" {
+				plain = string(data)
+			}
+		case "text/html":
+			if htmlText == "" {
+				text, htmlErr := htmlToText(data)
+				if htmlErr != nil {
+					return decodedMail{}, htmlErr
+				}
+				htmlText = text
+			}
+		}
 	}
-	date, _ := msg.Header.Date()
+
+	date, _ := mr.Header.Date()
+	msgID, _ := mr.Header.MessageID()
+	var authResults []string
+	for fields := mr.Header.FieldsByKey("Authentication-Results"); fields.Next(); {
+		authResults = append(authResults, fields.Value())
+	}
 	return decodedMail{
-		Header:      msg.Header,
+		FromHeader:  mr.Header.Get("From"),
 		Subject:     strings.TrimSpace(subject),
 		Plain:       normalizeMailText(plain),
 		HTMLText:    normalizeMailText(htmlText),
-		MessageID:   strings.Trim(strings.TrimSpace(msg.Header.Get("Message-ID")), "<>"),
+		MessageID:   strings.Trim(strings.TrimSpace(msgID), "<>"),
 		Date:        date.UTC(),
 		RawHash:     paymentevents.EventIDFromBytes(raw),
 		RawSize:     len(raw),
-		AuthResults: append([]string(nil), msg.Header["Authentication-Results"]...),
+		AuthResults: authResults,
 	}, nil
-}
-
-func readMailParts(header mail.Header, body io.Reader, remaining int64) (plain, htmlText string, err error) {
-	mediaType, params, err := mime.ParseMediaType(header.Get("Content-Type"))
-	if err != nil && header.Get("Content-Type") != "" {
-		return "", "", fmt.Errorf("parse content type: %w", err)
-	}
-	if mediaType == "" {
-		mediaType = "text/plain"
-	}
-	if strings.HasPrefix(strings.ToLower(header.Get("Content-Disposition")), "attachment") {
-		return "", "", nil
-	}
-	if strings.HasPrefix(mediaType, "multipart/") {
-		reader := multipart.NewReader(body, params["boundary"])
-		for {
-			part, nextErr := reader.NextPart()
-			if nextErr == io.EOF {
-				break
-			}
-			if nextErr != nil {
-				return "", "", fmt.Errorf("read MIME part: %w", nextErr)
-			}
-			partHeader := mail.Header(part.Header)
-			p, h, partErr := readMailParts(partHeader, part, remaining)
-			part.Close()
-			if partErr != nil {
-				return "", "", partErr
-			}
-			if plain == "" && p != "" {
-				plain = p
-			}
-			if htmlText == "" && h != "" {
-				htmlText = h
-			}
-		}
-		return plain, htmlText, nil
-	}
-	decoded := decodeTransferEncoding(body, header.Get("Content-Transfer-Encoding"))
-	charsetName := params["charset"]
-	if charsetName != "" && !strings.EqualFold(charsetName, "utf-8") && !strings.EqualFold(charsetName, "us-ascii") {
-		decoded, err = messagecharset.Reader(charsetName, decoded)
-		if err != nil {
-			return "", "", fmt.Errorf("decode charset %q: %w", charsetName, err)
-		}
-	}
-	raw, err := io.ReadAll(io.LimitReader(decoded, remaining+1))
-	if err != nil {
-		return "", "", fmt.Errorf("read MIME body: %w", err)
-	}
-	if int64(len(raw)) > remaining {
-		return "", "", fmt.Errorf("decoded message exceeds size limit")
-	}
-	switch strings.ToLower(mediaType) {
-	case "text/plain":
-		return string(raw), "", nil
-	case "text/html":
-		text, err := htmlToText(raw)
-		return "", text, err
-	default:
-		return "", "", nil
-	}
-}
-
-func decodeTransferEncoding(reader io.Reader, encoding string) io.Reader {
-	switch strings.ToLower(strings.TrimSpace(encoding)) {
-	case "base64":
-		return base64.NewDecoder(base64.StdEncoding, reader)
-	case "quoted-printable":
-		return quotedprintable.NewReader(reader)
-	default:
-		return reader
-	}
 }
 
 func htmlToText(raw []byte) (string, error) {
@@ -316,7 +292,7 @@ func parseTemplateMail(message decodedMail, received time.Time) (paymentevents.P
 			continue
 		}
 		signingDomain, ok := authenticatedSigningDomain(message.AuthResults, tmpl.SigningDomains)
-		if !ok || !fromHeaderMatchesDomains(message.Header.Get("From"), tmpl.SigningDomains) {
+		if !ok || !fromHeaderMatchesDomains(message.FromHeader, tmpl.SigningDomains) {
 			return paymentevents.PaymentEvent{
 				Source: paymentevents.SourceEmail, Provider: tmpl.Provider,
 				SourceEventID: sourceIDForMail(message), ReceivedTimestamp: received,
@@ -368,27 +344,25 @@ func namedMatches(pattern *regexp.Regexp, match []string) map[string]string {
 }
 
 // authenticatedSigningDomain inspects ONLY the topmost Authentication-Results
-// header (index 0, prepended by our local Maddy ingress) so an external sender
-// cannot forge a lower Authentication-Results header claiming dkim=pass for an
-// approved provider domain.
+// header (index 0, prepended by our local Maddy ingress) using RFC 7601
+// parsing so an external sender cannot forge a lower Authentication-Results
+// header or spoof dkim=pass across clauses.
 func authenticatedSigningDomain(results, allowed []string) (string, bool) {
 	if len(results) == 0 {
 		return "", false
 	}
-	header := results[0]
-	// Authentication-Results mechanisms are semicolon-delimited. Require
-	// dkim=pass and header.d to occur in the same result clause so a passing
-	// attacker signature cannot be paired with a failing provider signature.
-	for _, clause := range strings.Split(strings.ToLower(header), ";") {
-		if !regexp.MustCompile(`\bdkim\s*=\s*pass\b`).MatchString(clause) {
+	_, parsed, err := authres.Parse(results[0])
+	if err != nil {
+		return "", false
+	}
+	for _, result := range parsed {
+		dkim, ok := result.(*authres.DKIMResult)
+		if !ok || dkim.Value != authres.ResultPass {
 			continue
 		}
-		domainMatches := regexp.MustCompile(`\bheader\.d\s*=\s*([a-z0-9._-]+)`).FindAllStringSubmatch(clause, -1)
-		for _, match := range domainMatches {
-			for _, domain := range allowed {
-				if strings.EqualFold(match[1], domain) {
-					return match[1], true
-				}
+		for _, domain := range allowed {
+			if strings.EqualFold(dkim.Domain, domain) {
+				return strings.ToLower(dkim.Domain), true
 			}
 		}
 	}

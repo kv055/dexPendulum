@@ -469,3 +469,80 @@ func TestExecuteDurableRetriesTransientReconcileErrorWithoutParking(t *testing.T
 		t.Fatalf("follow-up reconcile failed: calls=%d stage=%s", driver.reconcileCalls, base.runs[id].Stage)
 	}
 }
+
+type transientNextStepDriver struct {
+	*recordingRunner
+	calls int
+	err   error
+}
+
+func (d *transientNextStepDriver) NextBisqStep(context.Context, tradeflow.Order, []db.BisqAction) (*tradeflow.BisqStep, error) {
+	d.calls++
+	if d.err != nil {
+		return nil, d.err
+	}
+	return nil, nil
+}
+
+func TestFundingWaitParksOnceAtBisqDeadline(t *testing.T) {
+	store := newDurableFake()
+	id := seededRun(t, store)
+	run := store.runs[id]
+	now := run.DeadlineAt.Add(-time.Second)
+	driver := &transientNextStepDriver{recordingRunner: &recordingRunner{}, err: tradeflow.ErrBisqWaiting}
+	alerts := &fakeBisqAnomaly{}
+	svc := New(nil, store, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts).WithNow(func() time.Time { return now })
+
+	svc.Execute(context.Background(), id)
+	if run.Stage != db.BisqStageAccepted || alerts.calls != 0 {
+		t.Fatal("funding wait was parked before the deadline")
+	}
+	now = run.DeadlineAt
+	svc.Execute(context.Background(), id)
+	svc.Execute(context.Background(), id)
+	if run.Stage != db.BisqStageReviewRequired || run.ReviewReason == "" || alerts.calls != 1 || alerts.last != run.ReviewReason {
+		t.Fatalf("expired wait: stage=%s reason=%q alerts=%+v", run.Stage, run.ReviewReason, alerts)
+	}
+	if driver.calls != 2 || len(store.actions[id]) != 0 {
+		t.Fatalf("parked wait retried or created an intent: calls=%d actions=%v", driver.calls, store.actions[id])
+	}
+}
+
+func TestPostTakeWaitIgnoresBisqSpendingDeadline(t *testing.T) {
+	store := newDurableFake()
+	id := seededRun(t, store)
+	store.actions[id] = []db.BisqAction{{Kind: "take", State: "confirmed"}}
+	store.runs[id].DeadlineAt = time.Now().Add(-time.Minute)
+	driver := &transientNextStepDriver{recordingRunner: &recordingRunner{}, err: tradeflow.ErrBisqWaiting}
+	svc := New(nil, store, nil, driver).WithEnabled(true)
+	svc.Execute(context.Background(), id)
+	driver.err = nil
+	svc.Execute(context.Background(), id)
+	if store.runs[id].Stage != db.BisqStageTaken {
+		t.Fatal("expired spending deadline blocked post-take recovery")
+	}
+}
+
+func TestExecuteDurableRetriesTransientNextStepErrorWithoutParking(t *testing.T) {
+	base := newDurableFake()
+	id := seededRun(t, base)
+	driver := &transientNextStepDriver{
+		recordingRunner: &recordingRunner{},
+		err:             errors.New("rpc error: code = ResourceExhausted desc = rate limit exceeded"),
+	}
+	alerts := &fakeBisqAnomaly{}
+	svc := New(nil, base, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts)
+
+	// Transient rate-limit error during confirmation polling must NOT park the run.
+	svc.Execute(context.Background(), id)
+	if driver.calls != 1 || base.runs[id].Stage != db.BisqStageAccepted || alerts.calls != 0 {
+		t.Fatalf("transient NextBisqStep parked run: calls=%d stage=%s alerts=%d", driver.calls, base.runs[id].Stage, alerts.calls)
+	}
+
+	// Next tick succeeds cleanly.
+	driver.err = nil
+	svc.Execute(context.Background(), id)
+	if driver.calls != 2 || base.runs[id].Stage != db.BisqStageTaken {
+		t.Fatalf("follow-up tick failed: calls=%d stage=%s", driver.calls, base.runs[id].Stage)
+	}
+}

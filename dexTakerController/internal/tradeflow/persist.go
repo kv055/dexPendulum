@@ -207,6 +207,12 @@ func recordHedgeAttempt(store transactionStore, id uint, attempt db.HedgeAttempt
 			if strings.TrimSpace(attempt.Venue) != "" {
 				meta.HedgeAttempts[i].Venue = strings.TrimSpace(attempt.Venue)
 			}
+			if strings.TrimSpace(attempt.Instrument) != "" {
+				meta.HedgeAttempts[i].Instrument = strings.TrimSpace(attempt.Instrument)
+			}
+			if attempt.Account != nil && attempt.Account.IsPinned() {
+				meta.HedgeAttempts[i].Account = attempt.Account
+			}
 			updated = true
 			break
 		}

@@ -13,6 +13,7 @@ import (
 
 	"commons/nostrreq"
 	"dexunifiedapi/internal/sellerrating"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -34,15 +35,14 @@ type nip69Book struct {
 }
 
 type nip69Cache struct {
-	mu       sync.Mutex
-	books    map[string]*nip69Book
-	inflight map[string]chan struct{}
+	mu    sync.Mutex
+	books map[string]*nip69Book
+	group singleflight.Group
 }
 
 func newNIP69Cache() *nip69Cache {
 	return &nip69Cache{
-		books:    make(map[string]*nip69Book),
-		inflight: make(map[string]chan struct{}),
+		books: make(map[string]*nip69Book),
 	}
 }
 
@@ -122,26 +122,24 @@ func (c *nip69Cache) load(platform string, query func() *nip69Book) *nip69Book {
 		c.mu.Unlock()
 		return book
 	}
-	if wait, ok := c.inflight[platform]; ok {
-		c.mu.Unlock()
-		<-wait
+	c.mu.Unlock()
+
+	val, _, _ := c.group.Do(platform, func() (any, error) {
 		c.mu.Lock()
-		book := c.books[platform]
+		if book, ok := c.books[platform]; ok {
+			c.mu.Unlock()
+			return book, nil
+		}
 		c.mu.Unlock()
-		return book
-	}
-	done := make(chan struct{})
-	c.inflight[platform] = done
-	c.mu.Unlock()
 
-	book := query()
+		book := query()
 
-	c.mu.Lock()
-	c.books[platform] = book
-	delete(c.inflight, platform)
-	close(done)
-	c.mu.Unlock()
-	return book
+		c.mu.Lock()
+		c.books[platform] = book
+		c.mu.Unlock()
+		return book, nil
+	})
+	return val.(*nip69Book)
 }
 
 func mapNIP69Event(event nostrreq.Event, platform, wantKind, currency string, btcPrice int) (offer, bool) {

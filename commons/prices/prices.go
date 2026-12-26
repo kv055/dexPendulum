@@ -3,15 +3,15 @@ package prices
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	gorillaws "github.com/gorilla/websocket"
+	"github.com/cenkalti/backoff/v5"
+	"github.com/coder/websocket"
 )
 
 const defaultPair = "BTC/EUR"
@@ -123,7 +123,12 @@ func (m *Manager) Start(ctx context.Context) {
 }
 
 func (m *Manager) runFeed(ctx context.Context, cex string, spec feedSpec) {
-	backoff := time.Second
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = time.Second
+	bo.Multiplier = 2
+	bo.MaxInterval = 30 * time.Second
+	bo.Reset()
+
 	first := true
 	for {
 		select {
@@ -139,22 +144,24 @@ func (m *Manager) runFeed(ctx context.Context, cex string, spec feedSpec) {
 		}
 		first = false
 
+		started := time.Now()
 		err := m.consume(ctx, cex, spec)
 
 		// consume only returns once the connection is gone.
 		m.metrics.setFeedUp(cex, false)
+		if time.Since(started) >= bo.MaxInterval {
+			bo.Reset()
+		}
+		wait := bo.NextBackOff()
 		if err != nil {
-			slog.WarnContext(ctx, "price feed error, retrying", "cex", cex, "err", err, "backoff", backoff.String())
+			slog.WarnContext(ctx, "price feed error, retrying", "cex", cex, "err", err, "backoff", wait.String())
 		}
+		timer := time.NewTimer(wait)
 		select {
-		case <-time.After(backoff):
+		case <-timer.C:
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		}
-		if backoff < 30*time.Second {
-			backoff *= 2
-		} else {
-			backoff = time.Second
 		}
 	}
 }
@@ -163,60 +170,53 @@ func (m *Manager) runFeed(ctx context.Context, cex string, spec feedSpec) {
 // connection fails, goes silent for longer than readTimeout, or ctx ends
 // (returns nil).
 func (m *Manager) consume(ctx context.Context, cex string, spec feedSpec) error {
-	ws, _, err := gorillaws.DefaultDialer.DialContext(ctx, spec.url, nil)
-	if err != nil {
-		return err
-	}
-	defer ws.Close()
+	connCtx, cancelConn := context.WithCancelCause(ctx)
+	defer cancelConn(nil)
 
-	// Any frame from the server proves the connection is alive, so data,
-	// pongs and server pings all push the read deadline out.
-	extend := func() error { return ws.SetReadDeadline(time.Now().Add(m.readTimeout)) }
-	if err := extend(); err != nil {
-		return err
-	}
-	ws.SetPongHandler(func(string) error { return extend() })
-	ws.SetPingHandler(func(data string) error {
-		if err := extend(); err != nil {
-			return err
-		}
-		// Same reply as gorilla's default ping handler, which this replaces.
-		err := ws.WriteControl(gorillaws.PongMessage, []byte(data), time.Now().Add(writeWait))
-		var netErr net.Error
-		if errors.Is(err, gorillaws.ErrCloseSent) || errors.As(err, &netErr) {
+	ws, _, err := websocket.Dial(connCtx, spec.url, nil)
+	if err != nil {
+		if ctx.Err() != nil {
 			return nil
 		}
 		return err
-	})
+	}
+	defer ws.CloseNow()
+	ws.SetReadLimit(1 << 20)
 
 	slog.InfoContext(ctx, "price feed connected", "cex", cex)
 	m.metrics.setFeedUp(cex, true)
 
 	if spec.subscribe != "" {
-		if err := ws.WriteMessage(gorillaws.TextMessage, []byte(spec.subscribe)); err != nil {
-			return err
-		}
-	}
-
-	done := make(chan struct{})
-	defer close(done)
-	go m.keepalive(ctx, ws, done)
-
-	for {
-		_, msg, err := ws.ReadMessage()
+		writeCtx, cancelWrite := context.WithTimeout(connCtx, writeWait)
+		err := ws.Write(writeCtx, websocket.MessageText, []byte(spec.subscribe))
+		cancelWrite()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				return fmt.Errorf("no frames for %s, reconnecting: %w", m.readTimeout, err)
+			return err
+		}
+	}
+
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+
+	done := make(chan struct{})
+	defer close(done)
+	go m.keepalive(connCtx, cancelConn, ws, &lastActivity, done)
+
+	for {
+		_, msg, err := ws.Read(connCtx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if cause := context.Cause(connCtx); cause != nil && cause != context.Canceled {
+				return cause
 			}
 			return err
 		}
-		if err := extend(); err != nil {
-			return err
-		}
+		lastActivity.Store(time.Now().UnixNano())
 		if price, ok := spec.parse(msg); ok {
 			m.Set(cex, price)
 		}
@@ -224,10 +224,10 @@ func (m *Manager) consume(ctx context.Context, cex string, spec feedSpec) error 
 }
 
 // keepalive pings the server every pingInterval so a quiet-but-healthy
-// connection still produces pongs within readTimeout, and closes the socket
-// when ctx ends so the blocked ReadMessage in consume returns. WriteControl
-// and Close may be called concurrently with the reader.
-func (m *Manager) keepalive(ctx context.Context, ws *gorillaws.Conn, done <-chan struct{}) {
+// connection still proves liveness within readTimeout. coder/websocket's Ping
+// waits for the peer's Pong, so a silent dead socket times out and cancels
+// connCtx with a descriptive cause.
+func (m *Manager) keepalive(ctx context.Context, cancel context.CancelCauseFunc, ws *websocket.Conn, lastActivity *atomic.Int64, done <-chan struct{}) {
 	t := time.NewTicker(m.pingInterval)
 	defer t.Stop()
 	for {
@@ -235,15 +235,25 @@ func (m *Manager) keepalive(ctx context.Context, ws *gorillaws.Conn, done <-chan
 		case <-done:
 			return
 		case <-ctx.Done():
-			_ = ws.Close()
 			return
 		case <-t.C:
-			if err := ws.WriteControl(gorillaws.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
-				// The connection is broken; closing makes the reader fail now
-				// instead of waiting out the read deadline.
-				_ = ws.Close()
+			elapsed := time.Since(time.Unix(0, lastActivity.Load()))
+			remaining := m.readTimeout - elapsed
+			if remaining <= 0 {
+				cancel(fmt.Errorf("no frames for %s, reconnecting", m.readTimeout))
 				return
 			}
+			pingCtx, cancelPing := context.WithTimeout(ctx, remaining)
+			err := ws.Ping(pingCtx)
+			cancelPing()
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				cancel(fmt.Errorf("no frames for %s, reconnecting: %w", m.readTimeout, err))
+				return
+			}
+			lastActivity.Store(time.Now().UnixNano())
 		}
 	}
 }

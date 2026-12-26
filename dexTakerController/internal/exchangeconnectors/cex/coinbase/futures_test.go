@@ -220,3 +220,47 @@ func TestCoinbaseFuturesQueryOrderNotFound(t *testing.T) {
 		t.Fatalf("expected ErrFuturesOrderNotFound, got %v", err)
 	}
 }
+
+func TestCoinbaseFuturesInstrumentMarginAndMalformedPositionRejection(t *testing.T) {
+	tradingState := "HALTED"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/instruments/BTC-PERP":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"symbol": "BTC-PERP", "trading_state": tradingState,
+				"base_increment": "0.0001", "min_size": "0.0001",
+			})
+		case "/api/v1/instruments/BTC-PERP/quote":
+			_ = json.NewEncoder(w).Encode(map[string]any{"mark_price": "70000.00"})
+		case "/api/v1/portfolios":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"portfolio_uuid": "uuid-1"}})
+		case "/api/v1/portfolios/uuid-1/summary":
+			_ = json.NewEncoder(w).Encode(map[string]any{"buying_power": "250.00"})
+		case "/api/v1/portfolios/uuid-1/positions":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"symbol": "BTC-PERP", "net_size": "bad"}})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewFuturesClientWithBaseURL(srv.URL, "k", base64.StdEncoding.EncodeToString([]byte("secret")), "pass")
+	if err := client.CheckInstrument(context.Background(), "BTC-PERP", 0.001); err == nil || !strings.Contains(err.Error(), "TRADING") {
+		t.Fatalf("expected HALTED instrument to fail closed, got %v", err)
+	}
+	tradingState = "TRADING"
+	if err := client.CheckInstrument(context.Background(), "BTC-PERP", 0.001); err != nil {
+		t.Fatalf("TRADING instrument should pass, got %v", err)
+	}
+	mark, err := client.MarkPrice(context.Background(), "BTC-PERP")
+	if err != nil || mark != 70000 {
+		t.Fatalf("MarkPrice = %v, err=%v", mark, err)
+	}
+	avail, err := client.AvailableMarginUSD(context.Background())
+	if err != nil || avail != 250 {
+		t.Fatalf("AvailableMarginUSD = %v, err=%v", avail, err)
+	}
+	if _, err := client.CurrentPosition(context.Background()); err == nil {
+		t.Fatal("expected malformed net_size to fail closed, not report flat")
+	}
+}

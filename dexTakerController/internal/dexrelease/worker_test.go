@@ -106,6 +106,15 @@ func (f *fakeReleaser) Release(_ context.Context, in dexaccount.ReleaseInput) (*
 	return f.result, nil
 }
 
+func validManualEvidence() json.RawMessage {
+	raw, _ := json.Marshal(db.ManualFiatEvidence{
+		Source:    db.ManualFiatSource,
+		Operator:  "operator-alice",
+		Timestamp: time.Now().UTC(),
+	})
+	return raw
+}
+
 func fiatArrivedTx() *db.Transaction {
 	meta := db.DexOfferMeta{Execution: map[string]any{"exchange": "hodlhodl", "contract_id": "C123"}}
 	raw, _ := db.MarshalDexOfferCreation(meta)
@@ -113,7 +122,11 @@ func fiatArrivedTx() *db.Transaction {
 		ID:               42,
 		Dex:              db.DexHodlHodl,
 		Status:           db.StatusDexFiatHasArrived,
+		FiatAmount:       100,
+		FiatCurrency:     "EUR",
+		PaymentMethod:    "SEPA",
 		DexOfferCreation: raw,
+		DexFiatArrival:   validManualEvidence(),
 	}
 }
 
@@ -122,8 +135,10 @@ func hedgelessBisqFiatArrivedTx() *db.Transaction {
 	raw, _ := db.MarshalDexOfferCreation(meta)
 	return &db.Transaction{
 		ID: 42, Dex: db.DexBisq, Status: db.StatusDexFiatHasArrived,
+		FiatAmount: 100, FiatCurrency: "EUR", PaymentMethod: "SEPA",
 		TradeMode: "hedgeless_double_collateral", BTCRequiredLiquidity: 0.02, CexBitcoinAmount: 0.018,
 		HubAddress: "bc1qpool", BTCPoolRefillStatus: "withdrawal_initiated", DexOfferCreation: raw,
+		DexFiatArrival: validManualEvidence(),
 	}
 }
 
@@ -246,7 +261,7 @@ func TestHedgelessDepositReturnFailureNeedsReview(t *testing.T) {
 func TestBisqAwaitingBuyerPaymentStartedRetriesWithoutParking(t *testing.T) {
 	meta := db.DexOfferMeta{Execution: map[string]any{"exchange": "bisq", "trade_id": "B999"}}
 	raw, _ := db.MarshalDexOfferCreation(meta)
-	tx := &db.Transaction{ID: 99, Dex: db.DexBisq, Status: db.StatusDexFiatHasArrived, DexOfferCreation: raw}
+	tx := &db.Transaction{ID: 99, Dex: db.DexBisq, Status: db.StatusDexFiatHasArrived, DexOfferCreation: raw, DexFiatArrival: validManualEvidence()}
 	store := newFakeStore(tx)
 	rel := &fakeReleaser{err: fmt.Errorf("%w (phase=DEPOSIT_CONFIRMED)", dexaccount.ErrBisqAwaitingBuyerPaymentStarted)}
 	w := NewWorker(store, rel).WithMaxFailures(3)

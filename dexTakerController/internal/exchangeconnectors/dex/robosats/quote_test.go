@@ -237,3 +237,55 @@ func TestGetChatMessagesHandlesPlaintextSystemMessagesAndFailsCorruptPGP(t *test
 		t.Fatalf("malformed peer_pubkey err = %v", err)
 	}
 }
+
+func TestRoboSatsPaymentMethodMatchesMultiMethodAndAliases(t *testing.T) {
+	now := time.Now().UTC()
+	var p Position
+	raw := `{"id":42,"status":1,"type":0,"currency":2,"has_range":true,"min_amount":"50","max_amount":"500","payment_method":"Revolut Instant SEPA","price_now":"100000","bond_size":"3","expires_at":"2099-01-01T00:00:00Z"}`
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Revolut", "SEPA Instant", "Instant SEPA", "Revolut Instant SEPA"} {
+		terms, err := quoteFromPosition(&p, QuoteInput{OrderID: "42", CoordinatorID: "lake", Amount: "100", Unit: "fiat", Currency: "EUR", PaymentMethod: want}, "0.001", "node", now)
+		if err != nil {
+			t.Fatalf("quoteFromPosition(%q) rejected valid method: %v", want, err)
+		}
+		if err := terms.CheckPosition(&p, now); err != nil {
+			t.Fatalf("CheckPosition(%q) rejected valid method: %v", want, err)
+		}
+	}
+	if _, err := quoteFromPosition(&p, QuoteInput{OrderID: "42", CoordinatorID: "lake", Amount: "100", Unit: "fiat", Currency: "EUR", PaymentMethod: "Wise"}, "0.001", "node", now); err == nil {
+		t.Fatal("unrelated payment method Wise was accepted")
+	}
+}
+
+func TestDecryptChatMessageAllowsUnknownMediatorKey(t *testing.T) {
+	selfID, err := NewIdentity("mediator-self-token-00000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerID, err := NewIdentity("mediator-peer-token-00000002")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediatorID, err := NewIdentity("mediator-coord-token-0000003")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfKey, _ := unlockedEntity(selfID.EncPrivKeyArmored, "mediator-self-token-00000001")
+	peerPub, _ := readArmoredEntity(peerID.PublicKeyArmored)
+	mediatorKey, _ := unlockedEntity(mediatorID.EncPrivKeyArmored, "mediator-coord-token-0000003")
+	selfPub, _ := readArmoredEntity(selfID.PublicKeyArmored)
+
+	cipher, err := encryptChatMessage("Coordinator dispute notice", mediatorKey, selfPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, own, err := decryptChatMessageAuthenticated(cipher, selfKey, peerPub)
+	if err != nil {
+		t.Fatalf("unknown mediator signature broke chat polling: %v", err)
+	}
+	if got != "Coordinator dispute notice" || own {
+		t.Fatalf("got=(%q, own=%v)", got, own)
+	}
+}

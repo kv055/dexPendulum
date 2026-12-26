@@ -132,7 +132,7 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 	if hedge == nil {
 		// A legacy row can predate durable hedge attempts. Never add to
 		// an existing position when recovering a missing receipt.
-		snap, checkErr := tf.svc.LiveHedgePosition(ctx, rc.order.HedgeVenue)
+		snap, checkErr := tf.liveHedgePosition(ctx, rc.order.HedgeVenue, rc.order.HedgeInstrument, rc.order.HedgeAccount)
 		if checkErr != nil || snap == nil || snap.Side != "flat" || snap.SizeBTC != 0 || strings.EqualFold(rc.order.HedgeVenue, "kraken_futures") {
 			reason := fmt.Errorf("missing hedge receipt: verify position and instrument before resuming")
 			if err := markHedgeFailed(tf.store, tx.ID, rc.bundle.Spot, reason); err != nil {
@@ -194,17 +194,27 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 
 	side := strings.ToLower(strings.TrimSpace(rc.order.HedgeSide))
 	var filled *cexaccount.HedgeOrderStatus
+	var filledInst string
+	var filledAccount *db.HedgeAccountIdentity
 	for _, attempt := range attempts {
 		if strings.TrimSpace(attempt.ClientOrderID) == "" && strings.TrimSpace(attempt.OrderID) == "" {
 			return nil
 		}
-		status, qerr := tf.svc.QueryHedgeOrder(ctx, rc.order.HedgeVenue, attempt.OrderID, attempt.ClientOrderID)
+		attemptInst := strings.TrimSpace(attempt.Instrument)
+		if attemptInst == "" {
+			attemptInst = strings.TrimSpace(rc.order.HedgeInstrument)
+		}
+		attemptAccount := attempt.Account
+		if attemptAccount == nil || !attemptAccount.IsPinned() {
+			attemptAccount = rc.order.HedgeAccount
+		}
+		status, qerr := tf.queryHedgeOrder(ctx, rc.order.HedgeVenue, attemptInst, attempt.OrderID, attempt.ClientOrderID, attemptAccount)
 		if qerr != nil {
 			// One ambiguous attempt poisons the verdict: it may have filled
 			// alongside (or instead of) the others, so no fill can be safely
 			// attributed until every attempt resolves.
 			slog.Warn("tradeflow recovery: hedge order query inconclusive; leaving for manual review",
-				"transaction_id", tx.ID, "client_order_id", attempt.ClientOrderID, "err", qerr)
+				"transaction_id", tx.ID, "instrument", attemptInst, "client_order_id", attempt.ClientOrderID, "err", qerr)
 			return nil
 		}
 		if hedgeFillEnough(status, side, rc.order.HedgeNotionalBTC) {
@@ -214,6 +224,11 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 				return nil
 			}
 			filled = status
+			filledInst = strings.TrimSpace(status.Instrument)
+			if filledInst == "" {
+				filledInst = attemptInst
+			}
+			filledAccount = attemptAccount
 		} else if !hedgeOrderDead(status) {
 			// An open or partially filled sibling could add exposure.
 			return nil
@@ -225,7 +240,7 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 		return nil
 	}
 
-	snap, err := tf.svc.LiveHedgePosition(ctx, rc.order.HedgeVenue)
+	snap, err := tf.liveHedgePosition(ctx, rc.order.HedgeVenue, filledInst, filledAccount)
 	if err != nil {
 		slog.Warn("tradeflow recovery: hedge order filled but live position unreadable; leaving for manual review",
 			"transaction_id", tx.ID, "order_id", filled.OrderID, "err", err)
@@ -236,6 +251,9 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 			"transaction_id", tx.ID, "order_id", filled.OrderID, "filled_btc", filled.FilledBTC)
 		return nil
 	}
+	if (filledAccount == nil || !filledAccount.IsPinned()) && snap.Account != nil && snap.Account.IsPinned() {
+		filledAccount = snap.Account
+	}
 
 	hedge := &cexaccount.HedgeOpenResult{
 		Venue:         rc.order.HedgeVenue,
@@ -244,6 +262,7 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 		BTCNotional:   filled.FilledBTC,
 		OrderID:       filled.OrderID,
 		ClientOrderID: filled.ClientOrderID,
+		Account:       filledAccount,
 		Status:        "open_reconciled_during_recovery",
 	}
 	if strings.TrimSpace(hedge.ClientOrderID) == "" {

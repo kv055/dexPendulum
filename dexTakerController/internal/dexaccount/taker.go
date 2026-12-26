@@ -3,6 +3,7 @@ package dexaccount
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -233,6 +234,9 @@ func (t *Taker) ResolveDeposit(ctx context.Context, exchange string, execution m
 	if platform == db.DexBisq {
 		return "", "", nil
 	}
+	if platform == db.DexHodlHodl {
+		return t.pollHodlHodlDeposit(ctx, execution)
+	}
 	if platform == db.DexBisq2 {
 		return t.pollBisq2Deposit(ctx, execution)
 	}
@@ -266,19 +270,71 @@ func (t *Taker) ResolveDeposit(ctx context.Context, exchange string, execution m
 	return "", "", fmt.Errorf("dexaccount: deposit destination not available for %s after %s", exchange, depositPollTimeout)
 }
 
+// ErrDepositPending indicates a venue contract exists (e.g. HodlHodl pending
+// maker payment password) and its deposit address is not provisioned yet;
+// callers should retry on a future pass instead of parking the trade.
+var ErrDepositPending = errors.New("dexaccount: deposit destination pending venue provisioning")
+
+// hodlMaxUnfavorableSlippageBps caps how much MORE BTC a live HodlHodl
+// contract may require compared to the quoted BTCAmount (25 bps = 0.25%),
+// preventing floating-price or rounding noise from orphaning contracts while
+// still blocking adverse price moves.
+const hodlMaxUnfavorableSlippageBps = 25
+
 func validateHodlContract(in OfferInput, contract *hodlhodl.Contract) error {
-	if contract == nil || strings.TrimSpace(contract.ID) == "" || strings.TrimSpace(contract.Escrow.Address) == "" {
-		return fmt.Errorf("hodlhodl: missing contract identity or escrow address")
+	if contract == nil || strings.TrimSpace(contract.ID) == "" {
+		return fmt.Errorf("hodlhodl: missing contract identity")
 	}
 	btc, btcErr := strconv.ParseFloat(contract.Volume, 64)
 	fiat, fiatErr := strconv.ParseFloat(contract.Value, 64)
+	fiatDiff := math.Abs(fiat - in.FiatAmount)
+	maxBTC := in.BTCAmount * (1.0 + float64(hodlMaxUnfavorableSlippageBps)/10000.0)
+	// Seller-side bid: fewer BTC for the same fiat is favorable (capped at -5%
+	// sanity guard); slightly more BTC is bounded by hodlMaxUnfavorableSlippageBps.
+	minBTC := in.BTCAmount * 0.95
 	if contract.OfferID != strings.TrimSpace(in.OfferID) || !strings.EqualFold(contract.YourRole, "seller") ||
 		!strings.EqualFold(contract.AssetCode, "BTC") || !strings.EqualFold(contract.CurrencyCode, in.FiatCurrency) ||
 		(contract.Status != hodlhodl.ContractPending && contract.Status != hodlhodl.ContractDepositing) ||
-		btcErr != nil || fiatErr != nil || btc != in.BTCAmount || fiat != in.FiatAmount || btc <= 0 || fiat <= 0 {
+		btcErr != nil || fiatErr != nil || btc <= 0 || fiat <= 0 ||
+		fiatDiff > 0.01+1e-9 || btc > maxBTC+1e-8 || btc < minBTC-1e-8 {
 		return fmt.Errorf("hodlhodl: contract %s does not match the confirmed sale. Check the contract before funding", contract.ID)
 	}
 	return nil
+}
+
+func (t *Taker) pollHodlHodlDeposit(ctx context.Context, execution map[string]any) (string, string, error) {
+	if t.hodlhodl == nil {
+		return "", "", fmt.Errorf("hodlhodl client is not configured")
+	}
+	contractID := StringField(execution, "contract_id")
+	if contractID == "" {
+		return "", "", fmt.Errorf("hodlhodl: contract_id missing from execution")
+	}
+	contract, err := t.hodlhodl.GetContract(ctx, contractID)
+	if err != nil {
+		return "", "", fmt.Errorf("hodlhodl: get contract %s: %w", contractID, err)
+	}
+	if contract == nil {
+		return "", "", fmt.Errorf("hodlhodl: contract %s not found", contractID)
+	}
+	if contract.Status == hodlhodl.ContractCanceled || contract.Status == hodlhodl.ContractDisputed {
+		return "", "", fmt.Errorf("hodlhodl: contract %s ended in status %s before funding", contract.ID, contract.Status)
+	}
+	if strings.TrimSpace(contract.Escrow.Address) == "" {
+		return "", "", fmt.Errorf("%w: hodlhodl contract %s awaiting escrow address", ErrDepositPending, contract.ID)
+	}
+	if contract.Status == hodlhodl.ContractPending {
+		if confirmed, confErr := t.hodlhodl.ConfirmContract(ctx, contract.ID); confErr == nil && confirmed != nil {
+			contract = confirmed
+		}
+	}
+	execution["escrow_address"] = contract.Escrow.Address
+	execution["status"] = string(contract.Status)
+	if vol, err := strconv.ParseFloat(contract.Volume, 64); err == nil && vol > 0 {
+		execution["volume"] = contract.Volume
+		execution["volume_sat"] = BTCToSats(vol)
+	}
+	return contract.Escrow.Address, "", nil
 }
 
 func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, error) {
@@ -298,6 +354,17 @@ func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, e
 	if mapping == nil {
 		return nil, fmt.Errorf("hodlhodl: no HodlHodl payment instruction is connected to %q; connect one under Trading Accounts → payment method → DEX connections", paymentMethod)
 	}
+	// Pre-check live offer price before creating a contract so adverse price
+	// movement never creates an orphaned live contract.
+	if liveOffer, err := t.hodlhodl.GetOffer(ctx, offerID); err == nil && liveOffer != nil && in.BTCAmount > 0 && fiatAmount > 0 {
+		if livePrice, pErr := strconv.ParseFloat(liveOffer.Price, 64); pErr == nil && livePrice > 0 {
+			liveBTC := fiatAmount / livePrice
+			maxBTC := in.BTCAmount * (1.0 + float64(hodlMaxUnfavorableSlippageBps)/10000.0)
+			if liveBTC > maxBTC+1e-8 {
+				return nil, fmt.Errorf("hodlhodl: live offer %s price %.2f requires %.8f BTC (exceeds approved %.8f BTC + %d bps)", offerID, livePrice, liveBTC, in.BTCAmount, hodlMaxUnfavorableSlippageBps)
+			}
+		}
+	}
 	fiatStr := strconv.FormatFloat(fiatAmount, 'f', 2, 64)
 	escrowAddress, contract, err := t.hodlhodl.TakeOffer(ctx, offerID, fiatStr, mapping.HodlHodlInstructionID)
 	if err != nil {
@@ -306,16 +373,31 @@ func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, e
 	if err := validateHodlContract(in, contract); err != nil {
 		return nil, err
 	}
+	if escrowAddress != "" && contract.Status == hodlhodl.ContractPending {
+		if confirmed, confErr := t.hodlhodl.ConfirmContract(ctx, contract.ID); confErr == nil && confirmed != nil {
+			contract = confirmed
+			if confirmed.Escrow.Address != "" {
+				escrowAddress = confirmed.Escrow.Address
+			}
+		}
+	}
+	exec := map[string]any{
+		"exchange":                      "hodlhodl",
+		"contract_id":                   contract.ID,
+		"offer_id":                      offerID,
+		"fiat_amount":                   fiatStr,
+		"escrow_address":                escrowAddress,
+		"payment_method_instruction_id": mapping.HodlHodlInstructionID,
+		"status":                        string(contract.Status),
+		"value":                         contract.Value,
+		"volume":                        contract.Volume,
+		"contract":                      contract,
+	}
+	if vol, err := strconv.ParseFloat(contract.Volume, 64); err == nil && vol > 0 {
+		exec["volume_sat"] = BTCToSats(vol)
+	}
 	return &TakeResult{
-		Execution: map[string]any{
-			"exchange":                      "hodlhodl",
-			"offer_id":                      offerID,
-			"fiat_amount":                   fiatStr,
-			"escrow_address":                escrowAddress,
-			"contract_id":                   contract.ID,
-			"payment_method_instruction_id": mapping.HodlHodlInstructionID,
-			"contract":                      contract,
-		},
+		Execution:      exec,
 		DepositAddress: escrowAddress,
 	}, nil
 }

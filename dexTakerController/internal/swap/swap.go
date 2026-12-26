@@ -3,11 +3,18 @@
 package swap
 
 import (
+	"errors"
 	"fmt"
 	"time"
 )
 
 const StrategySubmarineSwap = "submarine_swap"
+
+// ErrSettlementPending indicates a submarine swap lockup has been broadcast and
+// durably persisted as funded, and settlement is still awaiting on-chain
+// confirmation / Boltz claim. Callers should wait and retry on a future pass
+// rather than parking the trade for manual review.
+var ErrSettlementPending = errors.New("boltz submarine swap settlement still pending")
 
 // ExecutionError identifies failures at or after an irreversible swap
 // boundary. Callers use FundsMayHaveMoved to choose between a terminal safe
@@ -15,11 +22,15 @@ const StrategySubmarineSwap = "submarine_swap"
 type ExecutionError struct {
 	Stage             string
 	FundsMayHaveMoved bool
+	Pending           bool
 	Err               error
 }
 
 func (e *ExecutionError) Error() string { return e.Err.Error() }
 func (e *ExecutionError) Unwrap() error { return e.Err }
+func (e *ExecutionError) IsPending() bool {
+	return e.Pending || errors.Is(e.Err, ErrSettlementPending)
+}
 
 type Quote struct {
 	LightningOutputSat int64 `json:"lightning_output_sat"`

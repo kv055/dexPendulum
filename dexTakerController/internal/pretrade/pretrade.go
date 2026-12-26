@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"dexTakerController/internal/db"
 )
 
 const (
@@ -15,6 +17,15 @@ const (
 	LightningLiquidityOwnChannels      = "own_channels"
 	LightningLiquidityLSPChannel       = "lsp_channel"
 )
+
+// SpotBudget binds the quoted economics to the normalized BTC lot.
+type SpotBudget struct {
+	QuantityBTC      float64
+	MaxPrice         float64
+	MaxDebitFiat     float64
+	MaxCommissionBTC float64
+	MaxNetworkFeeBTC float64
+}
 
 // Params is the complete input to a pre-trade policy evaluation. MarketSide is
 // deliberately neutral so the same checker contract can serve bid and ask
@@ -29,9 +40,17 @@ type Params struct {
 	MarketSide      string
 	// Settlement is Unified API's selected method (onchain_direct,
 	// onchain_hub, or onchain_swap). Empty retains legacy DEX-derived checks.
-	Settlement           string
-	TradeMode            string
-	HedgeVenue           string
+	Settlement string
+	TradeMode  string
+	HedgeVenue string
+	// HedgeInstrument optionally pins the perpetual contract (e.g. BTCUSDC)
+	// resolved at trade start so pre-trade margin checks and execution always
+	// inspect the same contract even if operator policy changes mid-trade.
+	HedgeInstrument string
+	// HedgeAccount optionally pins the futures API key / underlying exchange
+	// account resolved at trade start so margin checks inspect the exact
+	// account that will open and close the hedge.
+	HedgeAccount         *db.HedgeAccountIdentity
 	RequiredBTCLiquidity float64
 	// RoutingFeeAllowanceSat is reserved in addition to the expected invoice
 	// amount so a zero-fee Lightning payment cannot slip through pre-trade.
@@ -48,6 +67,7 @@ type Params struct {
 	// route quote, used for live slippage checks before placing market spot buys
 	// and for futures initial-margin checks.
 	QuotedReferencePrice float64
+	SpotBudget           SpotBudget
 	// HedgeNotionalBTC and HedgeLeverage carry the hedge leg sizing for
 	// hedgefull pre-trade margin checks before committing spot capital.
 	HedgeNotionalBTC float64

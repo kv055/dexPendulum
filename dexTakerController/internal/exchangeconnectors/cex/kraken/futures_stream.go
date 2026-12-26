@@ -11,6 +11,7 @@ import (
 
 	"dexTakerController/internal/exchangeconnectors/cex"
 	"dexTakerController/internal/metrics"
+	"github.com/cenkalti/backoff/v5"
 	"github.com/krakenfx/api-go/v2/pkg/callback"
 	"github.com/krakenfx/api-go/v2/pkg/derivatives"
 	krakenapi "github.com/krakenfx/api-go/v2/pkg/kraken"
@@ -28,22 +29,30 @@ func (c *FuturesClient) StreamPositions(ctx context.Context) (<-chan cex.HedgePo
 	inst := c.activeInstrument()
 	go func() {
 		defer close(out)
-		backoff := time.Second
+		bo := backoff.NewExponentialBackOff()
+		bo.InitialInterval = time.Second
+		bo.Multiplier = 2
+		bo.MaxInterval = 30 * time.Second
+		bo.Reset()
 		for {
+			started := time.Now()
 			err := c.streamSession(ctx, out)
 			if ctx.Err() != nil {
 				return
 			}
+			if time.Since(started) >= bo.MaxInterval {
+				bo.Reset()
+			}
+			wait := bo.NextBackOff()
 			emitDisconnected(ctx, out, "kraken_futures", inst, err)
 			metrics.WSReconnects.WithLabelValues("kraken_futures_positions").Inc()
-			log.Printf("kraken futures position stream disconnected: %v; reconnecting in %s", err, backoff)
+			log.Printf("kraken futures position stream disconnected: %v; reconnecting in %s", err, wait)
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(backoff):
-			}
-			if backoff < 30*time.Second {
-				backoff *= 2
+			case <-timer.C:
 			}
 		}
 	}()
@@ -207,6 +216,7 @@ func positionUpdateFromKrakenFrameForInstrument(targetInstrument string, frame m
 		currency = "EUR"
 	}
 	update := cex.HedgePositionUpdate{Venue: "kraken_futures", Instrument: targetInstrument, Side: "flat", FundingRate: funding, Currency: currency, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
+	matched := 0
 	for _, p := range positions {
 		pos, ok := p.(map[string]any)
 		if !ok {
@@ -216,7 +226,14 @@ func positionUpdateFromKrakenFrameForInstrument(targetInstrument string, frame m
 		if !strings.EqualFold(instrument, targetInstrument) {
 			continue
 		}
-		balance, _ := floatFromAny(pos["balance"])
+		balance, validBalance := floatFromAny(pos["balance"])
+		if !validBalance {
+			return cex.HedgePositionUpdate{}, false
+		}
+		matched++
+		if matched > 1 {
+			return cex.HedgePositionUpdate{}, false
+		}
 		update.SizeBTC, update.Side = absFloat(balance), sideFromSignedSize(balance)
 		update.EntryPrice, _ = floatFromAny(pos["entry_price"])
 		update.MarkPrice, _ = floatFromAny(pos["mark_price"])
@@ -226,7 +243,6 @@ func positionUpdateFromKrakenFrameForInstrument(targetInstrument string, frame m
 		if pnlCurrency, ok := pos["pnl_currency"].(string); ok && pnlCurrency != "" {
 			update.Currency = pnlCurrency
 		}
-		return update, true
 	}
 	return update, true
 }
