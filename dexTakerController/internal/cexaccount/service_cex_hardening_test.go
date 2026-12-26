@@ -166,7 +166,7 @@ func TestKrakenAndCoinbaseSpotNormalizationSlippageGuardAndOrderQuery(t *testing
 	secret := base64.StdEncoding.EncodeToString([]byte("secret"))
 	svc := NewService(credentialRepo{keysByProvider: map[string][]db.APIKey{
 		"Kraken":   {{APIKey: "kk", APISecret: secret}},
-		"Coinbase": {{APIKey: "organizations/org/apiKeys/key", APISecret: testECKeyPEM(t)}},
+		"Coinbase": {{APIKey: "cb-test-key", APISecret: testECKeyPEM(t)}},
 	}}, Config{KrakenBaseURL: krakenSrv.URL, CoinbaseBaseURL: cbSrv.URL})
 
 	// NormalizeSpotSize works for Kraken and Coinbase
