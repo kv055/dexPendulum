@@ -4,15 +4,18 @@ go 1.27.4
 
 require (
 	commons v0.0.0
+	github.com/cenkalti/backoff/v5 v5.0.3
 	github.com/chromedp/cdproto v0.162.4
 	github.com/chromedp/chromedp v0.24.8
 	github.com/emersion/go-imap v1.2.1
 	github.com/emersion/go-message v0.18.2
+	github.com/emersion/go-msgauth v0.7.2
 	github.com/getkin/kin-openapi v0.154.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/oapi-codegen/runtime v1.10.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/sashabaranov/go-openai v1.44.0
+	github.com/shopspring/decimal v1.6.0
 	golang.org/x/net v0.65.0
 )
 

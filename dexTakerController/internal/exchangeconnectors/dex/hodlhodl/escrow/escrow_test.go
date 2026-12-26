@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 )
 
 // unsignedBIP143 is the unsigned transaction from the BIP143 P2WPKH worked example.
@@ -25,14 +27,21 @@ func TestParseSerializeRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseTx: %v", err)
 	}
-	if got := len(tx.Inputs); got != 2 {
+	if got := len(tx.TxIn); got != 2 {
 		t.Fatalf("inputs = %d, want 2", got)
 	}
-	if got := len(tx.Outputs); got != 2 {
+	if got := len(tx.TxOut); got != 2 {
 		t.Fatalf("outputs = %d, want 2", got)
 	}
-	if !bytes.Equal(tx.serialize(), raw) {
-		t.Fatalf("round-trip mismatch:\n got %x\nwant %x", tx.serialize(), raw)
+	encoded, err := serializeTx(tx)
+	if err != nil {
+		t.Fatalf("serializeTx: %v", err)
+	}
+	if !bytes.Equal(encoded, raw) {
+		t.Fatalf("round-trip mismatch:\n got %x\nwant %x", encoded, raw)
+	}
+	if _, err := parseTx(append(append([]byte{}, raw...), 0x00)); err == nil {
+		t.Fatal("expected trailing bytes to be rejected")
 	}
 }
 
@@ -48,7 +57,11 @@ func TestSighashSegwitBIP143Vector(t *testing.T) {
 	scriptCode, _ := hex.DecodeString("76a9141d0f172a0ecb48aee1be1f2687d2963ae33f71a188ac")
 	const amount int64 = 600000000
 
-	got := hex.EncodeToString(tx.sighashSegwit(1, scriptCode, amount))
+	digest, err := sighashSegwit(tx, 1, scriptCode, amount)
+	if err != nil {
+		t.Fatalf("sighashSegwit: %v", err)
+	}
+	got := hex.EncodeToString(digest)
 	const want = "c37af31116d1b27caf68aae9e3ac82f1477929014d5b917657d0eb49478cb670"
 	if got != want {
 		t.Fatalf("sighash = %s, want %s", got, want)
@@ -77,7 +90,10 @@ func TestDeriveKeyDeterministicAndSigns(t *testing.T) {
 	raw, _ := hex.DecodeString(unsignedBIP143)
 	tx, _ := parseTx(raw)
 	scriptCode, _ := hex.DecodeString("76a9141d0f172a0ecb48aee1be1f2687d2963ae33f71a188ac")
-	digest := tx.sighashSegwit(0, scriptCode, 1000)
+	digest, err := sighashSegwit(tx, 0, scriptCode, 1000)
+	if err != nil {
+		t.Fatalf("sighashSegwit: %v", err)
+	}
 	sig := ecdsa.Sign(k1, digest)
 	if !sig.Verify(digest, k1.PubKey()) {
 		t.Fatal("signature did not verify against derived pubkey")
@@ -106,10 +122,10 @@ func TestSignReleaseProducesWitness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("re-parse signed: %v", err)
 	}
-	if !tx.HasWitness {
+	if !tx.HasWitness() {
 		t.Fatal("signed tx is not segwit-serialized")
 	}
-	for i, in := range tx.Inputs {
+	for i, in := range tx.TxIn {
 		if len(in.Witness) == 0 {
 			t.Fatalf("input %d has no witness", i)
 		}
@@ -153,14 +169,20 @@ func TestSignReleaseOrders2of3WitnessAndDropsPlaceholders(t *testing.T) {
 		t.Fatal(err)
 	}
 	inAmounts := []int64{500, 600000000}
-	for i := range tx.Inputs {
-		sh := tx.sighashSegwit(i, witnessScript, inAmounts[i])
-		srvSig := append(ecdsa.Sign(serverKey, sh).Serialize(), byte(sighashAll))
+	for i := range tx.TxIn {
+		sh, err := sighashSegwit(tx, i, witnessScript, inAmounts[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		srvSig := append(ecdsa.Sign(serverKey, sh).Serialize(), byte(txscript.SigHashAll))
 		// Server presigned tx with empty placeholder slot for seller + server sig.
-		tx.Inputs[i].Witness = [][]byte{{}, {}, srvSig, witnessScript}
+		tx.TxIn[i].Witness = wire.TxWitness{{}, {}, srvSig, witnessScript}
 	}
-	tx.HasWitness = true
-	presignedHex := hex.EncodeToString(tx.serialize())
+	presignedBytes, err := serializeTx(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	presignedHex := hex.EncodeToString(presignedBytes)
 
 	signedHex, err := SignRelease(presignedHex, inAmounts, witnessScript, sellerKey)
 	if err != nil {
@@ -171,7 +193,7 @@ func TestSignReleaseOrders2of3WitnessAndDropsPlaceholders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse signed: %v", err)
 	}
-	for i, in := range signedTx.Inputs {
+	for i, in := range signedTx.TxIn {
 		// Exact 2-of-3 witness length: [OP_0, sellerSig, serverSig, witnessScript] = 4 items!
 		if len(in.Witness) != 4 {
 			t.Fatalf("input %d witness len = %d, want 4 (placeholder was not dropped)", i, len(in.Witness))
@@ -179,7 +201,10 @@ func TestSignReleaseOrders2of3WitnessAndDropsPlaceholders(t *testing.T) {
 		if len(in.Witness[0]) != 0 || !bytes.Equal(in.Witness[3], witnessScript) {
 			t.Fatalf("input %d bad dummy or witnessScript", i)
 		}
-		sh := signedTx.sighashSegwit(i, witnessScript, inAmounts[i])
+		sh, err := sighashSegwit(signedTx, i, witnessScript, inAmounts[i])
+		if err != nil {
+			t.Fatal(err)
+		}
 		sig0, err := ecdsa.ParseDERSignature(in.Witness[1][:len(in.Witness[1])-1])
 		if err != nil || !sig0.Verify(sh, sellerKey.PubKey()) {
 			t.Fatalf("input %d witness[1] must verify against sellerKey (pubkey index 0)", i)

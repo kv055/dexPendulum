@@ -76,6 +76,12 @@ func (c *Client) REST(ctx context.Context) *spot.REST {
 	return &clone
 }
 
+// BumpNonce advances the monotonic nonce generator after an EAPI:Invalid nonce
+// response so a read-only retry succeeds.
+func (c *Client) BumpNonce() {
+	c.nonce.Add(1000)
+}
+
 // PrivatePOST uses the SDK's generic authenticated request path. It is used for
 // endpoints without correct typed coverage, notably DepositAddresses in v2.0.0.
 func (c *Client) PrivatePOST(ctx context.Context, operation, path string, body map[string]any) ([]byte, error) {

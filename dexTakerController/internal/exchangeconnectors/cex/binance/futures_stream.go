@@ -12,6 +12,7 @@ import (
 	sharedbinance "commons/cexclient/binance"
 	"dexTakerController/internal/exchangeconnectors/cex"
 	"dexTakerController/internal/metrics"
+	"github.com/cenkalti/backoff/v5"
 )
 
 const (
@@ -34,22 +35,30 @@ func (c *FuturesClient) StreamPositions(ctx context.Context) (<-chan cex.HedgePo
 	sym := c.activeSymbol()
 	go func() {
 		defer close(out)
-		backoff := time.Second
+		bo := backoff.NewExponentialBackOff()
+		bo.InitialInterval = time.Second
+		bo.Multiplier = 2
+		bo.MaxInterval = 30 * time.Second
+		bo.Reset()
 		for {
+			started := time.Now()
 			err := c.streamSession(ctx, out)
 			if ctx.Err() != nil {
 				return
 			}
+			if time.Since(started) >= bo.MaxInterval {
+				bo.Reset()
+			}
+			wait := bo.NextBackOff()
 			emitDisconnectedForSymbol(ctx, out, sym, err)
 			metrics.WSReconnects.WithLabelValues("binance_futures_positions").Inc()
-			log.Printf("binance futures position stream disconnected: %v; reconnecting in %s", err, backoff)
+			log.Printf("binance futures position stream disconnected: %v; reconnecting in %s", err, wait)
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(backoff):
-			}
-			if backoff < 30*time.Second {
-				backoff *= 2
+			case <-timer.C:
 			}
 		}
 	}()

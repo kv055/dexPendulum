@@ -11,6 +11,7 @@ import (
 
 	"commons/telegram"
 
+	"github.com/cenkalti/backoff/v5"
 	"github.com/coder/websocket"
 )
 
@@ -82,18 +83,33 @@ type tradePropertiesDTO struct {
 }
 
 func (c *Client) runWebSocket(ctx context.Context) {
-	backoff := 3 * time.Second
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = 3 * time.Second
+	bo.Multiplier = 2
+	bo.MaxInterval = 30 * time.Second
+	bo.Reset()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := c.connectOnce(ctx); err != nil {
-			log.Printf("bisq2: websocket: %v; retry in %s", err, backoff)
+		started := time.Now()
+		err := c.connectOnce(ctx)
+		if ctx.Err() != nil {
+			return
 		}
+		if time.Since(started) >= bo.MaxInterval {
+			bo.Reset()
+		}
+		wait := bo.NextBackOff()
+		if err != nil {
+			log.Printf("bisq2: websocket: %v; retry in %s", err, wait)
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(backoff):
+		case <-timer.C:
 		}
 	}
 }

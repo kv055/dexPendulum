@@ -219,8 +219,9 @@ func TestBalanceSignsRequest(t *testing.T) {
 			t.Fatalf("missing Kraken auth headers")
 		}
 		body, _ := io.ReadAll(r.Body)
-		if !strings.Contains(string(body), "nonce=") {
-			t.Fatalf("missing nonce in body: %s", string(body))
+		var bodyMap map[string]any
+		if err := json.Unmarshal(body, &bodyMap); err != nil || bodyMap["nonce"] == nil {
+			t.Fatalf("missing nonce in SDK JSON body: %s", string(body))
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": []string{}, "result": map[string]string{"XXBT": "0.1"}})
 	}))

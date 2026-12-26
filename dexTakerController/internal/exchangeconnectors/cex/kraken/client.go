@@ -219,13 +219,37 @@ func (c *Client) Name() string {
 	return "kraken"
 }
 
-// Balance retrieves balances from the exchange.
-func (c *Client) Balance(ctx context.Context) (Balance, error) {
-	var resp apiEnvelope[Balance]
-	if err := c.privateRequest(ctx, "/0/private/Balance", nil, &resp); err != nil {
-		return nil, err
+func isInvalidNonceErr(err, apiErr error) bool {
+	if err != nil && strings.Contains(err.Error(), "EAPI:Invalid nonce") {
+		return true
 	}
-	return resp.Result, nil
+	return apiErr != nil && strings.Contains(apiErr.Error(), "EAPI:Invalid nonce")
+}
+
+// Balance retrieves spot account balances via the official Kraken Spot SDK.
+func (c *Client) Balance(ctx context.Context) (Balance, error) {
+	resp, err := c.sdk.REST(ctx).Balances()
+	var apiErr error
+	if resp != nil {
+		apiErr = resp.GetError()
+	}
+	if isInvalidNonceErr(err, apiErr) {
+		c.sdk.BumpNonce()
+		resp, err = c.sdk.REST(ctx).Balances()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("kraken: Balance: %w", err)
+	}
+	if apiErr := resp.GetError(); apiErr != nil {
+		return nil, fmt.Errorf("kraken: Balance: %w", apiErr)
+	}
+	out := make(Balance, len(resp.Result))
+	for asset, amount := range resp.Result {
+		if amount != nil {
+			out[asset] = amount.String()
+		}
+	}
+	return out, nil
 }
 
 // GetDepositMethods retrieves a deposit methods.
@@ -280,18 +304,37 @@ func (c *Client) GetWithdrawMethods(ctx context.Context, asset string) ([]Withdr
 	return resp.Result, nil
 }
 
-// GetWithdrawAddresses retrieves the saved (address book) withdrawal addresses.
+// GetWithdrawAddresses retrieves the saved (address book) withdrawal addresses
+// via the official Kraken Spot SDK.
 func (c *Client) GetWithdrawAddresses(ctx context.Context, asset string) ([]WithdrawAddress, error) {
-	form := url.Values{}
-	if asset != "" {
-		form.Set("asset", asset)
+	req := &spot.WithdrawAddressesRequest{Asset: asset}
+	resp, err := c.sdk.REST(ctx).WithdrawAddresses(req)
+	var apiErr error
+	if resp != nil {
+		apiErr = resp.GetError()
 	}
-
-	var resp apiEnvelope[[]WithdrawAddress]
-	if err := c.privateRequest(ctx, "/0/private/WithdrawAddresses", form, &resp); err != nil {
-		return nil, err
+	if isInvalidNonceErr(err, apiErr) {
+		c.sdk.BumpNonce()
+		resp, err = c.sdk.REST(ctx).WithdrawAddresses(req)
 	}
-	return resp.Result, nil
+	if err != nil {
+		return nil, fmt.Errorf("kraken: WithdrawAddresses: %w", err)
+	}
+	if apiErr := resp.GetError(); apiErr != nil {
+		return nil, fmt.Errorf("kraken: WithdrawAddresses: %w", apiErr)
+	}
+	out := make([]WithdrawAddress, 0, len(resp.Result))
+	for _, item := range resp.Result {
+		out = append(out, WithdrawAddress{
+			Address:  item.Address,
+			Asset:    item.Asset,
+			Method:   item.Method,
+			Key:      item.Key,
+			Tag:      item.Tag,
+			Verified: item.Verified,
+		})
+	}
+	return out, nil
 }
 
 // Withdraw withdraws funds using the configured bridge.
@@ -316,46 +359,99 @@ func (c *Client) Withdraw(ctx context.Context, req WithdrawRequest) (*WithdrawRe
 	return &resp.Result, nil
 }
 
-// GetDepositStatus retrieves a deposit status.
+// GetDepositStatus retrieves recent deposit statuses via the official Kraken Spot SDK.
 func (c *Client) GetDepositStatus(ctx context.Context, req DepositStatusRequest) ([]DepositStatusRecord, error) {
-	form := url.Values{}
-	form.Set("asset", req.Asset)
-	if req.Method != "" {
-		form.Set("method", req.Method)
+	sdkReq := &spot.DepositStatusRequest{
+		Asset:  req.Asset,
+		Method: req.Method,
 	}
 	if req.StartTime != nil {
-		form.Set("start", strconv.FormatInt(req.StartTime.Unix(), 10))
+		sdkReq.Start = strconv.FormatInt(req.StartTime.Unix(), 10)
 	}
 	if req.EndTime != nil {
-		form.Set("end", strconv.FormatInt(req.EndTime.Unix(), 10))
+		sdkReq.End = strconv.FormatInt(req.EndTime.Unix(), 10)
 	}
-
-	var resp apiEnvelope[[]DepositStatusRecord]
-	if err := c.privateRequest(ctx, "/0/private/DepositStatus", form, &resp); err != nil {
-		return nil, err
+	resp, err := c.sdk.REST(ctx).DepositStatus(sdkReq)
+	var apiErr error
+	if resp != nil {
+		apiErr = resp.GetError()
 	}
-	return resp.Result, nil
+	if isInvalidNonceErr(err, apiErr) {
+		c.sdk.BumpNonce()
+		resp, err = c.sdk.REST(ctx).DepositStatus(sdkReq)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("kraken: DepositStatus: %w", err)
+	}
+	if apiErr := resp.GetError(); apiErr != nil {
+		return nil, fmt.Errorf("kraken: DepositStatus: %w", apiErr)
+	}
+	out := make([]DepositStatusRecord, 0, len(resp.Result))
+	for _, item := range resp.Result {
+		rec := DepositStatusRecord{
+			Method: item.Method,
+			Asset:  item.Asset,
+			RefID:  item.RefID,
+			TxID:   item.TxID,
+			Info:   item.Info,
+			Status: item.Status,
+		}
+		if item.Amount != nil {
+			rec.Amount = item.Amount.String()
+		}
+		if item.Fee != nil {
+			rec.Fee = item.Fee.String()
+		}
+		if !item.Time.IsZero() {
+			rec.Time = item.Time.Unix()
+		}
+		out = append(out, rec)
+	}
+	return out, nil
 }
 
-// GetWithdrawStatus retrieves a withdraw status.
+// GetWithdrawStatus retrieves recent withdrawal statuses via the official Kraken Spot SDK.
 func (c *Client) GetWithdrawStatus(ctx context.Context, req WithdrawStatusRequest) ([]WithdrawStatusRecord, error) {
-	form := url.Values{}
-	form.Set("asset", req.Asset)
-	if req.Method != "" {
-		form.Set("method", req.Method)
+	sdkReq := &spot.WithdrawStatusRequest{
+		Asset:  req.Asset,
+		Method: req.Method,
 	}
 	if req.StartTime != nil {
-		form.Set("start", strconv.FormatInt(req.StartTime.Unix(), 10))
+		sdkReq.Start = strconv.FormatInt(req.StartTime.Unix(), 10)
 	}
 	if req.EndTime != nil {
-		form.Set("end", strconv.FormatInt(req.EndTime.Unix(), 10))
+		sdkReq.End = strconv.FormatInt(req.EndTime.Unix(), 10)
 	}
-
-	var resp apiEnvelope[[]WithdrawStatusRecord]
-	if err := c.privateRequest(ctx, "/0/private/WithdrawStatus", form, &resp); err != nil {
-		return nil, err
+	resp, err := c.sdk.REST(ctx).WithdrawStatus(sdkReq)
+	var apiErr error
+	if resp != nil {
+		apiErr = resp.GetError()
 	}
-	return resp.Result, nil
+	if isInvalidNonceErr(err, apiErr) {
+		c.sdk.BumpNonce()
+		resp, err = c.sdk.REST(ctx).WithdrawStatus(sdkReq)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("kraken: WithdrawStatus: %w", err)
+	}
+	if apiErr := resp.GetError(); apiErr != nil {
+		return nil, fmt.Errorf("kraken: WithdrawStatus: %w", apiErr)
+	}
+	out := make([]WithdrawStatusRecord, 0, len(resp.Result))
+	for _, item := range resp.Result {
+		out = append(out, WithdrawStatusRecord{
+			Method: item.Method,
+			Asset:  item.Asset,
+			RefID:  item.Refid,
+			TxID:   item.Txid,
+			Info:   item.Info,
+			Amount: item.Amount,
+			Fee:    item.Fee,
+			Time:   item.Time,
+			Status: item.Status,
+		})
+	}
+	return out, nil
 }
 
 // AddOrderResult is the result of a Kraken AddOrder call.

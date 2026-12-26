@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cenkalti/backoff/v5"
 )
 
 // Coordinator runs the durable bond → escrow → chat lifecycle for one trade.
@@ -249,7 +251,11 @@ func (c *Coordinator) takeOrder(ctx context.Context, s *Session, api OrderAPI) e
 }
 
 func (c *Coordinator) advancePayments(ctx context.Context, s *Session, api OrderAPI) error {
-	backoff := 3 * time.Second
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = 3 * time.Second
+	bo.Multiplier = 2
+	bo.MaxInterval = 30 * time.Second
+	bo.Reset()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -259,18 +265,12 @@ func (c *Coordinator) advancePayments(ctx context.Context, s *Session, api Order
 			if IsPermanent(err) {
 				return c.review(ctx, s, err)
 			}
-			if sleepErr := c.sleep(ctx, backoff); sleepErr != nil {
+			if sleepErr := c.sleep(ctx, bo.NextBackOff()); sleepErr != nil {
 				return sleepErr
-			}
-			if backoff < 30*time.Second {
-				backoff *= 2
-				if backoff > 30*time.Second {
-					backoff = 30 * time.Second
-				}
 			}
 			continue
 		}
-		backoff = 3 * time.Second
+		bo.Reset()
 		if pos.ID != s.Request.OrderID || !pos.IsTaker || !pos.IsSeller {
 			return c.review(ctx, s, permanent("robosats: unexpected order or participant role"))
 		}
@@ -308,7 +308,7 @@ func (c *Coordinator) advancePayments(ctx context.Context, s *Session, api Order
 		if err := c.Store.SaveRoboSatsSession(ctx, s); err != nil {
 			return err
 		}
-		if sleepErr := c.sleep(ctx, backoff); sleepErr != nil {
+		if sleepErr := c.sleep(ctx, bo.InitialInterval); sleepErr != nil {
 			return sleepErr
 		}
 	}

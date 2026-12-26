@@ -2,7 +2,6 @@ package pushpush
 
 import (
 	"encoding/json"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +16,7 @@ type PaymentEvent = paymentevents.PaymentEvent
 // source output consumed by paymentingestion. It does not classify, persist,
 // match, escalate, or release the signal.
 func PaymentSignal(n Notification, raw []byte, sourceEventID string, received time.Time, auditID int64) paymentevents.InboundSignal {
-	amount, currency := n.amountAndCurrency()
+	amountMinor, currency := n.amountMinorAndCurrency()
 	if strings.TrimSpace(sourceEventID) == "" {
 		sourceEventID = paymentevents.EventIDFromBytes(raw)
 	}
@@ -35,7 +34,7 @@ func PaymentSignal(n Notification, raw []byte, sourceEventID string, received ti
 			Provider:          providerFromNotification(n),
 			SourceEventID:     strings.TrimSpace(sourceEventID),
 			Sender:            n.senderName(),
-			AmountMinor:       int64(math.Round(amount * 100)),
+			AmountMinor:       amountMinor,
 			Currency:          strings.ToUpper(strings.TrimSpace(currency)),
 			Description:       strings.TrimSpace(n.Title + " " + n.Text),
 			ProviderTimestamp: providerTime,

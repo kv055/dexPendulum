@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,28 +16,9 @@ import (
 	"commons/tradecost"
 	"dexunifiedapi/internal/lifecycle"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
+	"golang.org/x/sync/singleflight"
 )
-
-// upgrader restricts the origin to same-origin: /ws/live_offers is gated by the
-// shared dashboard session cookie, so allowing any origin would let a page on
-// another site open the stream with a logged-in operator's cookie (cross-site
-// WebSocket hijacking). A missing Origin (non-browser clients) is allowed.
-var upgrader = websocket.Upgrader{
-	CheckOrigin: sameOriginWS,
-}
-
-func sameOriginWS(r *http.Request) bool {
-	origin := r.Header.Get("Origin")
-	if origin == "" {
-		return true
-	}
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(u.Host, r.Host)
-}
 
 // LiveOffer holds a single live offer pushed by the snapshot tool.
 type LiveOffer struct {
@@ -809,8 +789,9 @@ type LiveHub struct {
 	// the marshal-failure fallback. Both are bounded by maxCachedPayloads.
 	payloadMu       sync.Mutex
 	payloadRevision int64
-	payloads        map[liveSubscription]*livePayload
+	payloads        map[liveSubscription][]byte
 	stalePayloads   map[liveSubscription][]byte
+	payloadGroup    singleflight.Group
 
 	capabilitiesMu     sync.RWMutex
 	excludedSpotCEXes  string
@@ -1393,14 +1374,6 @@ func (h *LiveHub) storeCappedBook(revision int64, key liveCapKey, book []liveOut
 // one or two configs, so the bound only matters for unusual viewer caps.
 const maxCachedPayloads = 4
 
-// livePayload is one subscription's serialized book; ready closes once data is
-// set, so concurrent requests for the same config wait instead of each
-// marshalling their own copy.
-type livePayload struct {
-	ready chan struct{}
-	data  []byte
-}
-
 // computePayload returns the JSON payload for a subscription config. The book
 // only changes on rebuild, so one marshal per (revision, config) serves every
 // REST request, websocket connect and broadcast until the next rebuild.
@@ -1419,51 +1392,54 @@ func (h *LiveHub) computePayload(price float64, sub liveSubscription) []byte {
 	h.payloadMu.Lock()
 	if h.payloadRevision != revision || h.payloads == nil {
 		stale := make(map[liveSubscription][]byte, len(h.payloads))
-		for key, entry := range h.payloads {
-			select {
-			case <-entry.ready:
-				if entry.data != nil {
-					stale[key] = entry.data
-				}
-			default: // still marshalling an outdated revision; drop it
+		for key, data := range h.payloads {
+			if data != nil {
+				stale[key] = data
 			}
 		}
 		h.payloadRevision = revision
-		h.payloads = make(map[liveSubscription]*livePayload)
+		h.payloads = make(map[liveSubscription][]byte)
 		h.stalePayloads = stale
 	}
-	if entry, ok := h.payloads[sub]; ok {
+	if data, ok := h.payloads[sub]; ok {
 		h.payloadMu.Unlock()
-		<-entry.ready
-		if entry.data != nil {
-			return entry.data
-		}
-		return h.cachedPayload(sub)
+		return data
 	}
 	if len(h.payloads) >= maxCachedPayloads {
 		h.payloadMu.Unlock()
 		return h.marshalPayload(price, sub)
 	}
-	entry := &livePayload{ready: make(chan struct{})}
-	h.payloads[sub] = entry
 	h.payloadMu.Unlock()
 
-	entry.data = h.marshalPayload(price, sub)
-	close(entry.ready)
-	if entry.data == nil {
+	flightKey := fmt.Sprintf("%d|%s|%s|%.2f", revision, sub.cex, sub.fiat, sub.capFiat)
+	val, _, _ := h.payloadGroup.Do(flightKey, func() (any, error) {
 		h.payloadMu.Lock()
-		if h.payloads[sub] == entry {
-			delete(h.payloads, sub)
+		if h.payloadRevision == revision {
+			if data, ok := h.payloads[sub]; ok {
+				h.payloadMu.Unlock()
+				return data, nil
+			}
 		}
 		h.payloadMu.Unlock()
-		return h.cachedPayload(sub)
+
+		data := h.marshalPayload(price, sub)
+		if data == nil {
+			return h.cachedPayload(sub), nil
+		}
+		h.payloadMu.Lock()
+		if h.payloadRevision == revision {
+			if len(h.payloads) < maxCachedPayloads {
+				h.payloads[sub] = data
+			}
+			delete(h.stalePayloads, sub)
+		}
+		h.payloadMu.Unlock()
+		return data, nil
+	})
+	if val == nil {
+		return nil
 	}
-	h.payloadMu.Lock()
-	if h.payloadRevision == revision {
-		delete(h.stalePayloads, sub)
-	}
-	h.payloadMu.Unlock()
-	return entry.data
+	return val.([]byte)
 }
 
 // marshalPayload serializes the current book for sub without caching.
@@ -1486,14 +1462,8 @@ func (h *LiveHub) marshalPayload(price float64, sub liveSubscription) []byte {
 func (h *LiveHub) cachedPayload(sub liveSubscription) []byte {
 	h.payloadMu.Lock()
 	defer h.payloadMu.Unlock()
-	if entry, ok := h.payloads[sub]; ok {
-		select {
-		case <-entry.ready:
-			if entry.data != nil {
-				return entry.data
-			}
-		default:
-		}
+	if data, ok := h.payloads[sub]; ok && data != nil {
+		return data
 	}
 	return h.stalePayloads[sub]
 }
@@ -1539,36 +1509,25 @@ func handleLiveOffersWS(w http.ResponseWriter, r *http.Request) {
 		capFiat: queryMaxFiatLimit(r),
 	}
 
-	ws, err := upgrader.Upgrade(w, r, nil)
+	// Accept enforces same-origin by default (request host is authorized;
+	// missing Origin for non-browser clients is allowed; cross-origin rejected).
+	ws, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		fmt.Printf("[LiveWS] upgrade error: %v\n", err)
 		return
 	}
-	defer ws.Close()
+	defer ws.CloseNow()
 
 	ch := liveHub.subscribe(sub)
 	defer liveHub.unsubscribe(ch)
 
-	// Respond to pings so the browser doesn't drop the connection.
-	ws.SetPongHandler(func(string) error {
-		ws.SetReadDeadline(time.Now().Add(60 * time.Second))
-		return nil
-	})
-
-	// Read loop — needed to process control frames (ping/close) from the client.
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			if _, _, err := ws.ReadMessage(); err != nil {
-				return
-			}
-		}
-	}()
+	// CloseRead drains client control frames (pong/close) and cancels readCtx
+	// when the client disconnects.
+	connCtx := ws.CloseRead(r.Context())
 
 	// Send current state immediately on connect.
 	if payload := liveHub.computePayload(getCexPrice(sub.cex), sub); payload != nil {
-		if err := ws.WriteMessage(websocket.TextMessage, payload); err != nil {
+		if err := ws.Write(connCtx, websocket.MessageText, payload); err != nil {
 			return
 		}
 	}
@@ -1578,17 +1537,20 @@ func handleLiveOffersWS(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		select {
-		case <-done:
+		case <-connCtx.Done():
 			return
 		case msg, ok := <-ch:
 			if !ok {
 				return
 			}
-			if err := ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+			if err := ws.Write(connCtx, websocket.MessageText, msg); err != nil {
 				return
 			}
 		case <-ping.C:
-			if err := ws.WriteMessage(websocket.PingMessage, nil); err != nil {
+			pingCtx, cancelPing := context.WithTimeout(connCtx, 30*time.Second)
+			err := ws.Ping(pingCtx)
+			cancelPing()
+			if err != nil {
 				return
 			}
 		}

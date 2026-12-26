@@ -19,13 +19,15 @@
     "test:e2e:update": "playwright test --update-snapshots"
   },
   "dependencies": {
+    "@tanstack/react-query": "^5.108.10",
     "@tanstack/react-virtual": "^3.15.4",
     "chart.js": "^4.6.3",
     "lightweight-charts": "^5.4.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-chartjs-2": "^6.0.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "reconnecting-websocket": "^4.4.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

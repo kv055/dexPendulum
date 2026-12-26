@@ -1,32 +1,54 @@
 package main
 
 import (
+	"context"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/coder/websocket"
 )
 
 func TestSameOriginWS(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}))
+	t.Cleanup(srv.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	serverHost := strings.TrimPrefix(srv.URL, "http://")
+
 	tests := []struct {
 		name   string
-		host   string
 		origin string
-		want   bool
+		wantOK bool
 	}{
-		{"no origin (non-browser client) allowed", "dash.example.com", "", true},
-		{"matching origin allowed", "dash.example.com", "https://dash.example.com", true},
-		{"matching origin with port", "dash.example.com:5443", "https://dash.example.com:5443", true},
-		{"cross origin rejected", "dash.example.com", "https://evil.example.com", false},
-		{"unparseable origin rejected", "dash.example.com", "://not a url", false},
+		{"no origin (non-browser client) allowed", "", true},
+		{"matching origin with host and port allowed", "http://" + serverHost, true},
+		{"cross origin rejected", "https://evil.example.com", false},
+		{"unparseable origin rejected", "://not a url", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest("GET", "/ws/live_offers", nil)
-			req.Host = tc.host
+			var opts *websocket.DialOptions
 			if tc.origin != "" {
-				req.Header.Set("Origin", tc.origin)
+				opts = &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {tc.origin}}}
 			}
-			if got := sameOriginWS(req); got != tc.want {
-				t.Fatalf("sameOriginWS(host=%q, origin=%q) = %v, want %v", tc.host, tc.origin, got, tc.want)
+			conn, resp, err := websocket.Dial(context.Background(), wsURL, opts)
+			if resp != nil && resp.Body != nil {
+				resp.Body.Close()
+			}
+			if conn != nil {
+				conn.CloseNow()
+			}
+			gotOK := err == nil
+			if gotOK != tc.wantOK {
+				t.Fatalf("websocket.Accept(origin=%q) ok=%v (err=%v), want %v", tc.origin, gotOK, err, tc.wantOK)
 			}
 		})
 	}

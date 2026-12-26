@@ -9,11 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/nbd-wtf/go-nostr"
 )
-
-var upgrader = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
 func TestMostroRelaysAreUniqueLiveSet(t *testing.T) {
 	want := []string{
@@ -241,12 +239,13 @@ func TestQueryAllRelaysFailed(t *testing.T) {
 func nostrServer(t *testing.T, events []Event, sendEOSE bool) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 		if err != nil {
 			return
 		}
-		defer conn.Close()
-		_, payload, err := conn.ReadMessage()
+		defer conn.CloseNow()
+		ctx := r.Context()
+		_, payload, err := conn.Read(ctx)
 		if err != nil {
 			return
 		}
@@ -259,15 +258,16 @@ func nostrServer(t *testing.T, events []Event, sendEOSE bool) *httptest.Server {
 		for _, event := range events {
 			event = signedTestEvent(t, event)
 			msg, _ := json.Marshal([]any{"EVENT", subID, event})
-			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+			if err := conn.Write(ctx, websocket.MessageText, msg); err != nil {
 				return
 			}
 		}
 		if sendEOSE {
 			msg, _ := json.Marshal([]any{"EOSE", subID})
-			_ = conn.WriteMessage(websocket.TextMessage, msg)
+			_ = conn.Write(ctx, websocket.MessageText, msg)
 		}
 		time.Sleep(20 * time.Millisecond)
+		_ = conn.Close(websocket.StatusNormalClosure, "")
 	}))
 }
 

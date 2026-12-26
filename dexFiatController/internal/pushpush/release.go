@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/cenkalti/backoff/v5"
 )
 
 // ReleaseClient triggers BTC release on dexTakerController via the existing
@@ -47,24 +49,24 @@ func (r *ReleaseClient) Release(ctx context.Context, txID uint) error {
 		return fmt.Errorf("marshal release body: %w", err)
 	}
 
-	var lastErr error
-	for attempt := 1; attempt <= r.maxTries; attempt++ {
-		err := r.doOnce(ctx, body)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if attempt < r.maxTries && isRetryable(err) {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(r.backoff):
-			}
-			continue
-		}
-		break
+	maxTries := uint(r.maxTries)
+	if maxTries == 0 {
+		maxTries = 1
 	}
-	return lastErr
+	_, err = backoff.Retry(ctx, func() (struct{}, error) {
+		if err := r.doOnce(ctx, body); err != nil {
+			if !isRetryable(err) {
+				return struct{}{}, backoff.Permanent(err)
+			}
+			return struct{}{}, err
+		}
+		return struct{}{}, nil
+	},
+		backoff.WithBackOff(backoff.NewConstantBackOff(r.backoff)),
+		backoff.WithMaxTries(maxTries),
+		backoff.WithMaxElapsedTime(0),
+	)
+	return err
 }
 
 func (r *ReleaseClient) doOnce(ctx context.Context, body []byte) error {

@@ -11,6 +11,7 @@ import (
 
 	"dexTakerController/internal/exchangeconnectors/cex"
 	"dexTakerController/internal/metrics"
+	"github.com/cenkalti/backoff/v5"
 	"github.com/krakenfx/api-go/v2/pkg/callback"
 	"github.com/krakenfx/api-go/v2/pkg/derivatives"
 	krakenapi "github.com/krakenfx/api-go/v2/pkg/kraken"
@@ -28,22 +29,30 @@ func (c *FuturesClient) StreamPositions(ctx context.Context) (<-chan cex.HedgePo
 	inst := c.activeInstrument()
 	go func() {
 		defer close(out)
-		backoff := time.Second
+		bo := backoff.NewExponentialBackOff()
+		bo.InitialInterval = time.Second
+		bo.Multiplier = 2
+		bo.MaxInterval = 30 * time.Second
+		bo.Reset()
 		for {
+			started := time.Now()
 			err := c.streamSession(ctx, out)
 			if ctx.Err() != nil {
 				return
 			}
+			if time.Since(started) >= bo.MaxInterval {
+				bo.Reset()
+			}
+			wait := bo.NextBackOff()
 			emitDisconnected(ctx, out, "kraken_futures", inst, err)
 			metrics.WSReconnects.WithLabelValues("kraken_futures_positions").Inc()
-			log.Printf("kraken futures position stream disconnected: %v; reconnecting in %s", err, backoff)
+			log.Printf("kraken futures position stream disconnected: %v; reconnecting in %s", err, wait)
+			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(backoff):
-			}
-			if backoff < 30*time.Second {
-				backoff *= 2
+			case <-timer.C:
 			}
 		}
 	}()

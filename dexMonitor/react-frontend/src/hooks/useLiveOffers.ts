@@ -1,6 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '../api/client';
 import { buildLiveOffersSearch, type MarketRequestParams } from '../shared/marketParams';
+import { useAppQueryClient } from '../shared/queryClient';
 import type { paths as UnifiedApiPaths } from '../generated/unified-api';
 import type { Offer } from '../types';
 
@@ -13,29 +15,30 @@ void LIVE_OFFERS_RESPONSE_IS_ARRAY;
 
 type LiveOfferFiatCountsResponse = UnifiedApiPaths['/api/live_offers/counts']['get']['responses'][200]['content']['application/json'];
 
+const EMPTY_COUNTS: Record<string, number> = {};
+
 export function useLiveFiatRawPremiumCounts() {
-  const [counts, setCounts] = useState<Record<string, number>>({});
+  const queryClient = useAppQueryClient();
+  const query = useQuery<Record<string, number>>(
+    {
+      queryKey: ['live-offer-fiat-counts'],
+      queryFn: async () => {
+        try {
+          const data = await apiFetch<LiveOfferFiatCountsResponse>('/api/live_offers/counts');
+          return data.raw_premium ?? {};
+        } catch (error) {
+          console.error('[LiveOffers] fiat count error', error);
+          return {};
+        }
+      },
+      refetchInterval: POLL_INTERVAL_MS,
+      retry: false,
+      refetchOnWindowFocus: false,
+    },
+    queryClient,
+  );
 
-  useEffect(() => {
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const data = await apiFetch<LiveOfferFiatCountsResponse>('/api/live_offers/counts');
-        if (!cancelled) setCounts(data.raw_premium ?? {});
-      } catch (error) {
-        console.error('[LiveOffers] fiat count error', error);
-        if (!cancelled) setCounts({});
-      }
-    };
-    void load();
-    const timer = setInterval(load, POLL_INTERVAL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, []);
-
-  return counts;
+  return query.data ?? EMPTY_COUNTS;
 }
 
 const defaultParams: MarketRequestParams = {

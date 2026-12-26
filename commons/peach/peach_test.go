@@ -455,13 +455,13 @@ func TestEscrowV4EndToEndMuSig2AndLeafSpend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildEscrowV4LeafSpendTx: %v", err)
 	}
-	sellerLeafSigs, err := SignEscrowV4Leaf(refundTx, escrowOut.OutputScript, funding.Amounts, escrowOut.SellerLeafHash, sellerLeafKey)
-	if err != nil {
-		t.Fatalf("SignEscrowV4Leaf: %v", err)
-	}
-	sellerLeafSigBytes, _ := hex.DecodeString(sellerLeafSigs[0])
 	buyerLeafScript, _ := buildEscrowV4LeafScript(hash160(decryptedSecretBytes), buyerKey.PubKey())
 	sellerLeafScript, _ := buildEscrowV4LeafScript(buyerSecretHashBytes(t, buyerSecretHashHex), sellerLeafKey.PubKey())
+	sellerLeafSigs, err := SignEscrowV4LeafWithScript(refundTx, escrowOut.OutputScript, funding.Amounts, sellerLeafScript, sellerLeafKey)
+	if err != nil {
+		t.Fatalf("SignEscrowV4LeafWithScript: %v", err)
+	}
+	sellerLeafSigBytes, _ := hex.DecodeString(sellerLeafSigs[0])
 	tree := txscript.AssembleTaprootScriptTree(
 		txscript.NewBaseTapLeaf(buyerLeafScript),
 		txscript.NewBaseTapLeaf(sellerLeafScript),

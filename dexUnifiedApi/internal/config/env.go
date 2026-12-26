@@ -1,43 +1,30 @@
 package config
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"sort"
 	"strings"
+
+	"github.com/joho/godotenv"
 )
 
 // LoadRequiredDotEnv loads key=value pairs from path and fails when the file
 // is missing because secrets must come from a local .env file.
 func LoadRequiredDotEnv(path string) error {
-	file, err := os.Open(path)
+	values, err := godotenv.Read(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("missing secrets: required .env file not found at %s", path)
 		}
-		return fmt.Errorf("open %s: %w", path, err)
+		return fmt.Errorf("read %s: %w", path, err)
 	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			return fmt.Errorf("invalid .env line: %q", line)
-		}
-
+	for key, value := range values {
 		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		value = strings.Trim(value, `"'`)
 		if key == "" {
-			return fmt.Errorf("invalid .env line with empty key: %q", line)
+			return fmt.Errorf("invalid .env entry with empty key in %s", path)
 		}
 		if os.Getenv(key) != "" {
 			continue
@@ -45,10 +32,6 @@ func LoadRequiredDotEnv(path string) error {
 		if err := os.Setenv(key, value); err != nil {
 			return fmt.Errorf("set env %s: %w", key, err)
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
 	}
 	return nil
 }

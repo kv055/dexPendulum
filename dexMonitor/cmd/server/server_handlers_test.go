@@ -2235,7 +2235,6 @@ func resetAnalyticsCaches() {
 
 	generalStatsCache.Lock()
 	generalStatsCache.entries = nil
-	generalStatsCache.inFlight = nil
 	generalStatsCache.Unlock()
 
 	lifecycleAggCache.Lock()

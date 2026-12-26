@@ -1,6 +1,6 @@
 // Package nostrreq is a short-lived NIP-01 REQ client. Snapshot and fee
-// lookups open a WebSocket, collect events until EOSE or timeout, then close.
-// It is not a long-lived relay pool.
+// lookups open a WebSocket via go-nostr, collect events until EOSE or timeout,
+// then close. It is not a long-lived relay pool.
 package nostrreq
 
 import (
@@ -13,13 +13,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/nbd-wtf/go-nostr"
 )
 
 const (
 	defaultQueryTimeout = 12 * time.Second
 	maxEventsPerRelay   = 5000
+	maxRelayFrameBytes  = 4 << 20
 )
 
 // Relays used for the public NIP-69 book. Snapshot and fee lookups share these.
@@ -118,21 +119,12 @@ func Query(ctx context.Context, relays []string, filter map[string]any) ([]Event
 
 // QueryWithStats is Query plus per-relay stats for census logs.
 func QueryWithStats(ctx context.Context, relays []string, filter map[string]any) (QueryResult, error) {
-	return queryWithDialer(ctx, websocket.DefaultDialer, relays, filter)
-}
-
-// QueryWithDialer is Query with an injectable dialer for tests.
-func QueryWithDialer(ctx context.Context, dialer *websocket.Dialer, relays []string, filter map[string]any) ([]Event, bool, error) {
-	res, err := queryWithDialer(ctx, dialer, relays, filter)
-	return res.Events, res.Complete, err
-}
-
-func queryWithDialer(ctx context.Context, dialer *websocket.Dialer, relays []string, filter map[string]any) (QueryResult, error) {
 	if len(relays) == 0 {
 		return QueryResult{}, fmt.Errorf("no relays")
 	}
-	if dialer == nil {
-		dialer = websocket.DefaultDialer
+	nostrFilter, err := toNostrFilter(filter)
+	if err != nil {
+		return QueryResult{}, err
 	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -151,7 +143,7 @@ func queryWithDialer(ctx context.Context, dialer *websocket.Dialer, relays []str
 		wg.Add(1)
 		go func(i int, url string) {
 			defer wg.Done()
-			events, eose, connected, err := queryRelay(ctx, dialer, url, filter)
+			events, eose, connected, err := queryRelay(ctx, url, nostrFilter)
 			results <- relayResult{
 				idx:    i,
 				events: events,
@@ -206,6 +198,21 @@ func queryWithDialer(ctx context.Context, dialer *websocket.Dialer, relays []str
 	return out, nil
 }
 
+func toNostrFilter(raw map[string]any) (nostr.Filter, error) {
+	if len(raw) == 0 {
+		return nostr.Filter{}, nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nostr.Filter{}, fmt.Errorf("marshal nostr filter: %w", err)
+	}
+	var out nostr.Filter
+	if err := json.Unmarshal(encoded, &out); err != nil {
+		return nostr.Filter{}, fmt.Errorf("unmarshal nostr filter: %w", err)
+	}
+	return out, nil
+}
+
 func countCensus(stats []RelayStat) (connected, eose int) {
 	for _, s := range stats {
 		if s.Connected {
@@ -224,75 +231,84 @@ func censusComplete(connected, eose int) bool {
 	return eose >= 2 || (connected >= 1 && eose == connected)
 }
 
-func queryRelay(ctx context.Context, dialer *websocket.Dialer, url string, filter map[string]any) ([]Event, bool, bool, error) {
+func queryRelay(ctx context.Context, url string, filter nostr.Filter) ([]Event, bool, bool, error) {
 	header := http.Header{}
 	header.Set("User-Agent", "dexarb-snapshot/nip69")
-	conn, _, err := dialer.DialContext(ctx, url, header)
+
+	// Use coder/websocket directly with go-nostr's NIP-01 envelopes and filter
+	// matching rather than go-nostr v0.52's Relay.Close, which has an upstream
+	// data race between connectionContext.Done() and close().
+	conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: header})
 	if err != nil {
 		return nil, false, false, err
 	}
-	defer conn.Close()
+	defer conn.CloseNow()
+	conn.SetReadLimit(maxRelayFrameBytes)
 
 	subID := newSubID()
-	req, err := json.Marshal([]any{"REQ", subID, filter})
+	reqPayload, err := (nostr.ReqEnvelope{
+		SubscriptionID: subID,
+		Filters:        nostr.Filters{filter},
+	}).MarshalJSON()
 	if err != nil {
 		return nil, false, true, err
 	}
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetWriteDeadline(deadline)
-		_ = conn.SetReadDeadline(deadline)
-	}
-	if err := conn.WriteMessage(websocket.TextMessage, req); err != nil {
+	if err := conn.Write(ctx, websocket.MessageText, reqPayload); err != nil {
 		return nil, false, true, err
 	}
 
-	var events []Event
-	eose := false
-	for {
-		if err := ctx.Err(); err != nil {
-			_ = conn.WriteMessage(websocket.TextMessage, closeMsg(subID))
-			return events, eose, true, nil
+	closeSub := func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if payload, err := nostr.CloseEnvelope(subID).MarshalJSON(); err == nil {
+			_ = conn.Write(closeCtx, websocket.MessageText, payload)
 		}
-		_, payload, err := conn.ReadMessage()
+	}
+
+	parser := nostr.NewMessageParser()
+	var events []Event
+	for {
+		_, payload, err := conn.Read(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				closeSub()
+				return events, false, true, nil
+			}
 			if len(events) > 0 {
-				return events, eose, true, nil
+				return events, false, true, nil
 			}
 			return nil, false, true, err
 		}
-		var frame []json.RawMessage
-		if err := json.Unmarshal(payload, &frame); err != nil || len(frame) < 2 {
+		env, err := parser.ParseMessage(string(payload))
+		if err != nil {
 			continue
 		}
-		var kind string
-		if err := json.Unmarshal(frame[0], &kind); err != nil {
-			continue
-		}
-		switch kind {
-		case "EVENT":
-			if len(frame) < 3 {
+		switch msg := env.(type) {
+		case *nostr.EventEnvelope:
+			if msg.SubscriptionID == nil || *msg.SubscriptionID != subID {
 				continue
 			}
-			var event Event
-			if err := json.Unmarshal(frame[2], &event); err != nil || event.ID == "" {
+			if msg.Event.ID == "" || !filter.Matches(&msg.Event) {
 				continue
 			}
 			if len(events) < maxEventsPerRelay {
-				events = append(events, event)
+				events = append(events, fromNostrEvent(&msg.Event))
 			}
-		case "EOSE":
-			eose = true
-			_ = conn.WriteMessage(websocket.TextMessage, closeMsg(subID))
+		case *nostr.EOSEEnvelope:
+			if string(*msg) != subID {
+				continue
+			}
+			closeSub()
+			_ = conn.Close(websocket.StatusNormalClosure, "")
 			return events, true, true, nil
-		case "CLOSED":
-			return events, eose, true, nil
+		case *nostr.ClosedEnvelope:
+			if msg.SubscriptionID != subID {
+				continue
+			}
+			_ = conn.Close(websocket.StatusNormalClosure, "")
+			return events, false, true, nil
 		}
 	}
-}
-
-func closeMsg(subID string) []byte {
-	payload, _ := json.Marshal([]any{"CLOSE", subID})
-	return payload
 }
 
 func newSubID() string {
@@ -301,6 +317,22 @@ func newSubID() string {
 		return fmt.Sprintf("snap%d", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(buf[:])
+}
+
+func fromNostrEvent(ev *nostr.Event) Event {
+	tags := make([][]string, len(ev.Tags))
+	for i := range ev.Tags {
+		tags[i] = append([]string(nil), ev.Tags[i]...)
+	}
+	return Event{
+		ID:        ev.ID,
+		PubKey:    ev.PubKey,
+		CreatedAt: int64(ev.CreatedAt),
+		Kind:      ev.Kind,
+		Tags:      tags,
+		Content:   ev.Content,
+		Sig:       ev.Sig,
+	}
 }
 
 func mergeAddressable(events []Event) []Event {

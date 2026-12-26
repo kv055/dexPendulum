@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/net/proxy"
+	"golang.org/x/sync/singleflight"
 
 	"commons/bitcoin"
 	"commons/exchangecredentials"
@@ -50,7 +51,7 @@ type cachedFee struct {
 	value     float64
 	fetchedAt time.Time
 	ttl       time.Duration
-	inflight  chan struct{}
+	group     singleflight.Group
 }
 
 func newCachedFee(ttl time.Duration) *cachedFee { return &cachedFee{ttl: ttl} }
@@ -64,57 +65,38 @@ func (c *cachedFee) get(fallback float64, refresh func() (float64, error), label
 		c.mu.RUnlock()
 		return v
 	}
-	if c.inflight != nil {
-		ch := c.inflight
-		c.mu.RUnlock()
-		<-ch
-		c.mu.RLock()
-		v := c.value
-		c.mu.RUnlock()
-		return v
-	}
 	c.mu.RUnlock()
 
-	c.mu.Lock()
-	if !c.fetchedAt.IsZero() && time.Since(c.fetchedAt) < c.ttl {
-		v := c.value
-		c.mu.Unlock()
-		return v
-	}
-	if c.inflight != nil {
-		ch := c.inflight
-		c.mu.Unlock()
-		<-ch
+	val, _, _ := c.group.Do("fee", func() (any, error) {
 		c.mu.RLock()
-		v := c.value
-		c.mu.RUnlock()
-		return v
-	}
-	ch := make(chan struct{})
-	c.inflight = ch
-	c.mu.Unlock()
-
-	v, err := refresh()
-	c.mu.Lock()
-	if err == nil {
-		c.value = v
-		c.fetchedAt = time.Now()
-		fmt.Printf("[TradeCost] %s updated: %.8f (live)\n", label, v)
-	} else {
-		if c.fetchedAt.IsZero() {
-			c.value = fallback
-			fmt.Printf("[TradeCost] %s fetch failed (%v), using fallback %.8f\n", label, err, fallback)
-		} else {
-			fmt.Printf("[TradeCost] %s refresh failed (%v), keeping cached %.8f\n", label, err, c.value)
+		if !c.fetchedAt.IsZero() && time.Since(c.fetchedAt) < c.ttl {
+			v := c.value
+			c.mu.RUnlock()
+			return v, nil
 		}
-		// Stamp fetchedAt even on failure so we don't retry every call for the TTL duration.
-		c.fetchedAt = time.Now()
-	}
-	result := c.value
-	close(ch)
-	c.inflight = nil
-	c.mu.Unlock()
-	return result
+		c.mu.RUnlock()
+
+		v, err := refresh()
+		c.mu.Lock()
+		if err == nil {
+			c.value = v
+			c.fetchedAt = time.Now()
+			fmt.Printf("[TradeCost] %s updated: %.8f (live)\n", label, v)
+		} else {
+			if c.fetchedAt.IsZero() {
+				c.value = fallback
+				fmt.Printf("[TradeCost] %s fetch failed (%v), using fallback %.8f\n", label, err, fallback)
+			} else {
+				fmt.Printf("[TradeCost] %s refresh failed (%v), keeping cached %.8f\n", label, err, c.value)
+			}
+			// Stamp fetchedAt even on failure so we don't retry every call for the TTL duration.
+			c.fetchedAt = time.Now()
+		}
+		result := c.value
+		c.mu.Unlock()
+		return result, nil
+	})
+	return val.(float64)
 }
 
 // ---------------------------------------------------------------------------

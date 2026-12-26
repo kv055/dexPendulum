@@ -1,6 +1,8 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useMemo } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import type { WithdrawalTrackResult } from '../types';
 import { cexWithdrawalTrack } from '../api/execution';
+import { useAppQueryClient } from '../shared/queryClient';
 
 const POLL_INTERVAL_MS = 5_000;
 
@@ -28,56 +30,29 @@ export function useWithdrawalTrack(
   loading: boolean;
   error: string | null;
 } {
-  const [track, setTrack] = useState<WithdrawalTrackResult | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const queryClient = useAppQueryClient();
+  const enabled = Boolean(active && provider && withdrawalId);
 
-  const mountedRef = useRef(true);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    if (!active || !provider || !withdrawalId) {
-      return;
-    }
-
-    let stopped = false;
-
-    const poll = async () => {
-      if (!mountedRef.current || stopped) return;
-      setLoading(true);
-      try {
-        const result = await cexWithdrawalTrack(provider, withdrawalId, clientRequestId ?? undefined);
-        if (!mountedRef.current || stopped) return;
-        setTrack(result);
-        setError(null);
-        if (isTrackingComplete(result)) {
-          stopped = true;
-          setLoading(false);
-          return;
-        }
-      } catch (err) {
-        if (!mountedRef.current || stopped) return;
-        setError(err instanceof Error ? err.message : String(err));
-      }
-      if (!mountedRef.current || stopped) return;
-      setLoading(false);
-      timerRef.current = setTimeout(() => void poll(), POLL_INTERVAL_MS);
-    };
-
-    void poll();
-
-    return () => {
-      mountedRef.current = false;
-      stopped = true;
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, [active, provider, withdrawalId, clientRequestId]);
+  const query = useQuery<WithdrawalTrackResult, Error>(
+    {
+      queryKey: ['withdrawal-track', provider ?? '', withdrawalId ?? '', clientRequestId ?? ''],
+      queryFn: () => cexWithdrawalTrack(provider!, withdrawalId!, clientRequestId ?? undefined),
+      enabled,
+      refetchInterval: q => (q.state.data && isTrackingComplete(q.state.data) ? false : POLL_INTERVAL_MS),
+      retry: false,
+      refetchOnWindowFocus: false,
+    },
+    queryClient,
+  );
 
   return useMemo(() => {
-    if (!active || !provider || !withdrawalId) {
+    if (!enabled) {
       return { track: null, loading: false, error: null };
     }
-    return { track, loading, error };
-  }, [active, provider, withdrawalId, track, loading, error]);
+    return {
+      track: query.data ?? null,
+      loading: query.isFetching,
+      error: query.error ? query.error.message : null,
+    };
+  }, [enabled, query.data, query.isFetching, query.error]);
 }

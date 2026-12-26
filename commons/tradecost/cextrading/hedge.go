@@ -9,6 +9,7 @@ import (
 
 	"commons/exchangecredentials"
 	"commons/hedge"
+	"golang.org/x/sync/singleflight"
 )
 
 func round8(v float64) float64 { return math.Round(v*1e8) / 1e8 }
@@ -31,7 +32,7 @@ type cachedHedgeInput struct {
 	values    map[hedge.Venue]hedge.LivePerpInputs
 	fetched   map[hedge.Venue]time.Time
 	fetchErr  map[hedge.Venue]error
-	inflight  map[hedge.Venue]chan struct{}
+	group     singleflight.Group
 	ttl       time.Duration
 	provider  exchangecredentials.Provider
 	feeReader feeSnapshotSource
@@ -42,7 +43,6 @@ func newCachedHedgeInput(ttl time.Duration, provider exchangecredentials.Provide
 		values:    map[hedge.Venue]hedge.LivePerpInputs{},
 		fetched:   map[hedge.Venue]time.Time{},
 		fetchErr:  map[hedge.Venue]error{},
-		inflight:  map[hedge.Venue]chan struct{}{},
 		ttl:       ttl,
 		provider:  provider,
 		feeReader: feeReader,
@@ -56,75 +56,74 @@ func (c *cachedHedgeInput) get(venue hedge.Venue) (hedge.LivePerpInputs, error) 
 		c.mu.Unlock()
 		return value, ferr
 	}
-	if ch, ok := c.inflight[venue]; ok {
-		c.mu.Unlock()
-		<-ch
-		c.mu.Lock()
-		value, ferr := c.values[venue], c.fetchErr[venue]
-		c.mu.Unlock()
-		return value, ferr
-	}
-	ch := make(chan struct{})
-	c.inflight[venue] = ch
 	c.mu.Unlock()
 
-	var (
-		inputs hedge.LivePerpInputs
-		err    error
-	)
-	if c.feeReader != nil {
-		fees, feeErr := c.feeReader.get(context.Background(), hedgeExchangeForVenue(venue))
-		if feeErr != nil {
-			err = feeErr
-		} else if !fees.hedgeAvailable(time.Now()) {
-			err = fmt.Errorf("persisted hedge fees are incomplete for %s", venue)
-		} else {
-			profile, profileErr := hedge.DefaultVenueProfile(venue)
-			if profileErr != nil {
-				err = profileErr
+	val, err, _ := c.group.Do(string(venue), func() (any, error) {
+		c.mu.Lock()
+		if fetchedAt, ok := c.fetched[venue]; ok && time.Since(fetchedAt) < c.ttl {
+			value, ferr := c.values[venue], c.fetchErr[venue]
+			c.mu.Unlock()
+			return value, ferr
+		}
+		c.mu.Unlock()
+
+		var (
+			inputs hedge.LivePerpInputs
+			err    error
+		)
+		if c.feeReader != nil {
+			fees, feeErr := c.feeReader.get(context.Background(), hedgeExchangeForVenue(venue))
+			if feeErr != nil {
+				err = feeErr
+			} else if !fees.hedgeAvailable(time.Now()) {
+				err = fmt.Errorf("persisted hedge fees are incomplete for %s", venue)
 			} else {
-				instrument := profile.Instrument
-				if fees.HedgeInstrument.Valid {
-					if opt, normErr := hedge.NormalizeInstrument(venue, fees.HedgeInstrument.String); normErr == nil {
-						instrument = opt.Symbol
+				profile, profileErr := hedge.DefaultVenueProfile(venue)
+				if profileErr != nil {
+					err = profileErr
+				} else {
+					instrument := profile.Instrument
+					if fees.HedgeInstrument.Valid {
+						if opt, normErr := hedge.NormalizeInstrument(venue, fees.HedgeInstrument.String); normErr == nil {
+							instrument = opt.Symbol
+						}
 					}
+					inputs = hedge.LivePerpInputs{Venue: string(venue), Instrument: instrument,
+						OpenFeeRate: fees.FuturesOpenTakerRate.Float64, CloseFeeRate: fees.FuturesCloseTakerRate.Float64,
+						FundingRate: fees.FuturesFundingRate.Float64, FundingInterval: time.Duration(fees.FundingIntervalSeconds.Int64) * time.Second,
+						FetchedAt: fees.FetchedAt.Time}
 				}
-				inputs = hedge.LivePerpInputs{Venue: string(venue), Instrument: instrument,
-					OpenFeeRate: fees.FuturesOpenTakerRate.Float64, CloseFeeRate: fees.FuturesCloseTakerRate.Float64,
-					FundingRate: fees.FuturesFundingRate.Float64, FundingInterval: time.Duration(fees.FundingIntervalSeconds.Int64) * time.Second,
-					FetchedAt: fees.FetchedAt.Time}
+			}
+		} else if c.provider == nil {
+			err = fmt.Errorf("database credential provider is not configured")
+		} else {
+			credentials, credentialsErr := c.provider(exchangeForHedgeVenue(venue))
+			if credentialsErr != nil {
+				err = credentialsErr
+			} else {
+				inputs, err = hedge.FetchDefaultVenueInputs(venue, credentials)
 			}
 		}
-	} else if c.provider == nil {
-		err = fmt.Errorf("database credential provider is not configured")
-	} else {
-		credentials, credentialsErr := c.provider(exchangeForHedgeVenue(venue))
-		if credentialsErr != nil {
-			err = credentialsErr
-		} else {
-			inputs, err = hedge.FetchDefaultVenueInputs(venue, credentials)
+		if err != nil && c.feeReader == nil {
+			inputs, err = hedge.FallbackVenueInputs(venue)
 		}
-	}
-	if err != nil && c.feeReader == nil {
-		inputs, err = hedge.FallbackVenueInputs(venue)
-	}
 
-	c.mu.Lock()
-	if err == nil {
-		c.values[venue] = inputs
-	} else {
-		// Drop any stale success so the fresh failure is authoritative below.
-		delete(c.values, venue)
-	}
-	// Stamp even on failure: incomplete persisted fees won't resolve within
-	// seconds, and without this every offer re-fetches per venue (thousands
-	// of redundant reads per request). Same convention as cachedFee.
-	c.fetchErr[venue] = err
-	c.fetched[venue] = time.Now()
-	close(ch)
-	delete(c.inflight, venue)
-	c.mu.Unlock()
-	return inputs, err
+		c.mu.Lock()
+		if err == nil {
+			c.values[venue] = inputs
+		} else {
+			// Drop any stale success so the fresh failure is authoritative below.
+			delete(c.values, venue)
+		}
+		// Stamp even on failure: incomplete persisted fees won't resolve within
+		// seconds, and without this every offer re-fetches per venue (thousands
+		// of redundant reads per request). Same convention as cachedFee.
+		c.fetchErr[venue] = err
+		c.fetched[venue] = time.Now()
+		c.mu.Unlock()
+		return inputs, err
+	})
+	return val.(hedge.LivePerpInputs), err
 }
 
 func hedgeExchangeForVenue(venue hedge.Venue) string {

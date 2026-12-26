@@ -1049,17 +1049,10 @@ func (c *Client) PayInvoice(
 	return &resp, nil
 }
 
-// DecodeInvoice asks LND to decode a BOLT11 without paying it.
-func (c *Client) DecodeInvoice(ctx context.Context, paymentRequest string) (*DecodedInvoice, error) {
-	paymentRequest = strings.TrimSpace(paymentRequest)
-	if paymentRequest == "" {
-		return nil, fmt.Errorf("payment request is required")
-	}
-	var resp DecodedInvoice
-	if err := c.get(ctx, "/v1/payreq/"+url.PathEscape(paymentRequest), &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+// DecodeInvoice decodes and cryptographically verifies a Bitcoin mainnet
+// BOLT-11 invoice locally using LND's official zpay32 package.
+func (c *Client) DecodeInvoice(_ context.Context, paymentRequest string) (*DecodedInvoice, error) {
+	return DecodeBOLT11(paymentRequest)
 }
 
 // ChannelBalance returns the Lightning channel balance.

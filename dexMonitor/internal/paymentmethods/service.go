@@ -9,6 +9,7 @@ import (
 	"time"
 
 	commonpm "commons/paymentmethods"
+	"github.com/cenkalti/backoff/v5"
 )
 
 // initialRetryStart and initialRetryCap bound the backoff used to populate the
@@ -44,29 +45,28 @@ func (s *Service) GetGroups() []Group {
 }
 
 // RefreshLoop populates the cache and keeps it fresh until ctx is done. It
-// refreshes immediately on entry; if that fails it retries on a short backoff
-// until the first success, then settles into the given interval. Call this in a
-// goroutine after NewService.
+// refreshes immediately on entry; if that fails it retries with exponential
+// backoff and jitter until the first success, then settles into the given
+// interval. Call this in a goroutine after NewService.
 func (s *Service) RefreshLoop(ctx context.Context, interval time.Duration) {
 	// Initial load with retry — the DB may not be ready at startup.
-	backoff := initialRetryStart
-	for {
-		if err := s.refresh(); err != nil {
-			slog.Warn("paymentmethods: initial refresh failed, retrying", "err", err, "retry_in", backoff)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-			}
-			if backoff < initialRetryCap {
-				backoff *= 2
-				if backoff > initialRetryCap {
-					backoff = initialRetryCap
-				}
-			}
-			continue
-		}
-		break
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = initialRetryStart
+	bo.Multiplier = 2
+	bo.MaxInterval = initialRetryCap
+	bo.Reset()
+
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		return struct{}{}, s.refresh()
+	},
+		backoff.WithBackOff(bo),
+		backoff.WithMaxElapsedTime(0),
+		backoff.WithNotify(func(err error, retryIn time.Duration) {
+			slog.Warn("paymentmethods: initial refresh failed, retrying", "err", err, "retry_in", retryIn)
+		}),
+	)
+	if err != nil {
+		return
 	}
 
 	// Steady-state periodic refresh.

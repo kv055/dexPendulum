@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"dexFiatController/internal/paymentevents"
+	"github.com/cenkalti/backoff/v5"
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
 )
@@ -164,31 +165,36 @@ func NewEmailReader(cfg PaymentEmailConfig, health *EmailHealth, handle func(con
 
 func (r *EmailReader) Config() PaymentEmailConfig { return r.cfg }
 
-// Run reconnects with bounded exponential backoff. Each connected cycle uses
-// IMAP IDLE, interrupted periodically for a UID reconciliation poll.
+// Run reconnects with bounded exponential backoff and jitter. Each connected
+// cycle uses IMAP IDLE, interrupted periodically for a UID reconciliation poll.
 func (r *EmailReader) Run(ctx context.Context) {
 	if !r.cfg.Enabled() {
 		log.Printf("payment email reader disabled: PAYMENT_EMAIL_IMAP_* credentials are incomplete")
 		return
 	}
-	backoff := r.cfg.ReconnectMin
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = r.cfg.ReconnectMin
+	bo.Multiplier = 2
+	bo.MaxInterval = r.cfg.ReconnectMax
+	bo.Reset()
 	for ctx.Err() == nil {
+		started := time.Now()
 		if err := r.runConnected(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("payment email reader disconnected: %v", err)
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		timer := time.NewTimer(backoff)
+		if r.health != nil && r.health.LastSuccess().After(started) {
+			bo.Reset()
+		}
+		wait := bo.NextBackOff()
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
-		}
-		backoff *= 2
-		if backoff > r.cfg.ReconnectMax {
-			backoff = r.cfg.ReconnectMax
 		}
 	}
 }

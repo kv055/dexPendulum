@@ -14,18 +14,19 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/sha512"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
-	secp256k1 "github.com/decred/dcrd/dcrec/secp256k1/v4"
-	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
+	"github.com/btcsuite/btcd/btcutil/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 	"golang.org/x/crypto/pbkdf2"
 )
 
@@ -78,60 +79,34 @@ func DecryptSeed(encryptedSeed, paymentPassword string) ([]byte, error) {
 	return seed, nil
 }
 
-// DeriveKey derives the per-contract escrow private key at BIP32 path m/<index> (a single
-// non-hardened step) from the decrypted seed.
-func DeriveKey(seed []byte, index uint32) (*secp256k1.PrivateKey, error) {
+// DeriveKey derives the per-contract escrow private key at BIP32 path m/<index>
+// (a single non-hardened step) from the decrypted seed using btcd's hdkeychain.
+func DeriveKey(seed []byte, index uint32) (*btcec.PrivateKey, error) {
 	if len(seed) == 0 {
 		return nil, errors.New("escrow: empty seed")
 	}
-	if index >= 0x80000000 {
+	if index >= hdkeychain.HardenedKeyStart {
 		return nil, fmt.Errorf("escrow: index %d is hardened; only non-hardened derivation is supported", index)
 	}
-
-	// BIP32 master from seed.
-	h := hmac.New(sha512.New, []byte("Bitcoin seed"))
-	_, _ = h.Write(seed)
-	I := h.Sum(nil)
-	var master secp256k1.ModNScalar
-	if master.SetByteSlice(I[:32]) {
-		return nil, errors.New("escrow: master key >= curve order")
+	master, err := hdkeychain.NewMaster(seed, &chaincfg.MainNetParams)
+	if err != nil {
+		return nil, fmt.Errorf("escrow: derive BIP32 master: %w", err)
 	}
-	if master.IsZero() {
-		return nil, errors.New("escrow: master key is zero")
+	child, err := master.Derive(index)
+	if err != nil {
+		return nil, fmt.Errorf("escrow: derive BIP32 child m/%d: %w", index, err)
 	}
-	chainCode := I[32:]
-
-	// Single non-hardened child m/index.
-	parentPriv := secp256k1.NewPrivateKey(&master)
-	var data []byte
-	data = append(data, parentPriv.PubKey().SerializeCompressed()...)
-	var idx [4]byte
-	binary.BigEndian.PutUint32(idx[:], index)
-	data = append(data, idx[:]...)
-
-	ch := hmac.New(sha512.New, chainCode)
-	_, _ = ch.Write(data)
-	ci := ch.Sum(nil)
-	var childScalar secp256k1.ModNScalar
-	if childScalar.SetByteSlice(ci[:32]) {
-		return nil, errors.New("escrow: derived IL >= curve order")
+	priv, err := child.ECPrivKey()
+	if err != nil {
+		return nil, fmt.Errorf("escrow: extract derived private key: %w", err)
 	}
-	childScalar.Add(&master) // child = IL + parent (mod n)
-	if childScalar.IsZero() {
-		return nil, errors.New("escrow: derived child key is zero")
-	}
-	return secp256k1.NewPrivateKey(&childScalar), nil
+	return priv, nil
 }
 
 // SignRelease signs every input of the unsigned release transaction with key, treating each
 // input as a P2WSH multisig over witnessScript with the corresponding satoshi amount from
 // inAmounts (input order). It returns the segwit-serialized signed transaction hex.
-//
-// Witness assembly (see package note): our signature is inserted immediately before the
-// trailing witnessScript element, after any signature(s) the HodlHodl server pre-placed.
-// This ordering must be confirmed against a live contract — CHECKMULTISIG requires the
-// signatures to follow the script's pubkey order.
-func SignRelease(unsignedHex string, inAmounts []int64, witnessScript []byte, key *secp256k1.PrivateKey) (string, error) {
+func SignRelease(unsignedHex string, inAmounts []int64, witnessScript []byte, key *btcec.PrivateKey) (string, error) {
 	if key == nil {
 		return "", errors.New("escrow: nil signing key")
 	}
@@ -146,8 +121,8 @@ func SignRelease(unsignedHex string, inAmounts []int64, witnessScript []byte, ke
 	if err != nil {
 		return "", fmt.Errorf("escrow: parse tx: %w", err)
 	}
-	if len(inAmounts) != len(tx.Inputs) {
-		return "", fmt.Errorf("escrow: have %d input amounts but tx has %d inputs", len(inAmounts), len(tx.Inputs))
+	if len(inAmounts) != len(tx.TxIn) {
+		return "", fmt.Errorf("escrow: have %d input amounts but tx has %d inputs", len(inAmounts), len(tx.TxIn))
 	}
 
 	pubKeys, err := parseMultisigPubKeys(witnessScript)
@@ -166,42 +141,66 @@ func SignRelease(unsignedHex string, inAmounts []int64, witnessScript []byte, ke
 		return "", errors.New("escrow: derived signing key is not present in witnessScript")
 	}
 
-	for i := range tx.Inputs {
-		sighash := tx.sighashSegwit(i, witnessScript, inAmounts[i])
+	for i := range tx.TxIn {
+		sighash, err := sighashSegwit(tx, i, witnessScript, inAmounts[i])
+		if err != nil {
+			return "", fmt.Errorf("escrow: sighash input %d: %w", i, err)
+		}
 		sig := ecdsa.Sign(key, sighash)
-		sigWithType := append(sig.Serialize(), byte(sighashAll))
-		tx.Inputs[i].Witness = assembleMultisigWitness(tx.Inputs[i].Witness, sigWithType, ownIdx, sighash, pubKeys, witnessScript)
+		sigWithType := append(sig.Serialize(), byte(txscript.SigHashAll))
+		tx.TxIn[i].Witness = wire.TxWitness(assembleMultisigWitness(tx.TxIn[i].Witness, sigWithType, ownIdx, sighash, pubKeys, witnessScript))
 	}
-	tx.HasWitness = true
-	return hex.EncodeToString(tx.serialize()), nil
+	encoded, err := serializeTx(tx)
+	if err != nil {
+		return "", fmt.Errorf("escrow: serialize signed tx: %w", err)
+	}
+	return hex.EncodeToString(encoded), nil
 }
 
 // parseMultisigPubKeys parses standard bare P2WSH multisig scripts of the form:
-// OP_M <33-byte pubkey 1> ... <33-byte pubkey N> OP_N OP_CHECKMULTISIG.
-func parseMultisigPubKeys(script []byte) ([]*secp256k1.PublicKey, error) {
-	if len(script) < 3 || script[len(script)-1] != 0xae { // OP_CHECKMULTISIG
-		return nil, errors.New("escrow: witnessScript is not a CHECKMULTISIG script")
+// OP_M <pubkey 1> ... <pubkey N> OP_N OP_CHECKMULTISIG using btcd/txscript's tokenizer.
+func parseMultisigPubKeys(script []byte) ([]*btcec.PublicKey, error) {
+	tokenizer := txscript.MakeScriptTokenizer(0, script)
+	if !tokenizer.Next() || !txscript.IsSmallInt(tokenizer.Opcode()) {
+		return nil, errors.New("escrow: witnessScript missing valid M threshold")
 	}
-	m := int(script[0]) - 0x50 // OP_1..OP_16 -> 1..16
-	n := int(script[len(script)-2]) - 0x50
-	if m < 1 || n < m || n > 16 {
+	m := txscript.AsSmallInt(tokenizer.Opcode())
+	if m < 1 || m > 16 {
 		return nil, errors.New("escrow: invalid M-of-N threshold in witnessScript")
 	}
-	pos := 1
-	end := len(script) - 2
-	keys := make([]*secp256k1.PublicKey, 0, n)
-	for pos < end {
-		pushLen := int(script[pos])
-		pos++
-		if (pushLen != 33 && pushLen != 65) || pos+pushLen > end {
-			return nil, errors.New("escrow: malformed pubkey push in witnessScript")
+
+	var keys []*btcec.PublicKey
+	var n int
+	foundN := false
+	for tokenizer.Next() {
+		op := tokenizer.Opcode()
+		data := tokenizer.Data()
+		if len(data) > 0 {
+			if len(data) != 33 && len(data) != 65 {
+				return nil, errors.New("escrow: malformed pubkey push in witnessScript")
+			}
+			pk, err := btcec.ParsePubKey(data)
+			if err != nil {
+				return nil, fmt.Errorf("escrow: parse pubkey in witnessScript: %w", err)
+			}
+			keys = append(keys, pk)
+			continue
 		}
-		pk, err := secp256k1.ParsePubKey(script[pos : pos+pushLen])
-		if err != nil {
-			return nil, fmt.Errorf("escrow: parse pubkey in witnessScript: %w", err)
+		if txscript.IsSmallInt(op) {
+			n = txscript.AsSmallInt(op)
+			foundN = true
+			break
 		}
-		keys = append(keys, pk)
-		pos += pushLen
+		return nil, errors.New("escrow: unexpected opcode in witnessScript")
+	}
+	if err := tokenizer.Err(); err != nil {
+		return nil, fmt.Errorf("escrow: tokenize witnessScript: %w", err)
+	}
+	if !foundN || n < m || n > 16 {
+		return nil, errors.New("escrow: invalid M-of-N threshold in witnessScript")
+	}
+	if !tokenizer.Next() || tokenizer.Opcode() != txscript.OP_CHECKMULTISIG || !tokenizer.Done() {
+		return nil, errors.New("escrow: witnessScript is not a CHECKMULTISIG script")
 	}
 	if len(keys) != n {
 		return nil, fmt.Errorf("escrow: witnessScript pubkey count %d does not match N=%d", len(keys), n)
@@ -214,7 +213,7 @@ func parseMultisigPubKeys(script []byte) ([]*secp256k1.PublicKey, error) {
 // Any empty placeholder slots from a server-presigned transaction are discarded,
 // and existing signatures are matched to their pubkey so order always matches
 // OP_CHECKMULTISIG regardless of whether our key precedes or follows the server's.
-func assembleMultisigWitness(existing [][]byte, ourSig []byte, ownIdx int, sighash []byte, pubKeys []*secp256k1.PublicKey, witnessScript []byte) [][]byte {
+func assembleMultisigWitness(existing [][]byte, ourSig []byte, ownIdx int, sighash []byte, pubKeys []*btcec.PublicKey, witnessScript []byte) [][]byte {
 	slots := make([][]byte, len(pubKeys))
 	for idx, elem := range existing {
 		if len(elem) == 0 {
