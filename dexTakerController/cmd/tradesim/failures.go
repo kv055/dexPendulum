@@ -272,8 +272,8 @@ func (s *simulation) exercise(ctx context.Context, conn *gorm.DB, fault string) 
 		if err := s.blocked(ctx, db.StatusTransactionNeedsReview, "", true); err != nil {
 			return err
 		}
-		if v.Calls.Close != 0 || v.Balances.ShortSat != tradesim.PrincipalSat {
-			return errors.New("unverified payout advanced")
+		if v.Calls.Release != 1 || v.Calls.Close != 1 || v.Balances.ShortSat != 0 || v.Balances.LockedCents != 0 {
+			return errors.New("unverified payout must stay under review with one release and a flat hedge")
 		}
 		return nil
 	case "close-failed":

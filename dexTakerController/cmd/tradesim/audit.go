@@ -93,14 +93,14 @@ func (s *simulation) reconcile(tx *db.Transaction, q *db.ExecutionQuote) *audit 
 		r.RefundedSat == r.PostedSat && r.PostedSat == v.deposit(), "Pool restored and all collateral returned")
 	a.check(r.PurchasedSat == grossSat && r.BuyerSat == tradesim.PrincipalSat &&
 		initialPool+initialReserve+r.PurchasedSat == b.PoolSat+b.ReserveSat+r.WithdrawalSat+r.MinerSat+r.DexSat+r.BuyerSat, "Every satoshi accounted for")
-	hedgeOK := v.open == nil && v.close == nil && len(tx.CexCounterPositionOpenDetails) == 0 &&
+	hedgeOK := v.Calls.Close == 0 && v.open == nil && v.close == nil && len(tx.CexCounterPositionOpenDetails) == 0 &&
 		len(tx.CexCounterPositionCloseDetails) == 0 && r.HedgePnLCents == 0
 	if v.full() {
 		var closeProof struct {
 			Closed   float64 `json:"closed_btc"`
 			Residual float64 `json:"residual_btc"`
 		}
-		hedgeOK = v.open != nil && v.close != nil && v.open.FilledBTC == v.close.FilledBTC &&
+		hedgeOK = v.Calls.Close == 1 && v.open != nil && v.close != nil && v.open.FilledBTC == v.close.FilledBTC &&
 			len(tx.CexCounterPositionOpenDetails) > 0 &&
 			json.Unmarshal(tx.CexCounterPositionCloseDetails, &closeProof) == nil &&
 			sats(closeProof.Closed) == tradesim.PrincipalSat && closeProof.Residual == 0 &&
@@ -143,6 +143,7 @@ func (s simulation) checkDiscrepancies() error {
 		"missing satoshi":          func(v *venue, _ *db.Transaction) { v.Balances.PoolSat-- },
 		"missing cent":             func(v *venue, _ *db.Transaction) { v.Balances.CashCents-- },
 		"open short":               func(v *venue, _ *db.Transaction) { v.Balances.ShortSat++ },
+		"extra hedge close":        func(v *venue, _ *db.Transaction) { v.Calls.Close++ },
 		"omitted mining fee":       func(v *venue, _ *db.Transaction) { v.Receipts.MinerSat = 0 },
 		"incorrect deposit refund": func(v *venue, _ *db.Transaction) { v.Receipts.RefundedSat++ },
 		"missing escrow receipt":   func(_ *venue, row *db.Transaction) { row.CexToDexWithdrawalTxDetails = nil },

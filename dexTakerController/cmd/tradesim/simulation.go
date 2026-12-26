@@ -182,8 +182,18 @@ func (s *simulation) advance(ctx context.Context) error {
 		return nil
 	case "relay":
 		s.relay.SimulationTick(ctx)
+		if err := s.read(db.StatusDexPositionTaken, ""); err != nil {
+			return err
+		}
+		// Check before any periodic health check can mask a missed post-take close.
+		if v.Calls.Close != 1 {
+			return fmt.Errorf("expected one hedge close at the funded take, got %d", v.Calls.Close)
+		}
+		if v.fault != "close-failed" && (v.Balances.ShortSat != 0 || v.Balances.LockedCents != 0) {
+			return errors.New("hedge exposure or locked margin remains after the simulated fill")
+		}
 		s.Next = "reserve"
-		return s.read(db.StatusDexPositionTaken, "")
+		return nil
 	case "reserve":
 		if err := v.restoreFee(); err != nil {
 			return err
@@ -280,6 +290,7 @@ func (s *simulation) wire(repo *db.TransactionRepository) {
 	s.relay = dexrelay.NewSimulationWorker(repo, v)
 	s.release = dexrelease.NewWorker(repo, v)
 	s.health = healthcheck.NewSimulationChecker(repo, s.flow, v)
+	s.relay.OnTaken = s.health.AfterTake
 	s.controller = api.NewServer("", repo).
 		WithTradeFlow(s.flow).
 		WithCexAccount(v.checker).
