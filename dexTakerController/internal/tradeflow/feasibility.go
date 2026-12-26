@@ -12,6 +12,7 @@ import (
 
 func (tf *TradeFlow) WithTradeLimits(limits db.TradeLimits) *TradeFlow {
 	tf.maxTradeBTC = limits.MaxBTC
+	tf.tradeLimitsConfigured = true
 	return tf
 }
 
@@ -59,6 +60,15 @@ func (tf *TradeFlow) plannedSpot(ctx context.Context, order Order, report *pretr
 // CheckFeasibility is read-only. The locked admission and execution checks
 // still run because limits, filters, network fees and prices can change.
 func (tf *TradeFlow) CheckFeasibility(ctx context.Context, order Order, report *pretrade.Report) error {
+	if pauser, ok := tf.store.(interface {
+		IsNewTradesPaused(context.Context) (bool, error)
+	}); ok {
+		if paused, err := pauser.IsNewTradesPaused(ctx); err != nil {
+			return err
+		} else if paused {
+			return db.ErrNewTradesPaused
+		}
+	}
 	if !positiveFinite(tf.maxTradeBTC) || order.ResolvedRoute == nil || !positiveFinite(order.BTCAmount) {
 		return fmt.Errorf("trade size or exposure limit unavailable")
 	}

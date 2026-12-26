@@ -1335,6 +1335,12 @@ func maxHedgeBTC() float64 {
 // A missing order may still be propagating and never authorizes a retry.
 var ErrHedgeOrderNotFound = cex.ErrFuturesOrderNotFound
 
+// ErrHedgeAccountIdentityMismatch is returned when the active API keys for a
+// futures venue cannot be proven to belong to the trade's pinned exchange
+// account. Settlement and recovery must park rather than inspect or close on a
+// different account.
+var ErrHedgeAccountIdentityMismatch = errors.New("hedge exchange account identity mismatch")
+
 // HedgeOpenResult is the normalized result of opening a perpetual hedge position.
 type HedgeOpenResult struct {
 	Venue       string  `json:"venue"`
@@ -1345,10 +1351,11 @@ type HedgeOpenResult struct {
 	// ClientOrderID is the per-trade idempotency key sent at placement. It is
 	// persisted with the trade so an ambiguous placement can be reconciled by
 	// id (QueryHedgeOrder) instead of by aggregate position size.
-	ClientOrderID string          `json:"client_order_id,omitempty"`
-	Status        string          `json:"status"`
-	SubmittedAt   string          `json:"submitted_at"`
-	Raw           json.RawMessage `json:"raw,omitempty"`
+	ClientOrderID string                   `json:"client_order_id,omitempty"`
+	Account       *db.HedgeAccountIdentity `json:"account,omitempty"`
+	Status        string                   `json:"status"`
+	SubmittedAt   string                   `json:"submitted_at"`
+	Raw           json.RawMessage          `json:"raw,omitempty"`
 }
 
 // HedgeOrderStatus is the normalized, order-level state of one hedge order: the
@@ -1402,6 +1409,12 @@ func (s *Service) CheckHedgeInstrument(ctx context.Context, venue string, size f
 // CheckHedgeInstrumentFor validates a specific pinned futures instrument (or the
 // venue's active instrument when blank) and verifies the account is flat.
 func (s *Service) CheckHedgeInstrumentFor(ctx context.Context, venue, instrument string, size float64) error {
+	return s.CheckHedgeInstrumentForAccount(ctx, venue, instrument, size, nil)
+}
+
+// CheckHedgeInstrumentForAccount validates a specific pinned futures instrument
+// and verifies the pinned exchange account is flat before buying spot.
+func (s *Service) CheckHedgeInstrumentForAccount(ctx context.Context, venue, instrument string, size float64, account *db.HedgeAccountIdentity) error {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	if !supportedHedgeVenues[venue] {
 		return fmt.Errorf("unsupported hedge venue %q", venue)
@@ -1419,7 +1432,7 @@ func (s *Service) CheckHedgeInstrumentFor(ctx context.Context, venue, instrument
 			return err
 		}
 	case "binance_futures":
-		key, err := s.futuresKey(ctx, venue)
+		key, _, err := s.resolveFuturesKeyForAccount(ctx, venue, account, false, false)
 		if err != nil {
 			return err
 		}
@@ -1427,7 +1440,7 @@ func (s *Service) CheckHedgeInstrumentFor(ctx context.Context, venue, instrument
 			return err
 		}
 	case "coinbase_futures":
-		key, err := s.futuresKey(ctx, venue)
+		key, _, err := s.resolveFuturesKeyForAccount(ctx, venue, account, false, false)
 		if err != nil {
 			return err
 		}
@@ -1435,7 +1448,7 @@ func (s *Service) CheckHedgeInstrumentFor(ctx context.Context, venue, instrument
 			return err
 		}
 	}
-	live, err := s.LiveHedgePositionForInstrument(ctx, venue, resolvedInstrument)
+	live, err := s.liveHedgePosition(ctx, venue, resolvedInstrument, account, false)
 	if err != nil {
 		return err
 	}
@@ -1457,7 +1470,13 @@ func (s *Service) CheckHedgeMargin(ctx context.Context, venue string, notionalBT
 
 // CheckHedgeMarginFor verifies available futures margin for a pinned instrument
 // (or the active instrument when blank) across all supported futures venues.
-func (s *Service) CheckHedgeMarginFor(ctx context.Context, venue, instrument string, notionalBTC, leverage, _ float64) error {
+func (s *Service) CheckHedgeMarginFor(ctx context.Context, venue, instrument string, notionalBTC, leverage, refPrice float64) error {
+	return s.CheckHedgeMarginForAccount(ctx, venue, instrument, notionalBTC, leverage, refPrice, nil)
+}
+
+// CheckHedgeMarginForAccount verifies available futures margin on the exact
+// pinned exchange account (when supplied) before spot capital is spent.
+func (s *Service) CheckHedgeMarginForAccount(ctx context.Context, venue, instrument string, notionalBTC, leverage, _ float64, account *db.HedgeAccountIdentity) error {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	if notionalBTC <= 0 {
 		return nil
@@ -1465,7 +1484,7 @@ func (s *Service) CheckHedgeMarginFor(ctx context.Context, venue, instrument str
 	if !supportedHedgeVenues[venue] {
 		return fmt.Errorf("unsupported hedge venue %q for margin check", venue)
 	}
-	key, err := s.futuresKey(ctx, venue)
+	key, _, err := s.resolveFuturesKeyForAccount(ctx, venue, account, false, false)
 	if err != nil {
 		return err
 	}
@@ -1559,13 +1578,15 @@ func (s *Service) OpenHedge(ctx context.Context, venue, side string, btcNotional
 
 // OpenHedgeInstrument opens a perpetual hedge position on the specified pinned
 // instrument (or the venue's active instrument when instrument is blank).
-// venue must be one of "kraken_futures", "coinbase_futures", "binance_futures".
-// side must be "short" or "long". btcNotional is the BTC amount to hedge.
-// clientOrderID is the caller's per-trade idempotency key: it is sent to the
-// venue (which enforces its uniqueness) and echoed back on the result so an
-// ambiguous placement — timeout, lost confirmation — can later be reconciled
-// by id instead of by aggregate position size.
 func (s *Service) OpenHedgeInstrument(ctx context.Context, venue, instrument, side string, btcNotional, leverage float64, clientOrderID string) (*HedgeOpenResult, error) {
+	return s.OpenHedgeForAccount(ctx, venue, instrument, side, btcNotional, leverage, clientOrderID, nil)
+}
+
+// OpenHedgeForAccount opens a perpetual hedge position on the exact pinned
+// instrument and exchange account (or resolves and pins the preferred futures
+// account when account is nil). The returned HedgeOpenResult always records
+// the pinned account identity used to place the order.
+func (s *Service) OpenHedgeForAccount(ctx context.Context, venue, instrument, side string, btcNotional, leverage float64, clientOrderID string, account *db.HedgeAccountIdentity) (*HedgeOpenResult, error) {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	side = strings.ToLower(strings.TrimSpace(side))
 	clientOrderID = strings.TrimSpace(clientOrderID)
@@ -1582,7 +1603,7 @@ func (s *Service) OpenHedgeInstrument(ctx context.Context, venue, instrument, si
 	if cap := maxHedgeBTC(); !(btcNotional <= cap) {
 		return nil, fmt.Errorf("btc_notional %.8f exceeds the configured per-order cap of %.8f BTC", btcNotional, cap)
 	}
-	key, err := s.futuresKey(ctx, venue)
+	key, resolvedAccount, err := s.resolveFuturesKeyForAccount(ctx, venue, account, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1596,6 +1617,7 @@ func (s *Service) OpenHedgeInstrument(ctx context.Context, venue, instrument, si
 		Side:          side,
 		BTCNotional:   btcNotional,
 		ClientOrderID: clientOrderID,
+		Account:       resolvedAccount,
 		SubmittedAt:   time.Now().UTC().Format(time.RFC3339),
 	}
 
@@ -1664,9 +1686,10 @@ type HedgeCloseResult struct {
 	OrderID     string  `json:"order_id"`
 	// ClientOrderID is the per-trade idempotency key sent at placement, echoed
 	// back so an ambiguous close can be reconciled by id (QueryHedgeOrder).
-	ClientOrderID string `json:"client_order_id,omitempty"`
-	Status        string `json:"status"`
-	SubmittedAt   string `json:"submitted_at"`
+	ClientOrderID string                   `json:"client_order_id,omitempty"`
+	Account       *db.HedgeAccountIdentity `json:"account,omitempty"`
+	Status        string                   `json:"status"`
+	SubmittedAt   string                   `json:"submitted_at"`
 	// ReduceOnly is always true: a close must only shrink the position, never
 	// grow or flip it — even when the requested size overshoots the live
 	// position (partial fills, another trade's close, manual intervention).
@@ -1686,6 +1709,14 @@ func (s *Service) CloseHedge(ctx context.Context, venue, side string, btcNotiona
 // instrument (or the venue's active instrument when instrument is blank) with a
 // reduce-only market order.
 func (s *Service) CloseHedgeInstrument(ctx context.Context, venue, instrument, side string, btcNotional float64, clientOrderID string) (*HedgeCloseResult, error) {
+	return s.CloseHedgeForAccount(ctx, venue, instrument, side, btcNotional, clientOrderID, nil)
+}
+
+// CloseHedgeForAccount closes a perpetual hedge position on the exact pinned
+// instrument and exchange account. If multiple active futures credentials exist
+// and no pinned account identity is supplied, it fails closed rather than
+// closing on an arbitrary account.
+func (s *Service) CloseHedgeForAccount(ctx context.Context, venue, instrument, side string, btcNotional float64, clientOrderID string, account *db.HedgeAccountIdentity) (*HedgeCloseResult, error) {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	side = strings.ToLower(strings.TrimSpace(side))
 	clientOrderID = strings.TrimSpace(clientOrderID)
@@ -1699,7 +1730,7 @@ func (s *Service) CloseHedgeInstrument(ctx context.Context, venue, instrument, s
 	if btcNotional <= 0 {
 		return nil, fmt.Errorf("btc_notional must be greater than zero")
 	}
-	key, err := s.futuresKey(ctx, venue)
+	key, resolvedAccount, err := s.resolveFuturesKeyForAccount(ctx, venue, account, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1713,6 +1744,7 @@ func (s *Service) CloseHedgeInstrument(ctx context.Context, venue, instrument, s
 		Side:          side,
 		BTCNotional:   btcNotional,
 		ClientOrderID: clientOrderID,
+		Account:       resolvedAccount,
 		SubmittedAt:   time.Now().UTC().Format(time.RFC3339),
 		ReduceOnly:    true,
 	}
@@ -1772,6 +1804,12 @@ func (s *Service) QueryHedgeOrder(ctx context.Context, venue, orderID, clientOrd
 // QueryHedgeOrderInstrument queries one hedge order on the specified instrument
 // (or the venue's active instrument when instrument is blank).
 func (s *Service) QueryHedgeOrderInstrument(ctx context.Context, venue, instrument, orderID, clientOrderID string) (*HedgeOrderStatus, error) {
+	return s.QueryHedgeOrderForAccount(ctx, venue, instrument, orderID, clientOrderID, nil)
+}
+
+// QueryHedgeOrderForAccount queries one hedge order on the pinned instrument
+// and exchange account.
+func (s *Service) QueryHedgeOrderForAccount(ctx context.Context, venue, instrument, orderID, clientOrderID string, account *db.HedgeAccountIdentity) (*HedgeOrderStatus, error) {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	if !supportedHedgeVenues[venue] {
 		return nil, fmt.Errorf("unsupported hedge venue %q", venue)
@@ -1779,7 +1817,7 @@ func (s *Service) QueryHedgeOrderInstrument(ctx context.Context, venue, instrume
 	if strings.TrimSpace(orderID) == "" && strings.TrimSpace(clientOrderID) == "" {
 		return nil, fmt.Errorf("order id or client order id is required")
 	}
-	key, err := s.futuresKey(ctx, venue)
+	key, _, err := s.resolveFuturesKeyForAccount(ctx, venue, account, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1818,9 +1856,10 @@ func (s *Service) QueryHedgeOrderInstrument(ctx context.Context, venue, instrume
 // venue. Unlike HedgePositions (which reads our own DB), this reflects the venue's
 // own books — so it can detect a position our records don't yet know about.
 type HedgeSnapshot struct {
-	Venue   string  `json:"venue"`
-	Side    string  `json:"side"` // long|short|flat
-	SizeBTC float64 `json:"size_btc"`
+	Venue   string                   `json:"venue"`
+	Side    string                   `json:"side"` // long|short|flat
+	SizeBTC float64                  `json:"size_btc"`
+	Account *db.HedgeAccountIdentity `json:"account,omitempty"`
 }
 
 // LiveHedgePosition queries the venue directly for the current hedge position
@@ -1832,11 +1871,23 @@ func (s *Service) LiveHedgePosition(ctx context.Context, venue string) (*HedgeSn
 // LiveHedgePositionForInstrument queries the venue directly for the current
 // hedge position on the specified instrument (or active instrument if blank).
 func (s *Service) LiveHedgePositionForInstrument(ctx context.Context, venue, instrument string) (*HedgeSnapshot, error) {
+	return s.LiveHedgePositionForAccount(ctx, venue, instrument, nil)
+}
+
+// LiveHedgePositionForAccount queries the venue directly for the current hedge
+// position on the pinned instrument and exchange account. When multiple active
+// futures keys exist and no pinned account is supplied, it fails closed so
+// settlement cannot misread a flat balance from another account.
+func (s *Service) LiveHedgePositionForAccount(ctx context.Context, venue, instrument string, account *db.HedgeAccountIdentity) (*HedgeSnapshot, error) {
+	return s.liveHedgePosition(ctx, venue, instrument, account, true)
+}
+
+func (s *Service) liveHedgePosition(ctx context.Context, venue, instrument string, account *db.HedgeAccountIdentity, requireUniqueIfUnpinned bool) (*HedgeSnapshot, error) {
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	if !supportedHedgeVenues[venue] {
 		return nil, fmt.Errorf("unsupported hedge venue %q", venue)
 	}
-	key, err := s.futuresKey(ctx, venue)
+	key, resolvedAccount, err := s.resolveFuturesKeyForAccount(ctx, venue, account, requireUniqueIfUnpinned, requireUniqueIfUnpinned)
 	if err != nil {
 		return nil, err
 	}
@@ -1864,7 +1915,7 @@ func (s *Service) LiveHedgePositionForInstrument(ctx context.Context, venue, ins
 	if side == "" {
 		side = "flat"
 	}
-	return &HedgeSnapshot{Venue: venue, Side: side, SizeBTC: update.SizeBTC}, nil
+	return &HedgeSnapshot{Venue: venue, Side: side, SizeBTC: update.SizeBTC, Account: resolvedAccount}, nil
 }
 
 // StreamHedgePositions starts a venue position stream using the active
@@ -1891,6 +1942,22 @@ func (s *Service) StreamHedgePositions(ctx context.Context, venue string) (<-cha
 	}
 }
 
+// ResolveHedgeAccount resolves and pins the active futures API key and
+// underlying exchange account identity (when retrievable) for venue. Callers
+// should call this once at trade admission and thread the returned identity
+// through pre-trade checks, hedge open, recovery, and hedge close.
+func (s *Service) ResolveHedgeAccount(ctx context.Context, venue string) (*db.HedgeAccountIdentity, error) {
+	venue = strings.ToLower(strings.TrimSpace(venue))
+	if !supportedHedgeVenues[venue] {
+		return nil, fmt.Errorf("unsupported hedge venue %q", venue)
+	}
+	_, identity, err := s.resolveFuturesKeyForAccount(ctx, venue, nil, false, true)
+	if err != nil {
+		return nil, err
+	}
+	return identity, nil
+}
+
 func (s *Service) futuresKey(ctx context.Context, venue string) (db.APIKey, error) {
 	switch venue {
 	case "kraken_futures":
@@ -1904,6 +1971,218 @@ func (s *Service) futuresKey(ctx context.Context, venue string) (db.APIKey, erro
 	default:
 		return db.APIKey{}, fmt.Errorf("unsupported hedge venue %q", venue)
 	}
+}
+
+func (s *Service) eligibleFuturesKeys(ctx context.Context, venue string) ([]db.APIKey, error) {
+	var provider string
+	switch venue {
+	case "kraken_futures":
+		provider = "Kraken"
+	case "binance_futures":
+		provider = "Binance"
+	case "coinbase_futures":
+		provider = "Coinbase"
+	default:
+		return nil, fmt.Errorf("unsupported hedge venue %q", venue)
+	}
+	keys, err := s.repo.GetActiveAPIKeysForProvider(ctx, provider)
+	if err != nil {
+		return nil, err
+	}
+	var granted, fallback []db.APIKey
+	for _, key := range keys {
+		if strings.TrimSpace(key.APIKey) == "" || strings.TrimSpace(key.APISecret) == "" {
+			continue
+		}
+		if venue == "coinbase_futures" && strings.TrimSpace(key.Passphrase) == "" {
+			continue
+		}
+		perms := keyPermissionsMap(key)
+		if perms != nil {
+			if perms[PermHedgePositions] == PermGranted {
+				granted = append(granted, key)
+				continue
+			}
+			// Explicitly denied keys cannot trade futures on this venue; ignore
+			// complementary spot-only keys when checking futures key uniqueness.
+			if perms[PermHedgePositions] == PermDenied {
+				continue
+			}
+		}
+		fallback = append(fallback, key)
+	}
+	if len(granted) > 0 {
+		return granted, nil
+	}
+	return fallback, nil
+}
+
+func (s *Service) probeFuturesAccountIdentity(ctx context.Context, venue string, key db.APIKey) (string, string, error) {
+	switch venue {
+	case "kraken_futures":
+		info, err := kraken.NewFuturesClientWithBaseURL(s.cfg.KrakenFuturesBaseURL, key.APIKey, key.APISecret).CheckAPIKey(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		if uid := strings.TrimSpace(info.AccountUID); uid != "" {
+			return "kraken:" + uid, "kraken_futures_check", nil
+		}
+		return "", "", nil
+	case "coinbase_futures":
+		ids, err := coinbase.NewFuturesClientWithBaseURL(s.cfg.CoinbaseINTXBaseURL, key.APIKey, key.APISecret, key.Passphrase).ListPortfolios(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		if len(ids) > 0 && strings.TrimSpace(ids[0]) != "" {
+			return "coinbase_intx:" + strings.TrimSpace(ids[0]), "coinbase_intx_portfolio", nil
+		}
+		return "", "", nil
+	case "binance_futures":
+		// Binance USD-M Futures (/fapi/*) does not expose an account UID; only
+		// Spot /api/v3/account returns uid. Avoid calling production Binance
+		// Spot when tests configure only a mock Binance Futures base URL.
+		if strings.TrimSpace(s.cfg.BinanceBaseURL) == "" && strings.TrimSpace(s.cfg.BinanceFuturesBaseURL) != "" {
+			return "", "", nil
+		}
+		info, err := binance.NewClient(s.cfg.BinanceBaseURL, key.APIKey, key.APISecret).AccountInfo(ctx)
+		if err != nil {
+			return "", "", err
+		}
+		if info != nil && info.UID > 0 {
+			return fmt.Sprintf("binance:%d", info.UID), "binance_spot_account", nil
+		}
+		return "", "", nil
+	default:
+		return "", "", fmt.Errorf("unsupported hedge venue %q", venue)
+	}
+}
+
+func (s *Service) identityForKey(ctx context.Context, venue string, key db.APIKey) *db.HedgeAccountIdentity {
+	id := &db.HedgeAccountIdentity{
+		APIKeyID:       key.ID,
+		KeyFingerprint: db.APIKeyFingerprint(key.APIKey),
+	}
+	if accountID, source, err := s.probeFuturesAccountIdentity(ctx, venue, key); err == nil && accountID != "" {
+		id.AccountID = accountID
+		id.AccountIDSource = source
+	}
+	return id
+}
+
+func (s *Service) resolveFuturesKeyForAccount(ctx context.Context, venue string, pinned *db.HedgeAccountIdentity, requireUniqueIfUnpinned, probeIdentity bool) (db.APIKey, *db.HedgeAccountIdentity, error) {
+	if pinned == nil || !pinned.IsPinned() {
+		if requireUniqueIfUnpinned {
+			eligible, err := s.eligibleFuturesKeys(ctx, venue)
+			if err != nil {
+				return db.APIKey{}, nil, err
+			}
+			if len(eligible) > 1 {
+				// Multiple active futures keys exist and the trade did not pin
+				// an account identity. Only proceed if every key proves the
+				// exact same underlying exchange account.
+				var commonAccountID, commonSource string
+				for i, k := range eligible {
+					accountID, source, probeErr := s.probeFuturesAccountIdentity(ctx, venue, k)
+					if probeErr != nil || accountID == "" {
+						return db.APIKey{}, nil, fmt.Errorf("%w: %d active %s futures keys exist and trade has no pinned account identity (unable to verify keys share one underlying account)", ErrHedgeAccountIdentityMismatch, len(eligible), venue)
+					}
+					if i == 0 {
+						commonAccountID, commonSource = accountID, source
+					} else if accountID != commonAccountID {
+						return db.APIKey{}, nil, fmt.Errorf("%w: %d active %s futures keys belong to different exchange accounts (%s vs %s) and trade has no pinned account identity", ErrHedgeAccountIdentityMismatch, len(eligible), venue, commonAccountID, accountID)
+					}
+				}
+				return eligible[0], &db.HedgeAccountIdentity{
+					APIKeyID:        eligible[0].ID,
+					KeyFingerprint:  db.APIKeyFingerprint(eligible[0].APIKey),
+					AccountID:       commonAccountID,
+					AccountIDSource: commonSource,
+				}, nil
+			}
+		}
+		key, err := s.futuresKey(ctx, venue)
+		if err != nil {
+			return db.APIKey{}, nil, err
+		}
+		if !probeIdentity {
+			return key, &db.HedgeAccountIdentity{
+				APIKeyID:       key.ID,
+				KeyFingerprint: db.APIKeyFingerprint(key.APIKey),
+			}, nil
+		}
+		return key, s.identityForKey(ctx, venue, key), nil
+	}
+
+	eligible, err := s.eligibleFuturesKeys(ctx, venue)
+	if err != nil {
+		return db.APIKey{}, nil, err
+	}
+	if len(eligible) == 0 {
+		return db.APIKey{}, nil, fmt.Errorf("%w: no active %s futures API keys available for pinned account", ErrHedgeAccountIdentityMismatch, venue)
+	}
+
+	pinnedFP := strings.TrimSpace(pinned.KeyFingerprint)
+	pinnedAccountID := strings.TrimSpace(pinned.AccountID)
+
+	// 1. Prefer the exact pinned API key (verifying its fingerprint if recorded
+	// so an in-place credential overwrite cannot silently switch accounts).
+	for _, key := range eligible {
+		keyMatch := false
+		if pinned.APIKeyID > 0 {
+			keyMatch = key.ID == pinned.APIKeyID
+			if keyMatch && pinnedFP != "" && db.APIKeyFingerprint(key.APIKey) != pinnedFP {
+				keyMatch = false
+			}
+		} else if pinnedFP != "" {
+			keyMatch = db.APIKeyFingerprint(key.APIKey) == pinnedFP
+		}
+		if !keyMatch {
+			continue
+		}
+		if pinnedAccountID != "" {
+			accountID, source, probeErr := s.probeFuturesAccountIdentity(ctx, venue, key)
+			if probeErr != nil || accountID == "" {
+				return db.APIKey{}, nil, fmt.Errorf("%w: cannot verify underlying %s account identity for pinned key %d (expected %s): %v", ErrHedgeAccountIdentityMismatch, venue, key.ID, pinnedAccountID, probeErr)
+			}
+			if accountID != pinnedAccountID {
+				return db.APIKey{}, nil, fmt.Errorf("%w: pinned %s key %d resolved to account %s, expected %s", ErrHedgeAccountIdentityMismatch, venue, key.ID, accountID, pinnedAccountID)
+			}
+			return key, &db.HedgeAccountIdentity{
+				APIKeyID:        key.ID,
+				KeyFingerprint:  db.APIKeyFingerprint(key.APIKey),
+				AccountID:       accountID,
+				AccountIDSource: source,
+			}, nil
+		}
+		return key, &db.HedgeAccountIdentity{
+			APIKeyID:        key.ID,
+			KeyFingerprint:  db.APIKeyFingerprint(key.APIKey),
+			AccountID:       pinned.AccountID,
+			AccountIDSource: pinned.AccountIDSource,
+		}, nil
+	}
+
+	// 2. Pinned key was rotated/deactivated/overwritten: allow a replacement
+	// key ONLY when both the trade and the replacement key prove the exact same
+	// underlying exchange account identity.
+	if pinnedAccountID == "" {
+		return db.APIKey{}, nil, fmt.Errorf("%w: pinned %s API key %d is no longer active and no verified underlying account identity was recorded; refusing to switch credentials", ErrHedgeAccountIdentityMismatch, venue, pinned.APIKeyID)
+	}
+	for _, key := range eligible {
+		accountID, source, probeErr := s.probeFuturesAccountIdentity(ctx, venue, key)
+		if probeErr != nil || accountID == "" {
+			continue
+		}
+		if accountID == pinnedAccountID {
+			return key, &db.HedgeAccountIdentity{
+				APIKeyID:        key.ID,
+				KeyFingerprint:  db.APIKeyFingerprint(key.APIKey),
+				AccountID:       accountID,
+				AccountIDSource: source,
+			}, nil
+		}
+	}
+	return db.APIKey{}, nil, fmt.Errorf("%w: no active %s API key matches pinned account %s; refusing to operate on a different account", ErrHedgeAccountIdentityMismatch, venue, pinnedAccountID)
 }
 
 // coinbaseFuturesKey prefers an INTX passphrase key that granted hedge_positions on

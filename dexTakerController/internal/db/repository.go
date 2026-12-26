@@ -421,8 +421,7 @@ func (r *TransactionRepository) UpdateAPIKeyPermissions(ctx context.Context, key
 		UPDATE api_keys
 		SET permissions = ?::jsonb,
 		    permissions_checked_at = ?,
-		    permission_check_error = NULLIF(?, ''),
-		    updated_at = CURRENT_TIMESTAMP
+		    permission_check_error = NULLIF(?, '')
 		WHERE id = ?
 	`, string(raw), checkedAt, strings.TrimSpace(checkError), keyID)
 	if result.Error != nil {

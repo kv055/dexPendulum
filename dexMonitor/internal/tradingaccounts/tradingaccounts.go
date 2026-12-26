@@ -936,7 +936,7 @@ func (r Repository) Update(ctx context.Context, id int64, payload AccountPayload
 	defer tx.Rollback()
 
 	var oldCategory sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(category, '') FROM accounts WHERE id = $1`, id).Scan(&oldCategory); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT category FROM accounts WHERE id = $1`, id).Scan(&oldCategory); err != nil {
 		return err
 	}
 	wasPayment := isPaymentCategory(oldCategory.String)
@@ -968,10 +968,11 @@ func (r Repository) Update(ctx context.Context, id int64, payload AccountPayload
 		nextPriority = n
 	}
 
+	categoryParam := sql.NullString{String: category, Valid: category != ""}
 	_, err = tx.ExecContext(ctx, `
 		UPDATE accounts
 		SET provider = $2,
-		    category = NULLIF($3, ''),
+		    category = $3,
 		    email = CASE WHEN $4 = '`+MaskedSecret+`' THEN email ELSE NULLIF($4, '') END,
 		    password = CASE WHEN $5 = '`+MaskedSecret+`' THEN password ELSE NULLIF($5, '') END,
 		    phone = CASE WHEN $6 = '`+MaskedSecret+`' THEN phone ELSE NULLIF($6, '') END,
@@ -985,7 +986,7 @@ func (r Repository) Update(ctx context.Context, id int64, payload AccountPayload
 		    END,
 		    updated_at = CURRENT_TIMESTAMP
 		WHERE id = $1
-	`, id, provider, category, email, password, phone, paymentTag, notificationChannels, replaceNotificationChannels, active, payload.IsActive, leavingPayment, enteringPayment, nextPriority)
+	`, id, provider, categoryParam, email, password, phone, paymentTag, notificationChannels, replaceNotificationChannels, active, payload.IsActive, leavingPayment, enteringPayment, nextPriority)
 	if err != nil {
 		return err
 	}
@@ -1006,7 +1007,7 @@ func (r Repository) Delete(ctx context.Context, id int64) error {
 	defer tx.Rollback()
 
 	var category sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(category, '') FROM accounts WHERE id = $1`, id).Scan(&category)
+	err = tx.QueryRowContext(ctx, `SELECT category FROM accounts WHERE id = $1`, id).Scan(&category)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

@@ -3,6 +3,7 @@ package paymentevents
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"testing"
@@ -112,8 +113,8 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 	}
 	err = db.QueryRowContext(ctx, `
 		INSERT INTO transactions
-		    (direction, fiat_amount, fiat_currency, payment_method, status, transaction_complete)
-		VALUES ('bid', 12.34, 'EUR', $1, $2, FALSE)
+		    (direction, fiat_amount, fiat_currency, payment_method, status, transaction_complete, counterparty_payment_info)
+		VALUES ('bid', 12.34, 'EUR', $1, $2, FALSE, '{"holder_name":"Jane Doe"}'::jsonb)
 		RETURNING id
 	`, method, "DexPositionTaken").Scan(&transactionID)
 	if err != nil {
@@ -131,6 +132,7 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 	makeEvent := func(source string) (PaymentEvent, int64) {
 		event := PaymentEvent{
 			Source: source, Provider: "WISE", AccountID: &accountID,
+			Sender:        "Jane Doe",
 			SourceEventID: fmt.Sprintf("%s-%d", source, suffix),
 			AmountMinor:   1234, Currency: "EUR",
 			ProviderTimestamp: time.Now(), ReceivedTimestamp: time.Now(),
@@ -143,7 +145,15 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 		return event, id
 	}
 	push, pushID := makeEvent(SourcePush)
-	first, err := processor.Complete(ctx, push, pushID, Candidate{ID: uint(transactionID), PaymentMethod: method})
+	// Exercise ListPending + Matcher against the real PostgreSQL enum schema.
+	matchedPush, ambiguousPush, _, err := processor.Match(ctx, push, time.Now())
+	if err != nil {
+		t.Fatalf("Match(push) failed on Postgres schema: %v", err)
+	}
+	if matchedPush == nil || matchedPush.ID != uint(transactionID) || len(ambiguousPush) != 0 {
+		t.Fatalf("Match(push) = (%+v, %+v), want tx %d", matchedPush, ambiguousPush, transactionID)
+	}
+	first, err := processor.Complete(ctx, push, pushID, *matchedPush)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +161,14 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 		t.Fatalf("push alone bypassed email gate: %+v", first)
 	}
 	email, emailID := makeEvent(SourceEmail)
-	second, err := processor.Complete(ctx, email, emailID, Candidate{ID: uint(transactionID), PaymentMethod: method})
+	matchedEmail, _, _, err := processor.Match(ctx, email, time.Now())
+	if err != nil {
+		t.Fatalf("Match(email) failed on Postgres schema: %v", err)
+	}
+	if matchedEmail == nil || matchedEmail.ID != uint(transactionID) {
+		t.Fatalf("Match(email) = %+v, want tx %d", matchedEmail, transactionID)
+	}
+	second, err := processor.Complete(ctx, email, emailID, *matchedEmail)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,12 +191,34 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 	if len(releaser.transactionIDs) != 1 || releaser.transactionIDs[0] != uint(transactionID) {
 		t.Fatalf("release calls = %v", releaser.transactionIDs)
 	}
-	var status string
-	if err := db.QueryRowContext(ctx, `SELECT status FROM transactions WHERE id=$1`, transactionID).Scan(&status); err != nil {
+	var status, evidenceRaw string
+	if err := db.QueryRowContext(ctx, `SELECT status, COALESCE(dex_fiat_arrival::text, '') FROM transactions WHERE id=$1`, transactionID).Scan(&status, &evidenceRaw); err != nil {
 		t.Fatal(err)
 	}
 	if status != "DexFiatHasArrived" {
 		t.Fatalf("status = %q", status)
+	}
+	if evidenceRaw == "" {
+		t.Fatal("expected durable dex_fiat_arrival evidence to be written")
+	}
+	var parsedEvidence struct {
+		AccountID         int64    `json:"account_id"`
+		AccountProvider   string   `json:"account_provider"`
+		PaymentEventID    int64    `json:"payment_event_id"`
+		RequiredChannels  []string `json:"required_channels"`
+		ConfirmedChannels []string `json:"confirmed_channels"`
+		MatchedTx         struct {
+			ID            uint   `json:"id"`
+			PaymentMethod string `json:"payment_method"`
+		} `json:"matched_tx"`
+	}
+	if err := json.Unmarshal([]byte(evidenceRaw), &parsedEvidence); err != nil {
+		t.Fatalf("unmarshal dex_fiat_arrival: %v (%s)", err, evidenceRaw)
+	}
+	if parsedEvidence.AccountID != accountID || parsedEvidence.AccountProvider != "WISE" || parsedEvidence.PaymentEventID == 0 ||
+		parsedEvidence.MatchedTx.ID != uint(transactionID) || parsedEvidence.MatchedTx.PaymentMethod != method ||
+		!AllChannelsPresent(parsedEvidence.RequiredChannels, parsedEvidence.ConfirmedChannels) {
+		t.Fatalf("unexpected dex_fiat_arrival payload: %+v (%s)", parsedEvidence, evidenceRaw)
 	}
 	if _, duplicate, err := eventStore.Insert(ctx, email, "parsed"); err != nil || !duplicate {
 		t.Fatalf("email deduplication: duplicate=%v err=%v", duplicate, err)

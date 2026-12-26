@@ -196,6 +196,8 @@ type SpotBalance struct {
 
 // AccountInfo reports Binance account permissions and balances.
 type AccountInfo struct {
+	// UID is Binance's numeric account identifier when returned by /api/v3/account.
+	UID int64 `json:"uid,omitempty"`
 	// CanTrade is the can trade value for the account info.
 	CanTrade bool `json:"canTrade"`
 	// CanWithdraw preserves additional source data for the account info.
@@ -293,7 +295,12 @@ func (c *Client) AccountInfo(ctx context.Context) (*AccountInfo, error) {
 		return nil, sharedbinance.WrapError("account info", false, err)
 	}
 	data := resp.Data
+	var uid int64
+	if rawUID, ok := data.GetUidOk(); ok && rawUID != nil && *rawUID > 0 {
+		uid = *rawUID
+	}
 	return &AccountInfo{
+		UID:         uid,
 		CanTrade:    data.GetCanTrade(),
 		CanWithdraw: data.GetCanWithdraw(),
 		CanDeposit:  data.GetCanDeposit(),

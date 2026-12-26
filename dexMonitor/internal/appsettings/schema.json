@@ -439,9 +439,30 @@
       "description": "Master switches for money-moving automation. Keep off until staging validation passes.",
       "fields": [
         {
+          "key": "PAUSE_NEW_TRADES",
+          "label": "Pause new trades",
+          "description": "Immediately blocks new trade admission (persisted in Postgres, no restart needed) while keeping settlement, hedge closure, BTC release, and recovery workers running.",
+          "type": "bool",
+          "store": "db",
+          "default": "false",
+          "restartServices": [],
+          "owner": "taker-controller"
+        },
+        {
+          "key": "ENABLE_LIVE_TRADING",
+          "label": "Live trade admission",
+          "description": "Startup gate required to admit new trades. Set false for drain mode: new trades are blocked while settlement and recovery workers keep running.",
+          "type": "bool",
+          "default": "false",
+          "restartServices": [
+            "taker-controller"
+          ],
+          "owner": "taker-controller"
+        },
+        {
           "key": "ENABLE_AUTOMATED_TRADEFLOW_WORKERS",
           "label": "Automated tradeflow workers",
-          "description": "Enables money-moving recovery, DEX relay and hedgeless execution/refill workers.",
+          "description": "Enables settlement, hedge closure, BTC release, DEX relay, and recovery workers. Keep on during drain mode so open positions finish safely.",
           "type": "bool",
           "default": "false",
           "restartServices": [

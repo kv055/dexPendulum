@@ -19,14 +19,25 @@ func TestLiveTradingRequiresBothGatesAndValidLimits(t *testing.T) {
 	}
 	for _, value := range []string{"0", "-1", "NaN", "Infinity", "invalid"} {
 		t.Setenv("MAX_TRADE_BTC", value)
-		if tradeLimits().Enabled {
+		limits := tradeLimits()
+		if limits.Enabled {
 			t.Fatalf("accepted cap %q", value)
+		}
+		if !limits.WorkersEnabled {
+			t.Fatalf("invalid MAX_TRADE_BTC=%q must not disable recovery workers", value)
+		}
+		if limits.MaxBTC != 0 || limits.MaxTrades24h != 0 {
+			t.Fatalf("invalid MAX_TRADE_BTC=%q did not zero limits: %+v", value, limits)
 		}
 	}
 	t.Setenv("MAX_TRADE_BTC", ".001")
 	t.Setenv("MAX_TRADES_24H", "0")
-	if tradeLimits().Enabled {
+	limits := tradeLimits()
+	if limits.Enabled {
 		t.Fatal("accepted invalid count")
+	}
+	if !limits.WorkersEnabled {
+		t.Fatal("invalid MAX_TRADES_24H must not disable recovery workers")
 	}
 }
 

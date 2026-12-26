@@ -25,7 +25,6 @@ func (s *failingReleaseStore) UpdateTransaction(tx *db.Transaction) error {
 
 func TestRestartAfterLostReleaseReceipt(t *testing.T) {
 	tx := fiatArrivedTx()
-	tx.DexFiatArrival = []byte(`{"source":"operator_manual","operator":"test"}`)
 	s := &failingReleaseStore{fakeStore: newFakeStore(tx), first: true}
 	r := &fakeReleaser{result: &dexaccount.ReleaseResult{ReleaseTxID: "accepted"}}
 	w := NewWorker(s, r)

@@ -136,6 +136,8 @@ func simulateBinance(t *testing.T, ask float64, tick string, dropResponse bool) 
 			} else {
 				fmt.Fprint(w, `[{"symbol":"BTCUSDT","positionAmt":"-0.01","entryPrice":"60000"}]`)
 			}
+		case "/api/v3/account":
+			fmt.Fprint(w, `{"uid":4242,"canTrade":true,"canWithdraw":true,"canDeposit":true,"balances":[{"asset":"EUR","free":"10000","locked":"0"}]}`)
 		case "/fapi/v1/marginType":
 			fmt.Fprint(w, `{"code":200,"msg":"success"}`)
 		case "/fapi/v1/leverage":

@@ -1109,6 +1109,23 @@ func (h *HealthChecker) verifyRoboSatsPositionReleased(ctx context.Context, tx *
 			return fmt.Errorf("verifyRoboSatsPositionReleased: %w", err)
 		}
 		return nil
+	case robosats.StatusSendingSats, robosats.StatusFailedLightning:
+		// Seller escrow is already settled by the RoboSats coordinator before
+		// buyer Lightning payout is attempted. Unwind any open futures hedge
+		// immediately so delayed or failed buyer payout cannot leave an
+		// uncovered short open, while continuing to monitor buyer payout until
+		// StatusSuccessfulTrade.
+		if _, err := h.ensureHedgeClosed(ctx, tx); err != nil {
+			return fmt.Errorf("verifyRoboSatsPositionReleased: unwind hedge: %w", err)
+		}
+		if pos.Status == robosats.StatusFailedLightning {
+			detail := fmt.Sprintf("tx=%d order_status=%d hedge_closed=%t %s",
+				tx.ID, pos.Status, hedgeCloseVerified(tx), strings.TrimSpace(pos.StatusMessage))
+			return h.notifyAnomalyOnce(ctx, tx, ref, fmt.Sprintf("robosats_status:%d", pos.Status),
+				"robosats buyer lightning payout failed after seller escrow settled",
+				strings.TrimSpace(detail))
+		}
+		return nil
 	case robosats.StatusInDispute, robosats.StatusWaitDisputeResolution,
 		robosats.StatusMakerLostDispute, robosats.StatusTakerLostDispute:
 		reason = "robosats order in dispute after release"
@@ -1117,7 +1134,7 @@ func (h *HealthChecker) verifyRoboSatsPositionReleased(ctx context.Context, tx *
 		reason = "robosats order expired or cancelled after release"
 		review = fmt.Sprintf("RoboSats order ended without payout: status %d", pos.Status)
 	default:
-		return nil // still settling (e.g. sending sats, failed buyer invoice); retry next tick
+		return nil // still settling before escrow settlement; retry next tick
 	}
 	detail := fmt.Sprintf("tx=%d order_status=%d %s", tx.ID, pos.Status, strings.TrimSpace(pos.StatusMessage))
 	return errors.Join(

@@ -51,6 +51,12 @@ type txStore interface {
 	UpdateTransaction(tx *db.Transaction) error
 }
 
+// fiatEvidenceVerifier performs durable database-backed validation of
+// transactions.dex_fiat_arrival (satisfied by *db.TransactionRepository).
+type fiatEvidenceVerifier interface {
+	VerifyFiatArrivalEvidence(ctx context.Context, tx *db.Transaction) error
+}
+
 // releaser performs the venue release (satisfied by *dexaccount.Releaser).
 type releaser interface {
 	Release(ctx context.Context, in dexaccount.ReleaseInput) (*dexaccount.ReleaseResult, error)
@@ -209,7 +215,7 @@ func (w *Worker) process(ctx context.Context, txID uint) {
 		return
 	}
 	log.Printf("dexrelease: tx %d release failed after retries (%d/%d): %v", txID, failures, w.maxFailures, err)
-	if errors.Is(err, errReleaseUncertain) || failures >= w.maxFailures {
+	if errors.Is(err, errReleaseUncertain) || errors.Is(err, db.ErrInvalidFiatEvidence) || failures >= w.maxFailures {
 		if depositErr := w.markDepositReturnNeedsReview(ctx, txID, failures, err); depositErr != nil {
 			log.Printf("dexrelease: tx %d mark deposit return needs review: %v", txID, depositErr)
 		}
@@ -234,6 +240,11 @@ func (w *Worker) giveUp(ctx context.Context, txID uint, failures int, cause erro
 	meta, _ := db.ParseDexOfferCreation(tx.DexOfferCreation)
 	exchange := deriveExchange(tx, meta)
 	reason := fmt.Sprintf("BTC release needs review after %d failed jobs. Check the venue before taking any action. %v", failures, cause)
+	alertTitle := "BTC release stuck"
+	if errors.Is(cause, db.ErrInvalidFiatEvidence) {
+		reason = fmt.Sprintf("BTC release blocked: fiat arrival evidence is missing or inconsistent. Verify payment receipt before releasing. %v", cause)
+		alertTitle = "BTC release blocked: invalid fiat evidence"
+	}
 	tx.SetStatus(db.StatusTransactionNeedsReview, reason)
 	if err := w.repo.UpdateTransaction(tx); err != nil {
 		log.Printf("dexrelease: tx %d give up: mark needs review: %v", txID, err)
@@ -248,7 +259,7 @@ func (w *Worker) giveUp(ctx context.Context, txID uint, failures int, cause erro
 		tradeID = fmt.Sprintf("tx %d", txID)
 	}
 	detail := fmt.Sprintf("Transaction %d on %s. Automatic retries stopped. %s", txID, exchange, reason)
-	if err := w.notifier.NotifyAnomaly(ctx, exchange, tradeID, "BTC release stuck", detail); err != nil {
+	if err := w.notifier.NotifyAnomaly(ctx, exchange, tradeID, alertTitle, detail); err != nil {
 		log.Printf("dexrelease: tx %d give up: telegram alert: %v", txID, err)
 	}
 }
@@ -262,7 +273,7 @@ func (w *Worker) releaseWithRetry(ctx context.Context, txID uint) error {
 	for attempt := 1; attempt <= w.maxRetries; attempt++ {
 		if err := w.release(ctx, txID); err != nil {
 			lastErr = err
-			if errors.Is(err, errReleaseUncertain) {
+			if errors.Is(err, errReleaseUncertain) || errors.Is(err, db.ErrInvalidFiatEvidence) {
 				return err
 			}
 			log.Printf("dexrelease: tx %d release attempt %d/%d: %v", txID, attempt, w.maxRetries, err)
@@ -363,9 +374,15 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 	if releaseDone && (!needsDepositReturn || tx.BTCPoolRefillStatus == "restored" || tx.BTCPoolRefillStatus == "needs_review") {
 		return nil
 	}
-	// Only release once the fiat controller has advanced the row to fiat-arrived.
+	// Only release once the fiat controller has advanced the row to fiat-arrived
+	// AND durable, consistent fiat arrival evidence is verified.
 	if !releaseDone && tx.Status != db.StatusDexFiatHasArrived {
 		return fmt.Errorf("transaction %d not releasable in status %q", txID, tx.Status)
+	}
+	if !releaseDone {
+		if err := w.verifyFiatEvidence(ctx, tx); err != nil {
+			return fmt.Errorf("transaction %d fiat evidence check failed: %w", txID, err)
+		}
 	}
 
 	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
@@ -426,6 +443,14 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 		return nil
 	}
 	return w.returnSecurityDeposit(ctx, tx, exchange, contractID, securityDepositBTC)
+}
+
+func (w *Worker) verifyFiatEvidence(ctx context.Context, tx *db.Transaction) error {
+	if verifier, ok := w.repo.(fiatEvidenceVerifier); ok {
+		return verifier.VerifyFiatArrivalEvidence(ctx, tx)
+	}
+	_, err := db.ValidateFiatArrivalEvidence(tx)
+	return err
 }
 
 type depositReturnAudit struct {

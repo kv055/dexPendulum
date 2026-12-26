@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"dexTakerController/internal/db"
 )
 
 const (
@@ -44,7 +46,11 @@ type Params struct {
 	// HedgeInstrument optionally pins the perpetual contract (e.g. BTCUSDC)
 	// resolved at trade start so pre-trade margin checks and execution always
 	// inspect the same contract even if operator policy changes mid-trade.
-	HedgeInstrument      string
+	HedgeInstrument string
+	// HedgeAccount optionally pins the futures API key / underlying exchange
+	// account resolved at trade start so margin checks inspect the exact
+	// account that will open and close the hedge.
+	HedgeAccount         *db.HedgeAccountIdentity
 	RequiredBTCLiquidity float64
 	// RoutingFeeAllowanceSat is reserved in addition to the expected invoice
 	// amount so a zero-fee Lightning payment cannot slip through pre-trade.

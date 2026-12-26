@@ -457,7 +457,12 @@ func (d *ProductionBisqStepDriver) hedgefullPreTradeStep(order Order, plan *db.B
 			return nil, fmt.Errorf("designated Bisq address %s is not whitelisted on %s", plan.FundingAddress, order.Provider)
 		}
 		hedgeInst := d.TF.resolveHedgeInstrument(ctx, order.HedgeVenue, order.HedgeInstrument)
-		if err := d.TF.checkHedgeInstrument(ctx, order.HedgeVenue, hedgeInst, order.HedgeNotionalBTC); err != nil {
+		hedgeAcct, acctErr := d.TF.resolveHedgeAccount(ctx, order.HedgeVenue, order.HedgeAccount)
+		if acctErr != nil {
+			return nil, acctErr
+		}
+		order.HedgeAccount = hedgeAcct
+		if err := d.TF.checkHedgeInstrument(ctx, order.HedgeVenue, hedgeInst, order.HedgeNotionalBTC, hedgeAcct); err != nil {
 			return nil, err
 		}
 		preParams := pretrade.Params{
@@ -473,6 +478,7 @@ func (d *ProductionBisqStepDriver) hedgefullPreTradeStep(order Order, plan *db.B
 			TradeMode:                order.TradeMode,
 			HedgeVenue:               order.HedgeVenue,
 			HedgeInstrument:          hedgeInst,
+			HedgeAccount:             hedgeAcct,
 			RoutingFeeAllowanceSat:   routingFeeLimit(order),
 			LightningLiquiditySource: order.LightningLiquiditySource,
 			QuotedReferencePrice:     quotedReferencePrice(order),
@@ -705,7 +711,12 @@ func (d *ProductionBisqStepDriver) openHedgeStep(order Order, spot bisqSpotRecei
 		Perform: func(ctx context.Context, _ string) (json.RawMessage, error) {
 			inst := d.TF.resolveHedgeInstrument(ctx, order.HedgeVenue, order.HedgeInstrument)
 			order.HedgeInstrument = inst
-			baseline, err := d.TF.flatHedgeBaseline(ctx, order.HedgeVenue, inst)
+			acct, acctErr := d.TF.resolveHedgeAccount(ctx, order.HedgeVenue, order.HedgeAccount)
+			if acctErr != nil {
+				return nil, fmt.Errorf("hedge account identity unknown on %s: %w", order.HedgeVenue, acctErr)
+			}
+			order.HedgeAccount = acct
+			baseline, err := d.TF.flatHedgeBaseline(ctx, order.HedgeVenue, inst, acct)
 			if err != nil {
 				return nil, fmt.Errorf("hedge baseline unknown on %s: %w", order.HedgeVenue, err)
 			}
@@ -714,10 +725,11 @@ func (d *ProductionBisqStepDriver) openHedgeStep(order Order, spot bisqSpotRecei
 				ClientOrderID: clientID,
 				Venue:         order.HedgeVenue,
 				Instrument:    inst,
+				Account:       acct,
 			}); err != nil {
 				return nil, err
 			}
-			hedge, err := d.TF.openHedgeOrder(ctx, order.HedgeVenue, inst, order.HedgeSide, order.HedgeNotionalBTC, order.Leverage, clientID)
+			hedge, err := d.TF.openHedgeOrder(ctx, order.HedgeVenue, inst, order.HedgeSide, order.HedgeNotionalBTC, order.Leverage, clientID, acct)
 			if err != nil {
 				return nil, err
 			}
@@ -728,12 +740,19 @@ func (d *ProductionBisqStepDriver) openHedgeStep(order Order, spot bisqSpotRecei
 				inst = hedge.Instrument
 				order.HedgeInstrument = inst
 			}
+			if hedge.Account != nil && hedge.Account.IsPinned() {
+				acct = hedge.Account
+				order.HedgeAccount = acct
+			} else if acct != nil && acct.IsPinned() {
+				hedge.Account = acct
+			}
 			_ = recordHedgeAttempt(d.TF.store, order.TransactionID, db.HedgeAttemptMeta{
 				Attempt:       1,
 				ClientOrderID: clientID,
 				OrderID:       hedge.OrderID,
 				Venue:         order.HedgeVenue,
 				Instrument:    inst,
+				Account:       acct,
 			})
 			if err := d.TF.confirmHedgeFill(ctx, order, side, baseline, clientID, hedge); err != nil {
 				return nil, err
@@ -760,7 +779,19 @@ func (d *ProductionBisqStepDriver) openHedgeStep(order Order, spot bisqSpotRecei
 					inst = strings.TrimSpace(reqMeta.Instrument)
 				}
 			}
-			status, err := d.TF.queryHedgeOrder(ctx, order.HedgeVenue, inst, "", clientID)
+			acct := order.HedgeAccount
+			if (acct == nil || !acct.IsPinned()) && d.TF.store != nil && order.TransactionID > 0 {
+				if row, err := d.TF.store.GetTransaction(order.TransactionID); err == nil {
+					attempts := hedgeAttempts(row)
+					for i := len(attempts) - 1; i >= 0; i-- {
+						if attempts[i].Account != nil && attempts[i].Account.IsPinned() {
+							acct = attempts[i].Account
+							break
+						}
+					}
+				}
+			}
+			status, err := d.TF.queryHedgeOrder(ctx, order.HedgeVenue, inst, "", clientID, acct)
 			if err != nil {
 				return nil, fmt.Errorf("query hedge order %s on %s: %w", clientID, order.HedgeVenue, err)
 			}
@@ -775,12 +806,15 @@ func (d *ProductionBisqStepDriver) openHedgeStep(order Order, spot bisqSpotRecei
 			if posInst == "" {
 				posInst = inst
 			}
-			live, liveErr := d.TF.liveHedgePosition(ctx, order.HedgeVenue, posInst)
+			live, liveErr := d.TF.liveHedgePosition(ctx, order.HedgeVenue, posInst, acct)
 			if liveErr != nil {
 				return nil, fmt.Errorf("verify live hedge position on %s after order %s filled: %w", order.HedgeVenue, status.OrderID, liveErr)
 			}
 			if live == nil || live.Side != side || !sameBTC(live.SizeBTC, status.FilledBTC) {
 				return nil, fmt.Errorf("hedge order %s on %s filled %.8f BTC, but live position disagrees (%+v)", status.OrderID, order.HedgeVenue, status.FilledBTC, live)
+			}
+			if (acct == nil || !acct.IsPinned()) && live.Account != nil && live.Account.IsPinned() {
+				acct = live.Account
 			}
 			hedge := &cexaccount.HedgeOpenResult{
 				Venue:         order.HedgeVenue,
@@ -788,6 +822,7 @@ func (d *ProductionBisqStepDriver) openHedgeStep(order Order, spot bisqSpotRecei
 				OrderID:       status.OrderID,
 				ClientOrderID: clientID,
 				Instrument:    status.Instrument,
+				Account:       acct,
 				Status:        status.Status,
 				BTCNotional:   status.FilledBTC,
 			}

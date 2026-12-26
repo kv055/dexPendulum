@@ -38,7 +38,7 @@ func (s *EventStore) ListPending(ctx context.Context) ([]Candidate, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT t.id, t.fiat_amount, t.fiat_currency, COALESCE(t.dex::text, ''),
 		       t.counterparty_payment_info, COALESCE(t.payment_method, ''),
-		       COALESCE(a.id, 0), COALESCE(a.provider, ''),
+		       COALESCE(a.id, 0), COALESCE(a.provider::text, ''),
 		       COALESCE(array_to_string(a.notification_channels::text[], ','), ''),
 		       COALESCE(NULLIF(t.dex_offer_taken, '0001-01-01'::timestamptz), t.created_at)
 		FROM transactions t

@@ -1155,7 +1155,11 @@ func main() {
 		startWorker(func() { tradeFlow.RunRefillWorker(ctx, healthcheckInterval) })
 		startWorker(func() { bisqExec.RunPeriodic(ctx, healthcheckInterval) })
 		if !limits.Enabled {
-			log.Println("new live trades paused (ENABLE_LIVE_TRADING=false); settlement and recovery workers remain active for drain mode")
+			if limits.MaxBTC <= 0 || limits.MaxTrades24h <= 0 {
+				log.Println("WARNING: new live trades blocked because MAX_TRADE_BTC or MAX_TRADES_24H is invalid; settlement and recovery workers remain active for existing exposure")
+			} else {
+				log.Println("new live trades paused (ENABLE_LIVE_TRADING=false); settlement and recovery workers remain active for drain mode")
+			}
 		}
 	} else {
 		log.Println("live trading and execution workers disabled; check ENABLE_AUTOMATED_TRADEFLOW_WORKERS, ENABLE_LIVE_TRADING, and exposure limits")
@@ -1677,9 +1681,16 @@ func tradeLimits() db.TradeLimits {
 	cap, err := strconv.ParseFloat(envOr("MAX_TRADE_BTC", "0.001"), 64)
 	count, countErr := strconv.Atoi(envOr("MAX_TRADES_24H", "3"))
 	valid := err == nil && countErr == nil && cap > 0 && !math.IsInf(cap, 0) && count > 0
-	workers := valid && enabled("ENABLE_AUTOMATED_TRADEFLOW_WORKERS")
+	// Keep settlement and recovery workers decoupled from exposure-limit
+	// validity so a config typo fails new trade admission closed without
+	// abandoning open hedges, pending BTC releases, or withdrawal recovery.
+	workers := enabled("ENABLE_AUTOMATED_TRADEFLOW_WORKERS")
+	if !valid {
+		cap = 0
+		count = 0
+	}
 	return db.TradeLimits{
-		Enabled:        workers && enabled("ENABLE_LIVE_TRADING"),
+		Enabled:        valid && workers && enabled("ENABLE_LIVE_TRADING"),
 		WorkersEnabled: workers,
 		MaxBTC:         cap,
 		MaxTrades24h:   count,

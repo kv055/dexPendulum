@@ -177,6 +177,9 @@ func EnsureAppRoles(admin *DB, cfg RoleBootstrapConfig) error {
 		return fmt.Errorf("ensure trade_direction ownership: %w", err)
 	}
 
+	if err := ReconcileTransactionPrivileges(admin); err != nil {
+		return err
+	}
 	if err := ensureGrafanaRORole(admin, cfg); err != nil {
 		return err
 	}
@@ -184,6 +187,32 @@ func EnsureAppRoles(admin *DB, cfg RoleBootstrapConfig) error {
 		return err
 	}
 	dropRetiredRoles(admin)
+	return nil
+}
+
+// ReconcileTransactionPrivileges narrows write privileges on public.transactions
+// once the table exists:
+//   - dex_monitor has no direct SQL writes to transactions (it proxies via HTTP),
+//     so INSERT/UPDATE/DELETE are revoked.
+//   - dex_fiat_controller only transitions pending bids to DexFiatHasArrived
+//     with fiat-arrival evidence, so its writes are restricted to the exact four
+//     columns it updates (status, status_reason, dex_fiat_arrival, updated_at).
+//   - dex_taker_controller retains full lifecycle ownership, and dex_unified_api
+//     remains the schema/migration owner.
+func ReconcileTransactionPrivileges(admin *DB) error {
+	if !tableExists(admin, "transactions") {
+		return nil
+	}
+	statements := []string{
+		fmt.Sprintf(`REVOKE INSERT, UPDATE, DELETE ON public.transactions FROM %s`, roleMonitor),
+		fmt.Sprintf(`REVOKE INSERT, UPDATE, DELETE ON public.transactions FROM %s`, roleFiatController),
+		fmt.Sprintf(`GRANT UPDATE (status, status_reason, dex_fiat_arrival, updated_at) ON public.transactions TO %s`, roleFiatController),
+	}
+	for _, stmt := range statements {
+		if _, err := admin.DB.Exec(stmt); err != nil {
+			return fmt.Errorf("reconcile transactions privileges with %q: %w", stmt, err)
+		}
+	}
 	return nil
 }
 
