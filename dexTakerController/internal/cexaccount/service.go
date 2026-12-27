@@ -617,8 +617,8 @@ func (s *Service) QuerySpotOrder(ctx context.Context, rawProvider, fiatCurrency,
 		raw, _ := json.Marshal(order)
 		return &SpotOrderResult{
 			Provider:      provider,
-			Pair:          pair,
-			Side:          "BUY",
+			Pair:          order.Symbol,
+			Side:          order.Side,
 			RequestedBTC:  exec.FilledBTC,
 			OrderID:       strconv.FormatInt(order.OrderID, 10),
 			ClientOrderID: order.ClientOrderID,
@@ -932,10 +932,8 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			return nil, err
 		}
 		result.OrderID = strconv.FormatInt(order.OrderID, 10)
-		result.ClientOrderID = strings.TrimSpace(order.ClientOrderID)
-		if result.ClientOrderID == "" {
-			result.ClientOrderID = strings.TrimSpace(p.SpotClientOrderID)
-		}
+		result.ClientOrderID = order.ClientOrderID
+		result.Pair, result.Side = order.Symbol, order.Side
 		result.Status = strings.ToLower(order.Status)
 		result.Raw, _ = json.Marshal(order)
 		exec, execErr := executionFromBinance(*order)
@@ -1485,6 +1483,24 @@ func (s *Service) CheckHedgeInstrumentForAccount(ctx context.Context, venue, ins
 		return fmt.Errorf("expected a flat hedge account before buying spot")
 	}
 	return nil
+}
+
+// PrepareHedge configures the pinned Binance futures account immediately
+// before submitting spot. Previews and recovery lookups must stay read-only.
+func (s *Service) PrepareHedge(ctx context.Context, p pretrade.Params) error {
+	if !strings.EqualFold(strings.TrimSpace(p.HedgeVenue), "binance_futures") {
+		return nil
+	}
+	sym := strings.ToUpper(strings.TrimSpace(p.HedgeInstrument))
+	if sym == "" || !p.HedgeAccount.IsPinned() {
+		return fmt.Errorf("Binance hedge requires a pinned instrument and account")
+	}
+	key, _, err := s.resolveFuturesKeyForAccount(ctx, "binance_futures", p.HedgeAccount, true, true)
+	if err != nil {
+		return err
+	}
+	client := binance.NewFuturesClientWithBaseURL(s.cfg.BinanceFuturesBaseURL, key.APIKey, key.APISecret).WithSymbol(sym)
+	return client.PrepareHedge(ctx, p.HedgeNotionalBTC, int(clampHedgeLeverage(p.HedgeLeverage)))
 }
 
 // futuresMarginCushion multiplies initial margin by 1.15 to ensure maintenance

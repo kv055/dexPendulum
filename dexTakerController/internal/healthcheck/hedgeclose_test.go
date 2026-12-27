@@ -164,12 +164,12 @@ func TestHedgeCloseCompletesEveryDexAfterVerifiedClose(t *testing.T) {
 			h.mostro = &fakeMostroReconciler{complete: true}
 			return hedgeReleaseTx(t, dex, map[string]any{"exchange": "mostro", "mostro_trade_ref": "node:order:42"}), h, store
 		case db.DexRoboSats:
-			h.robosats = &fakeRoboSatsOrders{pos: &robosats.Position{Status: robosats.StatusSuccessfulTrade}}
+			h.robosats = &fakeRoboSatsOrders{pos: &robosats.Position{ID: "4242", IsSeller: true, IsTaker: true, Status: robosats.StatusSuccessfulTrade}}
 			return hedgeReleaseTx(t, dex, map[string]any{"exchange": "robosats", "position_id": "4242", "coordinator_id": "satstralia"}), h, store
 		case db.DexBisq:
-			h.bisq = &fakeBisqPositionSource{trade: &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "payout-1"}}
-			h.btc = &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{TxID: "payout-1", Confirmed: true, Confirmations: 1}}
-			return hedgeReleaseTx(t, dex, map[string]any{"exchange": "bisq", "trade_id": "trade-1"}), h, store
+			h.bisq = &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", IsPayoutPublished: true, PayoutTxID: "payout-1"}}
+			h.btc = &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{TxID: "payout-1", InputTxIDs: []string{"deposit-1"}, Confirmed: true, Confirmations: 1}}
+			return hedgeReleaseTx(t, dex, map[string]any{"exchange": "bisq", "trade_id": "trade-1", "deposit_tx_id": "deposit-1"}), h, store
 		default:
 			t.Fatalf("unexpected dex %q", dex)
 			return nil, nil, nil
@@ -473,7 +473,7 @@ func TestLegacyKrakenHedgeRequiresManualReview(t *testing.T) {
 }
 
 func TestHedgeClosesWhenDexPositionTakenAndShortCircuitsAtRelease(t *testing.T) {
-	tx := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-taken-1"})
+	tx := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-taken-1", "deposit_tx_id": "deposit-1"})
 	tx.Status = db.StatusDexPositionTaken
 	store := &fakeTransactionStore{}
 	closer := &fakeHedgeCloser{
@@ -507,8 +507,8 @@ func TestHedgeClosesWhenDexPositionTakenAndShortCircuitsAtRelease(t *testing.T) 
 	// Later when BTC is released, verifyDexPositionReleased must complete
 	// without placing a second close order.
 	tx.Status = db.StatusDexPositionReleased
-	h.bisq = &fakeBisqPositionSource{trade: &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "payout-1"}}
-	h.btc = &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{TxID: "payout-1", Confirmed: true, Confirmations: 1}}
+	h.bisq = &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "trade-taken-1", DepositTxID: "deposit-1", IsPayoutPublished: true, PayoutTxID: "payout-1"}}
+	h.btc = &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{TxID: "payout-1", InputTxIDs: []string{"deposit-1"}, Confirmed: true, Confirmations: 1}}
 	if err := h.verifyDexPositionReleased(context.Background(), tx); err != nil {
 		t.Fatalf("verifyDexPositionReleased: %v", err)
 	}
@@ -524,7 +524,7 @@ func TestHedgeCloseBinanceGuardedRetryOnDefinitiveNotFound(t *testing.T) {
 	baseTime := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 	now := baseTime
 	meta, err := db.MarshalDexOfferCreation(db.DexOfferMeta{
-		Execution: map[string]any{"exchange": "bisq", "trade_id": "trade-1"},
+		Execution: map[string]any{"exchange": "bisq", "trade_id": "trade-1", "deposit_tx_id": "deposit-1"},
 		HedgeCloseAttempts: []db.HedgeAttemptMeta{{
 			Attempt:       1,
 			ClientOrderID: "tf-42-c1",
@@ -536,7 +536,7 @@ func TestHedgeCloseBinanceGuardedRetryOnDefinitiveNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-1"})
+	tx := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-1", "deposit_tx_id": "deposit-1"})
 	tx.DexOfferCreation = meta
 	store := &fakeTransactionStore{}
 	closer := &fakeHedgeCloser{
@@ -590,12 +590,12 @@ func TestHedgeCloseBinanceRetryBlockedWhenLiveSizeChangedOrExhausted(t *testing.
 
 	// Case 1: live position shrank -> refuse to retry absent attempt.
 	meta1, _ := db.MarshalDexOfferCreation(db.DexOfferMeta{
-		Execution: map[string]any{"exchange": "bisq", "trade_id": "trade-1"},
+		Execution: map[string]any{"exchange": "bisq", "trade_id": "trade-1", "deposit_tx_id": "deposit-1"},
 		HedgeCloseAttempts: []db.HedgeAttemptMeta{{
 			Attempt: 1, ClientOrderID: "tf-42-c1", Venue: "binance_futures", At: baseTime.Format(time.RFC3339),
 		}},
 	})
-	tx1 := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-1"})
+	tx1 := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-1", "deposit_tx_id": "deposit-1"})
 	tx1.DexOfferCreation = meta1
 	closer1 := &fakeHedgeCloser{
 		orderErr: map[string]error{"tf-42-c1": cexaccount.ErrHedgeOrderNotFound},
@@ -608,14 +608,14 @@ func TestHedgeCloseBinanceRetryBlockedWhenLiveSizeChangedOrExhausted(t *testing.
 
 	// Case 2: 3 prior absent attempts -> retry budget exhausted, must park.
 	meta2, _ := db.MarshalDexOfferCreation(db.DexOfferMeta{
-		Execution: map[string]any{"exchange": "bisq", "trade_id": "trade-1"},
+		Execution: map[string]any{"exchange": "bisq", "trade_id": "trade-1", "deposit_tx_id": "deposit-1"},
 		HedgeCloseAttempts: []db.HedgeAttemptMeta{
 			{Attempt: 1, ClientOrderID: "tf-42-c1", Venue: "binance_futures", At: baseTime.Format(time.RFC3339)},
 			{Attempt: 2, ClientOrderID: "tf-42-c2", Venue: "binance_futures", At: baseTime.Format(time.RFC3339)},
 			{Attempt: 3, ClientOrderID: "tf-42-c3", Venue: "binance_futures", At: baseTime.Format(time.RFC3339)},
 		},
 	})
-	tx2 := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-1"})
+	tx2 := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "trade-1", "deposit_tx_id": "deposit-1"})
 	tx2.DexOfferCreation = meta2
 	closer2 := &fakeHedgeCloser{
 		orderErr: map[string]error{

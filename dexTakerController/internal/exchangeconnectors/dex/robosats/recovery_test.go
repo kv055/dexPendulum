@@ -195,7 +195,7 @@ func TestInspectPositionAndCheckBoundRelease(t *testing.T) {
 			http.Error(w, "must be read-only GET", http.StatusMethodNotAllowed)
 			return
 		}
-		_, _ = fmt.Fprintf(w, `{"id":42,"type":0,"status":%d,"status_message":"status %d"}`, currentStatus, currentStatus)
+		_, _ = fmt.Fprintf(w, `{"id":42,"type":0,"is_seller":true,"is_taker":true,"status":%d,"status_message":"status %d"}`, currentStatus, currentStatus)
 	}))
 	defer srv.Close()
 
@@ -252,6 +252,14 @@ func TestInspectPositionAndCheckBoundRelease(t *testing.T) {
 		if released != tc.released || pos == nil || pos.Status != tc.status {
 			t.Fatalf("CheckBoundRelease(status=%d) = (pos=%+v, released=%v), want released=%v", tc.status, pos, released, tc.released)
 		}
+	}
+	for _, ref := range []string{"temple:42", "lake:43", "42"} {
+		if _, released, err := c.CheckBoundRelease(ctx, 15, ref); err == nil || released {
+			t.Fatalf("unbound reconciliation %s", ref)
+		}
+	}
+	if _, released, err := c.CheckBoundRelease(ctx, 16, "lake:42"); err == nil || released {
+		t.Fatal("reconciled another transaction's order")
 	}
 	if postCalls != 0 {
 		t.Fatalf("CheckBoundRelease made %d non-GET requests", postCalls)

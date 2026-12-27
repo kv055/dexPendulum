@@ -69,13 +69,7 @@ func (c *Client) PrepareFunding(ctx context.Context, address string, amount, max
 		if err == nil {
 			return
 		}
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		for _, lease := range funded.Leases {
-			var reply struct{}
-			// Only release this preparation's leases, never another action's.
-			_ = c.post(cleanup, "/v2/wallet/utxos/release", map[string]any{"id": lease.ID, "outpoint": lease.Outpoint}, &reply)
-		}
+		c.ReleasePreparedFunding(ctx, PreparedFunding{Leases: funded.Leases})
 	}()
 	packet, err := psbt.NewFromRawBytes(bytes.NewBufferString(funded.PSBT), true)
 	if err != nil {
@@ -133,6 +127,18 @@ func (c *Client) PrepareFunding(ctx context.Context, address string, amount, max
 		return nil, errors.New("finalization changed the checked transaction")
 	}
 	return &PreparedFunding{TxID: signed.TxHash().String(), RawTx: finalized.RawTx, Address: address, AmountSats: amount, FeeSats: fee, Leases: funded.Leases}, nil
+}
+
+// ReleasePreparedFunding unlocks the inputs of a discarded, unpublished transaction.
+// After a publish attempt the caller must reconcile the transaction first.
+func (c *Client) ReleasePreparedFunding(ctx context.Context, p PreparedFunding) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	for _, lease := range p.Leases {
+		var reply struct{}
+		// Only release this preparation's leases, never another action's.
+		_ = c.post(cleanup, "/v2/wallet/utxos/release", map[string]any{"id": lease.ID, "outpoint": lease.Outpoint}, &reply)
+	}
 }
 
 func validateFundedPSBT(p *psbt.Packet, script []byte, amount, maxFee uint64, change int) (uint64, error) {

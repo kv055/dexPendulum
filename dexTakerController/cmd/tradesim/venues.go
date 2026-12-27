@@ -148,6 +148,10 @@ func (v *venue) buy(amount float64, p pretrade.Params) (*cexaccount.SpotOrderRes
 	}, nil
 }
 
+func (v *venue) PrepareHedge(ctx context.Context, p pretrade.Params) error {
+	return v.CheckHedgeInstrument(ctx, p.HedgeVenue, p.HedgeNotionalBTC)
+}
+
 func (v *venue) CheckHedgeInstrument(_ context.Context, venue string, amount float64) error {
 	if !v.full() || venue != hedgeVenue || sats(amount) != tradesim.PrincipalSat {
 		return errors.New("unexpected hedge instrument or notional")

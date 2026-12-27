@@ -214,7 +214,7 @@ func (c *Coordinator) takeOrder(ctx context.Context, s *Session, api OrderAPI) e
 		if err != nil {
 			return err
 		}
-		if existing.ID != s.Request.OrderID || !existing.IsTaker || !existing.IsSeller {
+		if !existing.MatchesSeller(s.Request.OrderID, s.RobotNick) {
 			return c.review(ctx, s, permanent("robosats: previous take outcome requires reconciliation"))
 		}
 		s.RobotNick = existing.UrNick
@@ -237,13 +237,13 @@ func (c *Coordinator) takeOrder(ctx context.Context, s *Session, api OrderAPI) e
 	pos, err := api.TakeOfferWithAmount(ctx, s.Request.OrderID, s.Request.FiatAmount)
 	if err != nil {
 		existing, lookupErr := api.GetPosition(ctx, s.Request.OrderID)
-		if lookupErr != nil || existing == nil || !existing.IsTaker || !existing.IsSeller {
+		if lookupErr != nil || !existing.MatchesSeller(s.Request.OrderID, s.RobotNick) {
 			return fmt.Errorf("robosats: take was not confirmed: %w", err)
 		}
 		pos = existing
 	}
-	if pos.ID != s.Request.OrderID || !pos.IsTaker || !pos.IsSeller {
-		return c.review(ctx, s, fmt.Errorf("coordinator returned a different order id"))
+	if !pos.MatchesSeller(s.Request.OrderID, s.RobotNick) {
+		return c.review(ctx, s, fmt.Errorf("coordinator returned a different order or participant"))
 	}
 	s.CoordinatorStatus = pos.Status
 	s.RobotNick = pos.UrNick
@@ -272,7 +272,7 @@ func (c *Coordinator) advancePayments(ctx context.Context, s *Session, api Order
 			continue
 		}
 		bo.Reset()
-		if pos.ID != s.Request.OrderID || !pos.IsTaker || !pos.IsSeller {
+		if !pos.MatchesSeller(s.Request.OrderID, s.RobotNick) {
 			return c.review(ctx, s, permanent("robosats: unexpected order or participant role"))
 		}
 		if pos.ExpiresAt != "" {
@@ -379,19 +379,28 @@ func (c *Coordinator) submitPending(ctx context.Context, s *Session) error {
 		if p == nil {
 			continue
 		}
-		if p.Status == "IN_FLIGHT" {
+		if p.Purpose != purpose || strings.TrimSpace(p.Hash) == "" {
+			return c.review(ctx, s, fmt.Errorf("robosats: invalid %s payment identity", purpose))
+		}
+		if purpose == "escrow" {
+			bond := s.Payments["bond"]
+			if bond == nil || !bond.Submitted || bond.Status != "IN_FLIGHT" || strings.EqualFold(bond.Hash, p.Hash) {
+				return c.review(ctx, s, fmt.Errorf("robosats: escrow requires a distinct, held bond"))
+			}
+		}
+		if p.Status == "IN_FLIGHT" && p.Submitted {
 			status, err := c.Wallet.TrackHoldPayment(ctx, p.Hash)
 			if err != nil {
 				return err
 			}
 			p.Status = status
-			if status != "IN_FLIGHT" && status != "SUCCEEDED" {
+			if status != "IN_FLIGHT" {
 				return c.review(ctx, s, fmt.Errorf("%s hold payment changed to %s", purpose, status))
 			}
 			continue
 		}
-		if p.Status == "SUCCEEDED" || p.Submitted {
-			continue
+		if p.Status != "requested" || p.Submitted {
+			return c.review(ctx, s, fmt.Errorf("robosats: unexpected %s payment state %s before release", purpose, p.Status))
 		}
 		if p.Attempted {
 			// A lost observer response may hide an accepted HTLC, including
@@ -401,7 +410,7 @@ func (c *Coordinator) submitPending(ctx context.Context, s *Session) error {
 			if err != nil {
 				return err
 			}
-			if status == "IN_FLIGHT" || status == "SUCCEEDED" {
+			if status == "IN_FLIGHT" {
 				p.Status, p.Submitted = status, true
 				if err := c.Store.SaveRoboSatsSession(ctx, s); err != nil {
 					return err
@@ -444,7 +453,7 @@ func (c *Coordinator) submitPending(ctx context.Context, s *Session) error {
 		if err := c.Store.SaveRoboSatsSession(ctx, s); err != nil {
 			return err
 		}
-		if status != "IN_FLIGHT" && status != "SUCCEEDED" {
+		if status != "IN_FLIGHT" {
 			return c.review(ctx, s, fmt.Errorf("unexpected %s payment state %s", purpose, status))
 		}
 	}
@@ -505,7 +514,7 @@ func (c *Coordinator) ReconcileChat(ctx context.Context, requestID uint64, templ
 	if err != nil {
 		return err
 	}
-	if position.ID != s.Request.OrderID || !position.IsTaker || !position.IsSeller || !position.ChatReady() {
+	if !position.MatchesSeller(s.Request.OrderID, s.RobotNick) || !position.ChatReady() {
 		return fmt.Errorf("robosats: authenticated seller chat is not ready")
 	}
 	thread, err := api.GetChatMessages(ctx, s.Request.OrderID)
@@ -745,7 +754,7 @@ func (c *Coordinator) ConfirmBoundFiat(ctx context.Context, requestID uint64, re
 	if err != nil {
 		return nil, fmt.Errorf("robosats: inspect before release: %w", err)
 	}
-	if pos == nil || pos.ID != id || !pos.IsSeller || !pos.IsTaker || !pos.EscrowLocked {
+	if !pos.MatchesSeller(id, s.RobotNick) || !pos.EscrowLocked {
 		return nil, fmt.Errorf("robosats: release requires our bound seller order with locked escrow")
 	}
 	if pos.Status == StatusSendingFiat {
@@ -794,8 +803,8 @@ func (c *Coordinator) CheckBoundRelease(ctx context.Context, requestID uint64, r
 	if err != nil {
 		return nil, false, err
 	}
-	if pos == nil || pos.ID != id {
-		return nil, false, fmt.Errorf("robosats: reconcile response order mismatch")
+	if !pos.MatchesSeller(id, s.RobotNick) {
+		return nil, false, fmt.Errorf("robosats: reconcile response order or participant mismatch")
 	}
 	switch pos.Status {
 	case StatusSendingSats, StatusSuccessfulTrade, StatusFailedLightning:

@@ -73,7 +73,7 @@ type reviewFlagger interface {
 
 // roboSatsOrderSource reads a RoboSats order through the trade's pinned client.
 type roboSatsOrderSource interface {
-	RoboSatsOrder(ctx context.Context, ref string) (*robosats.Position, error)
+	RoboSatsOrder(ctx context.Context, transactionID uint, ref string) (*robosats.Position, error)
 }
 
 type anomalyNotifier interface {
@@ -819,6 +819,9 @@ func (h *HealthChecker) verifyBisqPositionReleased(ctx context.Context, tx *db.T
 	if trade == nil {
 		return fmt.Errorf("verifyBisqPositionReleased: trade %s not found", tradeID)
 	}
+	if trade.TradeID != tradeID {
+		return fmt.Errorf("verifyBisqPositionReleased: trade identity mismatch for %s", tradeID)
+	}
 	if trade.HasFailed || strings.TrimSpace(trade.ErrorMessage) != "" {
 		detail := fmt.Sprintf("phase=%s state=%s error=%s", trade.Phase, trade.State, strings.TrimSpace(trade.ErrorMessage))
 		return h.notifyBisqReleaseAnomalyOnce(ctx, tx, tradeID, "trade_failure", "bisq payout verification failed", detail)
@@ -837,6 +840,13 @@ func (h *HealthChecker) verifyBisqPositionReleased(ctx context.Context, tx *db.T
 	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
 	if err != nil {
 		return fmt.Errorf("verifyBisqPositionReleased: %w", err)
+	}
+	deposit := dexaccount.StringField(meta.Execution, "deposit_tx_id")
+	if deposit == "" || !strings.EqualFold(deposit, trade.DepositTxID) {
+		return fmt.Errorf("verifyBisqPositionReleased: missing or mismatched trade deposit for %s", tradeID)
+	}
+	if offer := dexaccount.StringField(meta.Execution, "offer_id"); offer != "" && trade.OfferID != offer {
+		return fmt.Errorf("verifyBisqPositionReleased: mismatched offer for %s", tradeID)
 	}
 	persistedTxID := dexaccount.StringField(meta.Execution, "release_tx_id")
 	if persistedTxID != "" && !strings.EqualFold(persistedTxID, payoutTxID) {
@@ -863,8 +873,9 @@ func (h *HealthChecker) verifyBisqPositionReleased(ctx context.Context, tx *db.T
 		return nil
 	}
 
-	if meta.Execution == nil {
-		meta.Execution = make(map[string]any)
+	// A normal Bisq payout spends only the trade's multisig deposit.
+	if len(chainTx.InputTxIDs) != 1 || !strings.EqualFold(chainTx.InputTxIDs[0], deposit) {
+		return fmt.Errorf("verifyBisqPositionReleased: payout does not spend the recorded deposit for %s", tradeID)
 	}
 	verifiedAt := time.Now().UTC()
 	if h.now != nil {
@@ -982,7 +993,7 @@ func (h *HealthChecker) verifyDexFiatHasArrived(ctx context.Context, tx *db.Tran
 	if tx.Dex == db.DexRoboSats && h.robosats != nil {
 		if ref, err := dexContractID(tx); err == nil {
 			checkCtx, cancel := context.WithTimeout(ctx, roboSatsOrderCheckTimeout)
-			pos, err := h.robosats.RoboSatsOrder(checkCtx, ref)
+			pos, err := h.robosats.RoboSatsOrder(checkCtx, tx.ID, ref)
 			cancel()
 			switch {
 			case err != nil:
@@ -1088,7 +1099,7 @@ func (h *HealthChecker) verifyRoboSatsPositionTaken(ctx context.Context, tx *db.
 		return errors.Join(errs...)
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, roboSatsOrderCheckTimeout)
-	pos, err := h.robosats.RoboSatsOrder(checkCtx, ref)
+	pos, err := h.robosats.RoboSatsOrder(checkCtx, tx.ID, ref)
 	cancel()
 	if err != nil {
 		return errors.Join(append(errs, fmt.Errorf("verifyRoboSatsPositionTaken: get order: %w", err))...)
@@ -1197,13 +1208,17 @@ func (h *HealthChecker) verifyRoboSatsPositionReleased(ctx context.Context, tx *
 		return fmt.Errorf("verifyRoboSatsPositionReleased: %w", err)
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, roboSatsOrderCheckTimeout)
-	pos, err := h.robosats.RoboSatsOrder(checkCtx, ref)
+	pos, err := h.robosats.RoboSatsOrder(checkCtx, tx.ID, ref)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("verifyRoboSatsPositionReleased: get order: %w", err)
 	}
 	if pos == nil {
 		return nil
+	}
+	_, expectedID := robosats.SplitTradeRef(ref)
+	if !pos.MatchesSeller(expectedID, "") {
+		return fmt.Errorf("verifyRoboSatsPositionReleased: order or participant mismatch for %s", ref)
 	}
 	var reason, review string
 	switch pos.Status {

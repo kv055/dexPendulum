@@ -197,6 +197,7 @@ type Service interface {
 	PreviewSpotBuy(context.Context, float64, pretrade.Params) error
 	CheckHedgeSize(ctx context.Context, venue, instrument string, size, available, spotOverhead float64) error
 	CheckHedgeInstrument(context.Context, string, float64) error
+	PrepareHedge(context.Context, pretrade.Params) error
 	CheckSpotSize(float64) error
 	CheckBinanceWithdrawal(ctx context.Context, grossBTC, maxCommissionBTC, maxNetworkFeeBTC float64) error
 	PreTradeCheck(ctx context.Context, p pretrade.Params) (*pretrade.Report, error)
@@ -299,6 +300,18 @@ func (tf *TradeFlow) resolveHedgeInstrument(ctx context.Context, venue, current 
 		return pinned.ActiveHedgeInstrument(ctx, venue)
 	}
 	return ""
+}
+
+func (tf *TradeFlow) buyHedgedSpot(ctx context.Context, order Order, amount float64, p pretrade.Params) (*cexaccount.SpotOrderResult, error) {
+	p.HedgeVenue, p.HedgeInstrument, p.HedgeAccount = order.HedgeVenue, order.HedgeInstrument, order.HedgeAccount
+	p.HedgeNotionalBTC, p.HedgeLeverage = order.HedgeNotionalBTC, order.Leverage
+	if err := tf.svc.PrepareHedge(ctx, p); err != nil {
+		return nil, fmt.Errorf("%w: prepare hedge: %w", cexaccount.ErrSpotNotSubmitted, err)
+	}
+	if order.roboQuoteExpired() {
+		return nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, errRoboQuoteExpired)
+	}
+	return tf.svc.MarketBuyBTC(ctx, amount, p)
 }
 
 func (tf *TradeFlow) checkHedgeInstrument(ctx context.Context, venue, instrument string, size float64, account *db.HedgeAccountIdentity) error {
@@ -958,7 +971,7 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		return nil, errRoboQuoteExpired
 	}
 	spotStart := time.Now()
-	spot, err := tf.svc.MarketBuyBTC(execCtx, spotAmountBTC, preTrade)
+	spot, err := tf.buyHedgedSpot(execCtx, order, spotAmountBTC, preTrade)
 	metrics.OrderDuration.WithLabelValues(order.Provider, "spot").Observe(time.Since(spotStart).Seconds())
 	metrics.OrdersPlaced.WithLabelValues(order.Provider, "spot", metrics.Result(err)).Inc()
 	if err != nil {

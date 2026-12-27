@@ -15,7 +15,7 @@ const (
 	DefaultSatPerVByte int64 = 2
 	// LockupTxVBytes is a conservative lockup-transaction size: two wallet
 	// inputs plus the Taproot lockup output and change (~1 input is ~155 vB).
-	// The fee ceilings are checked against this upper bound.
+	// The wallet must prove the signed fee fits this budget before publish.
 	LockupTxVBytes int64 = 220
 	// MaxSatPerVByte rejects absurd estimator output before any funds move.
 	MaxSatPerVByte int64 = 500

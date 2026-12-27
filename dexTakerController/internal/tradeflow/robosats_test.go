@@ -367,7 +367,10 @@ func (w lockCheckRoboWallet) DecodeInvoice(context.Context, string) (*lnd.Decode
 func (w lockCheckRoboWallet) HoldPayment(context.Context, string, string, int64) (string, error) {
 	return "IN_FLIGHT", nil
 }
-func (w lockCheckRoboWallet) TrackHoldPayment(context.Context, string) (string, error) {
+func (w lockCheckRoboWallet) TrackHoldPayment(_ context.Context, hash string) (string, error) {
+	if hash == "bond-hash" {
+		return "FAILED", nil
+	}
 	if w.onTrack != nil {
 		w.onTrack()
 	}
@@ -387,7 +390,8 @@ func TestRoboSatsFundedChatAndCompletionDoNotHoldGlobalExecutionLock(t *testing.
 				CredentialID:  1,
 			},
 			Payments: map[string]*robosats.Payment{
-				"escrow": {Hash: "escrow-hash", Submitted: true},
+				"escrow": {Purpose: "escrow", Status: "IN_FLIGHT", Hash: "escrow-hash", Submitted: true},
+				"bond":   {Purpose: "bond", Status: "IN_FLIGHT", Hash: "bond-hash", Submitted: true},
 			},
 		},
 	}
@@ -431,6 +435,7 @@ func TestRoboSatsFundedChatAndCompletionDoNotHoldGlobalExecutionLock(t *testing.
 	// 2. Completed trade checks GetRobot and TrackHoldPayment WITHOUT LockExecution,
 	//    and acquires LockExecution strictly for CompleteRoboSats DB commit.
 	tx.Status = db.StatusDexPositionReleased
+	tx.DexOfferCreation = roboCompletionMeta(t, "escrow-hash")
 	tx.TransactionComplete = true
 	if err := store.UpdateTransaction(tx); err != nil {
 		t.Fatal(err)

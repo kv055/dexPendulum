@@ -39,11 +39,6 @@ func pendingPreparationError(stage string, fundsMayHaveMoved bool, err error) er
 	return &LiquidityPreparationError{Stage: stage, FundsMayHaveMoved: fundsMayHaveMoved, Pending: true, Err: err}
 }
 
-func liquidityPreparationFundsMayHaveMoved(err error) bool {
-	var prepErr *LiquidityPreparationError
-	return errors.As(err, &prepErr) && prepErr.FundsMayHaveMoved
-}
-
 type confirmedBalanceSource interface {
 	ConfirmedOnChainBTC(context.Context) (float64, error)
 }
@@ -78,7 +73,7 @@ func (e SwapExecutor) EnsureOutbound(ctx context.Context, reservationID string, 
 		return preparationError("balance_check", false, fmt.Errorf("read confirmed LND on-chain balance: %w", err))
 	}
 	onchain := int64(math.Floor(btc * 1e8))
-	record, err := e.Coordinator.Execute(ctx, reservationID, tradeID, report.SwapShortfallSat, report.RequiredLightningSat, report.UsableOutboundSat, report.UsableInboundSat, onchain)
+	record, err := e.Coordinator.ExecuteWithinBudget(ctx, reservationID, tradeID, report.SwapShortfallSat, report.RequiredLightningSat, report.UsableOutboundSat, report.UsableInboundSat, onchain, report.ExpectedLockupSat+report.EstimatedFundingFeeSat)
 	if err != nil {
 		var executionErr *swap.ExecutionError
 		if errors.As(err, &executionErr) {

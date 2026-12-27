@@ -5,6 +5,8 @@ package swap
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"time"
 )
 
@@ -39,7 +41,7 @@ type Quote struct {
 	MinerFeeSat        int64 `json:"miner_fee_sat"`
 	FundingTxFeeSat    int64 `json:"funding_tx_fee_sat"`
 	// FundingSatPerVByte is the rate the lockup transaction is broadcast at;
-	// FundingTxFeeSat is derived from it, so the fee ceilings cover what is paid.
+	// FundingTxFeeSat caps the fee of the actual wallet transaction.
 	FundingSatPerVByte int64     `json:"funding_sat_per_vbyte,omitempty"`
 	ExpiresAt          time.Time `json:"expires_at"`
 }
@@ -58,11 +60,16 @@ func (q Quote) Validate(now time.Time, maxAbsoluteSat, maxRelativePPM int64) err
 	if q.ServiceFeeSat < 0 || q.MinerFeeSat < 0 || q.FundingTxFeeSat < 0 {
 		return fmt.Errorf("invalid negative submarine-swap fee")
 	}
+	if q.LockupAmountSat > math.MaxInt64-q.FundingTxFeeSat || q.ServiceFeeSat > math.MaxInt64-q.MinerFeeSat || q.ServiceFeeSat+q.MinerFeeSat > math.MaxInt64-q.FundingTxFeeSat {
+		return fmt.Errorf("submarine-swap amount or fee overflow")
+	}
 	fee := q.ServiceFeeSat + q.MinerFeeSat + q.FundingTxFeeSat
 	if fee > maxAbsoluteSat {
 		return fmt.Errorf("submarine-swap fee %d sats exceeds absolute ceiling %d sats", fee, maxAbsoluteSat)
 	}
-	if fee*1_000_000 > q.LightningOutputSat*maxRelativePPM {
+	feeHi, feeLo := bits.Mul64(uint64(fee), 1_000_000)
+	capHi, capLo := bits.Mul64(uint64(q.LightningOutputSat), uint64(maxRelativePPM))
+	if feeHi > capHi || (feeHi == capHi && feeLo > capLo) {
 		return fmt.Errorf("submarine-swap fee exceeds relative ceiling %d ppm", maxRelativePPM)
 	}
 	return nil

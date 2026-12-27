@@ -29,6 +29,8 @@ type roboPreparer interface {
 	QuoteRoboSats(context.Context, robosats.QuoteInput) (*robosats.NativeTerms, error)
 }
 
+var errRoboSettlementMismatch = errors.New("RoboSats settlement needs review")
+var errRoboPreparationUnspent = errors.New("RoboSats preparation stopped before submission")
 var errRoboQuoteExpired = errors.New("RoboSats quote expired before execution started")
 
 // Only the queued worker sets this deadline. Never apply it to a recovery
@@ -250,8 +252,15 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 	if err != nil {
 		return err
 	}
+	complete := func() error {
+		err := tf.completeRoboSats(ctx, tx)
+		if errors.Is(err, errRoboSettlementMismatch) && (job.State != "needs_review" || job.LastError != err.Error()) {
+			return errors.Join(err, repo.SetRoboSatsJob(ctx, tx.ID, "needs_review", err.Error()))
+		}
+		return err
+	}
 	if tx.TransactionComplete {
-		return tf.completeRoboSats(ctx, tx)
+		return complete()
 	}
 
 	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.RefundHedge != nil {
@@ -314,7 +323,7 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 					return err
 				}
 				_, stepErr = tf.run(ctx, order, true)
-				if errors.Is(stepErr, errRoboQuoteExpired) || errors.Is(stepErr, cexaccount.ErrSpotNotSubmitted) {
+				if errors.Is(stepErr, errRoboQuoteExpired) || errors.Is(stepErr, errRoboPreparationUnspent) || (order.TradeMode != cexaccount.TradeModeHedgelessDoubleCollateral && errors.Is(stepErr, cexaccount.ErrSpotNotSubmitted)) {
 					return abort(stepErr)
 				}
 				if stepErr != nil {
@@ -324,6 +333,10 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 					}
 					if matchesRoboSatsAdmission(fresh, order) {
 						return abort(stepErr)
+					}
+					if fresh.Status == db.StatusLiquidityPreparationNeedsReview {
+						parked = true
+						return repo.SetRoboSatsJob(ctx, tx.ID, "needs_review", stepErr.Error())
 					}
 				}
 			} else if job.State != "needs_review" {
@@ -360,7 +373,7 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 			return nil
 		}
 		if becameComplete {
-			return tf.completeRoboSats(ctx, tx)
+			return complete()
 		}
 	}
 
@@ -507,8 +520,19 @@ func (tf *TradeFlow) completeRoboSats(ctx context.Context, tx *db.Transaction) e
 	if err != nil {
 		return err
 	}
-	if s == nil {
-		return fmt.Errorf("RoboSats completion has no session")
+	review := func(reason string) error {
+		tf.notifyNeedsReview(tx.ID, "robosats", "hold_reconciliation", "RoboSats settlement needs review", reason)
+		return fmt.Errorf("%w: %s", errRoboSettlementMismatch, reason)
+	}
+	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+	if err != nil || s == nil || !s.Funded || !tx.TransactionComplete || tx.Status != db.StatusDexPositionReleased ||
+		s.Request.RequestID != uint64(tx.ID) || s.TradeRef() != meta.ContractID() || tf.robo.Wallet == nil {
+		return review("completion requires the original funded and released session")
+	}
+	escrow, bond := s.Payments["escrow"], s.Payments["bond"]
+	if len(s.Payments) != 2 || escrow == nil || bond == nil || escrow.Hash == "" || bond.Hash == "" ||
+		strings.EqualFold(escrow.Hash, bond.Hash) || escrow.Hash != dexaccount.StringField(meta.Execution, "payment_hash") {
+		return review("missing or inconsistent hold payment hashes")
 	}
 	api, err := tf.robo.SessionAPI(ctx, s)
 	if err != nil {
@@ -522,16 +546,21 @@ func (tf *TradeFlow) completeRoboSats(ctx context.Context, tx *db.Transaction) e
 	if active != "<nil>" && active != "" && active != "0" {
 		return fmt.Errorf("RoboSats robot still has active order #%s; the trade completes once that order is finished or cancelled in RoboSats", active)
 	}
-	for _, payment := range s.Payments {
-		if !payment.Attempted && !payment.Submitted {
-			continue
+	// A successful sale collects the escrow and cancels the refundable bond.
+	for _, purpose := range []string{"escrow", "bond"} {
+		payment := s.Payments[purpose]
+		if payment.Purpose != purpose || !payment.Submitted || payment.Status != "IN_FLIGHT" {
+			return review("missing original held " + purpose)
 		}
 		status, err := tf.robo.Wallet.TrackHoldPayment(ctx, payment.Hash)
 		if err != nil {
 			return err
 		}
-		if status != "SUCCEEDED" && status != "FAILED" {
-			return fmt.Errorf("RoboSats hold has not resolved")
+		if status == "IN_FLIGHT" {
+			return fmt.Errorf("RoboSats %s hold has not resolved", purpose)
+		}
+		if (purpose == "escrow" && status != "SUCCEEDED") || (purpose == "bond" && status != "FAILED") {
+			return review(fmt.Sprintf("unexpected %s payment outcome %q", purpose, status))
 		}
 	}
 	repo, ok := tf.store.(interface {

@@ -33,6 +33,7 @@ type simulatedBinance struct {
 	*cexaccount.Service
 	spots, hedges, withdrawals atomic.Int32
 	limitCents                 atomic.Int64
+	preparations               atomic.Int32
 }
 
 func (*simulatedBinance) Enabled() bool                       { return true }
@@ -79,9 +80,15 @@ func (s *simulatedBinance) WithdrawSpotToLND(_ context.Context, _ string, _ floa
 
 func simulateBinance(t *testing.T, ask float64, tick string, dropResponse bool) *simulatedBinance {
 	t.Helper()
+	return simulateBinanceWithBlock(t, ask, tick, dropResponse, "")
+}
+
+func simulateBinanceWithBlock(t *testing.T, ask float64, tick string, dropResponse bool, blockedAt string) *simulatedBinance {
+	t.Helper()
 	t.Setenv("BINANCE_SPOT_MAX_SLIPPAGE_PCT", "1.5")
 	s := &simulatedBinance{}
 	var executed atomic.Int64
+	var postedID atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		q := r.URL.Query()
@@ -100,6 +107,7 @@ func simulateBinance(t *testing.T, ask float64, tick string, dropResponse bool) 
 		case "/api/v3/order", "/api/v3/myTrades":
 			if r.Method == http.MethodPost {
 				s.spots.Add(1)
+				postedID.Store(q.Get("newClientOrderId"))
 				price, _ := strconv.ParseFloat(q.Get("price"), 64)
 				amount, _ := strconv.ParseFloat(q.Get("quantity"), 64)
 				if q.Get("type") != "LIMIT" || q.Get("timeInForce") != "IOC" || q.Get("side") != "BUY" || q.Get("newClientOrderId") == "" || price < ask || q.Get("signature") == "" {
@@ -114,12 +122,12 @@ func simulateBinance(t *testing.T, ask float64, tick string, dropResponse bool) 
 				}
 			}
 			amount := float64(executed.Load()) / 1e8
-			fills := []map[string]any{{"price": fmt.Sprintf("%.2f", ask), "qty": fmt.Sprintf("%.8f", amount), "commission": "0.00", "commissionAsset": "EUR", "tradeId": 11, "orderId": 123, "id": 11}}
+			fills := []map[string]any{{"price": fmt.Sprintf("%.2f", ask), "qty": fmt.Sprintf("%.8f", amount), "commission": "0.00", "commissionAsset": "EUR", "tradeId": 11, "isBuyer": true, "symbol": "BTCEUR", "orderId": 123, "id": 11}}
 			if r.URL.Path == "/api/v3/myTrades" {
 				respond(fills)
 				return
 			}
-			respond(map[string]any{"symbol": "BTCEUR", "orderId": 123, "clientOrderId": "tf-1-s1", "status": "FILLED", "executedQty": fmt.Sprintf("%.8f", amount), "cummulativeQuoteQty": fmt.Sprintf("%.8f", amount*ask), "fills": fills})
+			respond(map[string]any{"symbol": "BTCEUR", "orderId": 123, "clientOrderId": postedID.Load(), "side": "BUY", "origQty": fmt.Sprintf("%.8f", amount), "status": "FILLED", "executedQty": fmt.Sprintf("%.8f", amount), "cummulativeQuoteQty": fmt.Sprintf("%.8f", amount*ask), "fills": fills})
 		case "/fapi/v1/positionSide/dual":
 			fmt.Fprint(w, `{"dualSidePosition":false}`)
 		case "/fapi/v1/multiAssetsMargin":
@@ -132,17 +140,45 @@ func simulateBinance(t *testing.T, ask float64, tick string, dropResponse bool) 
 			fmt.Fprint(w, `[{"asset":"USDT","availableBalance":"1000"}]`)
 		case "/fapi/v3/positionRisk":
 			if s.hedges.Load() == 0 {
+				if blockedAt == "risk" {
+					fmt.Fprint(w, `[{"symbol":"BTCUSDT","positionAmt":"0","openOrderInitialMargin":"22.0"}]`)
+					return
+				}
 				fmt.Fprint(w, "[]")
 			} else {
 				fmt.Fprint(w, `[{"symbol":"BTCUSDT","positionAmt":"-0.01","entryPrice":"60000"}]`)
 			}
 		case "/api/v3/account":
 			fmt.Fprint(w, `{"uid":4242,"canTrade":true,"canWithdraw":true,"canDeposit":true,"balances":[{"asset":"EUR","free":"10000","locked":"0"}]}`)
+		case "/fapi/v1/openOrders", "/fapi/v1/openAlgoOrders":
+			if q.Get("symbol") != "BTCUSDT" {
+				t.Error("wrong symbol for open orders")
+			}
+			if blockedAt == r.URL.Path {
+				fmt.Fprint(w, `[{"symbol":"BTCUSDT"}]`)
+				return
+			}
+			fmt.Fprint(w, "[]")
 		case "/fapi/v1/marginType":
+			s.preparations.Add(1)
+			if blockedAt == "margin" {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"code":-4047,"msg":"Margin type cannot be changed if there exists open orders."}`)
+				return
+			}
 			fmt.Fprint(w, `{"code":200,"msg":"success"}`)
 		case "/fapi/v1/leverage":
-			fmt.Fprint(w, `{"symbol":"BTCUSDT","leverage":10,"maxNotionalValue":"1000000"}`)
+			lev := q.Get("leverage")
+			if blockedAt == "leverage" {
+				lev = "100"
+			}
+			fmt.Fprintf(w, `{"symbol":"BTCUSDT","leverage":%s,"maxNotionalValue":"1000000"}`, lev)
 		case "/fapi/v1/order":
+			if blockedAt != "" && r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"code":-2013,"msg":"Order does not exist."}`)
+				return
+			}
 			if r.Method == http.MethodPost {
 				s.hedges.Add(1)
 				if q.Get("symbol") != "BTCUSDT" || q.Get("side") != "SELL" {
@@ -205,7 +241,7 @@ func TestBinanceSimulationRoboSats(t *testing.T) {
 			svc := simulateBinance(t, tc.ask, tc.tick, false)
 			tf := New(svc, r).WithTradeLimits(db.TradeLimits{MaxBTC: .02}).WithHedgelessExecution(&fakeHedgelessDEX{}, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
 			err := tf.CheckFeasibility(t.Context(), o, &pretrade.Report{})
-			if (err == nil) != tc.wantBuy || svc.spots.Load() != 0 {
+			if (err == nil) != tc.wantBuy || svc.spots.Load() != 0 || svc.preparations.Load() != 0 {
 				t.Fatalf("preview err=%v, orders=%d", err, svc.spots.Load())
 			}
 			err = tf.runRoboSatsJob(t.Context(), r, r.job)

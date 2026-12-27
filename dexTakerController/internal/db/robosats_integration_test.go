@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,7 +65,7 @@ func TestRoboSatsAtomicAdmissionPostgres(t *testing.T) {
 	if dir == "" {
 		dir = "../../../dexUnifiedApi/db/migrations"
 	}
-	for _, name := range []string{"20260916100000_robosats_execution_state.sql", "20260917090100_robosats_durable_admission.sql"} {
+	for _, name := range []string{"../schema/30_submarine_swaps.sql", "20260916100000_robosats_execution_state.sql", "20260917090100_robosats_durable_admission.sql"} {
 		raw, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)
@@ -261,9 +262,36 @@ func TestRoboSatsAtomicAdmissionPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.AbortUnspentRoboSats(ctx, unused, "expired before submission"); err != nil {
+	if err := repo.SetRoboSatsJob(ctx, unused, "running", ""); err != nil {
 		t.Fatal(err)
 	}
+	if err := gdb.Exec("UPDATE transactions SET status=? WHERE id=?", StatusHedgelessTradeStarted, unused).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := gdb.Exec("INSERT INTO liquidity_reservations(id,trade_id,state,expires_at) VALUES (?,?,'active',now()+interval '1 hour')", fmt.Sprintf("trade-%d", unused), unused).Error; err != nil {
+		t.Fatal(err)
+	}
+	assertReservation := func(want string) {
+		t.Helper()
+		var state string
+		if err := gdb.Raw("SELECT state FROM liquidity_reservations WHERE trade_id=?", unused).Scan(&state).Error; err != nil || state != want {
+			t.Fatalf("reservation %q, want %q: %v", state, want, err)
+		}
+	}
+	if err := gdb.Exec("INSERT INTO submarine_swaps(id,trade_id,state,lockup_txid,lightning_output_sat,lockup_amount_sat) VALUES ('check',?, 'funding_pending', 'lockup',1000,1030)", unused).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.AbortUnspentRoboSats(ctx, unused, "uncertain funding"); err == nil {
+		t.Fatal("retired a potentially funded swap")
+	}
+	assertReservation("active")
+	if err := gdb.Exec("DELETE FROM submarine_swaps WHERE trade_id=?", unused).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.AbortUnspentRoboSats(ctx, unused, "preparation stopped before submission"); err != nil {
+		t.Fatal(err)
+	}
+	assertReservation("released")
 	retired, err := repo.GetTransaction(unused)
 	if err != nil || !retired.TransactionComplete || retired.BTCPoolRefillStatus != "restored" {
 		t.Fatalf("unused job still active: %+v %v", retired, err)

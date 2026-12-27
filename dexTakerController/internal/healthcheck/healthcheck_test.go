@@ -452,7 +452,7 @@ func TestVerifyBisqPositionTakenUsesOneFetchAndPrioritizesFailure(t *testing.T) 
 
 func bisqReleasedTransaction(t *testing.T, persistedReleaseTxID string) *db.Transaction {
 	t.Helper()
-	execution := map[string]any{"exchange": "bisq", "trade_id": "trade-1"}
+	execution := map[string]any{"exchange": "bisq", "trade_id": "trade-1", "deposit_tx_id": "deposit-1"}
 	if persistedReleaseTxID != "" {
 		execution["release_tx_id"] = persistedReleaseTxID
 	}
@@ -471,12 +471,12 @@ func bisqReleasedTransaction(t *testing.T, persistedReleaseTxID string) *db.Tran
 func TestRunWaitsForMinedBisqPayout(t *testing.T) {
 	tx := bisqReleasedTransaction(t, "")
 	store := &fakeTransactionStore{transactions: []db.Transaction{*tx}}
-	source := &fakeBisqPositionSource{trade: &bisq.Trade{
-		TradeID:           "trade-1",
+	source := &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1",
+
 		IsPayoutPublished: true,
 		PayoutTxID:        "payout-1",
 	}}
-	chain := &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{
+	chain := &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{InputTxIDs: []string{"deposit-1"},
 		TxID:        "payout-1",
 		StatusLabel: "mempool",
 	}}
@@ -526,8 +526,8 @@ func TestRunWaitsForMinedBisqPayout(t *testing.T) {
 func TestVerifyBisqPositionReleasedAcceptsConfirmedMatchingPayout(t *testing.T) {
 	tx := bisqReleasedTransaction(t, "PAYOUT-1")
 	store := &fakeTransactionStore{}
-	source := &fakeBisqPositionSource{trade: &bisq.Trade{Phase: "WITHDRAWN", PayoutTxID: "payout-1"}}
-	chain := &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{
+	source := &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", Phase: "WITHDRAWN", PayoutTxID: "payout-1"}}
+	chain := &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{InputTxIDs: []string{"deposit-1"},
 		TxID:          "payout-1",
 		Confirmed:     true,
 		Confirmations: 3,
@@ -558,11 +558,11 @@ func TestVerifyBisqPositionReleasedWaitsForCompleteEvidence(t *testing.T) {
 		trade  *bisq.Trade
 		status *bitcoin.TxStatus
 	}{
-		{name: "payout not published", trade: &bisq.Trade{Phase: "FIAT_RECEIVED", PayoutTxID: "payout-1"}},
-		{name: "payout txid missing", trade: &bisq.Trade{IsPayoutPublished: true}},
-		{name: "chain transaction missing", trade: &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "payout-1"}},
-		{name: "chain transaction not found", trade: &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "payout-1"}, status: &bitcoin.TxStatus{TxID: "payout-1", StatusLabel: "not_found"}},
-		{name: "unexpected chain status", trade: &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "payout-1"}, status: &bitcoin.TxStatus{TxID: "payout-1", StatusLabel: "unknown"}},
+		{name: "payout not published", trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", Phase: "FIAT_RECEIVED", PayoutTxID: "payout-1"}},
+		{name: "payout txid missing", trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", IsPayoutPublished: true}},
+		{name: "chain transaction missing", trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", IsPayoutPublished: true, PayoutTxID: "payout-1"}},
+		{name: "chain transaction not found", trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", IsPayoutPublished: true, PayoutTxID: "payout-1"}, status: &bitcoin.TxStatus{TxID: "payout-1", StatusLabel: "not_found"}},
+		{name: "unexpected chain status", trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", IsPayoutPublished: true, PayoutTxID: "payout-1"}, status: &bitcoin.TxStatus{TxID: "payout-1", StatusLabel: "unknown"}},
 	}
 
 	for _, test := range tests {
@@ -601,7 +601,7 @@ func TestVerifyBisqPositionReleasedPropagatesLookupErrors(t *testing.T) {
 		store := &fakeTransactionStore{}
 		h := &HealthChecker{
 			repo: store,
-			bisq: &fakeBisqPositionSource{trade: &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "payout-1"}},
+			bisq: &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", IsPayoutPublished: true, PayoutTxID: "payout-1"}},
 			btc:  &fakeBitcoinTransactionSource{err: errors.New("chain API unavailable")},
 		}
 		if err := h.verifyBisqPositionReleased(context.Background(), bisqReleasedTransaction(t, "")); err == nil {
@@ -615,7 +615,7 @@ func TestVerifyBisqPositionReleasedPropagatesLookupErrors(t *testing.T) {
 	t.Run("missing trade metadata", func(t *testing.T) {
 		tx := bisqReleasedTransaction(t, "")
 		tx.DexOfferCreation = nil
-		h := &HealthChecker{bisq: &fakeBisqPositionSource{trade: &bisq.Trade{}}}
+		h := &HealthChecker{bisq: &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1"}}}
 		if err := h.verifyBisqPositionReleased(context.Background(), tx); err == nil {
 			t.Fatal("expected missing trade metadata error")
 		}
@@ -630,12 +630,12 @@ func TestVerifyBisqPositionReleasedAnomaliesAreDeduplicated(t *testing.T) {
 	}{
 		{
 			name:  "trade failure",
-			trade: &bisq.Trade{HasFailed: true, ErrorMessage: "payout failed"},
+			trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", HasFailed: true, ErrorMessage: "payout failed"},
 		},
 		{
 			name:          "payout txid mismatch",
 			persistedTxID: "old-payout",
-			trade:         &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "new-payout"},
+			trade:         &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", IsPayoutPublished: true, PayoutTxID: "new-payout"},
 		},
 	}
 
@@ -670,7 +670,7 @@ func TestVerifyBisqPositionReleasedDoesNotConsumeDisabledAnomaly(t *testing.T) {
 	notifier := &fakeAnomalyNotifier{}
 	h := &HealthChecker{
 		repo:    &fakeTransactionStore{},
-		bisq:    &fakeBisqPositionSource{trade: &bisq.Trade{HasFailed: true, ErrorMessage: "payout failed"}},
+		bisq:    &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", HasFailed: true, ErrorMessage: "payout failed"}},
 		btc:     &fakeBitcoinTransactionSource{},
 		anomaly: notifier,
 	}
@@ -691,7 +691,7 @@ func TestVerifyBisqPositionReleasedRetriesFailedAnomalyDelivery(t *testing.T) {
 	notifier := &fakeAnomalyNotifier{enabled: true, err: errors.New("telegram unavailable")}
 	h := &HealthChecker{
 		repo:    &fakeTransactionStore{},
-		bisq:    &fakeBisqPositionSource{trade: &bisq.Trade{HasFailed: true, ErrorMessage: "payout failed"}},
+		bisq:    &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", HasFailed: true, ErrorMessage: "payout failed"}},
 		btc:     &fakeBitcoinTransactionSource{},
 		anomaly: notifier,
 	}
@@ -713,7 +713,7 @@ func TestVerifyBisqPositionReleasedRejectsDifferentChainTxID(t *testing.T) {
 	store := &fakeTransactionStore{}
 	h := &HealthChecker{
 		repo:    store,
-		bisq:    &fakeBisqPositionSource{trade: &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "payout-1"}},
+		bisq:    &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "trade-1", DepositTxID: "deposit-1", IsPayoutPublished: true, PayoutTxID: "payout-1"}},
 		btc:     &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{TxID: "other-payout", StatusLabel: "mempool"}},
 		anomaly: notifier,
 	}

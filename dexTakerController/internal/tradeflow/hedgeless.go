@@ -93,6 +93,7 @@ type refillAttempt struct {
 	Spot         *cexaccount.SpotOrderResult `json:"spot,omitempty"`
 	Withdrawal   *WithdrawalResult           `json:"withdrawal,omitempty"`
 	CreatedAt    time.Time                   `json:"created_at"`
+	SpotBoughtAt time.Time                   `json:"spot_bought_at,omitzero"`
 }
 
 type refillDetails struct {
@@ -210,9 +211,7 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	if err := tf.pinFiatAccount(ctx, &order); err != nil {
 		return nil, err
 	}
-	if report.SwapRequired {
-		order.SwapOverheadSat = max(0, report.ExpectedLockupSat+report.EstimatedFundingFeeSat-report.SwapShortfallSat)
-	}
+	order.SwapOverheadSat = swapOverheadSat(report)
 	plannedBuy, err := tf.plannedSpot(ctx, order, report)
 	if err != nil {
 		return nil, err
@@ -254,15 +253,24 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	}
 	if report.SwapRequired {
 		reservationID := fmt.Sprintf("trade-%d", txID)
+		queuedRobo := order.TransactionID > 0 && isRoboOrder(order)
 		if tf.liquidity == nil {
+			if queuedRobo {
+				return nil, fmt.Errorf("%w: submarine swap execution is not configured", errRoboPreparationUnspent)
+			}
 			_ = markHedgelessPreparationFailed(tf.store, txID, "submarine swap is required but execution is not configured")
 			return nil, fmt.Errorf("tradeflow: submarine swap is required but execution is not configured")
 		}
 		if err := tf.liquidity.EnsureOutbound(execCtx, reservationID, txID, report); err != nil {
-			if liquidityPreparationFundsMayHaveMoved(err) {
+			var prepErr *LiquidityPreparationError
+			known := errors.As(err, &prepErr)
+			if (known && prepErr.FundsMayHaveMoved) || (queuedRobo && !known) {
 				_ = markLiquidityPreparationNeedsReview(tf.store, txID, err.Error())
 				tf.notifyNeedsReview(txID, order.Dex, string(db.StatusLiquidityPreparationNeedsReview), "Hedgeless liquidity preparation needs review", err.Error())
 			} else {
+				if queuedRobo {
+					return nil, fmt.Errorf("%w: %w", errRoboPreparationUnspent, err)
+				}
 				_ = tf.liquidity.Release(context.WithoutCancel(execCtx), reservationID)
 				_ = markHedgelessPreparationFailed(tf.store, txID, err.Error())
 			}
@@ -677,6 +685,11 @@ func waitForBisqFunding(ctx context.Context, resolver directBalanceResolver, exc
 
 func (tf *TradeFlow) startRefill(ctx context.Context, txID uint, order Order, preTrade pretrade.Params, lndAddress string, amountBTC float64, attempt int) (*cexaccount.SpotOrderResult, *WithdrawalResult, error) {
 	hc := tf.svc.(hedgelessCEX)
+	budget, err := spotBudget(order, amountBTC)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, err)
+	}
+	preTrade.SpotBudget = budget
 	entry := refillAttempt{Attempt: attempt, RequestedBTC: amountBTC, CreatedAt: time.Now().UTC()}
 	// Persist intent before the market order. Market buys have no portable
 	// idempotency guarantee, so a timeout in this state is routed to manual review
@@ -690,11 +703,7 @@ func (tf *TradeFlow) startRefill(ctx context.Context, txID uint, order Order, pr
 	if preTrade.QuotedReferencePrice <= 0 {
 		preTrade.QuotedReferencePrice = quotedReferencePrice(order)
 	}
-	budget, err := spotBudget(order, amountBTC)
-	if err != nil {
-		return nil, nil, err
-	}
-	preTrade.SpotBudget = budget
+
 	spot, err := hc.MarketBuyBTCForRefill(ctx, amountBTC, preTrade)
 	if err != nil {
 		return nil, nil, err
@@ -929,6 +938,9 @@ func appendRefillAttempt(store transactionStore, id uint, address string, attemp
 }
 
 func replaceLastRefillAttempt(store transactionStore, id uint, address string, attempt refillAttempt, status string) error {
+	if status == refillSpotBought && attempt.SpotBoughtAt.IsZero() {
+		attempt.SpotBoughtAt = time.Now().UTC()
+	}
 	// All receipt and status changes are written together. This prevents recovery
 	// from seeing (for example) withdrawal_initiated without its withdrawal ID.
 	return mutateRow(store, id, func(tx *db.Transaction) {
@@ -1067,7 +1079,7 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 				}
 			}
 		}
-		if time.Since(tx.UpdatedAt) >= refillRecoveryGrace {
+		if len(details.Attempts) == 0 || time.Since(details.Attempts[len(details.Attempts)-1].CreatedAt) >= refillRecoveryGrace {
 			return parkRefillReview("refill spot-buy outcome remained ambiguous after recovery grace period")
 		}
 		return nil
@@ -1105,19 +1117,15 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 			if escrow <= 0 || escrow > dexaccount.BTCToSats(deficit) || session.Request.BondFeeSat < 0 || session.Request.EscrowFeeSat < 0 || fees < 0 || fees > rc.order.RoutingFeeAllowanceSat {
 				return parkRefillReview("RoboSats escrow or fee accounting exceeded approved refill bounds")
 			}
-			deficit = float64(escrow+fees) / 1e8
-			if rc.order.SwapOverheadSat > 0 {
-				deficit += float64(rc.order.SwapOverheadSat) / 1e8
-			}
+			deficit, err = tf.normalizedRoboRefill(ctx, rc.order, escrow, fees, rc.order.SwapOverheadSat)
+		} else {
+			deficit, err = tf.normalizedPurchase(ctx, rc.order, deficit)
 		}
-		deficit += rc.order.CEXWithdrawalFeeBTC
-		deficit += spotFeeReserveBTC(rc.order, deficit)
-		if normalizer, ok := tf.svc.(spotSizeNormalizer); ok {
-			normalized, normErr := normalizer.NormalizeSpotSize(ctx, rc.order.Provider, rc.order.FiatCurrency, deficit)
-			if normErr != nil {
-				return parkRefillReview(fmt.Sprintf("normalize refill spot size: %v", normErr))
-			}
-			deficit = normalized
+		if err != nil {
+			return parkRefillReview(fmt.Sprintf("normalize refill spot size: %v", err))
+		}
+		if err = tf.checkSpotSize(ctx, rc.order, deficit); err != nil {
+			return parkRefillReview(err.Error())
 		}
 		if details.LNDAddress == "" {
 			details.LNDAddress = rc.lndAddr
@@ -1125,11 +1133,14 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 		if deficit <= 0 || strings.TrimSpace(details.LNDAddress) == "" {
 			return parkRefillReview("refill deficit or LND refill address is missing")
 		}
-		_, _, err := tf.startRefill(ctx, tx.ID, rc.order, pretrade.Params{
+		_, _, err = tf.startRefill(ctx, tx.ID, rc.order, pretrade.Params{
 			Provider: rc.order.Provider, FiatCurrency: rc.order.FiatCurrency, RequiredCapital: rc.order.RequiredCapital,
 			TradeMode: rc.order.TradeMode, Dex: rc.order.Dex, PaymentMethod: rc.order.PaymentMethod,
 			QuotedReferencePrice: quotedReferencePrice(rc.order),
 		}, details.LNDAddress, deficit, 1)
+		if errors.Is(err, cexaccount.ErrSpotNotSubmitted) {
+			return parkRefillReview(err.Error())
+		}
 		return err
 	}
 	if len(details.Attempts) == 0 {
@@ -1140,11 +1151,16 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 	if tx.BTCPoolRefillStatus == refillSpotBought {
 		// The process may have died between CEX withdrawal submission and receipt
 		// persistence. Search by the stable ID and never resubmit on a miss.
-		if time.Since(tx.UpdatedAt) < refillRecoveryGrace {
-			return nil
-		}
 		if !spotMatchesOrder(last.Spot, last.RequestedBTC) {
 			return parkRefillReview("refill spot fill does not match requested BTC")
+		}
+		boughtAt := last.SpotBoughtAt
+		if boughtAt.IsZero() {
+			// Older receipts only recorded the attempt start.
+			boughtAt = last.CreatedAt
+		}
+		if time.Since(boughtAt) < refillRecoveryGrace {
+			return nil
 		}
 		withdrawAmountBTC, err := spotWithdrawal(last.Spot, rc.order)
 		if err != nil {

@@ -7,6 +7,8 @@ import (
 	"log"
 	"sync"
 	"time"
+
+	lnd "dexTakerController/internal/wallethub"
 )
 
 const (
@@ -38,7 +40,9 @@ type Provider interface {
 	Refund(context.Context, string) error
 }
 type Wallet interface {
-	SendOnChain(context.Context, string, int64, int64) (string, error)
+	PrepareFunding(context.Context, string, uint64, uint64, uint64, time.Time) (*lnd.PreparedFunding, error)
+	PublishPreparedFundingWithLabel(context.Context, lnd.PreparedFunding, string, time.Time) error
+	ReleasePreparedFunding(context.Context, lnd.PreparedFunding)
 }
 type Sealer interface{ Seal(string) ([]byte, error) }
 type Revalidator func(context.Context, Quote) error
@@ -55,7 +59,7 @@ type Store interface {
 	ReleaseReservation(context.Context, string) error
 	FinalizeReservation(context.Context, string, time.Time) error
 	Create(context.Context, Record, []byte) error
-	MarkFundingPending(context.Context, string) error
+	MarkFundingPending(context.Context, string, string) error
 	MarkFunded(context.Context, string, string) error
 	SetState(context.Context, string, string) error
 	Incomplete(context.Context) ([]Record, error)
@@ -88,6 +92,12 @@ func (c *Coordinator) claim(id string) bool {
 func (c *Coordinator) unclaim(id string) { c.active.Delete(id) }
 
 func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID uint, outputSat, requiredOutboundSat, availableOutboundSat, inboundSat, onchainSat int64) (Record, error) {
+	return c.ExecuteWithinBudget(ctx, reservationID, tradeID, outputSat, requiredOutboundSat, availableOutboundSat, inboundSat, onchainSat, 0)
+}
+
+// ExecuteWithinBudget caps a refreshed quote at the original preview's total
+// on-chain cost. Zero means the relay has no prior quote for this shortfall.
+func (c *Coordinator) ExecuteWithinBudget(ctx context.Context, reservationID string, tradeID uint, outputSat, requiredOutboundSat, availableOutboundSat, inboundSat, onchainSat, budgetSat int64) (Record, error) {
 	if c.Provider == nil || c.Wallet == nil || c.Store == nil || c.Sealer == nil {
 		return Record{}, fmt.Errorf("submarine swap execution is not configured")
 	}
@@ -141,6 +151,12 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	if err = quote.Validate(time.Now(), maxFeeSat, maxFeePPM); err != nil {
 		return Record{}, err
 	}
+	if quote.LightningOutputSat != outputSat || quote.FundingTxFeeSat <= 0 || quote.LockupAmountSat-outputSat != quote.ServiceFeeSat+quote.MinerFeeSat {
+		return Record{}, fmt.Errorf("swap quote does not match requested output or itemized fees")
+	}
+	if budgetSat < 0 || (budgetSat > 0 && quote.LockupAmountSat+quote.FundingTxFeeSat > budgetSat) {
+		return Record{}, fmt.Errorf("swap exceeds previewed lockup and funding budget")
+	}
 	if inboundSat < outputSat {
 		return Record{}, fmt.Errorf("insufficient reserved inbound liquidity")
 	}
@@ -179,7 +195,34 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	if err != nil {
 		return Record{}, fmt.Errorf("encrypt Boltz rescue material: %w", err)
 	}
+	rate := quote.FundingSatPerVByte
+	if rate <= 0 {
+		rate = c.SatPerVByte
+	}
+	if rate <= 0 {
+		rate = DefaultSatPerVByte
+	}
+	funding, err := c.Wallet.PrepareFunding(ctx, prepared.LockupAddress, uint64(quote.LockupAmountSat), uint64(quote.FundingTxFeeSat), uint64(rate), quote.ExpiresAt)
+	if err != nil {
+		return Record{}, fmt.Errorf("prepare Boltz lockup: %w", err)
+	}
+	if funding == nil {
+		return Record{}, fmt.Errorf("missing prepared Boltz lockup")
+	}
+	publishAttempted := false
+	defer func() {
+		if !publishAttempted {
+			c.Wallet.ReleasePreparedFunding(ctx, *funding)
+		}
+	}()
+	if funding.TxID == "" || funding.RawTx == "" || funding.Address != prepared.LockupAddress || funding.AmountSats != uint64(quote.LockupAmountSat) || funding.FeeSats == 0 || funding.FeeSats > uint64(quote.FundingTxFeeSat) {
+		return Record{}, fmt.Errorf("prepared Boltz lockup does not match destination, amount or funding fee budget")
+	}
+	quote.FundingTxFeeSat = int64(funding.FeeSats)
 	now := time.Now().UTC()
+	if err := quote.Validate(now, maxFeeSat, maxFeePPM); err != nil {
+		return Record{}, err
+	}
 	rec := Record{ID: prepared.ID, ReservationID: reservationID, TradeID: tradeID, Strategy: StrategySubmarineSwap, State: StatePrepared, LightningOutputSat: quote.LightningOutputSat, LockupAmountSat: quote.LockupAmountSat, InvoiceHash: prepared.InvoiceHash, ServiceFeeSat: quote.ServiceFeeSat, MinerFeeSat: quote.MinerFeeSat + quote.FundingTxFeeSat, QuoteExpiresAt: quote.ExpiresAt, CreatedAt: now, UpdatedAt: now}
 	if !c.claim(prepared.ID) {
 		keepReservation = true
@@ -197,26 +240,25 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	// A conflicting worker may already own the lockup. Never release its
 	// reservation on a failed or ambiguous funding claim.
 	keepReservation = true
-	if err = c.Store.MarkFundingPending(ctx, prepared.ID); err != nil {
+	if err = c.Store.MarkFundingPending(ctx, prepared.ID, funding.TxID); err != nil {
 		return rec, &ExecutionError{Stage: "funding_claim", FundsMayHaveMoved: true, Err: fmt.Errorf("claim swap funding: %w", err)}
 	}
-	rate := quote.FundingSatPerVByte
-	if rate <= 0 {
-		rate = c.SatPerVByte
-	}
-	if rate <= 0 {
-		rate = DefaultSatPerVByte
-	}
-	txid, err := c.Wallet.SendOnChain(ctx, prepared.LockupAddress, quote.LockupAmountSat, rate)
+	rec.State = StateFundingPending
+	rec.LockupTxID = funding.TxID
+	publishAttempted = true
+	err = c.Wallet.PublishPreparedFundingWithLabel(ctx, *funding, "boltz-lockup", quote.ExpiresAt)
 	if err != nil {
-		_ = c.Store.SetState(context.WithoutCancel(ctx), prepared.ID, StateNeedsReview)
+		rec.State = StateNeedsReview
+		if saveErr := c.Store.SetState(context.WithoutCancel(ctx), prepared.ID, StateNeedsReview); saveErr != nil {
+			err = errors.Join(err, saveErr)
+		}
 		return rec, &ExecutionError{Stage: "lockup_broadcast", FundsMayHaveMoved: true, Err: fmt.Errorf("fund Boltz lockup: %w", err)}
 	}
-	if err = c.Store.MarkFunded(ctx, prepared.ID, txid); err != nil {
+	if err = c.Store.MarkFunded(ctx, prepared.ID, funding.TxID); err != nil {
 		return rec, &ExecutionError{Stage: "funding_receipt", FundsMayHaveMoved: true, Err: err}
 	}
 	rec.State = StateFunded
-	rec.LockupTxID = txid
+
 	if err = c.wait(ctx, &rec); err != nil {
 		if rec.State == StateFunded && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			return rec, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Pending: true, Err: fmt.Errorf("%w: %v", ErrSettlementPending, err)}

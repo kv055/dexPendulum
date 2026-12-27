@@ -1406,6 +1406,7 @@ func TestHedgeShortByOneLotDoesNotAdvance(t *testing.T) {
 func (*fakeStore) LockExecution(context.Context) (func(), error)       { return func() {}, nil }
 func (*fakeStore) BeginTrade(context.Context, float64) (func(), error) { return func() {}, nil }
 
+func (*fakeService) PrepareHedge(context.Context, pretrade.Params) error         { return nil }
 func (*fakeService) CheckHedgeInstrument(context.Context, string, float64) error { return nil }
 func (*fakeService) CheckBinanceWithdrawal(context.Context, float64, float64, float64) error {
 	return nil
