@@ -25,6 +25,7 @@ import (
 // Client is the LND REST client.
 type Client struct {
 	host                        string
+	coreReadyURL                string
 	macaroon                    string
 	httpClient                  *http.Client
 	walletJustInitialized       bool
@@ -52,6 +53,9 @@ type initWalletRequest struct {
 
 // InitConfig contains optional wallet initialization material for LND.
 type InitConfig struct {
+	// CoreReadyURL is the optional RPC proxy readiness endpoint, separate
+	// from LND REST. Standalone setups without the proxy leave it empty.
+	CoreReadyURL string
 	// CipherSeedMnemonic is the cipher seed mnemonic value for the init config.
 	CipherSeedMnemonic []string
 	// AEZEEDPassphrase is the aezeedpassphrase value for the init config.
@@ -86,7 +90,7 @@ func New(
 		return nil, fmt.Errorf("building HTTP client: %w", err)
 	}
 
-	c := &Client{host: host, httpClient: httpClient}
+	c := &Client{host: host, httpClient: httpClient, coreReadyURL: strings.TrimSpace(initCfg.CoreReadyURL)}
 
 	// Load macaroon if it exists already (won't exist on very first boot
 	// until after initwallet completes).
@@ -428,6 +432,9 @@ func (c *Client) handleWalletState(
 
 		switch state {
 		case "NON_EXISTING":
+			if err := c.checkCoreReady(ctx); err != nil {
+				return err
+			}
 			cfg := initCfg
 			if cfg.HasRestoreSecret() {
 				fmt.Println("lnd: no wallet found, restoring from supplied wallet secret...")
@@ -619,7 +626,7 @@ func (c *Client) waitReadyReunlocking(ctx context.Context, password string) erro
 				fmt.Printf("lnd: wallet LOCKED again while waiting for RPC (LND restarted?), re-unlocking (attempt %d/%d per %s)\n",
 					len(attempts), reunlockMaxPerWindow, reunlockWindow)
 				if err := c.unlockWallet(ctx, password); err != nil {
-					if isInvalidPasswordError(err) {
+					if errors.Is(err, errCoreUnavailable) || isInvalidPasswordError(err) {
 						return fmt.Errorf("re-unlocking wallet: %w", err)
 					}
 					fmt.Printf("lnd: re-unlock failed: %v; next attempt in >= %s\n", err, backoff)
@@ -686,7 +693,41 @@ func ProbeState(ctx context.Context, host, tlsCertPath string) (string, error) {
 	return c.getState(ctx)
 }
 
+var errCoreUnavailable = errors.New("waiting for Bitcoin Core RPC before LND wallet initialization or unlock")
+
+// LND exits after unlock if its chain backend is unreachable. Let the
+// bootstrap supervisor retry the cached probe instead of restarting LND.
+// Never send LND credentials or follow redirects to another endpoint.
+func (c *Client) checkCoreReady(ctx context.Context) error {
+	if c.coreReadyURL == "" {
+		return nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.coreReadyURL, nil)
+	if err != nil {
+		return fmt.Errorf("%w: invalid readiness URL", errCoreUnavailable)
+	}
+	client := http.Client{
+		Timeout:       3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: readiness probe unreachable", errCoreUnavailable)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w: readiness HTTP %d", errCoreUnavailable, resp.StatusCode)
+	}
+	return nil
+}
+
 func (c *Client) unlockWallet(ctx context.Context, password string) error {
+	if err := c.checkCoreReady(ctx); err != nil {
+		return err
+	}
 	req := unlockRequest{
 		WalletPassword: base64.StdEncoding.EncodeToString([]byte(password)),
 	}
