@@ -180,14 +180,20 @@ func EnsureAppRoles(admin *DB, cfg RoleBootstrapConfig) error {
 	if err := ReconcileTransactionPrivileges(admin); err != nil {
 		return err
 	}
-	if err := ensureGrafanaRORole(admin, cfg); err != nil {
-		return err
-	}
-	if err := ensureMonitorPublicRole(admin, cfg); err != nil {
+	if err := ReconcileReadOnlyRoles(admin, cfg); err != nil {
 		return err
 	}
 	dropRetiredRoles(admin)
 	return nil
+}
+
+// ReconcileReadOnlyRoles applies the column allowlists to the current schema.
+// The migration command defers these grants until the new columns exist.
+func ReconcileReadOnlyRoles(admin *DB, cfg RoleBootstrapConfig) error {
+	if err := ensureGrafanaRORole(admin, cfg); err != nil {
+		return err
+	}
+	return ensureMonitorPublicRole(admin, cfg)
 }
 
 // ReconcileTransactionPrivileges narrows write privileges on public.transactions

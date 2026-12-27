@@ -678,6 +678,9 @@ services:
       # The manual LND health check uses this same in-network proxy and credentials
       # as LND, so it validates the actual configured pruned Bitcoin Core node.
       - LND_BITCOIND_RPC_URL=http://bitcoind-rpc-proxy:8332
+      # Use the proxy's cached authenticated Core probe before unlocking.
+      # Keep process health separate so Core outages don't block deployment.
+      - LND_BITCOIND_READY_URL=http://bitcoind-rpc-proxy:9332/readyz
       - LND_BITCOIND_RPCUSER=${LND_BITCOIND_RPCUSER}
       - LND_BITCOIND_RPCPASS=${LND_BITCOIND_RPCPASS}
       # One-shot operator escape hatch to create a separate empty wallet while

@@ -46,7 +46,8 @@ func TestMigrateDatabaseLifecycle(t *testing.T) {
 	t.Setenv("POSTGRES_MONITOR_PASSWORD", "test-monitor")
 	t.Setenv("POSTGRES_TAKER_CONTROLLER_PASSWORD", "test-mm")
 	t.Setenv("POSTGRES_FIAT_CONTROLLER_PASSWORD", "test-fiat")
-	t.Setenv("POSTGRES_GRAFANA_RO_PASSWORD", "")
+	t.Setenv("POSTGRES_GRAFANA_RO_PASSWORD", "test-grafana")
+	t.Setenv("POSTGRES_MONITOR_PUBLIC_PASSWORD", "test-public")
 	setPassword("test-unified")
 
 	// Ordinary startup can bootstrap roles, but must not apply schema.
@@ -63,6 +64,31 @@ func TestMigrateDatabaseLifecycle(t *testing.T) {
 	}
 	admin.Close()
 	app.Close()
+
+	// Reproduce an upgrade from the pre-settlement schema in this disposable
+	// database. Grafana is already configured when the migration starts.
+	if err := runMigrate(); err != nil {
+		t.Fatalf("fresh migration: %v", err)
+	}
+	previous, err := dbutil.Open(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer previous.Close()
+	if _, err := previous.Exec(`ALTER TABLE transactions DROP COLUMN realized_at, DROP COLUMN realized_settlement;
+		DELETE FROM migration_migrations WHERE filename = '20261227011500_realized_settlement.sql'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := runMigrate(); err != nil {
+		t.Fatalf("upgrade with Grafana enabled: %v", err)
+	}
+	var canReadTime, canReadEvidence bool
+	if err := previous.QueryRow(`SELECT
+		has_column_privilege('dex_grafana_ro', 'public.transactions', 'realized_at', 'SELECT'),
+		has_column_privilege('dex_grafana_ro', 'public.transactions', 'realized_settlement', 'SELECT')`).
+		Scan(&canReadTime, &canReadEvidence); err != nil || !canReadTime || canReadEvidence {
+		t.Fatalf("post-migration Grafana grants: time=%v evidence=%v err=%v", canReadTime, canReadEvidence, err)
+	}
 
 	// Each command invocation must work on a new connection, including after
 	// a password rotation and after rollback restores the previous password.

@@ -877,6 +877,7 @@ func main() {
 		} else {
 			cfg.ChannelBackupRestore, cfg.ChannelBackupRestoreCount = loadLNDChannelBackupRestoreInfo(reqCtx, repo, int64(lndAccount.ID))
 		}
+		cfg.CoreReadyURL = envOr("LND_BITCOIND_READY_URL", "")
 		// Persist any newly generated aezeed into Postgres BEFORE /v1/initwallet
 		// creates wallet.db on disk.
 		cfg.PersistGeneratedSeed = func(seedCtx context.Context, mnemonic string) error {

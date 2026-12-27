@@ -179,7 +179,8 @@ func runningUnderGoTest() bool {
 	return strings.HasSuffix(os.Args[0], ".test") || strings.HasSuffix(os.Args[0], ".test.exe")
 }
 
-// prepareDatabase reconciles roles before authenticating as the application.
+// prepareDatabase reconciles application roles before authenticating as the
+// schema owner. Read-only column grants must wait for the candidate schema.
 // Startup retains this step so rollback can restore the previous passwords.
 // Schema migrations and seeds run only through the migrate subcommand.
 func prepareDatabase() (adminDB, appDB *dbutil.DB, err error) {
@@ -197,8 +198,6 @@ func prepareDatabase() (adminDB, appDB *dbutil.DB, err error) {
 		MonitorPassword:         config.RequireEnv("POSTGRES_MONITOR_PASSWORD"),
 		TakerControllerPassword: config.RequireEnv("POSTGRES_TAKER_CONTROLLER_PASSWORD"),
 		FiatControllerPassword:  config.RequireEnv("POSTGRES_FIAT_CONTROLLER_PASSWORD"),
-		GrafanaROPassword:       config.EnvOrDefault("POSTGRES_GRAFANA_RO_PASSWORD", ""),
-		MonitorPublicPassword:   config.EnvOrDefault("POSTGRES_MONITOR_PUBLIC_PASSWORD", ""),
 	}); err != nil {
 		adminDB.Close()
 		return nil, nil, fmt.Errorf("database admin setup error: %w", err)
@@ -216,6 +215,14 @@ func prepareDatabase() (adminDB, appDB *dbutil.DB, err error) {
 	return adminDB, appDB, nil
 }
 
+func reconcileReadOnlyRoles(adminDB *dbutil.DB) error {
+	return dbutil.ReconcileReadOnlyRoles(adminDB, dbutil.RoleBootstrapConfig{
+		DatabaseName:          config.EnvOrDefault("POSTGRES_DB", "dexarb"),
+		GrafanaROPassword:     config.EnvOrDefault("POSTGRES_GRAFANA_RO_PASSWORD", ""),
+		MonitorPublicPassword: config.EnvOrDefault("POSTGRES_MONITOR_PUBLIC_PASSWORD", ""),
+	})
+}
+
 // runMigrate applies roles, schema and seeds before candidate app activation.
 // DDL uses the existing schema owner to preserve ownership and default grants.
 func runMigrate() error {
@@ -230,6 +237,9 @@ func runMigrate() error {
 	}
 	if err := dbutil.ReconcileTransactionPrivileges(adminDB); err != nil {
 		return fmt.Errorf("reconcile transaction privileges error: %w", err)
+	}
+	if err := reconcileReadOnlyRoles(adminDB); err != nil {
+		return fmt.Errorf("reconcile read-only roles: %w", err)
 	}
 	if err := dbutil.SeedPaymentMethods(appDB); err != nil {
 		return fmt.Errorf("payment methods seed error: %w", err)
@@ -264,6 +274,10 @@ func runServer() {
 	defer db.Close()
 	if err := dbutil.CheckUnifiedSchema(db); err != nil {
 		slog.Error("database schema is not ready; run ./server migrate before startup", "err", err)
+		os.Exit(1)
+	}
+	if err := reconcileReadOnlyRoles(adminDB); err != nil {
+		slog.Error("reconcile read-only roles", "err", err)
 		os.Exit(1)
 	}
 

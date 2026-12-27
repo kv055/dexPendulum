@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -129,6 +130,63 @@ func TestNewReunlocksWhenLNDRestartsLockedDuringStartup(t *testing.T) {
 	}
 	if got := fake.unlockCount(); got != 2 {
 		t.Fatalf("unlock calls = %d, want 2 (initial + re-unlock after restart)", got)
+	}
+}
+
+func TestWalletWaitsForCoreBeforeUnlockAndRecovers(t *testing.T) {
+	fastReadyTiming(t)
+	reunlockBaseBackoff = 0
+	var ready atomic.Bool
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/readyz" || r.Header.Get("Authorization") != "" ||
+			r.Header.Get("Grpc-Metadata-Macaroon") != "" || r.ContentLength != 0 {
+			t.Error("unexpected request to Bitcoin RPC readiness endpoint")
+		}
+		if !ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer probe.Close()
+	fake := &fakeLND{password: "pw", state: "LOCKED"}
+	server := httptest.NewTLSServer(fake.handler(t))
+	defer server.Close()
+	client := &Client{host: server.URL, httpClient: server.Client(), macaroon: "private", coreReadyURL: probe.URL + "/readyz"}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := client.handleWalletState(ctx, "", "pw", InitConfig{}); !errors.Is(err, errCoreUnavailable) {
+		t.Fatalf("initial unlock: %v", err)
+	}
+	if err := client.waitReadyReunlocking(ctx, "pw"); !errors.Is(err, errCoreUnavailable) {
+		t.Fatalf("restart unlock: %v", err)
+	}
+	if _, err := client.UnlockIfLocked(ctx, "pw"); !errors.Is(err, errCoreUnavailable) {
+		t.Fatalf("manual unlock: %v", err)
+	}
+	if fake.unlockCount() != 0 {
+		t.Fatal("sent a wallet password while Core was offline")
+	}
+	ready.Store(true)
+	if err := client.handleWalletState(ctx, "", "pw", InitConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.waitReadyReunlocking(ctx, "pw"); err != nil || fake.unlockCount() != 1 {
+		t.Fatalf("recovery: unlocks=%d err=%v", fake.unlockCount(), err)
+	}
+	ready.Store(false)
+	if err := client.handleWalletState(ctx, "", "pw", InitConfig{}); err != nil {
+		t.Fatalf("an active wallet should remain accessible: %v", err)
+	}
+}
+
+func TestWalletDoesNotGenerateSeedWhenCoreProbeUnreachable(t *testing.T) {
+	probe := httptest.NewServer(http.NotFoundHandler())
+	probe.Close()
+	fake := &fakeLND{state: "NON_EXISTING"}
+	server := httptest.NewTLSServer(fake.handler(t))
+	defer server.Close()
+	client := &Client{host: server.URL, httpClient: server.Client(), coreReadyURL: probe.URL + "/readyz"}
+	if err := client.handleWalletState(t.Context(), "", "pw", InitConfig{}); !errors.Is(err, errCoreUnavailable) {
+		t.Fatalf("wallet creation: %v", err)
 	}
 }
 
