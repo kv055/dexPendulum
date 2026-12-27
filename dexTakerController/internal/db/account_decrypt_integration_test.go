@@ -54,7 +54,8 @@ func TestGetAccountByIDDecryptsContactFieldsAndBeginTradeIgnoresSoftDeleted(t *t
 	}
 
 	// Verify BeginTrade ignores soft-deleted rows (deleted_at IS NOT NULL).
-	repo.WithTradeLimits(TradeLimits{Enabled: true, WorkersEnabled: true, MaxBTC: 0.05, MaxTrades24h: 1})
+	setupReservationTables(t, repo)
+	repo.WithTradeLimits(TradeLimits{Enabled: true, MinProfitMinor: 1, MaxTradeLossCents: 100, MaxDailyLossCents: 200, WorkersEnabled: true, MaxBTC: 0.05, MaxTrades24h: 1})
 	tx := Transaction{
 		Direction: "bid",
 		Status:    StatusCexCryptoWithdrawalArrived,

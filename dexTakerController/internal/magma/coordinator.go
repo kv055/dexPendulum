@@ -244,7 +244,7 @@ func (c *Coordinator) CreateOrder(ctx context.Context, params CreateParams) (Ord
 }
 
 // PayOrder pays the stored BOLT11 invoice from LND.
-func (c *Coordinator) PayOrder(ctx context.Context, id string, feeLimitSat int64) (OrderRecord, error) {
+func (c *Coordinator) PayOrder(ctx context.Context, id string, feeLimitSat, maxSpend int64) (OrderRecord, error) {
 	if c == nil || c.Store == nil {
 		return OrderRecord{}, fmt.Errorf("magma order flow is not configured")
 	}
@@ -277,9 +277,12 @@ func (c *Coordinator) PayOrder(ctx context.Context, id string, feeLimitSat int64
 	if feeLimitSat <= 0 {
 		feeLimitSat = 1000
 	}
-	amountSat, _ := ParseSatString(decoded.NumSatoshis)
-	if amountSat <= 0 {
-		amountSat = record.OrderTotalSat
+	if decoded == nil {
+		return OrderRecord{}, fmt.Errorf("empty decoded Magma invoice")
+	}
+	amountSat, parseErr := ParseSatString(decoded.NumSatoshis)
+	if parseErr != nil || amountSat <= 0 || amountSat != record.OrderTotalSat || maxSpend <= 0 || feeLimitSat >= maxSpend || amountSat > maxSpend-feeLimitSat {
+		return OrderRecord{}, fmt.Errorf("Magma invoice does not match order or exceeds manual spend limit including fees")
 	}
 	if err := requireLightningOutbound(ctx, wallet, amountSat+feeLimitSat); err != nil {
 		return OrderRecord{}, err

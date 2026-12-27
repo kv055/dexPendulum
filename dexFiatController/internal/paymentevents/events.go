@@ -221,6 +221,13 @@ type ConfirmationResult struct {
 	Request        *PaymentConfirmationRequest
 }
 
+// Keep candidate selection, operator callbacks and the final locked write
+// bound to the receiving account selected at admission.
+const receivingAccountSQL = `AND COALESCE(t.dex_offer_creation #>> '{bisq_execution,local_account_id}',
+                       t.dex_offer_creation #>> '{tradeflow_order,fiat_account_id}')=a.id::text
+          AND COALESCE(t.dex_offer_creation #>> '{tradeflow_order,fiat_account_id}',a.id::text)=a.id::text
+          AND (SELECT count(*) FROM payment_methods p WHERE lower(p.name)=lower(t.payment_method) AND p.is_active)=1`
+
 // Confirm atomically locks the transaction, validates that the event belongs
 // to the account linked by its canonical payment method, records the channel,
 // and advances only when every currently selected channel is present.
@@ -251,7 +258,8 @@ func (s *EventStore) Confirm(ctx context.Context, event PaymentEvent, eventID in
 		JOIN accounts a ON a.id=pm.account_id AND a.is_active
 		WHERE t.id=$1 AND t.deleted_at IS NULL AND pm.is_active
 		  AND t.direction='bid' AND NOT t.transaction_complete
-		FOR UPDATE OF t
+        `+receivingAccountSQL+`
+        FOR UPDATE OF t,pm,a
 	`, txID).Scan(
 		&accountID, &provider, &channels, &status, &fiatAmount, &fiatCurrency,
 		&dex, &paymentMethod, &counterparty, &pendingSince,

@@ -151,7 +151,7 @@ func TestCoordinatorPayOrderIsIdempotentWhenPaid(t *testing.T) {
 		Store:  store,
 		Wallet: func(context.Context) LNDWallet { return fakeWallet{pubkey: "03local", syncedToChain: true} },
 	}
-	record, err := coordinator.PayOrder(context.Background(), "id-1", 1000)
+	record, err := coordinator.PayOrder(context.Background(), "id-1", 1000, 100000)
 	if err != nil {
 		t.Fatalf("PayOrder: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestPayOrderRejectsWhenOutboundBelowInvoice(t *testing.T) {
 			return fakeWallet{pubkey: "03local", syncedToChain: true, localBalanceSat: 500, invoiceSat: 12000}
 		},
 	}
-	_, err := coordinator.PayOrder(context.Background(), "id-1", 1000)
+	_, err := coordinator.PayOrder(context.Background(), "id-1", 1000, 100000)
 	if err == nil || !strings.Contains(err.Error(), "Lightning outbound is too low") {
 		t.Fatalf("PayOrder error = %v", err)
 	}

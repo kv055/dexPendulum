@@ -822,6 +822,12 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 	if p.RequiredCapital <= 0 {
 		return nil, fmt.Errorf("required_capital must be greater than zero")
 	}
+	if !preview {
+		binding, ok := ctx.Value(spotBindingKey{}).(SpotBinding)
+		if !ok || binding.SpotKey == "" || binding.WithdrawalKey == "" || strings.TrimSpace(p.SpotClientOrderID) == "" {
+			return nil, fmt.Errorf("spot submission requires admitted credentials and a stable client order ID")
+		}
+	}
 	provider, key, err := s.spotAPIKeyFor(ctx, p.Provider, PermSpotTrading)
 	if err != nil {
 		return nil, err
@@ -2268,6 +2274,9 @@ func (s *Service) spotAPIKey(ctx context.Context, rawProvider string) (string, d
 // the operation being performed. This lets complementary keys collectively
 // make a provider eligible without assuming one key grants every capability.
 func (s *Service) spotAPIKeyFor(ctx context.Context, rawProvider string, permission string) (string, db.APIKey, error) {
+	if b, ok := ctx.Value(spotBindingKey{}).(SpotBinding); ok {
+		return s.boundKey(ctx, rawProvider, permission, b)
+	}
 	return s.activeKeyPreferringPermissions(ctx, rawProvider, true, permission)
 }
 
@@ -2602,12 +2611,15 @@ func (s *Service) WithdrawSpotToLND(ctx context.Context, rawProvider string, amo
 		return nil, err
 	}
 
+	binding, ok := ctx.Value(spotBindingKey{}).(SpotBinding)
+	if !ok {
+		return nil, fmt.Errorf("missing withdrawal credential and network fee binding")
+	}
 	amount := strconv.FormatFloat(amountBTC, 'f', 8, 64)
-	// A stable, caller-supplied key makes the withdrawal idempotent across retries
-	// (Binance keys on withdrawOrderId). Fall back to a time-based id for ad-hoc callers.
+	// Every submission must belong to a durable trade intent.
 	clientRequestID = strings.TrimSpace(clientRequestID)
 	if clientRequestID == "" {
-		clientRequestID = fmt.Sprintf("tradeflow-%s-%d", provider, time.Now().UnixMilli())
+		return nil, fmt.Errorf("a stable withdrawal request id is required")
 	}
 
 	switch strings.ToLower(provider) {
@@ -2618,7 +2630,9 @@ func (s *Service) WithdrawSpotToLND(ctx context.Context, rawProvider string, amo
 		if err != nil {
 			return nil, err
 		}
-		if err := client.CheckBTCWithdrawal(ctx, sats, nil); err != nil {
+
+		// amountBTC already excludes the actual spot commission.
+		if err := client.CheckBTCWithdrawal(ctx, sats, &binance.WithdrawalBudget{MaxNetworkFeeSat: binding.MaxNetworkFeeSat}); err != nil {
 			return nil, err
 		}
 		bridge := lnd.NewWalletExchangeBridge(s.lnd, lnd.NewBinanceBridge(client))

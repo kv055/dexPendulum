@@ -294,21 +294,15 @@ func (s *Server) handleLNDOpenChannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("push_sat must be non-negative and smaller than local_funding_amount_sat"))
 		return
 	}
-	if req.SatPerVbyte < 0 || req.TargetConf < 0 {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("fee settings must be positive"))
+	if req.SatPerVbyte <= 0 || req.TargetConf != 0 {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("manual channel funding requires an explicit sat_per_vbyte and no target_conf"))
 		return
 	}
-	if req.SatPerVbyte == 0 && req.TargetConf == 0 {
-		req.TargetConf = 3
+	unlock, _ := s.guardWallet(w, r, req.LocalFundingAmountSat, req.SatPerVbyte)
+	if unlock == nil {
+		return
 	}
-	if repo := s.currentRepo(); repo != nil {
-		unlock, err := repo.LockExecution(r.Context())
-		if err != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("cannot open LND channel while financial execution is active: %w", err))
-			return
-		}
-		defer unlock()
-	}
+	defer unlock()
 
 	channels, err := client.ListChannels(r.Context())
 	if err != nil {
@@ -424,7 +418,11 @@ func (s *Server) handleLNDCloseChannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("channel_point is required"))
 		return
 	}
-	if req.SatPerVbyte <= 0 {
+	if req.SatPerVbyte < 0 {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("invalid channel close fee rate"))
+		return
+	}
+	if req.SatPerVbyte == 0 {
 		if est, ok := client.(interface {
 			EstimateFeeRate(context.Context, int) (int64, error)
 		}); ok {
@@ -445,14 +443,11 @@ func (s *Server) handleLNDCloseChannel(w http.ResponseWriter, r *http.Request) {
 			req.SatPerVbyte = 2
 		}
 	}
-	if repo := s.currentRepo(); repo != nil {
-		unlock, err := repo.LockExecution(r.Context())
-		if err != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("cannot close LND channel while financial execution is active: %w", err))
-			return
-		}
-		defer unlock()
+	unlock, _ := s.guardWallet(w, r, 0, req.SatPerVbyte)
+	if unlock == nil {
+		return
 	}
+	defer unlock()
 
 	resp, err := client.CloseChannel(r.Context(), channelPoint, req.Force, req.SatPerVbyte)
 	if err != nil {
@@ -813,12 +808,12 @@ func buildLNDWalletStatus(
 	}
 	if primaryAddress != "" {
 		if _, ok := seenOnChain[primaryAddress]; !ok {
-		resp.Addresses = append(resp.Addresses, lndWalletAddressEntry{
-			Address:       primaryAddress,
-			Kind:          "onchain",
-			Label:         labelByAddress[primaryAddress],
-			WhitelistedBy: whitelistedByAddress[primaryAddress],
-		})
+			resp.Addresses = append(resp.Addresses, lndWalletAddressEntry{
+				Address:       primaryAddress,
+				Kind:          "onchain",
+				Label:         labelByAddress[primaryAddress],
+				WhitelistedBy: whitelistedByAddress[primaryAddress],
+			})
 		}
 	}
 

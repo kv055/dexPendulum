@@ -9,6 +9,15 @@ import (
 	"testing"
 )
 
+func setupManualAccount(t *testing.T, repo *TransactionRepository) json.RawMessage {
+	t.Helper()
+	if err := repo.db.Exec(`ALTER TABLE accounts ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT TRUE;
+ INSERT INTO accounts(id) VALUES (10); INSERT INTO payment_methods VALUES ('SEPA',10,true)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	return json.RawMessage(`{"tradeflow_order":{"fiat_account_id":10}}`)
+}
+
 // Uses the same disposable-schema PostgreSQL harness as the Bisq suite
 // (BISQ_TEST_DATABASE_URL).
 func TestConfirmFiatReceivedManuallyIsConditional(t *testing.T) {
@@ -21,12 +30,23 @@ func TestConfirmFiatReceivedManuallyIsConditional(t *testing.T) {
 		{ID: 4, Direction: "bid", Status: StatusDexPositionTaken, TransactionComplete: true},
 		{ID: 5, Direction: "ask", Status: StatusDexPositionTaken},
 	}
+	rows[0].DexOfferCreation = setupManualAccount(t, repo)
+	rows[0].PaymentMethod = "SEPA"
 	for i := range rows {
 		if err := database.Omit("Cex", "CexHedgingPosition", "Dex", "BTCPoolRefillStatus").Create(&rows[i]).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
 
+	if err := database.Exec("UPDATE payment_methods SET account_id=11").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.ConfirmFiatReceivedManually(ctx, 1, ManualFiatEvidence{Operator: "test"}); !errors.Is(err, ErrInvalidFiatEvidence) {
+		t.Fatal("manual confirmation accepted a changed account")
+	}
+	if err := database.Exec("UPDATE payment_methods SET account_id=10").Error; err != nil {
+		t.Fatal(err)
+	}
 	// Concurrent operators (or operator vs fiat-controller): exactly one wins.
 	var wg sync.WaitGroup
 	results := make(chan error, 6)
@@ -60,6 +80,9 @@ func TestConfirmFiatReceivedManuallyIsConditional(t *testing.T) {
 	var ev map[string]any
 	if err := json.Unmarshal(tx.DexFiatArrival, &ev); err != nil {
 		t.Fatalf("evidence %s: %v", tx.DexFiatArrival, err)
+	}
+	if err := repo.VerifyFiatArrivalEvidence(ctx, tx); err != nil {
+		t.Fatal(err)
 	}
 	if tx.Status != StatusDexFiatHasArrived || ev["source"] != ManualFiatSource || ev["operator"] != "kili" || ev["timestamp"] == nil {
 		t.Fatalf("status=%s evidence=%v", tx.Status, ev)

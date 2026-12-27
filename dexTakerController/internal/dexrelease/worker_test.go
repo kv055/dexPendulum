@@ -109,7 +109,7 @@ func (f *fakeReleaser) Release(_ context.Context, in dexaccount.ReleaseInput) (*
 
 func validManualEvidence() json.RawMessage {
 	raw, _ := json.Marshal(db.ManualFiatEvidence{
-		Source:    db.ManualFiatSource,
+		AccountID: 1, Source: db.ManualFiatSource,
 		Operator:  "operator-alice",
 		Timestamp: time.Now().UTC(),
 	})
@@ -624,6 +624,14 @@ func TestBuyerDeadlineSurvivesPostgresWritesAndRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := fiatArrivedTx()
+	if err := database.Exec(`CREATE TABLE accounts(id bigint, is_active boolean);
+ CREATE TABLE payment_methods(name text,account_id bigint,is_active boolean);
+ INSERT INTO accounts VALUES(1,true); INSERT INTO payment_methods VALUES('SEPA',1,true)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := db.ParseDexOfferCreation(tx.DexOfferCreation)
+	meta.TradeflowOrder = json.RawMessage(`{"fiat_account_id":1}`)
+	tx.DexOfferCreation, _ = db.MarshalDexOfferCreation(meta)
 	if err := database.Create(tx).Error; err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ import { apiFetch, errorMessage } from '../api/client';
 import { confirmFiatReceived } from '../utils/api';
 import { useTimezone } from '../hooks/useTimezone';
 import { formatDateTimeParts } from '../utils/formatters';
+import { RecordSettlement, RecoveryCheck } from './TradeReconciliation';
 import { LoadingSpinner } from './LoadingSpinner';
 
 interface MmTransaction {
@@ -14,7 +15,8 @@ interface MmTransaction {
   dex: string;
   status: string;
   status_reason?: string | null;
-  total_transaction_pnl: number;
+  total_transaction_pnl: number | null;
+  realized_at?: string;
   premium_over_cex_price_to_break_even_prediction: number;
   created_at: string;
   updated_at: string;
@@ -48,6 +50,16 @@ const STATUS_LABELS: Record<string, string> = {
   DexFiatHasArrived: 'Fiat arrived',
   DexPositionReleased: 'Released',
 };
+
+// Mirrors the financial evidence required by the settlement endpoint.
+// A pre-submission cancellation has no statement to reconcile.
+function hasFinancialActivity(tx: MmTransaction) {
+  return tx.status === 'DexPositionReleased' || Number(tx.cex_bitcoin_amount) > 0 ||
+    tx.dex_fiat_arrival != null || tx.cex_transaction_details != null ||
+    tx.cex_counter_position_open_details != null || tx.cex_to_dex_withdrawal_tx_details != null ||
+    tx.btc_pool_refill_details != null ||
+    (typeof tx.dex_offer_taken === 'string' && Date.parse(tx.dex_offer_taken) > 0);
+}
 
 function statusTone(status: string) {
   if (status === 'DexPositionReleased') return 'text-green border-green/30 bg-green/8';
@@ -151,6 +163,12 @@ export function MmTransactionsLog() {
         const data = await apiFetch<MmTransactionListResponse>('/api/taker-controller/transactions?limit=20');
         if (!active) return;
         setEntries(data.transactions);
+        // A worker or another operator may have completed the trade while
+        // this view was open. Discard details superseded by the new row.
+        setDetails(current => Object.fromEntries(data.transactions.flatMap(row => {
+          const cached = current[row.id];
+          return cached && cached.updated_at >= row.updated_at ? [[row.id, cached]] : [];
+        })));
         setError(null);
       } catch (err) {
         if (!active) return;
@@ -185,7 +203,11 @@ export function MmTransactionsLog() {
         const isOpen = expanded === entry.id;
         const statusLabel = STATUS_LABELS[entry.status] ?? entry.status;
         const premium = formatSignedPct(entry.premium_over_cex_price_to_break_even_prediction ?? 0);
-        const pnl = formatSignedCurrency(entry.total_transaction_pnl ?? 0, entry.fiat_currency || 'EUR');
+        const detail = details[entry.id] ?? entry;
+        const needsSettlement = detail.transaction_complete && hasFinancialActivity(detail);
+        const pnl = (detail.realized_at || !!detail.realized_settlement) && detail.total_transaction_pnl != null
+          ? formatSignedCurrency(detail.total_transaction_pnl, 'EUR')
+          : detail.transaction_complete && !needsSettlement ? 'No activity' : 'Unreconciled';
 
         return (
           <div key={entry.id} className="border-b border-border last:border-0">
@@ -223,13 +245,27 @@ export function MmTransactionsLog() {
             )}
 
             {isOpen && (
-              <TransactionDetail
-                entry={details[entry.id] ?? entry}
-                loading={detailLoading === entry.id}
-                premium={premium}
-                pnl={pnl}
-                updated={`${updated.day} ${updated.time}`}
-              />
+              <>
+                {!detailLoading && (!detail.transaction_complete || detail.btc_pool_refill_status === 'needs_review') &&
+                  <RecoveryCheck id={entry.id} />}
+                {!detailLoading && needsSettlement && !detail.realized_at && !detail.realized_settlement &&
+                  (detail.trade_mode !== 'hedgeless_double_collateral' || detail.btc_pool_refill_status === 'restored') &&
+                  <RecordSettlement id={entry.id} onSaved={receipt => {
+                    setDetails(current => ({ ...current, [entry.id]: {
+                      ...detail, total_transaction_pnl: receipt.net_eur_cents / 100, realized_settlement: receipt,
+                    } }));
+                    void apiFetch<MmTransaction>(`/api/taker-controller/transactions/${entry.id}`)
+                      .then(row => setDetails(current => ({ ...current, [entry.id]: row })))
+                      .catch(() => setError('Settlement recorded. Reload to see the timestamp.'));
+                  }} />}
+                <TransactionDetail
+                  entry={detail}
+                  loading={detailLoading === entry.id}
+                  premium={premium}
+                  pnl={pnl}
+                  updated={`${updated.day} ${updated.time}`}
+                />
+              </>
             )}
           </div>
         );
@@ -303,7 +339,7 @@ function TransactionDetail({ entry, loading, premium, pnl, updated }: {
         <span className="text-muted">Route</span><span className="text-text">{entry.direction || 'n/a'} · {entry.cex} → {entry.dex}</span>
         <span className="text-muted">Fiat amount</span><span className="text-text">{Number.isFinite(entry.fiat_amount) ? entry.fiat_amount.toLocaleString('de-DE', { maximumFractionDigits: 2 }) : 'n/a'} {entry.fiat_currency}</span>
         <span className="text-muted">Break-even premium</span><span className={premium.startsWith('+') ? 'text-green' : 'text-text'}>{premium}</span>
-        <span className="text-muted">Recorded PnL</span><span className={entry.total_transaction_pnl > 0 ? 'text-green' : entry.total_transaction_pnl < 0 ? 'text-red' : 'text-text'}>{pnl}</span>
+        <span className="text-muted">Recorded PnL</span><span className={(entry.total_transaction_pnl ?? 0) > 0 ? 'text-green' : (entry.total_transaction_pnl ?? 0) < 0 ? 'text-red' : 'text-text'}>{pnl}</span>
         <span className="text-muted">Updated</span><span className="text-text">{updated}</span>
         {entry.status_reason && <><span className="text-muted">Status reason</span><span className="text-red break-words">{entry.status_reason}</span></>}
         {loading && <span className="col-span-2 text-muted py-1">Loading full transaction…</span>}

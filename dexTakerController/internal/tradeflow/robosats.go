@@ -130,6 +130,13 @@ func (tf *TradeFlow) AdmitRoboSats(ctx context.Context, order Order) (uint, erro
 		return 0, err
 	}
 	defer unlock()
+	ctx, err = tf.bindSpot(ctx, &order)
+	if err != nil {
+		return 0, err
+	}
+	if err := tf.pinFiatAccount(ctx, &order); err != nil {
+		return 0, err
+	}
 	p, ok := tf.hedgelessDEX.(roboPreparer)
 	if !ok {
 		return 0, robosats.ErrDisabled()

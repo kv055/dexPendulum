@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
@@ -173,14 +174,17 @@ func (s *Server) handleBisqWalletWithdraw(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if repo := s.currentRepo(); repo != nil {
-		unlock, err := repo.LockExecution(r.Context())
-		if err != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("cannot withdraw while financial execution is active: %w", err))
-			return
-		}
-		defer unlock()
+	amount, amountErr := strconv.ParseFloat(req.AmountBTC, 64)
+	rate, rateErr := strconv.ParseInt(derefString(req.TxFeeRate), 10, 64)
+	if amountErr != nil || !(amount > 0 && amount <= 21000000) || math.Round(amount*1e8) < 1 || rateErr != nil || rate <= 0 {
+		writeError(w, http.StatusBadRequest, errors.New("positive BTC amount and explicit integer fee rate required"))
+		return
 	}
+	unlock, _ := s.guardWallet(w, r, int64(math.Round(amount*1e8)), rate)
+	if unlock == nil {
+		return
+	}
+	defer unlock()
 	if strings.TrimSpace(req.Password) != "" {
 		if err := s.bisqWallet.UnlockWallet(r.Context(), req.Password, defaultUnlockTimeoutSeconds); err != nil {
 			writeError(w, http.StatusBadGateway, fmt.Errorf("unlock wallet: %w", err))

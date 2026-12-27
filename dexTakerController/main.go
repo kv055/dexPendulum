@@ -116,8 +116,8 @@ func main() {
 	// and trading endpoints open to anything on the Docker network, so refuse
 	// to start unless that is explicitly opted into for local dev.
 	internalAPISecret := strings.TrimSpace(os.Getenv("INTERNAL_API_SECRET"))
-	if internalAPISecret == "" && !strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_INSECURE_INTERNAL")), "true") {
-		log.Fatal("INTERNAL_API_SECRET is not set; refusing to serve the API unauthenticated (set ALLOW_INSECURE_INTERNAL=true to override for local dev)")
+	if err := validateInternalAuth(internalAPISecret); err != nil {
+		log.Fatal(err)
 	}
 	apiAddr := envOr("API_ADDR", ":5001")
 	lndHost := envOr("LND_HOST", "")
@@ -737,7 +737,13 @@ func main() {
 			})
 		})
 	}
+	payoutDepth, depthErr := strconv.Atoi(envOr("BISQ_PAYOUT_CONFIRMATIONS", "1"))
+	if depthErr != nil || payoutDepth < 1 {
+		log.Print("invalid BISQ_PAYOUT_CONFIRMATIONS, deferring Bisq completion")
+		payoutDepth = math.MaxInt
+	}
 	hc := healthcheck.NewHealthChecker(repo, btc, hh, tradeFlow).
+		WithBisqPayoutConfirmations(payoutDepth).
 		WithRecoveryGracePeriod(parseAccountHealthInterval(envOr("TRADEFLOW_RECOVERY_GRACE", "3m"))).
 		WithBisqFiatEscalationDelay(bisqFiatEscalationDelay).
 		WithFiatArrivedAlertAfter(fiatArrivedAlertAfter).
@@ -1157,8 +1163,8 @@ func main() {
 		startWorker(func() { tradeFlow.RunRefillWorker(ctx, healthcheckInterval) })
 		startWorker(func() { bisqExec.RunPeriodic(ctx, healthcheckInterval) })
 		if !limits.Enabled {
-			if limits.MaxBTC <= 0 || limits.MaxTrades24h <= 0 {
-				log.Println("WARNING: new live trades blocked because MAX_TRADE_BTC or MAX_TRADES_24H is invalid; settlement and recovery workers remain active for existing exposure")
+			if limits.MaxBTC <= 0 || limits.MaxTrades24h <= 0 || limits.MaxDailyLossCents <= 0 || limits.MaxTradeLossCents <= 0 || limits.MinProfitMinor <= 0 {
+				log.Println("WARNING: new live trades blocked because exposure, profit or loss limits are missing or invalid; settlement and recovery workers remain active for existing exposure")
 			} else {
 				log.Println("new live trades paused (ENABLE_LIVE_TRADING=false); settlement and recovery workers remain active for drain mode")
 			}
@@ -1678,10 +1684,37 @@ func venuePolicyFromEnv() api.VenuePolicy {
 	}
 }
 
+// The local development override must never expose an operational wallet
+// or a controller capable of releasing funds to unauthenticated requests.
+func validateInternalAuth(secret string) error {
+	if strings.TrimSpace(secret) == "change_me_internal_api_secret" {
+		return fmt.Errorf("replace the sample INTERNAL_API_SECRET")
+	}
+	if strings.TrimSpace(secret) != "" {
+		return nil
+	}
+	enabled := func(key string) bool { return strings.EqualFold(strings.TrimSpace(os.Getenv(key)), "true") }
+	spend, _ := strconv.ParseInt(strings.TrimSpace(os.Getenv("MAX_MANUAL_WALLET_SATS")), 10, 64)
+	if !enabled("ALLOW_INSECURE_INTERNAL") || enabled("ENABLE_AUTOMATED_TRADEFLOW_WORKERS") || enabled("ENABLE_LIVE_TRADING") || spend > 0 {
+		return fmt.Errorf("INTERNAL_API_SECRET is required outside local development with trading, workers and manual spending disabled")
+	}
+	return nil
+}
+
 func tradeLimits() db.TradeLimits {
 	enabled := func(key string) bool { return strings.EqualFold(strings.TrimSpace(os.Getenv(key)), "true") }
 	cap, err := strconv.ParseFloat(envOr("MAX_TRADE_BTC", "0.001"), 64)
 	count, countErr := strconv.Atoi(envOr("MAX_TRADES_24H", "3"))
+	minorLimit := func(key string) int64 {
+		n, err := strconv.ParseInt(strings.TrimSpace(os.Getenv(key)), 10, 64)
+		if err != nil || n < 1 || n > 1e14 {
+			return 0
+		}
+		return n
+	}
+	minimum := minorLimit("MIN_TRADE_PROFIT_MINOR")
+	single := minorLimit("MAX_TRADE_LOSS_EUR_CENTS")
+	daily := minorLimit("MAX_LOSS_24H_EUR_CENTS")
 	valid := err == nil && countErr == nil && cap > 0 && !math.IsInf(cap, 0) && count > 0
 	// Keep settlement and recovery workers decoupled from exposure-limit
 	// validity so a config typo fails new trade admission closed without
@@ -1692,9 +1725,12 @@ func tradeLimits() db.TradeLimits {
 		count = 0
 	}
 	return db.TradeLimits{
-		Enabled:        valid && workers && enabled("ENABLE_LIVE_TRADING"),
-		WorkersEnabled: workers,
-		MaxBTC:         cap,
-		MaxTrades24h:   count,
+		Enabled:           minimum > 0 && single > 0 && daily > 0 && valid && workers && enabled("ENABLE_LIVE_TRADING"),
+		WorkersEnabled:    workers,
+		MaxBTC:            cap,
+		MaxTrades24h:      count,
+		MinProfitMinor:    minimum,
+		MaxTradeLossCents: single,
+		MaxDailyLossCents: daily,
 	}
 }

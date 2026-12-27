@@ -78,6 +78,8 @@ func TestLegacyStrictServerRejectsContractViolationForEveryJSONSuccess(t *testin
 		{name: "getTransaction", method: "GET", path: "/api/transactions/1", status: 200},
 		{name: "getApiTransactionsIdPaymentDetails", method: "GET", path: "/api/transactions/1/payment-details", status: 200},
 		{name: "postApiTransactionsIdPoolRefillReconcile", method: "POST", path: "/api/transactions/1/pool-refill/reconcile", status: 200},
+		{name: "recordSettlement", method: "POST", path: "/api/transactions/1/settlement", status: 200},
+		{name: "inspectRecovery", method: "GET", path: "/api/transactions/1/recovery", status: 200},
 		{name: "confirmTransactionFiatReceived", method: "POST", path: "/api/transactions/1/confirm-fiat-received", status: 202},
 		{name: "getHealth", method: "GET", path: "/health", status: 200},
 		{name: "getLivez", method: "GET", path: "/livez", status: 200},

@@ -503,7 +503,7 @@ func loadPaymentConfirmationRequest(ctx context.Context, q rowQuerier, requestID
 		JOIN transactions t ON t.id=r.transaction_id
 		JOIN payment_methods pm ON lower(pm.name)=lower(t.payment_method)
 		JOIN accounts a ON a.id=pm.account_id
-		WHERE r.id=$1`+suffix,
+		WHERE r.id=$1 AND pm.is_active AND a.is_active `+receivingAccountSQL+suffix,
 		requestID,
 	).Scan(
 		&request.ID, &request.TransactionID, &request.PaymentEventID,

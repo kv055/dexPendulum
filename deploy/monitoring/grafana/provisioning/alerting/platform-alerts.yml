@@ -391,6 +391,59 @@ groups:
                     type: last
                     params: []
               refId: C
+      - uid: dexarb-unresolved-exposure
+        title: Unresolved trade or missing risk data
+        condition: C
+        for: 0m
+        noDataState: Alerting
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: critical
+        annotations:
+          summary: "A trade requires attention or risk metrics are unavailable"
+          description: "Check Transactions for parked trades, withdrawal or hedge delays over 30 minutes, refills or missing settlements over four hours, or an active trade over 24 hours. Inspect the original receipts before taking action."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: 'max(dex_trade_exposure_age_seconds{condition="review"} or (dex_trade_exposure_age_seconds{condition=~"hedge|withdrawal"} - 1800) or (dex_trade_exposure_age_seconds{condition=~"refill|unsettled"} - 14400) or (dex_trade_exposure_age_seconds{condition="active"} - 86400))'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              conditions:
+                - type: query
+                  evaluator:
+                    type: gt
+                    params: [0]
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                    params: []
+              refId: C
       - uid: dexarb-hedge-failure
         title: CEX hedge failure detected
         condition: C

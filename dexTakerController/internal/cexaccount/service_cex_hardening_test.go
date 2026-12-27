@@ -165,8 +165,8 @@ func TestKrakenAndCoinbaseSpotNormalizationSlippageGuardAndOrderQuery(t *testing
 
 	secret := base64.StdEncoding.EncodeToString([]byte("secret"))
 	svc := NewService(credentialRepo{keysByProvider: map[string][]db.APIKey{
-		"Kraken":   {{APIKey: "kk", APISecret: secret}},
-		"Coinbase": {{APIKey: "cb-test-key", APISecret: testECKeyPEM(t)}},
+		"Kraken":   {{APIKey: "kk", APISecret: secret, Permissions: []byte(`{"spot_trading":"granted","withdraw":"granted"}`)}},
+		"Coinbase": {{APIKey: "cb-test-key", APISecret: testECKeyPEM(t), Permissions: []byte(`{"spot_trading":"granted","withdraw":"granted"}`)}},
 	}}, Config{KrakenBaseURL: krakenSrv.URL, CoinbaseBaseURL: cbSrv.URL})
 
 	// NormalizeSpotSize works for Kraken and Coinbase
@@ -179,14 +179,22 @@ func TestKrakenAndCoinbaseSpotNormalizationSlippageGuardAndOrderQuery(t *testing
 		t.Fatalf("coinbase NormalizeSpotSize = %.8f err=%v, want 0.00124", cbQty, err)
 	}
 
+	krakenBinding, err := svc.BindSpot(t.Context(), "kraken", .00001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coinbaseBinding, err := svc.BindSpot(t.Context(), "coinbase", .00001)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Slippage guard blocks buying at 70000 when quoted reference price is 65000 (>1.5% above)
-	if _, err := svc.MarketBuyBTC(context.Background(), 0.001, PreTradeParams{
-		Provider: "kraken", FiatCurrency: "EUR", RequiredCapital: 100, QuotedReferencePrice: 65000,
+	if _, err := svc.MarketBuyBTC(WithSpotBinding(t.Context(), krakenBinding), 0.001, PreTradeParams{
+		Provider: "kraken", SpotClientOrderID: "test-spot", FiatCurrency: "EUR", RequiredCapital: 100, QuotedReferencePrice: 65000,
 	}); err == nil || !strings.Contains(err.Error(), "exceeds quoted reference price") {
 		t.Fatalf("expected kraken slippage guard error, got %v", err)
 	}
-	if _, err := svc.MarketBuyBTC(context.Background(), 0.001, PreTradeParams{
-		Provider: "coinbase", FiatCurrency: "EUR", RequiredCapital: 100, QuotedReferencePrice: 65000,
+	if _, err := svc.MarketBuyBTC(WithSpotBinding(t.Context(), coinbaseBinding), 0.001, PreTradeParams{
+		Provider: "coinbase", SpotClientOrderID: "test-spot", FiatCurrency: "EUR", RequiredCapital: 100, QuotedReferencePrice: 65000,
 	}); err == nil || !strings.Contains(err.Error(), "exceeds quoted reference price") {
 		t.Fatalf("expected coinbase slippage guard error, got %v", err)
 	}

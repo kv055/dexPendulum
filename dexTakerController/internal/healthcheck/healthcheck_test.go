@@ -468,7 +468,7 @@ func bisqReleasedTransaction(t *testing.T, persistedReleaseTxID string) *db.Tran
 	}
 }
 
-func TestRunVerifiesReleasedBisqTransactionVisibleInMempool(t *testing.T) {
+func TestRunWaitsForMinedBisqPayout(t *testing.T) {
 	tx := bisqReleasedTransaction(t, "")
 	store := &fakeTransactionStore{transactions: []db.Transaction{*tx}}
 	source := &fakeBisqPositionSource{trade: &bisq.Trade{
@@ -492,7 +492,20 @@ func TestRunVerifiesReleasedBisqTransactionVisibleInMempool(t *testing.T) {
 	if err := h.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if source.calls != 1 || chain.calls != 1 || store.updates != 1 {
+	if store.updates != 0 || source.calls != 1 || chain.calls != 1 {
+		t.Fatal("mempool payout must remain pending")
+	}
+	chain.status.Confirmed = true
+	h.WithBisqPayoutConfirmations(2)
+	chain.status.Confirmations = 1
+	if err := h.Run(context.Background()); err != nil || store.updates != 0 {
+		t.Fatal("payout below required depth completed")
+	}
+	chain.status.Confirmations = 2
+	if err := h.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if source.calls != 3 || chain.calls != 3 || store.updates != 1 {
 		t.Fatalf("calls: bisq=%d chain=%d updates=%d", source.calls, chain.calls, store.updates)
 	}
 	if store.updated == nil || !store.updated.TransactionComplete || store.updated.Status != db.StatusDexPositionReleased {
@@ -502,7 +515,7 @@ func TestRunVerifiesReleasedBisqTransactionVisibleInMempool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.Execution["release_tx_id"] != "payout-1" || meta.Execution["release_chain_status"] != "mempool" {
+	if meta.Execution["release_tx_id"] != "payout-1" || meta.Execution["release_chain_status"] != "confirmed" {
 		t.Fatalf("verification metadata: %#v", meta.Execution)
 	}
 	if meta.Execution["release_verified_at"] != verifiedAt.Format(time.RFC3339) {

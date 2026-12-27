@@ -844,8 +844,39 @@ type RouteCostInputs struct {
 // RouteCostInputsFeeTier defines model for RouteCostInputs.FeeTier.
 type RouteCostInputsFeeTier string
 
+// SettlementInput defines model for SettlementInput.
+type SettlementInput struct {
+	AllBalancesReconciled bool   `json:"all_balances_reconciled"`
+	FiatCreditEurCents    int64  `json:"fiat_credit_eur_cents"`
+	HedgeNetEurCents      int64  `json:"hedge_net_eur_cents"`
+	InventoryNetEurCents  int64  `json:"inventory_net_eur_cents"`
+	OtherFeesEurCents     int64  `json:"other_fees_eur_cents"`
+	Reference             string `json:"reference"`
+	SpotDebitEurCents     int64  `json:"spot_debit_eur_cents"`
+}
+
 // TradeMode defines model for TradeMode.
 type TradeMode string
+
+// TradeRecovery defines model for TradeRecovery.
+type TradeRecovery struct {
+	Observations  []string `json:"observations"`
+	Status        string   `json:"status"`
+	TransactionId int      `json:"transaction_id"`
+}
+
+// TradeSettlement defines model for TradeSettlement.
+type TradeSettlement struct {
+	AllBalancesReconciled bool   `json:"all_balances_reconciled"`
+	FiatCreditEurCents    int64  `json:"fiat_credit_eur_cents"`
+	HedgeNetEurCents      int64  `json:"hedge_net_eur_cents"`
+	InventoryNetEurCents  int64  `json:"inventory_net_eur_cents"`
+	NetEurCents           int64  `json:"net_eur_cents"`
+	Operator              string `json:"operator"`
+	OtherFeesEurCents     int64  `json:"other_fees_eur_cents"`
+	Reference             string `json:"reference"`
+	SpotDebitEurCents     int64  `json:"spot_debit_eur_cents"`
+}
 
 // WithdrawalResult defines model for WithdrawalResult.
 type WithdrawalResult struct {
@@ -961,6 +992,16 @@ type ConfirmTransactionFiatReceivedParams struct {
 // PostApiTransactionsIdPoolRefillReconcileJSONBody defines body for PostApiTransactionsIdPoolRefillReconcile for application/json ContentType.
 type PostApiTransactionsIdPoolRefillReconcileJSONBody map[string]any
 
+// InspectRecoveryParams defines parameters for InspectRecovery.
+type InspectRecoveryParams struct {
+	XDashboardOperator string `json:"X-Dashboard-Operator"`
+}
+
+// RecordSettlementParams defines parameters for RecordSettlement.
+type RecordSettlementParams struct {
+	XDashboardOperator string `json:"X-Dashboard-Operator"`
+}
+
 // PostApiAccountsHealthCheckJSONRequestBody defines body for PostApiAccountsHealthCheck for application/json ContentType.
 type PostApiAccountsHealthCheckJSONRequestBody PostApiAccountsHealthCheckJSONBody
 
@@ -1041,6 +1082,9 @@ type ConfirmTransactionFiatReceivedJSONRequestBody = ManualFiatConfirmRequest
 
 // PostApiTransactionsIdPoolRefillReconcileJSONRequestBody defines body for PostApiTransactionsIdPoolRefillReconcile for application/json ContentType.
 type PostApiTransactionsIdPoolRefillReconcileJSONRequestBody PostApiTransactionsIdPoolRefillReconcileJSONBody
+
+// RecordSettlementJSONRequestBody defines body for RecordSettlement for application/json ContentType.
+type RecordSettlementJSONRequestBody = SettlementInput
 
 // Getter for additional properties for CexDepositAddress. Returns the specified
 // element and whether it was found
@@ -2385,6 +2429,31 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /api/transactions/{id}/pool-refill/reconcile (the `PostApiTransactionsIdPoolRefillReconcile` operationId).
 	PostApiTransactionsIdPoolRefillReconcile(ctx context.Context, id string, body PostApiTransactionsIdPoolRefillReconcileJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// InspectRecovery Inspect trade evidence without placing or retrying orders
+	//
+	// Returns read-only observations from the original account and order identifiers. An unavailable receipt leaves the trade reserved.
+	//
+	// Corresponds with GET /api/transactions/{id}/recovery (the `InspectRecovery` operationId).
+	InspectRecovery(ctx context.Context, id int, params *InspectRecoveryParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// RecordSettlementWithBody Record a completed trade from reconciled statements
+	//
+	// Saves the operator and final statement amounts in EUR cents after settlement and any refill have completed. Repeating an identical statement returns the existing result.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /api/transactions/{id}/settlement (the `RecordSettlement` operationId).
+	RecordSettlementWithBody(ctx context.Context, id int, params *RecordSettlementParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// RecordSettlement Record a completed trade from reconciled statements
+	//
+	// Saves the operator and final statement amounts in EUR cents after settlement and any refill have completed. Repeating an identical statement returns the existing result.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /api/transactions/{id}/settlement (the `RecordSettlement` operationId).
+	RecordSettlement(ctx context.Context, id int, params *RecordSettlementParams, body RecordSettlementJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetHealth GET /health
 	//
@@ -3862,6 +3931,61 @@ func (c *Client) PostApiTransactionsIdPoolRefillReconcileWithBody(ctx context.Co
 // Corresponds with POST /api/transactions/{id}/pool-refill/reconcile (the `PostApiTransactionsIdPoolRefillReconcile` operationId).
 func (c *Client) PostApiTransactionsIdPoolRefillReconcile(ctx context.Context, id string, body PostApiTransactionsIdPoolRefillReconcileJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewPostApiTransactionsIdPoolRefillReconcileRequest(c.Server, id, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// InspectRecovery Inspect trade evidence without placing or retrying orders
+//
+// Returns read-only observations from the original account and order identifiers. An unavailable receipt leaves the trade reserved.
+//
+// Corresponds with GET /api/transactions/{id}/recovery (the `InspectRecovery` operationId).
+func (c *Client) InspectRecovery(ctx context.Context, id int, params *InspectRecoveryParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInspectRecoveryRequest(c.Server, id, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// RecordSettlementWithBody Record a completed trade from reconciled statements
+//
+// Saves the operator and final statement amounts in EUR cents after settlement and any refill have completed. Repeating an identical statement returns the existing result.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /api/transactions/{id}/settlement (the `RecordSettlement` operationId).
+func (c *Client) RecordSettlementWithBody(ctx context.Context, id int, params *RecordSettlementParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRecordSettlementRequestWithBody(c.Server, id, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// RecordSettlement Record a completed trade from reconciled statements
+//
+// Saves the operator and final statement amounts in EUR cents after settlement and any refill have completed. Repeating an identical statement returns the existing result.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /api/transactions/{id}/settlement (the `RecordSettlement` operationId).
+func (c *Client) RecordSettlement(ctx context.Context, id int, params *RecordSettlementParams, body RecordSettlementJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRecordSettlementRequest(c.Server, id, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -6096,6 +6220,113 @@ func NewPostApiTransactionsIdPoolRefillReconcileRequestWithBody(server string, i
 	return req, nil
 }
 
+// NewInspectRecoveryRequest constructs an http.Request for the InspectRecovery method
+func NewInspectRecoveryRequest(server string, id int, params *InspectRecoveryParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "integer", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/transactions/" + pathParam0 + "/recovery"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "X-Dashboard-Operator", params.XDashboardOperator, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("X-Dashboard-Operator", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewRecordSettlementRequest calls the generic RecordSettlement builder with application/json body
+func NewRecordSettlementRequest(server string, id int, params *RecordSettlementParams, body RecordSettlementJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewRecordSettlementRequestWithBody(server, id, params, "application/json", bodyReader)
+}
+
+// NewRecordSettlementRequestWithBody constructs an http.Request for the RecordSettlement method, with any body, and a specified content type
+func NewRecordSettlementRequestWithBody(server string, id int, params *RecordSettlementParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "integer", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/transactions/" + pathParam0 + "/settlement"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "X-Dashboard-Operator", params.XDashboardOperator, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("X-Dashboard-Operator", headerParam0)
+
+	}
+
+	return req, nil
+}
+
 // NewGetHealthRequest constructs an http.Request for the GetHealth method
 func NewGetHealthRequest(server string) (*http.Request, error) {
 	var err error
@@ -6862,6 +7093,33 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /api/transactions/{id}/pool-refill/reconcile (the `PostApiTransactionsIdPoolRefillReconcile` operationId).
 	PostApiTransactionsIdPoolRefillReconcileWithResponse(ctx context.Context, id string, body PostApiTransactionsIdPoolRefillReconcileJSONRequestBody, reqEditors ...RequestEditorFn) (*PostApiTransactionsIdPoolRefillReconcileResponse, error)
+
+	// InspectRecoveryWithResponse Inspect trade evidence without placing or retrying orders
+	//
+	// Returns read-only observations from the original account and order identifiers. An unavailable receipt leaves the trade reserved.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /api/transactions/{id}/recovery (the `InspectRecovery` operationId).
+	InspectRecoveryWithResponse(ctx context.Context, id int, params *InspectRecoveryParams, reqEditors ...RequestEditorFn) (*InspectRecoveryResponse, error)
+
+	// RecordSettlementWithBodyWithResponse Record a completed trade from reconciled statements
+	//
+	// Saves the operator and final statement amounts in EUR cents after settlement and any refill have completed. Repeating an identical statement returns the existing result.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/transactions/{id}/settlement (the `RecordSettlement` operationId).
+	RecordSettlementWithBodyWithResponse(ctx context.Context, id int, params *RecordSettlementParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RecordSettlementResponse, error)
+
+	// RecordSettlementWithResponse Record a completed trade from reconciled statements
+	//
+	// Saves the operator and final statement amounts in EUR cents after settlement and any refill have completed. Repeating an identical statement returns the existing result.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/transactions/{id}/settlement (the `RecordSettlement` operationId).
+	RecordSettlementWithResponse(ctx context.Context, id int, params *RecordSettlementParams, body RecordSettlementJSONRequestBody, reqEditors ...RequestEditorFn) (*RecordSettlementResponse, error)
 
 	// GetHealthWithResponse GET /health
 	//
@@ -10112,6 +10370,130 @@ func (r PostApiTransactionsIdPoolRefillReconcileResponse) ContentType() string {
 	return ""
 }
 
+type InspectRecoveryResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *TradeRecovery
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Unavailable
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r InspectRecoveryResponse) GetJSON200() *TradeRecovery {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r InspectRecoveryResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r InspectRecoveryResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r InspectRecoveryResponse) GetJSON503() *Unavailable {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r InspectRecoveryResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r InspectRecoveryResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r InspectRecoveryResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r InspectRecoveryResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type RecordSettlementResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *TradeSettlement
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Unavailable
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r RecordSettlementResponse) GetJSON200() *TradeSettlement {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r RecordSettlementResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r RecordSettlementResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r RecordSettlementResponse) GetJSON503() *Unavailable {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r RecordSettlementResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r RecordSettlementResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r RecordSettlementResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r RecordSettlementResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type GetHealthResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -11443,6 +11825,51 @@ func (c *ClientWithResponses) PostApiTransactionsIdPoolRefillReconcileWithRespon
 		return nil, err
 	}
 	return ParsePostApiTransactionsIdPoolRefillReconcileResponse(rsp)
+}
+
+// InspectRecoveryWithResponse Inspect trade evidence without placing or retrying orders
+//
+// Returns read-only observations from the original account and order identifiers. An unavailable receipt leaves the trade reserved.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /api/transactions/{id}/recovery (the `InspectRecovery` operationId).
+func (c *ClientWithResponses) InspectRecoveryWithResponse(ctx context.Context, id int, params *InspectRecoveryParams, reqEditors ...RequestEditorFn) (*InspectRecoveryResponse, error) {
+	rsp, err := c.InspectRecovery(ctx, id, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseInspectRecoveryResponse(rsp)
+}
+
+// RecordSettlementWithBodyWithResponse Record a completed trade from reconciled statements
+//
+// Saves the operator and final statement amounts in EUR cents after settlement and any refill have completed. Repeating an identical statement returns the existing result.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/transactions/{id}/settlement (the `RecordSettlement` operationId).
+func (c *ClientWithResponses) RecordSettlementWithBodyWithResponse(ctx context.Context, id int, params *RecordSettlementParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RecordSettlementResponse, error) {
+	rsp, err := c.RecordSettlementWithBody(ctx, id, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRecordSettlementResponse(rsp)
+}
+
+// RecordSettlementWithResponse Record a completed trade from reconciled statements
+//
+// Saves the operator and final statement amounts in EUR cents after settlement and any refill have completed. Repeating an identical statement returns the existing result.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/transactions/{id}/settlement (the `RecordSettlement` operationId).
+func (c *ClientWithResponses) RecordSettlementWithResponse(ctx context.Context, id int, params *RecordSettlementParams, body RecordSettlementJSONRequestBody, reqEditors ...RequestEditorFn) (*RecordSettlementResponse, error) {
+	rsp, err := c.RecordSettlement(ctx, id, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRecordSettlementResponse(rsp)
 }
 
 // GetHealthWithResponse GET /health
@@ -13901,6 +14328,100 @@ func ParsePostApiTransactionsIdPoolRefillReconcileResponse(rsp *http.Response) (
 
 	case true:
 		// Content-type (text/plain) unsupported
+
+	}
+
+	return response, nil
+}
+
+// ParseInspectRecoveryResponse parses an HTTP response from a InspectRecoveryWithResponse call
+func ParseInspectRecoveryResponse(rsp *http.Response) (*InspectRecoveryResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &InspectRecoveryResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest TradeRecovery
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Unavailable
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseRecordSettlementResponse parses an HTTP response from a RecordSettlementWithResponse call
+func ParseRecordSettlementResponse(rsp *http.Response) (*RecordSettlementResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &RecordSettlementResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest TradeSettlement
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Unavailable
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
 
 	}
 

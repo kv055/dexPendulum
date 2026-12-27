@@ -157,6 +157,10 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 		return nil, err
 	}
 	defer unlock()
+	ctx, err = tf.bindSpot(ctx, &order)
+	if err != nil {
+		return nil, err
+	}
 	if rows, ok := tf.store.(activeRefillStore); ok {
 		// Only one trade may spend from the shared LND pool at a time. The
 		// database partial unique index enforces the same rule across processes;
@@ -201,6 +205,9 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 		preTrade.PaymentMethod = order.PaymentMethod
 	}
 
+	if err := tf.pinFiatAccount(ctx, &order); err != nil {
+		return nil, err
+	}
 	if report.SwapRequired {
 		order.SwapOverheadSat = max(0, report.ExpectedLockupSat+report.EstimatedFundingFeeSat-report.SwapShortfallSat)
 	}
@@ -1050,6 +1057,7 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 	if err != nil {
 		return parkRefillReview(fmt.Sprintf("could not load hedgeless recovery context: %v", err))
 	}
+	ctx = cexaccount.WithRecordedSpot(ctx, rc.order.SpotBinding)
 	securityDepositBTC := math.Max(0, rc.order.SecurityDepositBTC)
 	interimTarget := hedgelessInterimTarget(tx.BTCPoolTargetBTC, securityDepositBTC)
 	current, err := hc.LNDPoolBalanceBTC(ctx, rc.order.Dex)

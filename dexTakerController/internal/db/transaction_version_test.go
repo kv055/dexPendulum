@@ -9,6 +9,8 @@ import (
 func TestStaleChatCannotUndoFiatConfirmation(t *testing.T) {
 	repo, _ := bisqPostgres(t)
 	tx := &Transaction{Direction: "bid", Status: StatusDexPositionTaken, Dex: DexRoboSats, TradeMode: "hedgefull_single_collateral", Cex: CexBinance, FiatAmount: 50, FiatCurrency: "EUR", HubAddress: "test"}
+	tx.DexOfferCreation = setupManualAccount(t, repo)
+	tx.PaymentMethod = "SEPA"
 	if e := repo.CreateTransaction(tx); e != nil {
 		t.Fatal(e)
 	}

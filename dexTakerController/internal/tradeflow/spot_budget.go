@@ -32,7 +32,7 @@ func positiveFinite(v float64) bool { return v > 0 && !math.IsInf(v, 0) }
 
 // Price movements affect the entire normalized purchase, even when it
 // includes refundable collateral. The quote already charged the spot fee,
-// so only incremental costs consume its net profit. Leave one fiat cent.
+// so only incremental costs consume its net profit. Preserve the admitted minimum profit.
 func spotBudget(order Order, gross float64) (pretrade.SpotBudget, error) {
 	var b pretrade.SpotBudget
 	r := order.ResolvedRoute
@@ -56,12 +56,13 @@ func spotBudget(order Order, gross float64) (pretrade.SpotBudget, error) {
 		proceeds = math.Min(proceeds, order.BisqPlan.MinFiatProceeds)
 	}
 	profit := math.Min(order.BTCAmount*ref*r.NetPremiumPercent/100, proceeds-(order.BTCAmount+r.TotalCostBTC)*ref)
-	if !positiveFinite(profit) || profit < 0.01 {
-		return b, fmt.Errorf("net profit is below one cent after quoted costs")
+	minimum := float64(max(1, order.MinProfitMinor)) / 100
+	if !positiveFinite(profit) || profit < minimum {
+		return b, fmt.Errorf("net profit is below %.2f after quoted costs", minimum)
 	}
 	// Reserve commission in case it is collected in the quote asset, even
 	// on venues that normally charge it in BTC or a separate fee token.
-	maxCost := (gross+r.CostInputs.SpotTakerFeeBTC)*ref + profit - 0.01
+	maxCost := (gross+r.CostInputs.SpotTakerFeeBTC)*ref + profit - minimum
 	if plan := order.BisqPlan; plan != nil {
 		if !positiveFinite(plan.MaxCexFiatSpend) || !positiveFinite(r.RequiredCapital) {
 			return b, fmt.Errorf("missing Bisq CEX spending limit or quoted capital")
@@ -71,7 +72,7 @@ func spotBudget(order Order, gross float64) (pretrade.SpotBudget, error) {
 		reserved := math.Max(0, r.RequiredCapital-bisqQuotedSpotBTC(order)*ref)
 		maxCost = math.Min(maxCost, plan.MaxCexFiatSpend-reserved)
 	}
-	price := math.Min(ref+(profit-0.01)/gross, maxCost/(gross*(1+rate)))
+	price := math.Min(ref+(profit-minimum)/gross, maxCost/(gross*(1+rate)))
 	if !positiveFinite(price) || !positiveFinite(maxCost) {
 		return b, fmt.Errorf("no remaining spot budget after reserved capital")
 	}

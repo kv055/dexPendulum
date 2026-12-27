@@ -17,6 +17,8 @@ func binanceWithdrawalService(t *testing.T, enabled bool, network map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/api/v3/account":
+			_ = json.NewEncoder(w).Encode(map[string]any{"uid": 42})
 		case "/api/v3/exchangeInfo":
 			_ = json.NewEncoder(w).Encode(map[string]any{"symbols": []any{map[string]any{
 				"symbol": "BTCEUR", "status": "TRADING",
@@ -104,7 +106,7 @@ func TestBinanceWithdrawalChecksNormalizedBuyAndNetFill(t *testing.T) {
 		t.Fatal("live withdrawal fee exceeded quoted reserve")
 	}
 	// Recheck the actual net fill even when the plan previously passed.
-	_, err = svc.WithdrawSpotToLND(context.Background(), "binance", qty-1e-8, "bc1qtest", "trade-1")
+	_, err = svc.WithdrawSpotToLND(WithSpotBinding(context.Background(), &SpotBinding{Provider: "Binance", WithdrawalKey: db.APIKeyFingerprint("withdraw-key"), MaxNetworkFeeSat: 1000}), "binance", qty-1e-8, "bc1qtest", "trade-1")
 	if err == nil || !strings.Contains(err.Error(), "network limits") {
 		t.Fatalf("invalid post-commission amount reached withdrawal: %v", err)
 	}
@@ -116,9 +118,14 @@ func TestBinanceSuspensionBlocksSpotAndRefillOrders(t *testing.T) {
 	network := btcNetwork()
 	network["withdrawEnable"] = false
 	svc := binanceWithdrawalService(t, true, network)
-	p := PreTradeParams{Provider: "binance", FiatCurrency: "EUR", RequiredCapital: 100}
+	binding, err := svc.BindSpot(t.Context(), "binance", .00001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithSpotBinding(t.Context(), binding)
+	p := PreTradeParams{Provider: "binance", FiatCurrency: "EUR", RequiredCapital: 100, SpotClientOrderID: "trade-1"}
 	for _, buy := range []func(context.Context, float64, PreTradeParams) (*SpotOrderResult, error){svc.MarketBuyBTC, svc.MarketBuyBTCForRefill} {
-		if _, err := buy(context.Background(), 0.001, p); err == nil || !strings.Contains(err.Error(), "disabled") {
+		if _, err := buy(ctx, 0.001, p); err == nil || !strings.Contains(err.Error(), "disabled") {
 			t.Fatalf("expected suspension to stop order before submission, got %v", err)
 		}
 	}

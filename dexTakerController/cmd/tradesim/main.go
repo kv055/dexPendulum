@@ -21,6 +21,7 @@ import (
 	"dexTakerController/internal/db"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 //go:embed index.html
@@ -143,7 +144,12 @@ func (l *lab) check() error {
 }
 
 func connect() (*gorm.DB, *db.TransactionRepository) {
-	conn, err := gorm.Open(postgres.Open(tradesim.DatabaseURL()), &gorm.Config{})
+	// The crash child writes only the venue snapshot to stdout. GORM's
+	// default logger can otherwise corrupt it with slow query warnings.
+	sqlLog := logger.New(log.New(os.Stderr, "", log.LstdFlags), logger.Config{
+		SlowThreshold: 200 * time.Millisecond, LogLevel: logger.Warn, ParameterizedQueries: true,
+	})
+	conn, err := gorm.Open(postgres.Open(tradesim.DatabaseURL()), &gorm.Config{Logger: sqlLog})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -190,5 +196,5 @@ func main() {
 }
 
 func simulationLimits() db.TradeLimits {
-	return db.TradeLimits{Enabled: true, MaxBTC: .02, MaxTrades24h: 100}
+	return db.TradeLimits{Enabled: true, MinProfitMinor: 1, MaxTradeLossCents: 100, MaxDailyLossCents: 200, MaxBTC: .02, MaxTrades24h: 100}
 }

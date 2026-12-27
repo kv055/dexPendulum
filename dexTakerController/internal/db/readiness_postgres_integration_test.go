@@ -100,7 +100,8 @@ func TestPauseNewTradesImmediatelyBlocksAdmissionPostgres(t *testing.T) {
 		_ = database.Exec(`DELETE FROM app_settings WHERE key = ?`, SettingPauseNewTrades)
 	})
 
-	repo.WithTradeLimits(TradeLimits{Enabled: true, WorkersEnabled: true, MaxBTC: 0.01, MaxTrades24h: 3})
+	setupReservationTables(t, repo)
+	repo.WithTradeLimits(TradeLimits{Enabled: true, MinProfitMinor: 1, MaxTradeLossCents: 100, MaxDailyLossCents: 200, WorkersEnabled: true, MaxBTC: 0.01, MaxTrades24h: 3})
 
 	// Unpaused: admission succeeds.
 	unlock, err := repo.BeginTrade(ctx, 0.001)
@@ -213,6 +214,7 @@ func TestVerifyFiatArrivalEvidencePostgres(t *testing.T) {
 		DexFiatArrival: evBytes,
 	}
 
+	tx.DexOfferCreation, _ = json.Marshal(map[string]any{"tradeflow_order": map[string]any{"fiat_account_id": acctID}})
 	// Missing durable confirmation rows in fiat_transaction_confirmations -> must reject.
 	if err := repo.VerifyFiatArrivalEvidence(ctx, tx); !errors.Is(err, ErrInvalidFiatEvidence) {
 		t.Fatalf("expected ErrInvalidFiatEvidence without confirmation rows, got %v", err)
@@ -239,6 +241,14 @@ func TestVerifyFiatArrivalEvidencePostgres(t *testing.T) {
 	if err := repo.VerifyFiatArrivalEvidence(ctx, tx); err != nil {
 		t.Fatalf("VerifyFiatArrivalEvidence failed on valid durable evidence: %v", err)
 	}
+	original := tx.DexOfferCreation
+	for _, bad := range []json.RawMessage{nil, json.RawMessage(`{"bisq_execution":{"version":2,"local_account_id":9999}}`), json.RawMessage(`{"tradeflow_order":{"fiat_account_id":9999}}`)} {
+		tx.DexOfferCreation = bad
+		if err := repo.VerifyFiatArrivalEvidence(ctx, tx); !errors.Is(err, ErrInvalidFiatEvidence) {
+			t.Fatal("unbound or changed account accepted")
+		}
+	}
+	tx.DexOfferCreation = original
 
 	for _, q := range []string{
 		"UPDATE accounts SET notification_channels=ARRAY['email'] WHERE provider='WISE'",

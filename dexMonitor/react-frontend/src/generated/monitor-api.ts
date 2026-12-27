@@ -1197,6 +1197,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/taker-controller/transactions/{id}/settlement": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record a completed trade from reconciled statements
+         * @description Saves the operator and final statement amounts in EUR cents after settlement and any refill have completed. Repeating an identical statement returns the existing result.
+         */
+        post: operations["proxyRecordSettlement"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/taker-controller/transactions/{id}/recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect trade evidence without placing or retrying orders
+         * @description Returns read-only observations from the original account and order identifiers. An unavailable receipt leaves the trade reserved.
+         */
+        get: operations["proxyInspectRecovery"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/taker-controller/transactions/{id}/confirm-fiat-received": {
         parameters: {
             query?: never;
@@ -2181,6 +2221,30 @@ export interface components {
         PreTradeSettings: {
             /** @description When true (default) the payment-notification check blocks trading on failure. */
             require_payment_notifications: boolean;
+        };
+        SettlementInput: {
+            reference: string;
+            /** Format: int64 */
+            fiat_credit_eur_cents: number;
+            /** Format: int64 */
+            spot_debit_eur_cents: number;
+            /** Format: int64 */
+            hedge_net_eur_cents: number;
+            /** Format: int64 */
+            inventory_net_eur_cents: number;
+            /** Format: int64 */
+            other_fees_eur_cents: number;
+            all_balances_reconciled: boolean;
+        };
+        TradeSettlement: components["schemas"]["SettlementInput"] & {
+            /** Format: int64 */
+            net_eur_cents: number;
+            operator: string;
+        };
+        TradeRecovery: {
+            transaction_id: number;
+            status: string;
+            observations: string[];
         };
         ManualFiatConfirmRequest: {
             note?: string;
@@ -4901,6 +4965,60 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    proxyRecordSettlement: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettlementInput"];
+            };
+        };
+        responses: {
+            /** @description Record a completed trade from reconciled statements */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TradeSettlement"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    proxyInspectRecovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Inspect trade evidence without placing or retrying orders */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TradeRecovery"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            409: components["responses"]["Conflict"];
             503: components["responses"]["Unavailable"];
         };
     };

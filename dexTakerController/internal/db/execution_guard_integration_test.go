@@ -10,7 +10,7 @@ import (
 func TestExecutionGuardPostgres(t *testing.T) {
 	repo, database := bisqPostgres(t)
 	ctx := context.Background()
-	limits := TradeLimits{Enabled: true, MaxBTC: .001, MaxTrades24h: 1}
+	limits := TradeLimits{Enabled: true, MinProfitMinor: 1, MaxTradeLossCents: 100, MaxDailyLossCents: 200, MaxBTC: .001, MaxTrades24h: 1}
 	other := NewTransactionRepository(database).WithTradeLimits(limits)
 	reject := func(r *TransactionRepository, amount float64) {
 		t.Helper()
@@ -20,6 +20,7 @@ func TestExecutionGuardPostgres(t *testing.T) {
 		}
 	}
 	reject(repo, .001)
+	setupReservationTables(t, repo)
 	repo.WithTradeLimits(limits)
 	reject(repo, .00100001)
 	unlock, err := repo.BeginTrade(ctx, .001)

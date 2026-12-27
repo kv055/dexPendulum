@@ -1914,6 +1914,80 @@ paths:
             schema:
               type: object
               additionalProperties: true
+  /api/transactions/{id}/settlement:
+    post:
+      operationId: recordSettlement
+      tags:
+        - Transactions
+      summary: Record a completed trade from reconciled statements
+      description: Saves the operator and final statement amounts in EUR cents after settlement and any refill have completed. Repeating an identical statement returns the existing result.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: X-Dashboard-Operator
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SettlementInput'
+      responses:
+        '200':
+          description: Record a completed trade from reconciled statements
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TradeSettlement'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+        - internalSecret: []
+  /api/transactions/{id}/recovery:
+    get:
+      operationId: inspectRecovery
+      tags:
+        - Transactions
+      summary: Inspect trade evidence without placing or retrying orders
+      description: Returns read-only observations from the original account and order identifiers. An unavailable receipt leaves the trade reserved.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: X-Dashboard-Operator
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Inspect trade evidence without placing or retrying orders
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TradeRecovery'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+      security:
+        - internalSecret: []
   /api/transactions/{id}/confirm-fiat-received:
     post:
       operationId: confirmTransactionFiatReceived
@@ -2209,6 +2283,57 @@ components:
         require_payment_notifications:
           type: boolean
           description: When true (default) the payment-notification check blocks trading on failure.
+    SettlementInput:
+      type: object
+      required: [reference, fiat_credit_eur_cents, spot_debit_eur_cents, hedge_net_eur_cents, inventory_net_eur_cents, other_fees_eur_cents, all_balances_reconciled]
+      properties:
+        reference:
+          type: string
+          minLength: 6
+          maxLength: 256
+        fiat_credit_eur_cents:
+          type: integer
+          format: int64
+          minimum: 0
+        spot_debit_eur_cents:
+          type: integer
+          format: int64
+          minimum: 0
+        hedge_net_eur_cents:
+          type: integer
+          format: int64
+        inventory_net_eur_cents:
+          type: integer
+          format: int64
+        other_fees_eur_cents:
+          type: integer
+          format: int64
+          minimum: 0
+        all_balances_reconciled:
+          type: boolean
+    TradeSettlement:
+      allOf:
+        - $ref: '#/components/schemas/SettlementInput'
+        - type: object
+          required: [net_eur_cents, operator]
+          properties:
+            net_eur_cents:
+              type: integer
+              format: int64
+            operator:
+              type: string
+    TradeRecovery:
+      type: object
+      required: [transaction_id, status, observations]
+      properties:
+        transaction_id:
+          type: integer
+        status:
+          type: string
+        observations:
+          type: array
+          items:
+            type: string
     ManualFiatConfirmRequest:
       type: object
       additionalProperties: false

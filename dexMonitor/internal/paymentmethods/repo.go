@@ -195,6 +195,30 @@ func (r *Repo) Update(ctx context.Context, id int64, p UpdatePayload) error {
 	}
 	defer tx.Rollback()
 
+	// Serialize with admission. Alias cleanup below can also remove the
+	// original payment method, even when the edited row keeps its account.
+	var locked, conflict bool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('dex:financial-execution',0))`).Scan(&locked); err != nil {
+		return fmt.Errorf("check financial execution: %w", err)
+	}
+	if !locked {
+		return ValidationError{fmt.Errorf("a financial operation is running, retry after it finishes")}
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+ SELECT FROM payment_methods pm JOIN transactions t ON lower(t.payment_method)=lower(pm.name)
+ WHERE t.deleted_at IS NULL AND NOT t.transaction_complete AND t.direction='bid' AND
+ ((pm.id=$1 AND pm.account_id IS DISTINCT FROM $2::bigint AND
+   ($2::bigint IS NULL OR COALESCE(t.dex_offer_creation #>> '{bisq_execution,local_account_id}',
+      t.dex_offer_creation #>> '{tradeflow_order,fiat_account_id}') IS DISTINCT FROM $2::bigint::text))
+ OR (pm.id<>$1 AND EXISTS(SELECT FROM unnest($3::text[]) alias_name
+ WHERE lower(trim(replace(pm.name,'_',' ')))=lower(trim(replace(alias_name,'_',' ')))))))`,
+		id, p.AccountID, commonpm.TextArray(aliasList)).Scan(&conflict); err != nil {
+		return fmt.Errorf("check unsettled payment methods: %w", err)
+	}
+	if conflict {
+		return ValidationError{fmt.Errorf("an open trade still requires this receiving account")}
+	}
+
 	res, err := tx.ExecContext(ctx, `
 		UPDATE payment_methods SET
 			merge_regex = $1,

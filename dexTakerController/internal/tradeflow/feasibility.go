@@ -11,6 +11,7 @@ import (
 )
 
 func (tf *TradeFlow) WithTradeLimits(limits db.TradeLimits) *TradeFlow {
+	tf.minProfitMinor = limits.MinProfitMinor
 	tf.maxTradeBTC = limits.MaxBTC
 	tf.tradeLimitsConfigured = true
 	return tf
@@ -60,6 +61,7 @@ func (tf *TradeFlow) plannedSpot(ctx context.Context, order Order, report *pretr
 // CheckFeasibility is read-only. The locked admission and execution checks
 // still run because limits, filters, network fees and prices can change.
 func (tf *TradeFlow) CheckFeasibility(ctx context.Context, order Order, report *pretrade.Report) error {
+	order.MinProfitMinor = max(order.MinProfitMinor, tf.minProfitMinor)
 	if pauser, ok := tf.store.(interface {
 		IsNewTradesPaused(context.Context) (bool, error)
 	}); ok {

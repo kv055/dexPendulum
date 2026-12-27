@@ -133,7 +133,7 @@ function BisqWalletPanel() {
 
   const amountValid = /^\d*(\.\d{1,8})?$/.test(amount.trim()) && Number(amount) > 0;
   const addressValid = address.trim().length >= 20;
-  const canReview = addressValid && amountValid;
+  const canReview = addressValid && amountValid && /^[1-9]\d*$/.test(feeRate.trim());
 
   const submitWithdrawal = async () => {
     setSubmitting(true);
@@ -142,7 +142,7 @@ function BisqWalletPanel() {
       const response = await withdrawBisqWallet({
         address: address.trim(),
         amount_btc: amount.trim(),
-        tx_fee_rate: feeRate.trim() || undefined,
+        tx_fee_rate: feeRate.trim(),
         memo: memo.trim() || undefined,
       });
       setSentTx(response.transaction);
@@ -251,8 +251,8 @@ function BisqWalletPanel() {
               <input className={inputCls} value={amount} onChange={e => setAmount(e.target.value)} placeholder="0.00500000" inputMode="decimal" />
             </label>
             <label className={`grid gap-1 ${labelCls}`}>
-              Fee rate (sats/vbyte, optional)
-              <input className={inputCls} value={feeRate} onChange={e => setFeeRate(e.target.value)} placeholder="auto" inputMode="decimal" />
+              Fee rate (whole sats/vbyte, required)
+              <input className={inputCls} value={feeRate} onChange={e => setFeeRate(e.target.value)} placeholder="sats/vbyte" inputMode="numeric" />
             </label>
           </div>
           <label className={`grid gap-1 ${labelCls}`}>
@@ -270,7 +270,7 @@ function BisqWalletPanel() {
         <div className="grid gap-2 rounded-lg border border-border bg-bg p-2">
           <p className="text-xs text-text">Send <span className="font-mono font-semibold">{amount.trim()} BTC</span> to</p>
           <p className="break-all font-mono text-xs text-text">{address.trim()}</p>
-          {feeRate.trim() ? <p className={labelCls}>Fee rate: {feeRate.trim()} sats/vbyte</p> : <p className={labelCls}>Fee rate: daemon default</p>}
+          <p className={labelCls}>Fee rate {feeRate.trim()} sats/vbyte</p>
           {memo.trim() ? <p className={labelCls}>Memo: {memo.trim()}</p> : null}
           <p className="text-[0.65rem] text-red">On-chain Bitcoin transfers cannot be reversed.</p>
           {withdrawError ? <span className="break-words text-xs text-red">{withdrawError}</span> : null}

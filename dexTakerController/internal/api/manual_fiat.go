@@ -64,6 +64,9 @@ type manualFiatResponse struct {
 
 func operatorFromRequest(r *http.Request) string {
 	name := strings.TrimSpace(r.Header.Get(OperatorHeader))
+	if strings.EqualFold(name, "unknown") {
+		return ""
+	}
 	if len(name) > 128 {
 		name = name[:128]
 	}
@@ -116,6 +119,9 @@ func (s *Server) handleConfirmFiatReceived(w http.ResponseWriter, r *http.Reques
 		log.Printf("AUDIT manual fiat confirmation rejected: tx=%d operator=%q reason=already_confirmed status=%s", id, operator, statusOf(tx))
 		writeError(w, http.StatusConflict, apierror.Newf("already_confirmed",
 			"Fiat arrival for transaction %d is already confirmed (status %s); the release is handled by the release worker.", id, statusOf(tx)))
+		return
+	case errors.Is(err, db.ErrInvalidFiatEvidence):
+		writeError(w, http.StatusConflict, apierror.New("receiving_account_changed", "Cannot confirm fiat. Verify the original receiving account and payment method."))
 		return
 	case errors.Is(err, db.ErrManualFiatWrongStatus):
 		log.Printf("AUDIT manual fiat confirmation rejected: tx=%d operator=%q reason=wrong_status status=%s", id, operator, statusOf(tx))

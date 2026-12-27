@@ -16,6 +16,7 @@ const ManualFiatSource = "operator_manual"
 // ManualFiatEvidence is stored in transactions.dex_fiat_arrival when an
 // operator confirms that the fiat arrived.
 type ManualFiatEvidence struct {
+	AccountID int64     `json:"account_id"`
 	Source    string    `json:"source"`
 	Operator  string    `json:"operator"`
 	Timestamp time.Time `json:"timestamp"`
@@ -36,6 +37,19 @@ var (
 // confirmation (which uses the same WHERE status='DexPositionTaken' guard):
 // exactly one of them advances the row, the other sees zero rows affected.
 func (r *TransactionRepository) ConfirmFiatReceivedManually(ctx context.Context, id uint, evidence ManualFiatEvidence) (*Transaction, error) {
+	current, err := r.GetTransaction(id)
+	if err != nil {
+		if strings.Contains(err.Error(), "transaction not found") {
+			return nil, ErrManualFiatNotFound
+		}
+		return nil, err
+	}
+	if current.Status == StatusDexPositionTaken && !current.TransactionComplete && current.Direction == "bid" {
+		evidence.AccountID, err = r.verifyReceivingAccount(ctx, current)
+		if err != nil {
+			return current, err
+		}
+	}
 	evidence.Source = ManualFiatSource
 	if evidence.Timestamp.IsZero() {
 		evidence.Timestamp = time.Now().UTC()
@@ -48,8 +62,10 @@ func (r *TransactionRepository) ConfirmFiatReceivedManually(ctx context.Context,
 		UPDATE transactions
 		SET status = ?, status_reason = NULL, dex_fiat_arrival = ?, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND status = ? AND COALESCE(transaction_complete, FALSE) = FALSE
-		  AND COALESCE(direction, 'bid') = 'bid' AND deleted_at IS NULL
-	`, StatusDexFiatHasArrived, string(raw), id, StatusDexPositionTaken)
+		  AND direction = 'bid' AND deleted_at IS NULL AND updated_at=?
+          AND EXISTS (SELECT 1 FROM payment_methods pm JOIN accounts a ON a.id=pm.account_id
+                      WHERE lower(pm.name)=lower(transactions.payment_method) AND pm.is_active AND a.is_active AND a.id=?)
+	`, StatusDexFiatHasArrived, string(raw), id, StatusDexPositionTaken, current.UpdatedAt, evidence.AccountID)
 	if res.Error != nil {
 		return nil, fmt.Errorf("confirm fiat received: %w", res.Error)
 	}
