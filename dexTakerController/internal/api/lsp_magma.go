@@ -68,6 +68,11 @@ func (s *Server) handleMagmaLSPOrders(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
+		unlock, _ := s.guardWallet(w, r, 0, 0)
+		if unlock == nil {
+			return
+		}
+		defer unlock()
 		record, err := s.magmaLSP.CreateOrder(r.Context(), magma.CreateParams{
 			Pool:                magma.Pool(req.Pool),
 			LSPBalanceSat:       req.LSPBalanceSat,
@@ -132,15 +137,12 @@ func (s *Server) handleMagmaLSPOrderPay(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if repo := s.currentRepo(); repo != nil {
-		unlock, lockErr := repo.LockExecution(r.Context())
-		if lockErr != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("another financial operation is in progress: %w", lockErr))
-			return
-		}
-		defer unlock()
+	unlock, maxSpend := s.guardWallet(w, r, 0, 0)
+	if unlock == nil {
+		return
 	}
-	record, err := s.magmaLSP.PayOrder(r.Context(), id, req.FeeLimitSat)
+	defer unlock()
+	record, err := s.magmaLSP.PayOrder(r.Context(), id, req.FeeLimitSat, maxSpend)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return

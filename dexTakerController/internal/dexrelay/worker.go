@@ -324,6 +324,15 @@ func (w *Worker) confirmWithdrawal(ctx context.Context, tx *db.Transaction) erro
 			return fmt.Errorf("inconsistent hub withdrawal address")
 		}
 	}
+	var snapshot struct {
+		Binding *cexaccount.SpotBinding `json:"spot_binding"`
+	}
+	if len(meta.TradeflowOrder) > 0 {
+		if err := json.Unmarshal(meta.TradeflowOrder, &snapshot); err != nil {
+			return fmt.Errorf("invalid withdrawal order snapshot: %w", err)
+		}
+	}
+	ctx = cexaccount.WithRecordedSpot(ctx, snapshot.Binding)
 	status, err := w.cex.GetWithdrawalStatus(ctx, wd.Provider, wd.WithdrawalID, wd.ClientRequestID)
 	if err != nil {
 		return err

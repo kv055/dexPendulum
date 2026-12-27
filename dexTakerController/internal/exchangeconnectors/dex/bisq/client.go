@@ -25,8 +25,6 @@ const (
 	defaultCurrencyCode           = "EUR"
 	defaultTakerFeeCurrency       = "BTC"
 	tradesCategoryOpen      int32 = 0
-	tradesCategoryClosed    int32 = 1
-	tradesCategoryFailed    int32 = 2
 )
 
 // Client represents a client.
@@ -682,26 +680,27 @@ func (c *Client) getTradesByCategory(ctx context.Context, category int32) ([]Tra
 	return out, nil
 }
 
-// FindTradeByOfferID performs a strictly read-only lookup across open, closed,
-// and failed trades to reconcile an ambiguous GuardedTakeOffer call by offer ID.
+// FindTradeByOfferID resolves an ambiguous take only against open trades.
+// Historical and failed trades must never authorize a replacement purchase.
 func (c *Client) FindTradeByOfferID(ctx context.Context, offerID string) (*Trade, error) {
 	offerID = strings.TrimSpace(offerID)
 	if offerID == "" {
 		return nil, errors.New("bisq: offer ID is required")
 	}
-	for _, cat := range []int32{tradesCategoryOpen, tradesCategoryClosed, tradesCategoryFailed} {
-		trades, err := c.getTradesByCategory(ctx, cat)
-		if err != nil {
-			return nil, err
-		}
-		for i := range trades {
-			if strings.TrimSpace(trades[i].OfferID) == offerID {
-				found := trades[i]
-				return &found, nil
+	trades, err := c.GetOpenPositions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var found *Trade
+	for i := range trades {
+		if strings.TrimSpace(trades[i].OfferID) == offerID {
+			if found != nil {
+				return nil, errors.New("bisq: multiple open trades for offer")
 			}
+			found = &trades[i]
 		}
 	}
-	return nil, nil
+	return found, nil
 }
 
 // GetPosition retrieves a position.

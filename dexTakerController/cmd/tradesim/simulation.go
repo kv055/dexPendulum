@@ -275,6 +275,17 @@ func (s *simulation) advance(ctx context.Context) error {
 		if !s.Audit.Passed {
 			return fmt.Errorf("settlement checks failed: %v", s.Audit.Failures)
 		}
+		r := v.Receipts
+		credit := int64(paymentCents)
+		debit := r.FilledCents + r.SpotFeeCents
+		hedge := r.HedgePnLCents - r.OpenFeeCents - r.CloseFeeCents - r.FundingCents
+		fees := valueCents(r.MinerSat + r.DexSat)
+		inventory := int64(0)
+		statement, err := s.repo.RecordSettlement(ctx, tx.ID, "simulation", db.SettlementInput{
+			Reference: fmt.Sprintf("simulation-%d", tx.ID), FiatCredit: &credit, SpotDebit: &debit, HedgeNet: &hedge, OtherFees: &fees, InventoryNet: &inventory, Reconciled: true})
+		if err != nil || statement.Net != s.Audit.BalanceDeltaCents {
+			return fmt.Errorf("recorded settlement disagrees with balances: %d, %v", statement.Net, err)
+		}
 		v.event("Settlement verified against PostgreSQL receipts and account balances")
 		s.Next = "done"
 		return nil

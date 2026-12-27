@@ -388,7 +388,7 @@ func (r *TransactionRepository) GetActiveAPIKeysForProvider(ctx context.Context,
 		Table("api_keys").
 		Select("api_keys.*").
 		Joins("JOIN accounts ON accounts.id = api_keys.account_id").
-		Where("accounts.provider = ? AND api_keys.is_active = TRUE", strings.TrimSpace(provider)).
+		Where("accounts.provider = ? AND accounts.is_active AND api_keys.is_active = TRUE", strings.TrimSpace(provider)).
 		Order("api_keys.updated_at DESC, api_keys.id DESC").
 		Find(&keys).Error; err != nil {
 		return nil, fmt.Errorf("load active API keys for %s: %w", provider, err)
@@ -821,6 +821,7 @@ func (r *TransactionRepository) GetPnlStats() (map[string]interface{}, error) {
 	}
 
 	if err := r.db.Model(&Transaction{}).
+		Where(validSettlementSQL).
 		Select(
 			"COALESCE(SUM(total_transaction_pnl), 0) as total_pnl",
 			"COALESCE(AVG(total_transaction_pnl), 0) as avg_pnl",
@@ -832,6 +833,9 @@ func (r *TransactionRepository) GetPnlStats() (map[string]interface{}, error) {
 		return nil, fmt.Errorf("failed to get PnL stats: %w", err)
 	}
 
+	if stats.TxCount == 0 {
+		return map[string]interface{}{"tx_count": int64(0)}, nil
+	}
 	return map[string]interface{}{
 		"total_pnl": stats.TotalPnl,
 		"avg_pnl":   stats.AvgPnl,

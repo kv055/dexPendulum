@@ -309,8 +309,10 @@ type Transaction struct {
 	// TransactionComplete is the transaction complete value for the transaction.
 	TransactionComplete bool `json:"transaction_complete"`
 
-	// TotalTransactionPnl is the total transaction pnl value for the transaction.
-	TotalTransactionPnl float64 `json:"total_transaction_pnl"`
+	// Settlement is written once by RecordSettlement, in EUR.
+	TotalTransactionPnl *float64        `json:"total_transaction_pnl" gorm:"->"`
+	RealizedAt          *time.Time      `json:"realized_at,omitempty" gorm:"->"`
+	RealizedSettlement  json.RawMessage `json:"realized_settlement,omitempty" gorm:"type:jsonb;->"`
 	// TotalTransactionTimeElapsed records the relevant time for the transaction.
 	TotalTransactionTimeElapsed int64 `json:"total_transaction_time_elapsed"` // seconds
 	// TotalTransactionVolatilityInBtcPrice is a BTC-denominated total transaction volatility in btc price value.

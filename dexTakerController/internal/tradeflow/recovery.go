@@ -90,6 +90,7 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 	if err != nil {
 		return err
 	}
+	ctx = cexaccount.WithRecordedSpot(ctx, rc.order.SpotBinding)
 
 	if !rc.confirmedSpot() {
 		if querier, ok := tf.svc.(spotOrderQuerier); ok {
@@ -178,6 +179,7 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 	if err != nil {
 		return err
 	}
+	ctx = cexaccount.WithRecordedSpot(ctx, rc.order.SpotBinding)
 	if !rc.confirmedSpot() {
 		return fmt.Errorf("tradeflow recovery: HedgeFailedNeedsReview row has no recorded spot fill")
 	}
@@ -297,6 +299,7 @@ func (tf *TradeFlow) ResumeWithdrawal(ctx context.Context, tx *db.Transaction) (
 	if err != nil {
 		return err
 	}
+	ctx = cexaccount.WithRecordedSpot(ctx, rc.order.SpotBinding)
 	if !rc.confirmedSpot() || rc.bundle.Hedge == nil {
 		return fmt.Errorf("tradeflow recovery: CexTradeSuccessful row missing spot/hedge details")
 	}

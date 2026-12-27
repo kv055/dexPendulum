@@ -708,6 +708,24 @@ func (response legacyPostApiTransactionsIdPoolRefillReconcileResponse) VisitPost
 	return response.server.serveLegacy(w, response.request)
 }
 
+type legacyInspectRecoveryResponse struct {
+	server  *LegacyStrictServer
+	request *legacyRequest
+}
+
+func (response legacyInspectRecoveryResponse) VisitInspectRecoveryResponse(w http.ResponseWriter) error {
+	return response.server.serveLegacy(w, response.request)
+}
+
+type legacyRecordSettlementResponse struct {
+	server  *LegacyStrictServer
+	request *legacyRequest
+}
+
+func (response legacyRecordSettlementResponse) VisitRecordSettlementResponse(w http.ResponseWriter) error {
+	return response.server.serveLegacy(w, response.request)
+}
+
 type legacyGetHealthResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
@@ -1175,6 +1193,20 @@ func (server *LegacyStrictServer) PostApiTransactionsIdPoolRefillReconcile(ctx c
 		return nil, err
 	}
 	return legacyPostApiTransactionsIdPoolRefillReconcileResponse{server: server, request: request}, nil
+}
+func (server *LegacyStrictServer) InspectRecovery(ctx context.Context, _ InspectRecoveryRequestObject) (InspectRecoveryResponseObject, error) {
+	request, err := legacyRequestFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return legacyInspectRecoveryResponse{server: server, request: request}, nil
+}
+func (server *LegacyStrictServer) RecordSettlement(ctx context.Context, _ RecordSettlementRequestObject) (RecordSettlementResponseObject, error) {
+	request, err := legacyRequestFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return legacyRecordSettlementResponse{server: server, request: request}, nil
 }
 func (server *LegacyStrictServer) GetHealth(ctx context.Context, _ GetHealthRequestObject) (GetHealthResponseObject, error) {
 	request, err := legacyRequestFromContext(ctx)

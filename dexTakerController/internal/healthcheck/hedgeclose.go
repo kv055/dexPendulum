@@ -62,6 +62,7 @@ import (
 	"commons/hedge"
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
+	"dexTakerController/internal/metrics"
 )
 
 // hedgeCloseSource executes and observes futures hedge closes. Satisfied by
@@ -354,6 +355,7 @@ func (e *hedgeClosePark) Error() string { return e.reason }
 // hedgeCloseRealertInterval while exposure remains open), returning nil so
 // the tick ends quietly and retries on later ticks.
 func (h *HealthChecker) parkHedgeClose(ctx context.Context, tx *db.Transaction, kind, reason string) error {
+	metrics.HedgeFailures.WithLabelValues(string(tx.CexHedgingPosition)).Inc()
 	tradeID := ""
 	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil {
 		tradeID = meta.ContractID()

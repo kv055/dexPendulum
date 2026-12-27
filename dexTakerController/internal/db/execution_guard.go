@@ -79,10 +79,11 @@ func WithLockedTrade(ctx context.Context, repo ExecutionStore, snapshot *Transac
 }
 
 type TradeLimits struct {
-	Enabled        bool
-	WorkersEnabled bool
-	MaxBTC         float64
-	MaxTrades24h   int
+	MinProfitMinor, MaxTradeLossCents, MaxDailyLossCents int64
+	Enabled                                              bool
+	WorkersEnabled                                       bool
+	MaxBTC                                               float64
+	MaxTrades24h                                         int
 }
 
 func (r *TransactionRepository) WithTradeLimits(limits TradeLimits) *TransactionRepository {
@@ -135,6 +136,13 @@ func (r *TransactionRepository) SetNewTradesPaused(ctx context.Context, paused b
 	`, SettingPauseNewTrades, val, strings.TrimSpace(updatedBy)).Error
 }
 
+// Shared wallet reservations may outlive transaction_complete. Check them
+// under the financial lock for both manual operations and new trades.
+const reservationSQL = `EXISTS(SELECT FROM bisq_execution_reservations)
+ OR EXISTS(SELECT FROM robosats_trade_sessions WHERE reservation_active)
+ OR EXISTS(SELECT FROM liquidity_reservations WHERE state='active' AND expires_at>now())
+ OR EXISTS(SELECT FROM submarine_swaps WHERE state IN ('funding_pending','funded','refund_pending','needs_review'))`
+
 // BeginTrade serializes the admission check and the insert. An unresolved
 // refill continues to reserve the shared pool even after DEX settlement.
 func (r *TransactionRepository) BeginTrade(ctx context.Context, btc float64) (func(), error) {
@@ -146,7 +154,7 @@ func (r *TransactionRepository) BeginTrade(ctx context.Context, btc float64) (fu
 	} else if paused {
 		return nil, ErrNewTradesPaused
 	}
-	if !(btc > 0 && btc <= r.limits.MaxBTC) || r.limits.MaxTrades24h <= 0 {
+	if !(btc > 0 && btc <= r.limits.MaxBTC) || r.limits.MaxTrades24h <= 0 || r.limits.MinProfitMinor <= 0 || r.limits.MaxTradeLossCents <= 0 || r.limits.MaxDailyLossCents <= 0 {
 		return nil, errors.New("trade exceeds configured exposure limits")
 	}
 	unlock, err := r.LockExecution(ctx)
@@ -162,12 +170,18 @@ func (r *TransactionRepository) BeginTrade(ctx context.Context, btc float64) (fu
 		unlock()
 		return nil, ErrNewTradesPaused
 	}
-	var counts struct{ Active, Recent int64 }
-	err = r.db.WithContext(ctx).Raw(`SELECT count(*) FILTER (WHERE transaction_complete IS NOT TRUE OR
+	var counts struct {
+		Active, Recent int64
+		Reserved       bool
+	}
+	err = r.db.WithContext(ctx).Raw(`SELECT (` + reservationSQL + `) AS reserved, count(*) FILTER (WHERE transaction_complete IS NOT TRUE OR
  (trade_mode='hedgeless_double_collateral' AND btc_pool_refill_status IS DISTINCT FROM 'restored')) AS active,
  count(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') AS recent FROM transactions WHERE deleted_at IS NULL`).Scan(&counts).Error
-	if err == nil && counts.Active > 0 {
+	if err == nil && (counts.Active > 0 || counts.Reserved) {
 		err = fmt.Errorf("another trade or refill is unresolved")
+	}
+	if err == nil {
+		err = r.checkLossLimits(ctx)
 	}
 	if err == nil && counts.Recent >= int64(r.limits.MaxTrades24h) {
 		err = fmt.Errorf("rolling 24-hour trade limit reached")
@@ -175,6 +189,31 @@ func (r *TransactionRepository) BeginTrade(ctx context.Context, btc float64) (fu
 	if err != nil {
 		unlock()
 		return nil, err
+	}
+	return unlock, nil
+}
+
+// BeginWalletOperation holds the same session lock as admission through the
+// wallet RPC. Checking the lock alone misses reservations between worker ticks.
+func (r *TransactionRepository) BeginWalletOperation(ctx context.Context) (func(), error) {
+	if r == nil || r.db == nil {
+		return nil, errors.New("wallet reservation database unavailable")
+	}
+	unlock, err := r.LockExecution(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var busy bool
+	err = r.db.WithContext(ctx).Raw(`SELECT
+ EXISTS(SELECT FROM transactions WHERE deleted_at IS NULL AND (transaction_complete IS NOT TRUE OR
+ (trade_mode='hedgeless_double_collateral' AND btc_pool_refill_status IS DISTINCT FROM 'restored')))
+ OR ` + reservationSQL).Row().Scan(&busy)
+	if err != nil || busy {
+		unlock()
+		if err != nil {
+			return nil, fmt.Errorf("cannot verify wallet reservations: %w", err)
+		}
+		return nil, errors.New("wallet reserved by an unresolved trade, refill or swap")
 	}
 	return unlock, nil
 }

@@ -2536,6 +2536,9 @@ export function TradingAccountsPanel() {
     setLndWalletError(null);
     setLndWalletNotice(null);
     try {
+      if (!/^[1-9]\d*$/.test(openChannelForm.satPerVbyte.trim())) {
+        throw new Error('Enter a positive fee rate in whole sat/vB.');
+      }
       const preset = mode === 'preset'
         ? lndChannelPresets.find(item => item.id === selectedLndChannelPresetID)
         : undefined;
@@ -2546,7 +2549,7 @@ export function TradingAccountsPanel() {
       const confirmation = [
         `Open ${openChannelForm.localFundingAmountSat} sats to ${preset?.name ?? 'the manual peer'}?`,
         `Push amount: ${openChannelForm.pushSat || '0'} sats`,
-        `Fee: ${openChannelForm.satPerVbyte || 'LND 3-block target'} sat/vB`,
+        `Fee: ${openChannelForm.satPerVbyte} sat/vB`,
         `Visibility: ${openChannelForm.private ? 'private' : 'public'}`,
         'The channel will remain pending until its funding transaction confirms.',
         hasExistingChannel ? 'An open or pending channel already exists for this peer.' : '',
@@ -2558,8 +2561,7 @@ export function TradingAccountsPanel() {
         peer_host: preset ? undefined : openChannelForm.peerHost.trim() || undefined,
         local_funding_amount_sat: Number(openChannelForm.localFundingAmountSat),
         push_sat: Number(openChannelForm.pushSat || 0),
-        sat_per_vbyte: openChannelForm.satPerVbyte.trim() ? Number(openChannelForm.satPerVbyte) : undefined,
-        target_conf: openChannelForm.satPerVbyte.trim() ? undefined : 3,
+        sat_per_vbyte: Number(openChannelForm.satPerVbyte),
         private: openChannelForm.private,
         allow_additional_channel: hasExistingChannel,
       });
@@ -3533,7 +3535,7 @@ export function TradingAccountsPanel() {
                 className={compactInputCls}
                 value={openChannelForm.satPerVbyte}
                 onChange={e => setOpenChannelForm(prev => ({ ...prev, satPerVbyte: e.target.value }))}
-                placeholder="Fee rate (sat/vB; blank uses 3-block target)"
+                placeholder="Fee rate (whole sat/vB, required)"
               />
               <label className="flex items-center gap-2 text-xs text-muted">
                 <input
@@ -3592,7 +3594,7 @@ export function TradingAccountsPanel() {
               className={compactInputCls}
               value={openChannelForm.satPerVbyte}
               onChange={e => setOpenChannelForm(prev => ({ ...prev, satPerVbyte: e.target.value }))}
-              placeholder="Fee rate (sat/vB)"
+              placeholder="Fee rate (whole sat/vB, required)"
             />
             <label className="flex items-center gap-2 text-xs text-muted">
               <input

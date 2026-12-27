@@ -115,7 +115,11 @@ func TestBinanceSimulationHedgelessRefill(t *testing.T) {
 	if err := store.CreateTransaction(tx); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := tf.startRefill(t.Context(), tx.ID, o, pretrade.Params{Provider: "binance", FiatCurrency: "EUR", RequiredCapital: 1000}, "bc1qtest", .01003, 1)
+	ctx, err := tf.bindSpot(t.Context(), &o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = tf.startRefill(ctx, tx.ID, o, pretrade.Params{Provider: "binance", FiatCurrency: "EUR", RequiredCapital: 1000}, "bc1qtest", .01003, 1)
 	if err == nil || !strings.Contains(err.Error(), "approved price limit") || svc.spots.Load()+svc.withdrawals.Load() != 0 {
 		t.Fatalf("recovered refill crossed budget: %v", err)
 	}
@@ -131,5 +135,23 @@ func TestSpotBudgetRejectsLossEvenWithPositivePremiumLabel(t *testing.T) {
 	o.ResolvedRoute.NetPremiumPercent = 0
 	if _, err := spotBudget(o, .01); err == nil {
 		t.Fatal("accepted missing premium")
+	}
+}
+
+func TestAdmittedProfitFloorLimitsSpotSpend(t *testing.T) {
+	o := simulationOrder(t)
+	o.MinProfitMinor = 401
+	if _, err := spotBudget(o, .01); err == nil {
+		t.Fatal("admitted less than minimum net profit")
+	}
+	o.MinProfitMinor = 100
+	b, err := spotBudget(o, .01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.MinProfitMinor = 300
+	tighter, err := spotBudget(o, .01)
+	if err != nil || b.MaxDebitFiat-tighter.MaxDebitFiat < 1.9999 || tighter.MaxPrice >= b.MaxPrice {
+		t.Fatalf("profit floor not reserved: %+v %+v %v", b, tighter, err)
 	}
 }

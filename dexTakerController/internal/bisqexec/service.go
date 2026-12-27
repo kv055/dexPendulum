@@ -509,6 +509,13 @@ func (s *Service) Accept(ctx context.Context, req AcceptRequest) (*AcceptResult,
 	if err != nil {
 		return nil, err
 	}
+	if binder, ok := driver.(interface {
+		BindBisqOrder(context.Context, *tradeflow.Order) error
+	}); ok {
+		if err := binder.BindBisqOrder(ctx, &order); err != nil {
+			return nil, err
+		}
+	}
 	if err := driver.BisqReady(ctx, order); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrAutomatedDisabled, err)
 	}
@@ -518,7 +525,7 @@ func (s *Service) Accept(ctx context.Context, req AcceptRequest) (*AcceptResult,
 	}
 	defer unlock()
 	tx, err := store.AcceptBisqQuote(ctx, quote.ID, key, func(q *db.BisqExecutionQuote, now time.Time) (*db.Transaction, error) {
-		return acceptedRow(q, key, now)
+		return acceptedRow(q, key, now, order)
 	})
 	if err != nil {
 		return nil, err

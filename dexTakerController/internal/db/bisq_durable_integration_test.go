@@ -309,8 +309,22 @@ func TestBisqPoolReservationReleaseAndDepositReturnSweepPostgres(t *testing.T) {
 	if err := repo.FinishBisqRun(ctx, *lease); err != nil {
 		t.Fatal(err)
 	}
-	// Release lnd-pool reservation and mark restored.
-	if err := repo.ReleaseBisqPoolReservation(ctx, row.ID); err != nil {
+	// A stale snapshot cannot release a newer reservation.
+	fresh, err := repo.GetTransaction(row.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh.BTCPoolRefillStatus = "restored"
+	stale := *fresh
+	stale.UpdatedAt = fresh.UpdatedAt.Add(-time.Second)
+	if err := repo.RestoreBisqPool(ctx, &stale); !errors.Is(err, ErrStaleTransaction) {
+		t.Fatalf("expected stale pool update rejection, got %v", err)
+	}
+	var held int64
+	if err := database.Table("bisq_execution_reservations").Where("transaction_id=? AND resource='lnd-pool'", row.ID).Count(&held).Error; err != nil || held != 1 {
+		t.Fatalf("stale update lost reservation: count=%d err=%v", held, err)
+	}
+	if err := repo.RestoreBisqPool(ctx, fresh); err != nil {
 		t.Fatal(err)
 	}
 	var reserved int64

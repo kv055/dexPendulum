@@ -74,7 +74,7 @@ var grafanaROColumns = []struct {
 			"cex_bitcoin_amount, cex_transaction_timestamp, cex_transaction_fee, cex_withdrawal_fee, " +
 			"cex_counter_position_fee, dex_offer_id, dex_offer_db_id, dex_offer_taken, dex_btc_release, dex_fees, " +
 			"transfer_fiat_to_cex_start_time, transfer_fiat_to_cex_arrival_time, transaction_complete, " +
-			"total_transaction_pnl, total_transaction_time_elapsed, total_transaction_volatility_in_btc_price, " +
+			"realized_at, total_transaction_pnl, total_transaction_time_elapsed, total_transaction_volatility_in_btc_price, " +
 			"premium_over_cex_price_to_break_even_prediction, created_at, updated_at, deleted_at",
 	},
 	{

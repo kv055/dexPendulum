@@ -135,6 +135,7 @@ func hedgelessOrder(dex string) Order {
 
 func hedgelessService() *hedgelessFakeService {
 	base := happyFake()
+	base.withdrawResult.WalletAddress = "bc1qlnd"
 	base.preTradeReport = &pretrade.Report{OK: true, LNDWithdrawAddress: "bc1qlnd"}
 	return &hedgelessFakeService{fakeService: base, balances: []float64{0.10, 0.08}}
 }
@@ -240,6 +241,29 @@ func TestRunHedgelessBisqFundsIntegratedWalletBeforeTake(t *testing.T) {
 	}
 	if wallet.sendCalls != 1 || dex.takeCalls != 1 || resolver.balanceCalls < 2 {
 		t.Fatalf("send/take/balance = %d/%d/%d", wallet.sendCalls, dex.takeCalls, resolver.balanceCalls)
+	}
+}
+
+func TestBisqWalletFundingAloneCannotStartRefill(t *testing.T) {
+	svc := hedgelessService()
+	store := newFakeStore()
+	wallet := &fakeHedgelessWallet{}
+	tf := New(svc, store).WithDirectDestinationResolver(&fakeBisqResolver{}).WithHedgelessExecution(&fakeHedgelessDEX{}, wallet)
+	if _, err := tf.Run(t.Context(), hedgelessOrder("bisq")); err == nil {
+		t.Fatal("accepted a missing take receipt")
+	}
+	row := store.only(t)
+	if wallet.sendCalls != 1 || !db.HasRelayCompleted(row.CexToDexWithdrawalTxDetails) || svc.refillCalls != 0 || row.BTCPoolRefillStatus != refillNeedsReview {
+		t.Fatal("wallet funding should be recorded and parked without buying")
+	}
+	// Older rows may already be marked taken when the worker restarts.
+	row.Status = db.StatusDexPositionTaken
+	row.BTCPoolRefillStatus = refillPending
+	if err := tf.advanceRefill(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	if svc.refillCalls != 0 || store.only(t).BTCPoolRefillStatus != refillNeedsReview {
+		t.Fatal("background recovery bypassed Bisq verification")
 	}
 }
 
@@ -386,7 +410,8 @@ func TestAdvanceRefillParksConfirmedShortfallWithoutAnotherBuy(t *testing.T) {
 	}
 
 	details := decodeRefillDetails(row.BTCPoolRefillDetails)
-	details.SecurityDepositReturn = &securityDepositReturnDetails{Status: "initiated", TxID: "deposit-return-tx"}
+	row.Status = db.StatusDexPositionReleased
+	details.SecurityDepositReturn = &securityDepositReturnDetails{Status: "initiated", Method: "bisq_withdraw_funds", Destination: "bc1qlnd", Memo: "hedgeless-deposit-return-1", TxID: "deposit-return-tx"}
 	row.BTCPoolRefillDetails, _ = json.Marshal(details)
 	store.rows[row.ID] = row
 	svc.balances = []float64{0.0999}
@@ -402,13 +427,17 @@ func TestReconcilePoolRefillRequiresRestoredBalance(t *testing.T) {
 	svc := hedgelessService()
 	store := newFakeStore()
 	dex := &fakeHedgelessDEX{result: &dexaccount.TakeResult{Execution: map[string]any{"contract_id": "contract-1", "exchange": "hodlhodl"}, DepositAddress: "bc1qescrow"}}
-	tf := New(svc, store).WithHedgelessExecution(dex, &fakeHedgelessWallet{})
-	result, err := tf.Run(context.Background(), hedgelessOrder("hodlhodl"))
+	tf := New(svc, store).WithHedgelessExecution(dex, &fakeHedgelessWallet{}).WithChainConfirmationSource(confirmedChain{})
+	order := hedgelessOrder("hodlhodl")
+	order.SecurityDepositBTC = 0
+	order.RequiredBTCLiquidity = order.BTCAmount
+	result, err := tf.Run(context.Background(), order)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 	row := store.rows[result.TransactionID]
 	row.BTCPoolRefillStatus = refillNeedsReview
+	svc.withdrawStatus = &cexaccount.WithdrawalStatus{Provider: "binance", WithdrawalID: "wd-789", CexStatus: "completed", TxHash: "refill-tx"}
 	svc.balances = []float64{0.09}
 	if _, err := tf.ReconcilePoolRefill(context.Background(), row.ID); err == nil {
 		t.Fatal("expected below-target rejection")
@@ -453,5 +482,64 @@ func TestRefillNeverWithdrawsRequestedAmountForUnknownFill(t *testing.T) {
 	}
 	if svc.withdrawCallCount != 0 || store.only(t).BTCPoolRefillStatus != refillNeedsReview {
 		t.Fatal("unknown refill allowed withdrawal")
+	}
+}
+
+func TestManualRefillCannotSubstituteUnrelatedBalanceForReceipts(t *testing.T) {
+	svc := hedgelessService()
+	svc.balances = []float64{.1}
+	store := &poolReleaseFakeStore{fakeStore: newFakeStore()}
+	tf := New(svc, store).WithChainConfirmationSource(confirmedChain{})
+	order := hedgelessOrder("bisq")
+	id, err := createHedgelessRow(store, order, .1, "bc1qlnd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tf.startRefill(t.Context(), id, order, pretrade.Params{}, "bc1qlnd", order.BTCAmount, 1); err != nil {
+		t.Fatal(err)
+	}
+	row := store.rows[id]
+	row.Status = db.StatusDexPositionReleased
+	row.BTCPoolRefillStatus = refillNeedsReview
+	details := decodeRefillDetails(row.BTCPoolRefillDetails)
+	attempt := details.Attempts[0]
+	svc.withdrawStatus = &cexaccount.WithdrawalStatus{Provider: "binance", WithdrawalID: "wd-789", CexStatus: "completed", TxHash: "refill-tx"}
+	reject := func(reason string) {
+		t.Helper()
+		row.BTCPoolRefillDetails, _ = json.Marshal(details)
+		before := string(row.BTCPoolRefillDetails)
+		if _, err := tf.ReconcilePoolRefill(t.Context(), id); err == nil {
+			t.Fatalf("%s: allowed unrelated top-up", reason)
+		}
+		got := store.rows[id]
+		if got.BTCPoolRefillStatus != refillNeedsReview || len(store.releasedPoolIDs) != 0 || string(got.BTCPoolRefillDetails) != before {
+			t.Fatalf("%s: changed reservation or audit evidence", reason)
+		}
+	}
+	details.SecurityDepositReturn = &securityDepositReturnDetails{Status: refillNeedsReview, LastError: "unknown"}
+	details.Attempts = []refillAttempt{{Attempt: 1, RequestedBTC: order.BTCAmount}}
+	reject("unresolved purchase")
+	details.Attempts[0] = attempt
+	reject("unresolved collateral")
+	details.SecurityDepositReturn = nil
+	reject("missing return")
+	ret := &securityDepositReturnDetails{Method: "bisq_withdraw_funds", Status: "initiated", Destination: "bc1qlnd", TxID: "return-tx", Memo: "hedgeless-deposit-return-1"}
+	details.SecurityDepositReturn = ret
+	svc.withdrawStatus.CexStatus = "pending"
+	reject("unconfirmed withdrawal")
+	svc.withdrawStatus.CexStatus = "completed"
+	ret.TxID = "refill-tx"
+	reject("reused withdrawal proof")
+	ret.TxID = "return-tx"
+	ret.Destination = "another-address"
+	reject("wrong return destination")
+	ret.Destination = "bc1qlnd"
+	ret.Method = "not_required"
+	reject("wrong return method")
+	ret.Method = "bisq_withdraw_funds"
+	row.BTCPoolRefillDetails, _ = json.Marshal(details)
+	restored, err := tf.ReconcilePoolRefill(t.Context(), id)
+	if err != nil || restored.BTCPoolRefillStatus != refillRestored || len(store.releasedPoolIDs) != 1 || svc.refillCalls != 1 || svc.withdrawCallCount != 1 {
+		t.Fatalf("verified refill: %v, releases=%v, buys=%d, withdrawals=%d", err, store.releasedPoolIDs, svc.refillCalls, svc.withdrawCallCount)
 	}
 }

@@ -113,10 +113,10 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 	}
 	err = db.QueryRowContext(ctx, `
 		INSERT INTO transactions
-		    (direction, fiat_amount, fiat_currency, payment_method, status, transaction_complete, counterparty_payment_info)
-		VALUES ('bid', 12.34, 'EUR', $1, $2, FALSE, '{"holder_name":"Jane Doe"}'::jsonb)
+		    (direction, fiat_amount, fiat_currency, payment_method, status, transaction_complete, counterparty_payment_info,dex_offer_creation)
+		VALUES ('bid', 12.34, 'EUR', $1, $2, FALSE, '{"holder_name":"Jane Doe"}'::jsonb,jsonb_build_object('tradeflow_order',jsonb_build_object('fiat_account_id',$3::bigint)))
 		RETURNING id
-	`, method, "DexPositionTaken").Scan(&transactionID)
+	`, method, "DexPositionTaken", accountID).Scan(&transactionID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +152,15 @@ func TestEventStoreChannelGateIntegration(t *testing.T) {
 	}
 	if matchedPush == nil || matchedPush.ID != uint(transactionID) || len(ambiguousPush) != 0 {
 		t.Fatalf("Match(push) = (%+v, %+v), want tx %d", matchedPush, ambiguousPush, transactionID)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE transactions SET dex_offer_creation=jsonb_set(dex_offer_creation,'{tradeflow_order,fiat_account_id}','-1') WHERE id=$1`, transactionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := processor.Complete(ctx, push, pushID, *matchedPush); err == nil {
+		t.Fatal("confirmed payment on a different account")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE transactions SET dex_offer_creation=jsonb_set(dex_offer_creation,'{tradeflow_order,fiat_account_id}',to_jsonb($2::bigint)) WHERE id=$1`, transactionID, accountID); err != nil {
+		t.Fatal(err)
 	}
 	first, err := processor.Complete(ctx, push, pushID, *matchedPush)
 	if err != nil {

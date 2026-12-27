@@ -180,6 +180,9 @@ func TestConfirmFiatReceivedRejectsUnauthenticated(t *testing.T) {
 	if rec := confirmRequest(s, "11", "kili", "", false); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("no internal secret: status = %d, want 401", rec.Code)
 	}
+	if rec := confirmRequest(s, "11", "unknown", "", true); rec.Code != http.StatusBadRequest || errorCode(t, rec) != "operator_missing" {
+		t.Fatalf("dashboard fallback accepted: status = %d body=%s", rec.Code, rec.Body.String())
+	}
 	if rec := confirmRequest(s, "11", "", "", true); rec.Code != http.StatusBadRequest || errorCode(t, rec) != "operator_missing" {
 		t.Fatalf("no operator: status = %d body=%s, want 400 operator_missing", rec.Code, rec.Body.String())
 	}

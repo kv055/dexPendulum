@@ -76,6 +76,11 @@ func (r *SubmarineSwapRepository) Reserve(ctx context.Context, id string, tradeI
 		var existing LiquidityReservation
 		findErr := tx.Where("id = ?", id).First(&existing).Error
 		if findErr == nil && existing.State == "active" && existing.ExpiresAt.After(time.Now()) {
+			// A resumed funded swap is handled before Reserve. Sharing this
+			// reservation with a second creator could release the first one's funds.
+			if requiredOnchain > 0 || existing.OnchainSat > 0 {
+				return &swap.ExecutionError{Stage: "reserve", FundsMayHaveMoved: true, Err: fmt.Errorf("swap reservation %s already active", id)}
+			}
 			if existing.TradeID == tradeID && existing.OutboundSat == requiredOutbound && existing.InboundSat == requiredInbound && existing.OnchainSat == requiredOnchain {
 				return nil
 			}
@@ -120,7 +125,22 @@ func (r *SubmarineSwapRepository) Create(ctx context.Context, rec swap.Record, r
 	return r.db.WithContext(ctx).Create(&row).Error
 }
 func (r *SubmarineSwapRepository) MarkFundingPending(ctx context.Context, id string) error {
-	return r.setState(ctx, id, swap.StateFundingPending)
+	// The partial unique index also guards concurrent claims under different
+	// provider IDs. A stale, expired or previously spent reservation cannot pay.
+	res := r.db.WithContext(ctx).Exec(`UPDATE submarine_swaps s SET state=?, updated_at=now()
+		WHERE s.id=? AND s.state=? AND s.lockup_txid='' AND s.reservation_id<>''
+		AND EXISTS (SELECT 1 FROM liquidity_reservations r WHERE r.id=s.reservation_id
+			AND r.trade_id=s.trade_id AND r.state='active' AND r.expires_at>now()
+			AND r.onchain_sat>=s.lockup_amount_sat)
+		AND NOT EXISTS (SELECT 1 FROM submarine_swaps prior WHERE prior.reservation_id=s.reservation_id
+			AND (prior.state<>'prepared' OR prior.lockup_txid<>''))`, swap.StateFundingPending, id, swap.StatePrepared)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return fmt.Errorf("swap %s lacks an unused active funding reservation", id)
+	}
+	return nil
 }
 func (r *SubmarineSwapRepository) MarkFunded(ctx context.Context, id, txid string) error {
 	res := r.db.WithContext(ctx).Model(&SubmarineSwap{}).Where("id = ? AND state = ? AND lockup_txid = ''", id, swap.StateFundingPending).Updates(map[string]any{"state": swap.StateFunded, "lockup_txid": txid, "updated_at": time.Now().UTC()})

@@ -284,6 +284,12 @@ func (v *venue) WithdrawalAlreadySent(ctx context.Context, provider, key string,
 }
 
 func (v *venue) ProveFunding(_ context.Context, hash, address string, min uint64, depth int64) (*bitcoin.FundingProof, error) {
+	if hash == v.txid(4) && address == poolAddress && min == uint64(v.deposit()) && min > 0 {
+		if v.Receipts.RefundedSat != v.deposit() || depth > 1 {
+			return nil, bitcoin.ErrFundingUnconfirmed
+		}
+		return &bitcoin.FundingProof{TxID: hash, Address: address, AmountSats: min, Confirmations: 1}, nil
+	}
 	if hash != v.txid(1) || address != poolAddress || min != tradesim.PrincipalSat {
 		return nil, errors.New("unexpected withdrawal proof")
 	}

@@ -445,3 +445,38 @@ func TestRoboSatsFundedChatAndCompletionDoNotHoldGlobalExecutionLock(t *testing.
 		t.Fatalf("CompleteRoboSats locking: held=%v ids=%v acquires=%d", completeSawLockHeld, store.completedIDs, store.lockAcquires)
 	}
 }
+
+type bondStatusWallet struct {
+	lockCheckRoboWallet
+	status string
+}
+
+func (w bondStatusWallet) TrackHoldPayment(_ context.Context, hash string) (string, error) {
+	if hash != "bond-hash" {
+		return "", errors.New("wrong payment")
+	}
+	return w.status, nil
+}
+
+func TestRoboSatsReturnRequiresOriginalBondUnlock(t *testing.T) {
+	r := &roboMemory{fakeStore: newFakeStore(), session: &robosats.Session{
+		Funded: true, Request: robosats.TakeRequest{RequestID: 1},
+		Payments: map[string]*robosats.Payment{"bond": {Purpose: "bond", Submitted: true, Hash: "bond-hash", AmountSat: 200_000, Status: "IN_FLIGHT"}},
+	}}
+	c := &robosats.Coordinator{Store: r}
+	tf := New(hedgelessService(), r).WithRoboSats(c, true, nil, nil)
+	tx := &db.Transaction{ID: 1, Status: db.StatusDexPositionReleased}
+	rc := &recoveryContext{order: hedgelessOrder("robosats"), lndAddr: "pool"}
+	ret := &securityDepositReturnDetails{Method: "robosats_automatic_bond_unlock", Status: "initiated", Memo: "hedgeless-deposit-return-1", Destination: "pool"}
+	for _, status := range []string{"IN_FLIGHT", "NOT_FOUND", "SUCCEEDED", "FAILED"} {
+		c.Wallet = bondStatusWallet{status: status}
+		returned, err := tf.depositReturned(t.Context(), tx, rc, ret, "withdrawal")
+		if returned != (status == "FAILED") || (err != nil) != (status == "NOT_FOUND" || status == "SUCCEEDED") {
+			t.Fatalf("status %s returned=%v err=%v", status, returned, err)
+		}
+	}
+	r.session.Payments["bond"].Status = "FAILED"
+	if returned, err := tf.depositReturned(t.Context(), tx, rc, ret, "withdrawal"); returned || err == nil {
+		t.Fatal("a payment that never locked was counted as a returned bond")
+	}
+}

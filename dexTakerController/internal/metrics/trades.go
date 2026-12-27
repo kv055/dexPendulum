@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ const (
 // TradeStatsSource is the repository subset the collector queries on scrape.
 // Satisfied by *db.TransactionRepository.
 type TradeStatsSource interface {
+	ExposureAges(context.Context) (map[string]float64, error)
 	GetPnlStats() (map[string]interface{}, error)
 	CountTransactionsByStatus() (map[string]int64, error)
 }
@@ -25,7 +27,8 @@ type TradeStatsSource interface {
 // double-hit the database.
 func RegisterTradeStats(reg prometheus.Registerer, src TradeStatsSource) {
 	reg.MustRegister(&tradeStats{
-		src: src,
+		src:      src,
+		exposure: prometheus.NewDesc("dex_trade_exposure_age_seconds", "Age of the oldest trade with each unresolved condition.", []string{"condition"}, nil),
 		pnl: prometheus.NewDesc("dex_trade_pnl_eur",
 			"Realized PnL over all recorded transactions (stat: total/avg/max/min).", []string{"stat"}, nil),
 		transactions: prometheus.NewDesc("dex_transactions_total",
@@ -34,6 +37,7 @@ func RegisterTradeStats(reg prometheus.Registerer, src TradeStatsSource) {
 }
 
 type tradeSnapshot struct {
+	exposure map[string]float64
 	pnl      map[string]float64
 	byStatus map[string]int64
 }
@@ -45,11 +49,13 @@ type tradeStats struct {
 	cached   *tradeSnapshot
 	cachedAt time.Time
 
+	exposure     *prometheus.Desc
 	pnl          *prometheus.Desc
 	transactions *prometheus.Desc
 }
 
 func (t *tradeStats) Describe(ch chan<- *prometheus.Desc) {
+	ch <- t.exposure
 	ch <- t.pnl
 	ch <- t.transactions
 }
@@ -58,6 +64,9 @@ func (t *tradeStats) Collect(ch chan<- prometheus.Metric) {
 	snap := t.snapshot()
 	if snap == nil {
 		return
+	}
+	for condition, age := range snap.exposure {
+		ch <- prometheus.MustNewConstMetric(t.exposure, prometheus.GaugeValue, age, condition)
 	}
 	for stat, v := range snap.pnl {
 		ch <- prometheus.MustNewConstMetric(t.pnl, prometheus.GaugeValue, v, stat)
@@ -88,6 +97,9 @@ func (t *tradeStats) snapshot() *tradeSnapshot {
 		snap.byStatus = byStatus
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), tradeQueryTimeout)
+	defer cancel()
+	snap.exposure, _ = t.src.ExposureAges(ctx)
 	t.cached = snap
 	t.cachedAt = time.Now()
 	return snap

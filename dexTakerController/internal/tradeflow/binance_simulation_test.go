@@ -247,6 +247,10 @@ func TestBinanceSimulationBisq(t *testing.T) {
 			tf := New(svc, store).WithTradeLimits(db.TradeLimits{MaxBTC: .02}).WithChainConfirmationSource(&fakeBisqChainSource{})
 			driver := &ProductionBisqStepDriver{TF: tf, Bisq: &fakeBisqDaemon{}, Whitelist: fakeBisqWhitelist{addrs: []string{o.BisqPlan.FundingAddress}}}
 			tf.WithBisqStepDriver(driver)
+			if err := tf.BindBisqOrder(t.Context(), &o); err != nil {
+				t.Fatal(err)
+			}
+			ctx := cexaccount.WithRecordedSpot(t.Context(), o.SpotBinding)
 			if err := tf.CheckFeasibility(t.Context(), o, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -259,12 +263,12 @@ func TestBinanceSimulationBisq(t *testing.T) {
 				if err != nil || step == nil || step.Kind != kind {
 					t.Fatalf("next %s: %v", kind, err)
 				}
-				receipt, err := step.Perform(t.Context(), kind)
+				receipt, err := step.Perform(ctx, kind)
 				if kind == bisqActionSpotBuy {
 					if lost != (err != nil) {
 						t.Fatalf("lost response=%t error=%v", lost, err)
 					}
-					receipt, err = step.Reconcile(t.Context(), db.BisqAction{Kind: kind, Request: step.Request})
+					receipt, err = step.Reconcile(ctx, db.BisqAction{Kind: kind, Request: step.Request})
 				}
 				if err != nil {
 					t.Fatalf("%s: %v", kind, err)

@@ -38,6 +38,10 @@ func main() {
 		if err := dbutil.SeedPaymentMethods(db); err != nil {
 			log.Fatal(err)
 		}
+		if _, err := db.Exec(`WITH receiving AS (INSERT INTO accounts(provider,is_active) VALUES ('WISE',true) RETURNING id)
+ UPDATE payment_methods SET account_id=receiving.id,is_active=true FROM receiving WHERE name='SEPA'`); err != nil {
+			log.Fatal(err)
+		}
 		return
 	case tradesim.DepositScenario:
 		mode = tradecost.TradeModeHedgelessDoubleCollateral

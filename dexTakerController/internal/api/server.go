@@ -33,6 +33,7 @@ import (
 
 // Server represents a server.
 type Server struct {
+	walletGuard             walletGuardFunc
 	addr                    string
 	repoMu                  sync.RWMutex
 	repo                    *db.TransactionRepository
@@ -56,7 +57,7 @@ type Server struct {
 	lndWallet   lndWalletClient
 
 	// LND on-demand management hooks, set by main via WithLNDManagement.
-	lndInit          func(ctx context.Context) (LNDInitResult, error)
+	lndInit              func(ctx context.Context) (LNDInitResult, error)
 	lndStateProbe        func(ctx context.Context) (string, error)
 	lndLastInitError     func() string
 	lndChannelBackupHook func(ctx context.Context)
@@ -364,6 +365,8 @@ func (s *Server) registerLegacyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/transactions/dex-pending-liquidity", s.handleDexPendingLiquidity)
 	mux.HandleFunc("GET /api/transactions/{id}", s.handleTransactionByID)
 	mux.HandleFunc("GET /api/transactions/{id}/payment-details", s.handleTransactionPaymentDetails)
+	mux.HandleFunc("GET /api/transactions/{id}/recovery", s.handleRecovery)
+	mux.HandleFunc("POST /api/transactions/{id}/settlement", s.handleSettlement)
 	mux.HandleFunc("POST /api/transactions/{id}/pool-refill/reconcile", s.handlePoolRefillReconcile)
 	mux.HandleFunc("POST /api/transactions/{id}/confirm-fiat-received", s.handleConfirmFiatReceived)
 	mux.HandleFunc("GET /api/stats", s.handleStats)

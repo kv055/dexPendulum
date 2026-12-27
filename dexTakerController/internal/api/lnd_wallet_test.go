@@ -213,7 +213,9 @@ func TestHandleLNDOpenChannelRequiresPubkey(t *testing.T) {
 }
 
 func TestHandleLNDOpenChannelSuccess(t *testing.T) {
-	s := (&Server{}).WithLNDWallet(&fakeLNDWalletClient{})
+	t.Setenv("MAX_MANUAL_WALLET_SATS", "100000")
+	t.Setenv("MAX_MANUAL_FEE_SAT_VBYTE", "5")
+	s := (&Server{walletGuard: func(context.Context) (func(), error) { return func() {}, nil }}).WithLNDWallet(&fakeLNDWalletClient{})
 	body := `{"node_pubkey":"03peer","peer_host":"1.2.3.4:9735","local_funding_amount_sat":100000,"sat_per_vbyte":3}`
 	req := httptest.NewRequest(http.MethodPost, "/api/lnd/channels/open", strings.NewReader(body))
 	rec := httptest.NewRecorder()
@@ -244,7 +246,9 @@ func TestHandleLNDOpenChannelPresetEnforcesMinimum(t *testing.T) {
 }
 
 func TestHandleLNDCloseChannelSuccess(t *testing.T) {
-	s := (&Server{}).WithLNDWallet(&fakeLNDWalletClient{})
+	t.Setenv("MAX_MANUAL_WALLET_SATS", "100000")
+	t.Setenv("MAX_MANUAL_FEE_SAT_VBYTE", "5")
+	s := (&Server{walletGuard: func(context.Context) (func(), error) { return func() {}, nil }}).WithLNDWallet(&fakeLNDWalletClient{})
 	body := `{"channel_point":"abc:0","sat_per_vbyte":2}`
 	req := httptest.NewRequest(http.MethodPost, "/api/lnd/channels/close", strings.NewReader(body))
 	rec := httptest.NewRecorder()

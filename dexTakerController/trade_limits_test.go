@@ -14,6 +14,13 @@ func TestLiveTradingRequiresBothGatesAndValidLimits(t *testing.T) {
 		t.Fatal("workers enabled live trading")
 	}
 	t.Setenv("ENABLE_LIVE_TRADING", "true")
+	for _, key := range []string{"MIN_TRADE_PROFIT_MINOR", "MAX_TRADE_LOSS_EUR_CENTS", "MAX_LOSS_24H_EUR_CENTS"} {
+		t.Setenv(key, "0")
+		if tradeLimits().Enabled || !tradeLimits().WorkersEnabled {
+			t.Fatalf("invalid %s must block only admission", key)
+		}
+		t.Setenv(key, "25")
+	}
 	if limits := tradeLimits(); !limits.Enabled || limits.MaxBTC != .001 || limits.MaxTrades24h != 3 {
 		t.Fatalf("unexpected limits %+v", limits)
 	}
@@ -49,5 +56,28 @@ func TestPeachPolicyRequiresExplicitOptIn(t *testing.T) {
 		if !configured || !policy.Enforce || allowed != (value == "true") {
 			t.Fatalf("unexpected Peach execution policy for %q: %+v", value, policy)
 		}
+	}
+}
+
+func TestInsecureDevelopmentCannotOperateFunds(t *testing.T) {
+	t.Setenv("ALLOW_INSECURE_INTERNAL", "true")
+	for _, k := range []string{"ENABLE_LIVE_TRADING", "ENABLE_AUTOMATED_TRADEFLOW_WORKERS", "MAX_MANUAL_WALLET_SATS"} {
+		t.Setenv(k, "")
+	}
+	if err := validateInternalAuth(""); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateInternalAuth("change_me_internal_api_secret"); err == nil {
+		t.Fatal("accepted sample secret")
+	}
+	for k, value := range map[string]string{"ENABLE_LIVE_TRADING": "true", "ENABLE_AUTOMATED_TRADEFLOW_WORKERS": "true", "MAX_MANUAL_WALLET_SATS": "1"} {
+		t.Setenv(k, value)
+		if validateInternalAuth("") == nil {
+			t.Fatalf("%s exposed financial operations without authentication", k)
+		}
+		if err := validateInternalAuth("test-secret"); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(k, "")
 	}
 }

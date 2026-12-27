@@ -32,12 +32,11 @@ var (
 		[]string{"venue", "kind"},
 	)
 
-	// HedgeFailures counts hedge opens that exhausted all retries after the
-	// spot leg filled — the account then holds unhedged BTC pending review.
+	// HedgeFailures counts failed hedge submissions and parked close checks.
 	HedgeFailures = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "dex_hedge_failures_total",
-			Help: "Hedge opens that failed after the spot fill, leaving unhedged BTC (HedgeFailedNeedsReview).",
+			Help: "Hedge placement failures and parked close checks requiring reconciliation.",
 		},
 		[]string{"venue"},
 	)

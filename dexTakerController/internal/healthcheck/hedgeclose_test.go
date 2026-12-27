@@ -168,7 +168,7 @@ func TestHedgeCloseCompletesEveryDexAfterVerifiedClose(t *testing.T) {
 			return hedgeReleaseTx(t, dex, map[string]any{"exchange": "robosats", "position_id": "4242", "coordinator_id": "satstralia"}), h, store
 		case db.DexBisq:
 			h.bisq = &fakeBisqPositionSource{trade: &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "payout-1"}}
-			h.btc = &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{TxID: "payout-1", StatusLabel: "mempool"}}
+			h.btc = &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{TxID: "payout-1", Confirmed: true, Confirmations: 1}}
 			return hedgeReleaseTx(t, dex, map[string]any{"exchange": "bisq", "trade_id": "trade-1"}), h, store
 		default:
 			t.Fatalf("unexpected dex %q", dex)
@@ -508,7 +508,7 @@ func TestHedgeClosesWhenDexPositionTakenAndShortCircuitsAtRelease(t *testing.T) 
 	// without placing a second close order.
 	tx.Status = db.StatusDexPositionReleased
 	h.bisq = &fakeBisqPositionSource{trade: &bisq.Trade{IsPayoutPublished: true, PayoutTxID: "payout-1"}}
-	h.btc = &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{TxID: "payout-1", StatusLabel: "mempool"}}
+	h.btc = &fakeBitcoinTransactionSource{status: &bitcoin.TxStatus{TxID: "payout-1", Confirmed: true, Confirmations: 1}}
 	if err := h.verifyDexPositionReleased(context.Background(), tx); err != nil {
 		t.Fatalf("verifyDexPositionReleased: %v", err)
 	}

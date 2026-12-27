@@ -2,6 +2,7 @@ package tradeflow
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,14 +71,15 @@ type ProductionBisqStepDriver struct {
 }
 
 type bisqPreTradeReceipt struct {
-	Mode               string  `json:"mode"`
-	FundingAddress     string  `json:"funding_address"`
-	PaymentMethod      string  `json:"payment_method,omitempty"`
-	HedgeInstrument    string  `json:"hedge_instrument,omitempty"`
-	SpotAmountBTC      float64 `json:"spot_amount_btc,omitempty"`
-	LNDWithdrawAddress string  `json:"lnd_withdraw_address,omitempty"`
-	PoolTargetBTC      float64 `json:"pool_target_btc,omitempty"`
-	PlannedBuyBTC      float64 `json:"planned_buy_btc,omitempty"`
+	HedgeAccount       *db.HedgeAccountIdentity `json:"hedge_account,omitempty"`
+	Mode               string                   `json:"mode"`
+	FundingAddress     string                   `json:"funding_address"`
+	PaymentMethod      string                   `json:"payment_method,omitempty"`
+	HedgeInstrument    string                   `json:"hedge_instrument,omitempty"`
+	SpotAmountBTC      float64                  `json:"spot_amount_btc,omitempty"`
+	LNDWithdrawAddress string                   `json:"lnd_withdraw_address,omitempty"`
+	PoolTargetBTC      float64                  `json:"pool_target_btc,omitempty"`
+	PlannedBuyBTC      float64                  `json:"planned_buy_btc,omitempty"`
 }
 
 type bisqSpotReceipt struct {
@@ -121,6 +123,7 @@ type bisqRefillReceipt struct {
 }
 
 func (d *ProductionBisqStepDriver) Ready(ctx context.Context, order Order) error {
+	ctx = cexaccount.WithSpotBinding(ctx, order.SpotBinding)
 	if d == nil || d.TF == nil || d.TF.svc == nil || d.TF.store == nil || d.Bisq == nil || d.TF.chainSource == nil {
 		return errors.New("bisq: production execution adapters are incomplete")
 	}
@@ -195,7 +198,7 @@ func (d *ProductionBisqStepDriver) Next(ctx context.Context, order Order, action
 func (d *ProductionBisqStepDriver) nextHedgeless(ctx context.Context, order Order, plan *db.BisqExecutionPlan, byKind map[string]db.BisqAction) (*BisqStep, error) {
 	preAction, preConfirmed := confirmedAction(byKind, bisqActionPreTradeCheck)
 	if !preConfirmed {
-		return d.hedgelessPreTradeStep(order, plan)
+		return d.hedgelessPreTradeStep(order, plan, true)
 	}
 	var pre bisqPreTradeReceipt
 	if err := json.Unmarshal(preAction.Receipt, &pre); err != nil || pre.LNDWithdrawAddress == "" || pre.PlannedBuyBTC <= 0 {
@@ -210,14 +213,25 @@ func (d *ProductionBisqStepDriver) nextHedgeless(ctx context.Context, order Orde
 
 	fundAction, fundConfirmed := confirmedAction(byKind, bisqActionLNDFundBisq)
 	if !fundConfirmed {
-		return d.lndFundBisqStep(order, plan)
+		step, err := d.lndFundBisqStep(order, plan)
+		if err != nil {
+			return nil, err
+		}
+		perform := step.Perform
+		step.Perform = func(ctx context.Context, key string) (json.RawMessage, error) {
+			if err := d.refreshPreTrade(ctx, order, pre, true); err != nil {
+				return nil, err
+			}
+			return perform(ctx, key)
+		}
+		return step, nil
 	}
 	var fund bisqLNDFundReceipt
 	if err := json.Unmarshal(fundAction.Receipt, &fund); err != nil || strings.TrimSpace(fund.TxID) == "" {
 		return nil, fmt.Errorf("bisq: unreadable LND funding receipt")
 	}
 
-	_, takeConfirmed := confirmedAction(byKind, bisqActionTake)
+	take, takeConfirmed := confirmedAction(byKind, bisqActionTake)
 	if !takeConfirmed {
 		// If a take intent is already recorded, skip funding wait and let
 		// bisqexec reconcile the recorded take directly.
@@ -235,6 +249,38 @@ func (d *ProductionBisqStepDriver) nextHedgeless(ctx context.Context, order Orde
 
 	_, refillConfirmed := confirmedAction(byKind, bisqActionRefillPool)
 	if !refillConfirmed {
+		// A persisted take may predate these checks or have failed since the
+		// last worker pass. Recheck before a new buy, never before reconciling
+		// a refill that may already have spent funds.
+		if _, started := byKind[bisqActionRefillPool]; !started {
+			var receipt struct {
+				TradeID     string `json:"trade_id"`
+				DepositTxID string `json:"deposit_tx_id"`
+			}
+			if err := json.Unmarshal(take.Receipt, &receipt); err != nil || receipt.TradeID == "" || receipt.DepositTxID == "" {
+				return nil, errors.New("bisq: missing funded take receipt")
+			}
+			active, err := d.Bisq.FindTradeByOfferID(ctx, order.OfferID)
+			if err != nil {
+				return nil, err
+			}
+			if active == nil || active.TradeID != receipt.TradeID || active.DepositTxID != receipt.DepositTxID {
+				return nil, errors.New("bisq: open trade no longer matches take receipt")
+			}
+			if _, err := validateBisqTake(order, plan, active); err != nil {
+				return nil, err
+			}
+			confirmations, err := d.TF.chainSource.TransactionConfirmations(ctx, active.DepositTxID)
+			if err != nil {
+				return nil, fmt.Errorf("bisq: verify escrow deposit: %w", err)
+			}
+			if !db.WithdrawalConfirmationsMet(confirmations) {
+				if !time.Now().Before(plan.DeadlineAt) {
+					return nil, errors.New("bisq: escrow deposit still unconfirmed at deadline")
+				}
+				return nil, ErrBisqWaiting
+			}
+		}
 		return d.hedgelessRefillStep(order, pre)
 	}
 
@@ -244,7 +290,7 @@ func (d *ProductionBisqStepDriver) nextHedgeless(ctx context.Context, order Orde
 func (d *ProductionBisqStepDriver) nextHedgefull(ctx context.Context, order Order, plan *db.BisqExecutionPlan, byKind map[string]db.BisqAction) (*BisqStep, error) {
 	preAction, preConfirmed := confirmedAction(byKind, bisqActionPreTradeCheck)
 	if !preConfirmed {
-		return d.hedgefullPreTradeStep(order, plan)
+		return d.hedgefullPreTradeStep(order, plan, true)
 	}
 	var pre bisqPreTradeReceipt
 	if err := json.Unmarshal(preAction.Receipt, &pre); err != nil || pre.SpotAmountBTC <= 0 {
@@ -257,9 +303,26 @@ func (d *ProductionBisqStepDriver) nextHedgefull(ctx context.Context, order Orde
 		order.HedgeInstrument = pre.HedgeInstrument
 	}
 
+	order.HedgeAccount = pre.HedgeAccount
 	spotAction, spotConfirmed := confirmedAction(byKind, bisqActionSpotBuy)
 	if !spotConfirmed {
-		return d.spotBuyStep(order, pre)
+		// Price new submissions with the same floor as the fresh preflight.
+		// Reconcile existing intents against their original admitted terms.
+		if _, started := byKind[bisqActionSpotBuy]; !started {
+			order.MinProfitMinor = max(order.MinProfitMinor, d.TF.minProfitMinor)
+		}
+		step, err := d.spotBuyStep(order, pre)
+		if err != nil {
+			return nil, err
+		}
+		perform := step.Perform
+		step.Perform = func(ctx context.Context, key string) (json.RawMessage, error) {
+			if err := d.refreshPreTrade(ctx, order, pre, false); err != nil {
+				return nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, err)
+			}
+			return perform(ctx, key)
+		}
+		return step, nil
 	}
 	var spot bisqSpotReceipt
 	if err := json.Unmarshal(spotAction.Receipt, &spot); err != nil || spot.Spot == nil || spot.WithdrawBTC <= 0 {
@@ -317,7 +380,7 @@ func (d *ProductionBisqStepDriver) nextHedgefull(ctx context.Context, order Orde
 	return nil, nil
 }
 
-func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.BisqExecutionPlan) (*BisqStep, error) {
+func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.BisqExecutionPlan, persist bool) (*BisqStep, error) {
 	req, err := json.Marshal(map[string]any{
 		"mode":            "hedgeless",
 		"provider":        order.Provider,
@@ -328,6 +391,17 @@ func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.B
 		return nil, err
 	}
 	runCheck := func(ctx context.Context) (json.RawMessage, error) {
+		if err := d.TF.requireCapabilities(ctx, order); err != nil {
+			return nil, err
+		}
+		if err := d.TF.pinFiatAccount(ctx, &order); err != nil {
+			return nil, err
+		}
+		var bindErr error
+		ctx, bindErr = d.TF.bindSpot(ctx, &order)
+		if bindErr != nil {
+			return nil, bindErr
+		}
 		hc, ok := d.TF.svc.(hedgelessCEX)
 		if !ok {
 			return nil, errors.New("bisq: hedgeless CEX service is not configured")
@@ -385,24 +459,26 @@ func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.B
 		if poolTarget+1e-12 < order.RequiredBTCLiquidity {
 			return nil, fmt.Errorf("LND pool changed after pre-trade check: available %.8f, required %.8f", poolTarget, order.RequiredBTCLiquidity)
 		}
-		if err := mutateRow(d.TF.store, order.TransactionID, func(tx *db.Transaction) {
-			tx.HubAddress = lndAddr
-			tx.BTCPoolTargetBTC = poolTarget
-			if tx.BTCPoolRefillStatus == "" {
-				tx.BTCPoolRefillStatus = refillPending
-			}
-			if paymentMethod != "" && strings.TrimSpace(tx.PaymentMethod) == "" {
-				tx.PaymentMethod = paymentMethod
-			}
-			meta, parseErr := db.ParseDexOfferCreation(tx.DexOfferCreation)
-			if parseErr == nil {
-				meta.LNDReceiveAddress = lndAddr
-				if raw, mErr := db.MarshalDexOfferCreation(meta); mErr == nil {
-					tx.DexOfferCreation = raw
+		if persist {
+			if err := mutateRow(d.TF.store, order.TransactionID, func(tx *db.Transaction) {
+				tx.HubAddress = lndAddr
+				tx.BTCPoolTargetBTC = poolTarget
+				if tx.BTCPoolRefillStatus == "" {
+					tx.BTCPoolRefillStatus = refillPending
 				}
+				if paymentMethod != "" && strings.TrimSpace(tx.PaymentMethod) == "" {
+					tx.PaymentMethod = paymentMethod
+				}
+				meta, parseErr := db.ParseDexOfferCreation(tx.DexOfferCreation)
+				if parseErr == nil {
+					meta.LNDReceiveAddress = lndAddr
+					if raw, mErr := db.MarshalDexOfferCreation(meta); mErr == nil {
+						tx.DexOfferCreation = raw
+					}
+				}
+			}); err != nil {
+				return nil, fmt.Errorf("persist hedgeless pretrade state: %w", err)
 			}
-		}); err != nil {
-			return nil, fmt.Errorf("persist hedgeless pretrade state: %w", err)
 		}
 		return json.Marshal(bisqPreTradeReceipt{
 			Mode:               "hedgeless",
@@ -425,7 +501,7 @@ func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.B
 	}, nil
 }
 
-func (d *ProductionBisqStepDriver) hedgefullPreTradeStep(order Order, plan *db.BisqExecutionPlan) (*BisqStep, error) {
+func (d *ProductionBisqStepDriver) hedgefullPreTradeStep(order Order, plan *db.BisqExecutionPlan, persist bool) (*BisqStep, error) {
 	req, err := json.Marshal(map[string]any{
 		"mode":            "hedgefull",
 		"provider":        order.Provider,
@@ -437,6 +513,17 @@ func (d *ProductionBisqStepDriver) hedgefullPreTradeStep(order Order, plan *db.B
 		return nil, err
 	}
 	runCheck := func(ctx context.Context) (json.RawMessage, error) {
+		if err := d.TF.requireCapabilities(ctx, order); err != nil {
+			return nil, err
+		}
+		if err := d.TF.pinFiatAccount(ctx, &order); err != nil {
+			return nil, err
+		}
+		var bindErr error
+		ctx, bindErr = d.TF.bindSpot(ctx, &order)
+		if bindErr != nil {
+			return nil, bindErr
+		}
 		if err := d.Bisq.RequireGuardVersion(ctx); err != nil {
 			return nil, err
 		}
@@ -503,7 +590,7 @@ func (d *ProductionBisqStepDriver) hedgefullPreTradeStep(order Order, plan *db.B
 		if err := d.TF.previewSpot(ctx, order, spotAmountBTC); err != nil {
 			return nil, err
 		}
-		if paymentMethod != "" {
+		if persist && paymentMethod != "" {
 			_ = mutateRow(d.TF.store, order.TransactionID, func(tx *db.Transaction) {
 				if strings.TrimSpace(tx.PaymentMethod) == "" {
 					tx.PaymentMethod = paymentMethod
@@ -515,6 +602,7 @@ func (d *ProductionBisqStepDriver) hedgefullPreTradeStep(order Order, plan *db.B
 			FundingAddress:  plan.FundingAddress,
 			PaymentMethod:   paymentMethod,
 			HedgeInstrument: hedgeInst,
+			HedgeAccount:    hedgeAcct,
 			SpotAmountBTC:   spotAmountBTC,
 		})
 	}
@@ -623,6 +711,38 @@ func (d *ProductionBisqStepDriver) lndFundBisqStep(order Order, plan *db.BisqExe
 	}, nil
 }
 
+// This check runs only before a new commitment. Reconciliation must remain
+// possible if the venue is now busy or the original quote has expired.
+func (d *ProductionBisqStepDriver) refreshPreTrade(ctx context.Context, order Order, pre bisqPreTradeReceipt, hedgeless bool) error {
+	var step *BisqStep
+	var err error
+	if hedgeless {
+		step, err = d.hedgelessPreTradeStep(order, order.BisqPlan, false)
+	} else {
+		if _, pinned := d.TF.svc.(accountPinnedHedgeService); pinned && !pre.HedgeAccount.IsPinned() {
+			return errors.New("missing admitted hedge account")
+		}
+		step, err = d.hedgefullPreTradeStep(order, order.BisqPlan, false)
+	}
+	if err != nil {
+		return err
+	}
+	raw, err := step.Perform(ctx, "")
+	if err != nil {
+		return fmt.Errorf("refresh Bisq preflight: %w", err)
+	}
+	var fresh bisqPreTradeReceipt
+	if err := json.Unmarshal(raw, &fresh); err != nil {
+		return err
+	}
+	if fresh.Mode != pre.Mode || fresh.PaymentMethod != pre.PaymentMethod || fresh.FundingAddress != pre.FundingAddress ||
+		fresh.HedgeInstrument != pre.HedgeInstrument || fresh.SpotAmountBTC != pre.SpotAmountBTC ||
+		fresh.LNDWithdrawAddress != pre.LNDWithdrawAddress || fresh.PlannedBuyBTC != pre.PlannedBuyBTC || fresh.PoolTargetBTC != pre.PoolTargetBTC {
+		return errors.New("Bisq preflight terms changed before commitment")
+	}
+	return nil
+}
+
 func (d *ProductionBisqStepDriver) spotBuyStep(order Order, pre bisqPreTradeReceipt) (*BisqStep, error) {
 	req, err := json.Marshal(map[string]any{
 		"provider":        order.Provider,
@@ -656,6 +776,7 @@ func (d *ProductionBisqStepDriver) spotBuyStep(order Order, pre bisqPreTradeRece
 		Kind:    bisqActionSpotBuy,
 		Request: req,
 		Perform: func(ctx context.Context, _ string) (json.RawMessage, error) {
+
 			budget, err := spotBudget(order, pre.SpotAmountBTC)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, err)
@@ -993,6 +1114,32 @@ func (d *ProductionBisqStepDriver) verifyCexWithdrawalConfirmed(ctx context.Cont
 	return true, nil
 }
 
+// validateBisqTake applies the same checks to direct replies and crash recovery.
+// The quote alone is never evidence that Bisq actually accepted the sale.
+func validateBisqTake(order Order, plan *db.BisqExecutionPlan, trade *bisq.Trade) (float64, error) {
+	if trade == nil || strings.TrimSpace(trade.TradeID) == "" || order.OfferID == "" || trade.OfferID != order.OfferID {
+		return 0, errors.New("bisq: take does not identify the expected offer and trade")
+	}
+	if trade.HasFailed || strings.TrimSpace(trade.ErrorMessage) != "" || trade.InDispute() || trade.IsCompleted || trade.PayoutPublished() || trade.TradePeriodOver() {
+		return 0, errors.New("bisq: failed, disputed, expired or closed trade requires review")
+	}
+	if trade.TradeAmountSats == 0 || trade.TradeAmountSats != plan.TradeAmountSats {
+		return 0, fmt.Errorf("bisq: taken amount %d sats does not match confirmed %d sats", trade.TradeAmountSats, plan.TradeAmountSats)
+	}
+	volume := parseBisqVolumeAsLong(trade.TradeVolume)
+	fields := strings.Fields(trade.TradeVolume)
+	if volume <= 0 || volume < plan.MinVolumeAsLong || len(fields) > 2 || (len(fields) == 2 && !strings.EqualFold(fields[1], order.FiatCurrency)) {
+		return 0, errors.New("bisq: missing or mismatched trade volume")
+	}
+	if trade.DepositTxID == "" {
+		return 0, ErrBisqWaiting
+	}
+	if _, err := hex.DecodeString(trade.DepositTxID); err != nil || len(trade.DepositTxID) != 64 {
+		return 0, errors.New("bisq: invalid escrow deposit transaction ID")
+	}
+	return bisq.FiatAmountFromVolumeAsLong(volume), nil
+}
+
 func (d *ProductionBisqStepDriver) bisqTakeStep(order Order, plan *db.BisqExecutionPlan, hedgeless bool) (*BisqStep, error) {
 	req, err := json.Marshal(map[string]any{
 		"offer_id":              order.OfferID,
@@ -1005,15 +1152,9 @@ func (d *ProductionBisqStepDriver) bisqTakeStep(order Order, plan *db.BisqExecut
 		return nil, err
 	}
 	buildReceipt := func(ctx context.Context, trade *bisq.Trade) (json.RawMessage, error) {
-		if trade == nil || strings.TrimSpace(trade.TradeID) == "" {
-			return nil, errors.New("bisq: take returned no trade identity")
-		}
-		if trade.TradeAmountSats > 0 && trade.TradeAmountSats != plan.TradeAmountSats {
-			return nil, fmt.Errorf("bisq: taken amount %d sats does not match confirmed %d sats", trade.TradeAmountSats, plan.TradeAmountSats)
-		}
-		fiatAmount := bisq.FiatAmountFromVolumeAsLong(parseBisqVolumeAsLong(trade.TradeVolume))
-		if fiatAmount <= 0 {
-			fiatAmount = plan.FiatAmount
+		fiatAmount, err := validateBisqTake(order, plan, trade)
+		if err != nil {
+			return nil, err
 		}
 		execution := map[string]any{
 			"exchange":           "bisq",
@@ -1038,7 +1179,7 @@ func (d *ProductionBisqStepDriver) bisqTakeStep(order Order, plan *db.BisqExecut
 		} else if raw, err := d.Bisq.GetCounterpartyPayment(ctx, trade.TradeID); err == nil && len(raw) > 0 {
 			counterparty = raw
 		}
-		_ = mutateRow(d.TF.store, order.TransactionID, func(tx *db.Transaction) {
+		if err := mutateRow(d.TF.store, order.TransactionID, func(tx *db.Transaction) {
 			if len(counterparty) > 0 && len(tx.CounterpartyPaymentInfo) == 0 {
 				tx.CounterpartyPaymentInfo = counterparty
 			}
@@ -1056,13 +1197,18 @@ func (d *ProductionBisqStepDriver) bisqTakeStep(order Order, plan *db.BisqExecut
 					tx.CexToDexWithdrawalTxDetails = relay
 				}
 			}
-		})
+		}); err != nil {
+			return nil, fmt.Errorf("bisq: persist take evidence: %w", err)
+		}
 		return json.Marshal(execution)
 	}
 	return &BisqStep{
 		Kind:    bisqActionTake,
 		Request: req,
 		Perform: func(ctx context.Context, _ string) (json.RawMessage, error) {
+			if err := d.TF.pinFiatAccount(ctx, &order); err != nil {
+				return nil, err
+			}
 			trade, err := d.Bisq.GuardedTakeOffer(ctx, order.OfferID, bisq.GuardedTakeOfferParams{
 				PaymentAccountID:   plan.PaymentAccountID,
 				AmountSats:         plan.TradeAmountSats,

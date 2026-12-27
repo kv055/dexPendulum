@@ -13,6 +13,7 @@ import (
 
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
+	"dexTakerController/internal/metrics"
 	"dexTakerController/internal/tradeflow"
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
@@ -40,7 +41,7 @@ type StepRunner interface {
 	NextBisqStep(context.Context, tradeflow.Order, []db.BisqAction) (*tradeflow.BisqStep, error)
 }
 
-func acceptedRow(q *db.BisqExecutionQuote, key string, now time.Time) (*db.Transaction, error) {
+func acceptedRow(q *db.BisqExecutionQuote, key string, now time.Time, admitted tradeflow.Order) (*db.Transaction, error) {
 	plan, order, err := planFromQuote(q)
 	if err != nil {
 		return nil, err
@@ -49,6 +50,9 @@ func acceptedRow(q *db.BisqExecutionQuote, key string, now time.Time) (*db.Trans
 	plan.DeadlineAt = now.Add(acceptedDeadline)
 	plan.IdempotencyKey = key
 	order.BisqPlan = plan
+	order.MinProfitMinor = admitted.MinProfitMinor
+	order.SpotBinding = admitted.SpotBinding
+	order.FiatAccountID = admitted.FiatAccountID
 	snapshot, err := json.Marshal(order)
 	if err != nil {
 		return nil, err
@@ -144,6 +148,7 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		return
 	}
 	order.TransactionID = id
+	ctx = cexaccount.WithRecordedSpot(ctx, order.SpotBinding)
 	order.BisqPlan = meta.BisqExecution
 	// The database deadline is authoritative, not a stale JSON snapshot.
 	order.BisqPlan.DeadlineAt = run.DeadlineAt
@@ -287,6 +292,9 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 			receipt, perfErr := step.Perform(actionCtx, action.ExternalKey)
 			stop()
 			if perfErr != nil {
+				if step.Kind == "open_hedge" {
+					metrics.HedgeFailures.WithLabelValues(order.HedgeVenue).Inc()
+				}
 				if step.Kind == "spot_buy" && errors.Is(perfErr, cexaccount.ErrSpotNotSubmitted) {
 					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 					defer cancel()

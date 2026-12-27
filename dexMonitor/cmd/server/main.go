@@ -28,7 +28,6 @@ import (
 	"commons/logging"
 	"commons/metrics"
 	"commons/mmcapabilities"
-	"golang.org/x/sync/singleflight"
 	"commons/tracing"
 	"commons/tradecost"
 	"dexmonitor/internal/appsettings"
@@ -40,6 +39,7 @@ import (
 	"dexmonitor/internal/snapshotlog"
 	"dexmonitor/internal/takerproxy"
 	"dexmonitor/internal/tradingaccounts"
+	"golang.org/x/sync/singleflight"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -2775,6 +2775,24 @@ func forwardTakerControllerAsOperator(w http.ResponseWriter, r *http.Request, pa
 // operator switches ("require payment notifications").
 func handleTakerControllerPreTradeSettings(w http.ResponseWriter, r *http.Request) {
 	forwardTakerControllerAsOperator(w, r, "/api/pre-trade-settings")
+}
+
+func handleTakerControllerRecovery(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	if err != nil || id == 0 {
+		writeAPIError(w, http.StatusBadRequest, apierror.New("invalid_request", "invalid transaction id"))
+		return
+	}
+	forwardTakerControllerAsOperator(w, r, fmt.Sprintf("/api/transactions/%d/recovery", id))
+}
+
+func handleTakerControllerSettlement(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	if err != nil || id == 0 {
+		writeAPIError(w, http.StatusBadRequest, apierror.New("invalid_request", "invalid transaction id"))
+		return
+	}
+	forwardTakerControllerAsOperator(w, r, fmt.Sprintf("/api/transactions/%d/settlement", id))
 }
 
 // handleTakerControllerConfirmFiatReceived proxies the operator's manual

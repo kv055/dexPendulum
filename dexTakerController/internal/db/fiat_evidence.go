@@ -131,6 +131,13 @@ func (r *TransactionRepository) VerifyFiatArrivalEvidence(ctx context.Context, t
 	if err != nil {
 		return err
 	}
+	pinned, err := r.verifyReceivingAccount(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if ev.AccountID != pinned {
+		return fmt.Errorf("%w: evidence does not belong to original receiving account", ErrInvalidFiatEvidence)
+	}
 	if ev.Source == ManualFiatSource {
 		return nil
 	}

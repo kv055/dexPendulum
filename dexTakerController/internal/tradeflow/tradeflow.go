@@ -45,6 +45,9 @@ const (
 // must be supplied by the caller — hedge sizing and venue selection live in
 // dexUnifiedApi/commons, not here.
 type Order struct {
+	MinProfitMinor int64                   `json:"min_profit_minor,omitempty"`
+	FiatAccountID  int64                   `json:"fiat_account_id,omitempty"`
+	SpotBinding    *cexaccount.SpotBinding `json:"spot_binding,omitempty"`
 	// Provider is the CEX to trade on, e.g. "binance".
 	Provider string
 	// MarketSide is "bid" (buy BTC on CEX) or "ask" (sell BTC on CEX).
@@ -352,6 +355,7 @@ type anomalyAlerter interface {
 
 // TradeFlow orchestrates the CEX trade leg of a DEX arbitrage cycle.
 type TradeFlow struct {
+	minProfitMinor        int64
 	maxTradeBTC           float64
 	tradeLimitsConfigured bool
 	svc                   Service
@@ -833,6 +837,10 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		return nil, err
 	}
 	defer unlock()
+	ctx, err = tf.bindSpot(ctx, &order)
+	if err != nil {
+		return nil, err
+	}
 	// Pin the active futures contract and exchange account identity once at
 	// trade start so pre-trade checks, margin checks, flat baseline, hedge open,
 	// fill confirmation, recovery, and settlement all target the exact same
@@ -884,6 +892,9 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		preTrade.PaymentMethod = report.ResolvedPaymentMethod
 	}
 
+	if err := tf.pinFiatAccount(ctx, &order); err != nil {
+		return nil, err
+	}
 	// target is the address the CEX withdrawal is sent to.
 	target, err := tf.resolveWithdrawTarget(ctx, order, settlement, report)
 	if err != nil {

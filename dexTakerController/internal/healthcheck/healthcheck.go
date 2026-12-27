@@ -117,6 +117,7 @@ type tradeChatRegistrar interface {
 // HealthChecker queries incomplete transactions and verifies their actual state
 // against external systems, advancing their status where appropriate.
 type HealthChecker struct {
+	bisqPayoutConfirmations int
 	mostro                  mostroReconciler
 	repo                    transactionStore
 	btc                     bitcoinTransactionSource
@@ -795,6 +796,11 @@ func (h *HealthChecker) reconcileMostro(ctx context.Context, tx *db.Transaction)
 	return complete, nil
 }
 
+func (h *HealthChecker) WithBisqPayoutConfirmations(n int) *HealthChecker {
+	h.bisqPayoutConfirmations = max(1, n)
+	return h
+}
+
 func (h *HealthChecker) verifyBisqPositionReleased(ctx context.Context, tx *db.Transaction) error {
 	if tx.TransactionComplete {
 		return nil
@@ -851,11 +857,9 @@ func (h *HealthChecker) verifyBisqPositionReleased(ctx context.Context, tx *db.T
 		detail := fmt.Sprintf("daemon_payout_tx_id=%s chain_result_tx_id=%s", payoutTxID, returnedTxID)
 		return h.notifyBisqReleaseAnomalyOnce(ctx, tx, tradeID, "chain_txid_mismatch", "bitcoin lookup returned a different payout txid", detail)
 	}
-	chainStatus := strings.ToLower(strings.TrimSpace(chainTx.StatusLabel))
-	if chainTx.Confirmed {
-		chainStatus = "confirmed"
-	}
-	if !chainTx.Confirmed && chainStatus != "mempool" && chainStatus != "confirmed" {
+	// A mempool observation can disappear or be replaced. Keep polling and
+	// keep settlement open until the exact payout has been mined.
+	if !chainTx.Confirmed || chainTx.Confirmations < max(1, h.bisqPayoutConfirmations) || strings.TrimSpace(chainTx.TxID) == "" {
 		return nil
 	}
 
@@ -868,7 +872,7 @@ func (h *HealthChecker) verifyBisqPositionReleased(ctx context.Context, tx *db.T
 	}
 	meta.Execution["release_tx_id"] = payoutTxID
 	meta.Execution["release_verified_at"] = verifiedAt.Format(time.RFC3339)
-	meta.Execution["release_chain_status"] = chainStatus
+	meta.Execution["release_chain_status"] = "confirmed"
 	meta.Execution["release_confirmations"] = chainTx.Confirmations
 	raw, err := db.MarshalDexOfferCreation(meta)
 	if err != nil {

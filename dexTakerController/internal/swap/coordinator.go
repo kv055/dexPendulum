@@ -49,7 +49,7 @@ type StuckNotifier func(ctx context.Context, rec Record, age time.Duration)
 type FeeLimitSource func(context.Context) (maxFeeSat, maxFeePPM int64, err error)
 
 // Store persists before every irreversible transition. Implementations must
-// enforce a single lockup transaction per swap ID.
+// atomically authorize at most one lockup per reservation in MarkFundingPending.
 type Store interface {
 	Reserve(context.Context, string, uint, int64, int64, int64, int64, int64, int64, time.Time) error
 	ReleaseReservation(context.Context, string) error
@@ -93,36 +93,38 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	}
 	// Resume any existing in-flight swap for this exact trade+reservation instead
 	// of broadcasting a duplicate Boltz lockup across periodic worker passes.
-	if incomplete, incErr := c.Store.Incomplete(ctx); incErr == nil {
-		for i := range incomplete {
-			existing := incomplete[i]
-			if existing.TradeID != tradeID || existing.ReservationID != reservationID {
-				continue
+	incomplete, err := c.Store.Incomplete(ctx)
+	if err != nil {
+		return Record{}, &ExecutionError{Stage: "lookup", FundsMayHaveMoved: true, Err: fmt.Errorf("cannot exclude a prior swap lockup: %w", err)}
+	}
+	for i := range incomplete {
+		existing := incomplete[i]
+		if existing.TradeID != tradeID || existing.ReservationID != reservationID {
+			continue
+		}
+		switch existing.State {
+		case StateFunded:
+			if !c.claim(existing.ID) {
+				return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Pending: true, Err: fmt.Errorf("%w: swap %s already active", ErrSettlementPending, existing.ID)}
 			}
-			switch existing.State {
-			case StateFunded:
-				if !c.claim(existing.ID) {
-					return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Pending: true, Err: fmt.Errorf("%w: swap %s already active", ErrSettlementPending, existing.ID)}
+			err := c.wait(ctx, &existing)
+			c.unclaim(existing.ID)
+			if err != nil {
+				if existing.State == StateFunded && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+					return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Pending: true, Err: fmt.Errorf("%w: %v", ErrSettlementPending, err)}
 				}
-				err := c.wait(ctx, &existing)
-				c.unclaim(existing.ID)
-				if err != nil {
-					if existing.State == StateFunded && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
-						return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Pending: true, Err: fmt.Errorf("%w: %v", ErrSettlementPending, err)}
-					}
-					return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Err: err}
-				}
-				if existing.State == StateRefunded {
-					_ = c.Store.ReleaseReservation(context.WithoutCancel(ctx), reservationID)
-					return existing, nil
-				}
-				if err = c.Store.FinalizeReservation(ctx, reservationID, time.Now().Add(15*time.Minute)); err != nil {
-					return existing, &ExecutionError{Stage: "reservation_finalize", FundsMayHaveMoved: true, Err: fmt.Errorf("finalize outbound reservation: %w", err)}
-				}
+				return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Err: err}
+			}
+			if existing.State == StateRefunded {
+				_ = c.Store.ReleaseReservation(context.WithoutCancel(ctx), reservationID)
 				return existing, nil
-			default:
-				return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Err: fmt.Errorf("existing submarine swap %s is in state %s", existing.ID, existing.State)}
 			}
+			if err = c.Store.FinalizeReservation(ctx, reservationID, time.Now().Add(15*time.Minute)); err != nil {
+				return existing, &ExecutionError{Stage: "reservation_finalize", FundsMayHaveMoved: true, Err: fmt.Errorf("finalize outbound reservation: %w", err)}
+			}
+			return existing, nil
+		default:
+			return existing, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Err: fmt.Errorf("existing submarine swap %s is in state %s", existing.ID, existing.State)}
 		}
 	}
 	quote, err := c.Provider.Quote(ctx, outputSat)
@@ -179,7 +181,10 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	}
 	now := time.Now().UTC()
 	rec := Record{ID: prepared.ID, ReservationID: reservationID, TradeID: tradeID, Strategy: StrategySubmarineSwap, State: StatePrepared, LightningOutputSat: quote.LightningOutputSat, LockupAmountSat: quote.LockupAmountSat, InvoiceHash: prepared.InvoiceHash, ServiceFeeSat: quote.ServiceFeeSat, MinerFeeSat: quote.MinerFeeSat + quote.FundingTxFeeSat, QuoteExpiresAt: quote.ExpiresAt, CreatedAt: now, UpdatedAt: now}
-	c.claim(prepared.ID)
+	if !c.claim(prepared.ID) {
+		keepReservation = true
+		return rec, &ExecutionError{Stage: "prepare", FundsMayHaveMoved: true, Err: fmt.Errorf("swap %s already active", prepared.ID)}
+	}
 	defer c.unclaim(prepared.ID)
 	if err = c.Store.Create(ctx, rec, sealed); err != nil {
 		return Record{}, err
@@ -189,8 +194,11 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 			return rec, fmt.Errorf("swap funding revalidation failed: %w", err)
 		}
 	}
+	// A conflicting worker may already own the lockup. Never release its
+	// reservation on a failed or ambiguous funding claim.
+	keepReservation = true
 	if err = c.Store.MarkFundingPending(ctx, prepared.ID); err != nil {
-		return rec, err
+		return rec, &ExecutionError{Stage: "funding_claim", FundsMayHaveMoved: true, Err: fmt.Errorf("claim swap funding: %w", err)}
 	}
 	rate := quote.FundingSatPerVByte
 	if rate <= 0 {
@@ -202,16 +210,13 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	txid, err := c.Wallet.SendOnChain(ctx, prepared.LockupAddress, quote.LockupAmountSat, rate)
 	if err != nil {
 		_ = c.Store.SetState(context.WithoutCancel(ctx), prepared.ID, StateNeedsReview)
-		keepReservation = true
 		return rec, &ExecutionError{Stage: "lockup_broadcast", FundsMayHaveMoved: true, Err: fmt.Errorf("fund Boltz lockup: %w", err)}
 	}
 	if err = c.Store.MarkFunded(ctx, prepared.ID, txid); err != nil {
-		keepReservation = true
 		return rec, &ExecutionError{Stage: "funding_receipt", FundsMayHaveMoved: true, Err: err}
 	}
 	rec.State = StateFunded
 	rec.LockupTxID = txid
-	keepReservation = true
 	if err = c.wait(ctx, &rec); err != nil {
 		if rec.State == StateFunded && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			return rec, &ExecutionError{Stage: "settlement", FundsMayHaveMoved: true, Pending: true, Err: fmt.Errorf("%w: %v", ErrSettlementPending, err)}
@@ -225,7 +230,6 @@ func (c *Coordinator) Execute(ctx context.Context, reservationID string, tradeID
 	if err = c.Store.FinalizeReservation(ctx, reservationID, time.Now().Add(15*time.Minute)); err != nil {
 		return rec, &ExecutionError{Stage: "reservation_finalize", FundsMayHaveMoved: true, Err: fmt.Errorf("finalize outbound reservation: %w", err)}
 	}
-	keepReservation = true
 	return rec, nil
 }
 

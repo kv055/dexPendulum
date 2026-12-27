@@ -63,7 +63,7 @@
      "refId": "A",
      "format": "time_series",
      "rawQuery": true,
-     "rawSql": "SELECT created_at AS \"time\", SUM(total_transaction_pnl) OVER (ORDER BY created_at) AS \"cumulative PnL\" FROM transactions WHERE total_transaction_pnl IS NOT NULL AND deleted_at IS NULL ORDER BY 1"
+     "rawSql": "SELECT realized_at AS \"time\", SUM(total_transaction_pnl) OVER (ORDER BY realized_at) AS \"cumulative PnL\" FROM transactions WHERE transaction_complete AND realized_at IS NOT NULL AND total_transaction_pnl IS NOT NULL AND deleted_at IS NULL ORDER BY 1"
     }
    ]
   },
@@ -108,7 +108,7 @@
      "refId": "A",
      "format": "time_series",
      "rawQuery": true,
-     "rawSql": "SELECT created_at AS \"time\", total_transaction_pnl AS \"PnL\" FROM transactions WHERE $__timeFilter(created_at) AND total_transaction_pnl IS NOT NULL AND deleted_at IS NULL ORDER BY 1"
+     "rawSql": "SELECT realized_at AS \"time\", total_transaction_pnl AS \"PnL\" FROM transactions WHERE $__timeFilter(realized_at) AND transaction_complete AND realized_at IS NOT NULL AND total_transaction_pnl IS NOT NULL AND deleted_at IS NULL ORDER BY 1"
     }
    ]
   },
