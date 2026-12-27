@@ -501,14 +501,14 @@ groups:
         title: Exchange account health check failing
         condition: C
         for: 15m
-        noDataState: OK
+        noDataState: KeepLast
         execErrState: Error
         isPaused: false
         labels:
           severity: warning
         annotations:
-          summary: "Exchange account {{ $labels.provider }} health check failed"
-          description: "dex_account_healthy has been 0 for 15 minutes. API keys, permissions, or exchange connectivity may be degraded."
+          summary: "{{ $labels.provider }} health check failed"
+          description: "Recent DEX checks have reported failure for 15 minutes."
         data:
           - refId: A
             relativeTimeRange:
@@ -520,7 +520,7 @@ groups:
                 type: prometheus
                 uid: prometheus
               editorMode: code
-              expr: 'dex_account_healthy == 0'
+              expr: '(dex_account_healthy{category="DEX"} == bool 0) * on(provider) group_left() (dex_account_health_age_seconds <= bool 1800)'
               instant: true
               range: false
               intervalMs: 1000
@@ -540,8 +540,167 @@ groups:
               conditions:
                 - type: query
                   evaluator:
-                    type: lt
-                    params: [1]
+                    type: gt
+                    params: [0]
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                    params: []
+              refId: C
+      - uid: dexarb-account-check-stale
+        title: DEX account health checks stale
+        condition: C
+        for: 5m
+        noDataState: KeepLast
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.provider }} health checks stopped"
+          description: "The last recorded DEX account check is over 30 minutes old. Check the account checker."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: '(dex_account_health_age_seconds > bool 1800) and on(provider) dex_account_healthy{category="DEX"}'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              conditions:
+                - type: query
+                  evaluator:
+                    type: gt
+                    params: [0]
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                    params: []
+              refId: C
+      - uid: dexarb-cex-capability-blocked
+        title: Enabled CEX capability unavailable
+        condition: C
+        for: 15m
+        noDataState: KeepLast
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.provider }} {{ $labels.capability }} unavailable ({{ $labels.reason }})"
+          description: "Check active API keys and their latest permission checks for this enabled capability."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: 'dex_cex_capability_blocked'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              conditions:
+                - type: query
+                  evaluator:
+                    type: gt
+                    params: [0]
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                    params: []
+              refId: C
+      - uid: dexarb-account-telemetry
+        title: Account monitoring unavailable
+        condition: C
+        for: 5m
+        noDataState: Alerting
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: warning
+        annotations:
+          summary: "Account metrics unavailable"
+          description: "Check Unified API scrapes and account or capability database queries."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: '1 - dex_account_monitoring_up'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              conditions:
+                - type: query
+                  evaluator:
+                    type: gt
+                    params: [0]
                   operator:
                     type: and
                   query:

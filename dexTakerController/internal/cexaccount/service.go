@@ -428,6 +428,15 @@ func (s *Service) HedgePositions(ctx context.Context, rawProvider string) (*Hedg
 			continue
 		}
 		position := hedgePositionFromTransaction(tx)
+		if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.RefundHedge != nil && !tx.TransactionComplete {
+			r := meta.RefundHedge
+			replacement := position
+			replacement.SizeBTC, replacement.Fee = r.SizeBTC, 0
+			replacement.OpenedAt = r.StartedAt.UTC().Format(time.RFC3339)
+			replacement.OpenDetails, _ = json.Marshal(r)
+			replacement.ClosedAt, replacement.CloseDetails = "", nil
+			resp.Active = append(resp.Active, replacement)
+		}
 		if hasJSONData(tx.CexCounterPositionCloseDetails) || tx.TransactionComplete {
 			resp.Past = append(resp.Past, position)
 			continue
@@ -792,7 +801,18 @@ func spotLimitPrice(provider, pair string, qty, ask float64, p PreTradeParams, n
 	return limit, nil
 }
 
-func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTradeParams, preview bool) (*SpotOrderResult, error) {
+// ErrSpotNotSubmitted is positive proof of rejection before any order request.
+var ErrSpotNotSubmitted = errors.New("spot order not submitted")
+
+func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTradeParams, preview bool) (receipt *SpotOrderResult, err error) {
+	// Only this layer knows whether an order call could have reached the venue.
+	// Once we enter the connector even a timeout must remain ambiguous.
+	submitted := false
+	defer func() {
+		if err != nil && !preview && !submitted {
+			err = fmt.Errorf("%w: %w", ErrSpotNotSubmitted, err)
+		}
+	}()
 	if btcAmount <= 0 {
 		return nil, fmt.Errorf("btc_amount must be greater than zero")
 	}
@@ -849,6 +869,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		}
 		result.RequestedBTC = qty
 		result.ClientOrderID = strings.TrimSpace(p.SpotClientOrderID)
+		submitted = true
 		order, err := client.BuyWithOptions(ctx, pair, qty, maxLimitPrice, filter.PairDecimals, p.SpotClientOrderID)
 		if err != nil {
 			return nil, err
@@ -899,6 +920,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			return nil, nil
 		}
 		result.RequestedBTC = qty
+		submitted = true
 		order, err := client.LimitIOCBuyWithClientID(ctx, pair, qty, maxLimitPrice, p.SpotClientOrderID)
 		if err != nil {
 			return nil, err
@@ -953,6 +975,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		}
 		result.RequestedBTC = qty
 		result.ClientOrderID = strings.TrimSpace(p.SpotClientOrderID)
+		submitted = true
 		order, err := client.BuyWithOptions(ctx, pair, qty, maxLimitPrice, p.SpotClientOrderID)
 		if err != nil {
 			return nil, err
@@ -1507,15 +1530,13 @@ func (s *Service) CheckHedgeMarginForAccount(ctx context.Context, venue, instrum
 		if err != nil {
 			return err
 		}
-		// Match OpenHedge's integer leverage truncation (Binance Futures accepts
-		// integer leverage only) so pre-trade margin checks never pass on a
-		// fractional leverage that OpenHedge rounds down.
-		levInt := int(leverage)
-		if levInt < 1 {
-			levInt = 1
-		}
+		// Clamp leverage to the global supported cap (5x) so isolated margin
+		// never opens with a liquidation move inside the modeled stress move.
+		// Also match OpenHedge's integer leverage truncation (Binance Futures
+		// accepts integer leverage only).
+		levInt := int(clampHedgeLeverage(leverage))
 		lev := float64(levInt)
-		required := (notionalBTC * markPrice / lev) * futuresMarginCushion
+		required := requiredHedgeMargin(venue, notionalBTC, markPrice, lev)
 		if available < required {
 			return fmt.Errorf("insufficient Binance Futures %s margin for %s: available %.2f %s, required %.2f %s (%.8f BTC @ %.2f / %.0fx + 15%% cushion)",
 				quoteAsset, resolvedInstrument, available, quoteAsset, required, quoteAsset, notionalBTC, markPrice, lev)
@@ -1534,11 +1555,8 @@ func (s *Service) CheckHedgeMarginForAccount(ctx context.Context, venue, instrum
 		if err != nil {
 			return err
 		}
-		lev := leverage
-		if lev < 1 {
-			lev = 1
-		}
-		requiredUSD := (notionalBTC * usdMarkPrice / lev) * futuresMarginCushion
+		lev := clampHedgeLeverage(leverage)
+		requiredUSD := requiredHedgeMargin(venue, notionalBTC, usdMarkPrice, lev)
 		if availableUSD < requiredUSD {
 			return fmt.Errorf("insufficient Kraken Futures USD margin for %s: available %.2f USD, required %.2f USD (%.8f BTC @ %.2f USD / %.2fx + 15%% cushion)",
 				resolvedInstrument, availableUSD, requiredUSD, notionalBTC, usdMarkPrice, lev)
@@ -1555,11 +1573,8 @@ func (s *Service) CheckHedgeMarginForAccount(ctx context.Context, venue, instrum
 		if err != nil {
 			return err
 		}
-		lev := leverage
-		if lev < 1 {
-			lev = 1
-		}
-		requiredUSD := (notionalBTC * markPrice / lev) * futuresMarginCushion
+		lev := clampHedgeLeverage(leverage)
+		requiredUSD := requiredHedgeMargin(venue, notionalBTC, markPrice, lev)
 		if availableUSD < requiredUSD {
 			return fmt.Errorf("insufficient Coinbase Futures USD margin for %s: available %.2f USD, required %.2f USD (%.8f BTC @ %.2f USD / %.2fx + 15%% cushion)",
 				resolvedInstrument, availableUSD, requiredUSD, notionalBTC, markPrice, lev)
@@ -1568,6 +1583,31 @@ func (s *Service) CheckHedgeMarginForAccount(ctx context.Context, venue, instrum
 	default:
 		return fmt.Errorf("unsupported hedge venue %q for margin check", venue)
 	}
+}
+
+func clampHedgeLeverage(leverage float64) float64 {
+	if leverage < 1 || math.IsNaN(leverage) || math.IsInf(leverage, 0) {
+		return 1
+	}
+	maxLev := hedge.MaxSupportedLeverage()
+	if maxLev > 0 && leverage > maxLev {
+		return maxLev
+	}
+	return leverage
+}
+
+// requiredHedgeMargin computes the minimum available margin needed before
+// opening a futures hedge: the greater of initial margin (notional / leverage)
+// and stress-move + maintenance margin, multiplied by futuresMarginCushion.
+func requiredHedgeMargin(venue string, notionalBTC, markPrice, leverage float64) float64 {
+	notional := notionalBTC * markPrice
+	im := notional / leverage
+	mm := 0.01
+	if profile, err := hedge.DefaultVenueProfile(hedge.Venue(venue)); err == nil && profile.MaintenanceMarginRate > 0 {
+		mm = profile.MaintenanceMarginRate
+	}
+	stressFloor := notional * (hedge.DefaultStressMovePct() + mm)
+	return math.Max(im, stressFloor) * futuresMarginCushion
 }
 
 // OpenHedge opens a perpetual hedge position on the given futures venue using
@@ -1652,10 +1692,7 @@ func (s *Service) OpenHedgeForAccount(ctx context.Context, venue, instrument, si
 		if err := client.EnsureIsolatedMargin(ctx, resolvedInstrument); err != nil {
 			return nil, err
 		}
-		lev := int(leverage)
-		if lev <= 0 {
-			lev = 1
-		}
+		lev := int(clampHedgeLeverage(leverage))
 		order, err := client.PlaceOrder(ctx, resolvedInstrument, side, btcNotional, lev, clientOrderID)
 		if err != nil {
 			return nil, err

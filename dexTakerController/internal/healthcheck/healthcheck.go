@@ -96,6 +96,7 @@ type bisqFiatEscalationState struct {
 type anomalyDeliveryState struct {
 	notifying bool
 	notified  bool
+	lastSent  time.Time
 }
 
 type fiatArrivedState struct {
@@ -267,6 +268,21 @@ func (h *HealthChecker) WithHedgeCloser(s *cexaccount.Service) *HealthChecker {
 	return h
 }
 
+// AfterTake runs while the admitting worker still owns the financial lock.
+// Never propagate an unwind failure as a failed DEX take or relay. The
+// periodic worker resumes from durable intent on timeout or restart.
+func (h *HealthChecker) AfterTake(parent context.Context, id uint) {
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	tx, err := h.repo.GetTransaction(id)
+	if err == nil && tx != nil && !tx.TransactionComplete && tx.TradeMode != "hedgeless_double_collateral" {
+		err = h.verify(ctx, tx)
+	}
+	if err != nil {
+		log.Printf("healthcheck: post-take tx %d: %v", id, err)
+	}
+}
+
 // RunPeriodic executes healthcheck on interval until ctx is cancelled.
 func (h *HealthChecker) RunPeriodic(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
@@ -317,6 +333,9 @@ func (h *HealthChecker) Run(ctx context.Context) error {
 
 // verify dispatches to the appropriate scenario based on the current status.
 func (h *HealthChecker) verify(ctx context.Context, tx *db.Transaction) error {
+	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.RefundHedge != nil {
+		return h.reconcileRefundHedge(ctx, tx, meta)
+	}
 	if db.IsDurableRoboSats(tx) && tx.Status != db.StatusDexPositionTaken && tx.Status != db.StatusDexFiatHasArrived && tx.Status != db.StatusDexPositionReleased {
 		return nil // The durable RoboSats runner owns funding, recovery and chat.
 	}
@@ -472,11 +491,8 @@ func (h *HealthChecker) checkBisqTradeAnomaly(ctx context.Context, tx *db.Transa
 }
 
 func (h *HealthChecker) verifyBisqPositionTaken(ctx context.Context, tx *db.Transaction) error {
-	if err := h.captureStructuredPayment(ctx, tx); err != nil {
-		return err
-	}
-	if h.bisq == nil || h.anomaly == nil {
-		return nil
+	if h.bisq == nil {
+		return h.captureStructuredPayment(ctx, tx)
 	}
 	tradeID, err := dexContractID(tx)
 	if err != nil || tradeID == "" {
@@ -489,11 +505,24 @@ func (h *HealthChecker) verifyBisqPositionTaken(ctx context.Context, tx *db.Tran
 	if trade == nil {
 		return nil
 	}
+	if trade.TradeID != "" && trade.TradeID != tradeID {
+		return fmt.Errorf("Bisq trade identity mismatch")
+	}
+	if trade.HasFailed || trade.InDispute() {
+		if leg, _ := hedgeOpenLegOf(tx); leg != nil {
+			return h.handleBisqFailure(ctx, tx, trade)
+		}
+	}
 	failed, err := h.checkBisqTradeAnomaly(ctx, tx, tradeID, trade)
 	if err != nil || failed {
 		return err
 	}
+	if trade.InDispute() {
+		return h.checkBisqDispute(ctx, tx, tradeID, trade)
+	}
 	return errors.Join(
+		h.unwindTakenHedge(ctx, tx),
+		h.captureStructuredPayment(ctx, tx),
 		h.checkBisqDispute(ctx, tx, tradeID, trade),
 		h.maybeEscalateBisqFiatSent(ctx, tx, tradeID, trade),
 	)
@@ -526,7 +555,7 @@ func (h *HealthChecker) captureStructuredPayment(ctx context.Context, tx *db.Tra
 }
 
 func (h *HealthChecker) maybeEscalateBisqFiatSent(ctx context.Context, tx *db.Transaction, tradeID string, trade *bisq.Trade) error {
-	if h.bisqFiatEscalationDelay <= 0 || !trade.FiatSent() {
+	if h.bisqFiatEscalationDelay <= 0 || h.anomaly == nil || !trade.FiatSent() {
 		return nil
 	}
 	now := time.Now()
@@ -576,9 +605,17 @@ func (h *HealthChecker) notifyBisqReleaseAnomalyOnce(ctx context.Context, tx *db
 // notifyAnomalyOnce sends one alert per (trade, kind) per process. A failed or
 // disabled delivery is not recorded, so the next tick retries it.
 func (h *HealthChecker) notifyAnomalyOnce(ctx context.Context, tx *db.Transaction, tradeID, kind, reason, detail string) error {
+	return h.notifyAnomalyPeriodic(ctx, tx, tradeID, kind, reason, detail, 0)
+}
+
+// notifyAnomalyPeriodic sends an alert per (trade, kind) and, when interval > 0,
+// repeats it after interval elapses so unresolved live-exposure alerts do not
+// go silent after a single notification.
+func (h *HealthChecker) notifyAnomalyPeriodic(ctx context.Context, tx *db.Transaction, tradeID, kind, reason, detail string, interval time.Duration) error {
 	if h.anomaly == nil {
 		return nil
 	}
+	now := h.nowTime()
 	key := tradeID + "\x00" + kind
 
 	h.bisqReleaseAnomalyMu.Lock()
@@ -586,7 +623,8 @@ func (h *HealthChecker) notifyAnomalyOnce(ctx context.Context, tx *db.Transactio
 		h.bisqReleaseAnomalies = make(map[string]anomalyDeliveryState)
 	}
 	state := h.bisqReleaseAnomalies[key]
-	if state.notified || state.notifying || !h.anomaly.Enabled() {
+	recentlySent := state.notified && (interval <= 0 || now.Sub(state.lastSent) < interval)
+	if recentlySent || state.notifying || !h.anomaly.Enabled() {
 		h.bisqReleaseAnomalyMu.Unlock()
 		return nil
 	}
@@ -601,61 +639,100 @@ func (h *HealthChecker) notifyAnomalyOnce(ctx context.Context, tx *db.Transactio
 	state.notifying = false
 	if err == nil {
 		state.notified = true
+		state.lastSent = now
 	}
 	h.bisqReleaseAnomalies[key] = state
 	h.bisqReleaseAnomalyMu.Unlock()
 	return err
 }
 
-// verifyDexPositionTaken monitors an already-taken, durably funded DEX trade.
-// Venue paid/sent flags are informational only: only bank-side evidence may
-// advance the row to DexFiatHasArrived and authorize BTC release.
+// unwindTakenHedge closes any open futures hedge once the DEX offer is taken.
+//
+// The funded sale fixes the fiat price. A subsequent failure is handled
+// separately in refundhedge.go, using independent evidence of returned BTC.
+func (h *HealthChecker) unwindTakenHedge(ctx context.Context, tx *db.Transaction) error {
+	leg, err := hedgeOpenLegOf(tx)
+	if err == nil && leg == nil {
+		return nil
+	}
+	if hedgeCloseVerified(tx) {
+		return nil
+	}
+	_, closeErr := h.ensureHedgeClosed(ctx, tx)
+	return closeErr
+}
+
+// verifyDexPositionTaken monitors an already-taken, durably funded DEX trade
+// and immediately unwinds its pre-take futures hedge (deliberate design: once
+// the offer is taken, the fiat sale price is locked in and the short is no
+// longer needed). Venue paid/sent flags are informational only: only bank-side
+// evidence may advance the row to DexFiatHasArrived and authorize BTC release.
 func (h *HealthChecker) verifyDexPositionTaken(ctx context.Context, tx *db.Transaction) error {
+	var errs []error
 	switch tx.Dex {
 	case db.DexHodlHodl:
 		if h.hodlhodl == nil {
-			return fmt.Errorf("verifyDexPositionTaken: hodlhodl client is not configured")
+			errs = append(errs, fmt.Errorf("verifyDexPositionTaken: hodlhodl client is not configured"))
+			break
 		}
 		contractID, err := dexContractID(tx)
 		if err != nil {
-			return fmt.Errorf("verifyDexPositionTaken: %w", err)
+			errs = append(errs, fmt.Errorf("verifyDexPositionTaken: %w", err))
+			break
 		}
 		contract, err := h.hodlhodl.GetContract(ctx, contractID)
 		if err != nil {
-			return fmt.Errorf("verifyDexPositionTaken: %w", err)
+			errs = append(errs, fmt.Errorf("verifyDexPositionTaken: %w", err))
+			break
+		}
+		if contract == nil {
+			return fmt.Errorf("missing HodlHodl contract")
 		}
 		if contract.Status == hodlhodl.ContractDisputed || contract.Status == hodlhodl.ContractCanceled {
-			_ = h.notifyAnomaly(ctx, string(tx.Dex), contractID, "contract status "+string(contract.Status), "")
+			return h.notifyAnomaly(ctx, string(tx.Dex), contractID, "contract status "+string(contract.Status), "")
 		}
+		errs = append(errs, h.unwindTakenHedge(ctx, tx))
 	case db.DexBisq:
-		return h.verifyBisqPositionTaken(ctx, tx)
+		errs = append(errs, h.verifyBisqPositionTaken(ctx, tx))
 	case db.DexMostro:
 		complete, err := h.reconcileMostro(ctx, tx)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			break
 		}
 		if complete {
-			return fmt.Errorf("mostro: unexpected settlement before recorded fiat receipt")
+			errs = append(errs, fmt.Errorf("mostro: unexpected settlement before recorded fiat receipt"))
+			break
 		}
+		errs = append(errs, h.unwindTakenHedge(ctx, tx))
 		if h.resolver == nil {
-			return fmt.Errorf("mostro: payment chat resolver is not configured")
+			errs = append(errs, fmt.Errorf("mostro: payment chat resolver is not configured"))
+			break
 		}
-		return h.captureChatPayment(ctx, tx)
+		errs = append(errs, h.captureChatPayment(ctx, tx))
 	case db.DexRoboSats:
-		return h.verifyRoboSatsPositionTaken(ctx, tx)
+		errs = append(errs, h.verifyRoboSatsPositionTaken(ctx, tx))
 	case db.DexBisq2:
-		return h.captureChatPayment(ctx, tx)
+		errs = append(errs, h.unwindTakenHedge(ctx, tx), h.captureChatPayment(ctx, tx))
 	case db.DexPeachBitcoin:
-		return h.verifyPeachPositionTaken(ctx, tx)
+		errs = append(errs, h.verifyPeachPositionTaken(ctx, tx))
 	default:
-		return fmt.Errorf("verifyDexPositionTaken: unknown DEX %q", tx.Dex)
+		errs = append(errs, fmt.Errorf("verifyDexPositionTaken: unknown DEX %q", tx.Dex))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // verifyDexPositionReleased connects to the DEX specified in tx.Dex and checks
 // whether the BTC has actually been released to the buyer.
 func (h *HealthChecker) verifyDexPositionReleased(ctx context.Context, tx *db.Transaction) error {
+	if tx.TransactionComplete {
+		return nil
+	}
+	// A release may beat both post-take checks. Close independently of
+	// publication, confirmation or buyer payout before evaluating completion.
+	if closed, err := h.ensureHedgeClosed(ctx, tx); err != nil || !closed {
+		return err
+	}
 	// DEX release and hedgeless pool restoration are independent lifecycles.
 	// Do not mark the transaction complete while its security deposit is still
 	// returning (or needs operator reconciliation).
@@ -872,19 +949,28 @@ func valueOr(v, fallback string) string {
 	return v
 }
 
-// verifyDexFiatHasArrived only observes: dexrelease owns the release. It alerts
-// when the release has not been recorded within fiatArrivedAlertAfter and, for
-// Bisq/RoboSats, when the trade enters a dispute or terminal state while the
-// release is pending.
+// verifyDexFiatHasArrived observes pending BTC releases (dexrelease owns the
+// release itself) and backstops closing any open futures hedge if fiat arrived
+// before the first post-take healthcheck tick unwound it. It alerts when the
+// release is not recorded within fiatArrivedAlertAfter and, for Bisq/RoboSats,
+// when the trade enters a dispute or terminal state while the release is pending.
 func (h *HealthChecker) verifyDexFiatHasArrived(ctx context.Context, tx *db.Transaction) error {
 	errs := []error{h.checkFiatArrivedStale(ctx, tx)}
-	if tx.Dex == db.DexBisq && h.bisq != nil && h.anomaly != nil {
+	if tx.Dex != db.DexBisq && tx.Dex != db.DexRoboSats {
+		errs = append(errs, h.unwindTakenHedge(ctx, tx))
+	}
+	if tx.Dex == db.DexBisq && h.bisq != nil {
 		if tradeID, err := dexContractID(tx); err == nil {
 			trade, err := h.bisq.GetPosition(ctx, tradeID)
 			switch {
 			case err != nil:
 				errs = append(errs, fmt.Errorf("verifyDexFiatHasArrived: %w", err))
+			case trade != nil && (trade.HasFailed || trade.ErrorMessage != "" || (trade.TradeID != "" && trade.TradeID != tradeID)):
+				errs = append(errs, h.notifyAnomalyOnce(ctx, tx, tradeID, "bisq_failed_paid", "Bisq failure after fiat receipt; manual reconciliation required", trade.ErrorMessage))
 			case trade != nil:
+				if !trade.InDispute() {
+					errs = append(errs, h.unwindTakenHedge(ctx, tx))
+				}
 				errs = append(errs, h.checkBisqDispute(ctx, tx, tradeID, trade))
 			}
 		}
@@ -898,6 +984,9 @@ func (h *HealthChecker) verifyDexFiatHasArrived(ctx context.Context, tx *db.Tran
 			case err != nil:
 				errs = append(errs, fmt.Errorf("verifyDexFiatHasArrived: %w", err))
 			case pos != nil:
+				if roboSaleActive(pos, ref) {
+					errs = append(errs, h.unwindTakenHedge(ctx, tx))
+				}
 				errs = append(errs, h.checkRoboSatsOrderAnomaly(ctx, tx, ref, pos, false))
 			}
 		}
@@ -924,6 +1013,9 @@ func (h *HealthChecker) checkFiatArrivedStale(ctx context.Context, tx *db.Transa
 	state, observed := h.fiatArrived[tx.ID]
 	if !observed {
 		state.since = tx.UpdatedAt
+		if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.AwaitingBuyerSince != nil {
+			state.since = *meta.AwaitingBuyerSince
+		}
 		if state.since.IsZero() || state.since.After(now) {
 			state.since = now
 		}
@@ -999,6 +1091,13 @@ func (h *HealthChecker) verifyRoboSatsPositionTaken(ctx context.Context, tx *db.
 	}
 	if pos == nil {
 		return errors.Join(errs...)
+	}
+	if roboSaleActive(pos, ref) {
+		errs = append(errs, h.unwindTakenHedge(ctx, tx))
+	} else if pos.Status == robosats.StatusCancelled || pos.Status == robosats.StatusExpired || pos.Status == robosats.StatusCollaborativeCancel || pos.Status == robosats.StatusMakerLostDispute {
+		if leg, _ := hedgeOpenLegOf(tx); leg != nil {
+			return errors.Join(append(errs, h.handleRoboFailure(ctx, tx, ref, pos))...)
+		}
 	}
 	errs = append(errs,
 		h.checkRoboSatsOrderAnomaly(ctx, tx, ref, pos, true),
@@ -1188,7 +1287,7 @@ func (h *HealthChecker) verifyPeachPositionTaken(ctx context.Context, tx *db.Tra
 			h.notifyAnomalyOnce(ctx, tx, contractID, "peach_payment_too_late", "peach buyer payment window expired", detail),
 		)
 	}
-	return nil
+	return h.unwindTakenHedge(ctx, tx)
 }
 
 func (h *HealthChecker) verifyPeachPositionReleased(ctx context.Context, tx *db.Transaction) error {

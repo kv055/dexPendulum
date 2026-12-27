@@ -289,6 +289,16 @@ func (r *TransactionRepository) ListBisqRuns(ctx context.Context) ([]BisqExecuti
 
 // Park updates only review fields on the CURRENT row. Financial evidence survives.
 func (r *TransactionRepository) ParkBisqRun(ctx context.Context, l BisqLease, reason string) error {
+	return r.parkBisq(ctx, l, reason, false)
+}
+
+// AbortUnsubmittedBisqSpot is called only by the original Perform invocation,
+// never by recovery or on an ambiguous exchange response.
+func (r *TransactionRepository) AbortUnsubmittedBisqSpot(ctx context.Context, l BisqLease, reason string) error {
+	return r.parkBisq(ctx, l, reason, true)
+}
+
+func (r *TransactionRepository) parkBisq(ctx context.Context, l BisqLease, reason string, spotRejected bool) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := lockBisqLease(tx, l); err != nil {
 			return err
@@ -307,6 +317,7 @@ func (r *TransactionRepository) ParkBisqRun(ctx context.Context, l BisqLease, re
 		if meta.BisqExecution == nil {
 			return errors.New("missing Bisq execution metadata")
 		}
+		unspentStage := row.Status == StatusCexTradeflowStarted || row.Status == StatusHedgelessTradeStarted
 		row.SetStatus(StatusTransactionNeedsReview, reason)
 		// Select named columns, never Save a stale snapshot.
 		if err := tx.Model(&row).Updates(map[string]any{"status": row.Status, "status_reason": row.StatusReason,
@@ -314,11 +325,30 @@ func (r *TransactionRepository) ParkBisqRun(ctx context.Context, l BisqLease, re
 		}).Error; err != nil {
 			return err
 		}
+		if spotRejected {
+			result := tx.Model(&BisqAction{}).Where("transaction_id=? AND kind='spot_buy' AND state='intent'", row.ID).
+				Updates(map[string]any{"state": "review_required", "last_error": reason})
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return ErrBisqConflict
+			}
+		}
+		// The pretrade step only reads balances, checks quotes and records
+		// plans. All other intents reserve funds until explicitly reconciled.
+		actions := tx.Model(&BisqAction{}).Where("transaction_id=? AND kind <> 'pretrade_check'", row.ID)
+		if spotRejected {
+			actions = actions.Where("kind <> 'spot_buy'")
+		}
 		var count int64
-		if err := tx.Model(&BisqAction{}).Where("transaction_id=?", row.ID).Count(&count).Error; err != nil {
+		if err := actions.Count(&count).Error; err != nil {
 			return err
 		}
-		if count == 0 {
+		if count == 0 && unspentStage && row.CexBitcoinAmount == 0 && len(row.CexTransactionDetails) == 0 && len(row.CexCounterPositionOpenDetails) == 0 && len(row.CexToDexWithdrawalTxDetails) == 0 && len(meta.Execution) == 0 && len(meta.HedgeAttempts) == 0 && meta.TakeIntent == nil && meta.ReleaseIntent == nil {
+			if err := tx.Model(&row).Update("transaction_complete", true).Error; err != nil {
+				return err
+			}
 			if err := tx.Exec("DELETE FROM bisq_execution_reservations WHERE transaction_id=?", row.ID).Error; err != nil {
 				return err
 			}

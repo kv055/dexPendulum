@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -714,6 +715,9 @@ func (p *Position) IsParticipant() bool {
 	return p != nil && (p.IsTaker || p.IsMaker)
 }
 
+// ErrAwaitingBuyerFiatSent is safe to retry because no confirm action was sent.
+var ErrAwaitingBuyerFiatSent = errors.New("robosats: buyer has not marked fiat sent yet")
+
 // ConfirmBoundFiat uses the admitted robot and endpoint even if credentials
 // or federation aliases have changed since the trade was taken.
 func (c *Coordinator) ConfirmBoundFiat(ctx context.Context, requestID uint64, ref string) (*Position, error) {
@@ -737,11 +741,24 @@ func (c *Coordinator) ConfirmBoundFiat(ctx context.Context, requestID uint64, re
 	if !ok {
 		return nil, fmt.Errorf("robosats: pinned release client unavailable")
 	}
-	pos, err := client.ConfirmFiatReceived(ctx, id)
+	pos, err := client.InspectPosition(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("robosats: inspect before release: %w", err)
+	}
+	if pos == nil || pos.ID != id || !pos.IsSeller || !pos.IsTaker || !pos.EscrowLocked {
+		return nil, fmt.Errorf("robosats: release requires our bound seller order with locked escrow")
+	}
+	if pos.Status == StatusSendingFiat {
+		return nil, ErrAwaitingBuyerFiatSent
+	}
+	if pos.Status != StatusFiatSent {
+		return nil, fmt.Errorf("robosats: refusing release for order %s in status %d", id, pos.Status)
+	}
+	pos, err = client.ConfirmFiatReceived(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if pos.ID != id {
+	if pos == nil || pos.ID != id {
 		return nil, fmt.Errorf("robosats: release response order mismatch")
 	}
 	return pos, nil

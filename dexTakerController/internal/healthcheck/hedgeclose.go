@@ -1,21 +1,45 @@
-// Hedge-close settlement gate: a DEX release must never mark the transaction
-// complete while the futures hedge is still open.
+// Hedge-close lifecycle & settlement gate.
 //
-// The spot BTC leaves our control at DEX release, but the counter-hedge
-// (typically a futures short opened beside the spot buy) keeps accruing
-// funding and price exposure until it is closed. Marking the row complete on
-// DEX-side evidence alone strands that short with no owner — the dashboard
-// reports done while real money keeps bleeding.
+// DELIBERATE DESIGN DECISION (do not change back to closing only at BTC release):
+// The futures short is closed as soon as the DEX offer is taken
+// (StatusDexPositionTaken), NOT held until StatusDexPositionReleased.
 //
-// completeReleasedTransaction therefore gates TransactionComplete on a
-// durably closed, reconciled-flat hedge:
+// Rationale:
+//   - Once the DEX offer is taken, the BTC sale price in fiat is fixed. From
+//     that point forward, in the normal path where the buyer pays and the trade
+//     completes, the BTC is already economically sold; keeping the futures short
+//     open across the multi-hour P2P fiat settlement window turns it into naked
+//     directional/liquidation risk and funding drag rather than a hedge.
+//   - The hedge exists strictly to cover price risk during the pre-take window
+//     (CEX spot buy -> withdrawal confirmation -> DEX offer take).
+//   - A failed trade stops the unwind. A proven Bisq or RoboSats refund
+//     can authorize a separate, single-shot Binance short under review.
+//     See refundhedge.go for the evidence and reconciliation requirements.
 //
+// Enforcement across the lifecycle:
+//   - verifyDexPositionTaken unwinds any open futures hedge via ensureHedgeClosed
+//     as soon as the trade enters DexPositionTaken (and verifyDexFiatHasArrived
+//     backstops this if fiat arrives before the next healthcheck tick runs).
+//   - completeReleasedTransaction (and verifyBisqPositionReleased /
+//     verifyRoboSatsPositionReleased) still calls ensureHedgeClosed as a final
+//     settlement gate so a row can never mark TransactionComplete=true while
+//     futures exposure remains open. Once closed at DexPositionTaken,
+//     hedgeCloseVerified(tx) short-circuits immediately.
+//
+// Safety invariants of ensureHedgeClosed:
 //   - close orders are always reduce-only, so a close can only shrink the
 //     position, never grow or flip it — even when the requested size
 //     overshoots the live position;
 //   - every close attempt's client order id is persisted BEFORE the order is
 //     sent, so a timed-out or crashed close is reconciled by id on the next
 //     tick instead of being blindly re-placed (recovery/resume);
+//   - guarded retry on Binance Futures ONLY: when an unacknowledged close
+//     attempt (no venue OrderID) has two recent ErrHedgeOrderNotFound replies
+//     separated by hedgeCloseNotFoundGrace and the live position matches the
+//     full expected residual, a bounded retry places the next reduce-only close
+//     instead of stranding a naked short forever. Kraken and Coinbase (which
+//     cannot reliably prove order absence) stay fail-closed and park with
+//     periodic re-alerts;
 //   - settlement requires a fresh flat position. A complete fill with a
 //     remaining position blocks both completion and another close.
 //
@@ -31,6 +55,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"strings"
 	"time"
 
@@ -102,6 +127,18 @@ const (
 	// exhausted is reconciled from the durable attempt log on later ticks.
 	hedgeCloseConfirmAttempts = 4
 	hedgeCloseConfirmInterval = 500 * time.Millisecond
+	// hedgeCloseNotFoundGrace is the minimum time after an unacknowledged
+	// Binance close attempt before ErrHedgeOrderNotFound is treated as
+	// eligible for reconciliation against the live position.
+	hedgeCloseNotFoundGrace = 15 * time.Second
+	// Do not infer non-placement from aged-out exchange history.
+	hedgeCloseRetryWindow = 24 * time.Hour
+	// maxBinanceNotFoundRetries caps total close attempts when retrying
+	// unacknowledged Binance reduce-only closes before parking for review.
+	maxBinanceNotFoundRetries = 3
+	// hedgeCloseRealertInterval repeats parked hedge-close Telegram alerts
+	// while live exposure remains open instead of alerting only once forever.
+	hedgeCloseRealertInterval = 15 * time.Minute
 )
 
 // hedgeOpenLeg is the recorded futures hedge a settlement must unwind.
@@ -168,12 +205,22 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 	if hedgeCloseVerified(tx) {
 		return true, nil // already closed and reconciled flat on an earlier tick
 	}
+	if raw := strings.TrimSpace(string(tx.CexCounterPositionCloseDetails)); raw != "" && raw != "null" && raw != "{}" {
+		return false, h.parkHedgeClose(ctx, tx, "hedge_proof_mismatch", "existing close proof does not match the recorded hedge")
+	}
 	if h.hedge == nil {
 		return false, fmt.Errorf("hedge close is not configured")
 	}
 
-	closed, pending, working := h.reconcileCloseFills(ctx, leg, hedgeCloseAttemptsOf(tx))
+	attempts := hedgeCloseAttemptsOf(tx)
+	closed, pending, working, absentAttempts := h.reconcileCloseFills(ctx, leg, attempts)
 	if working {
+		for _, a := range attempts {
+			at, err := time.Parse(time.RFC3339, a.At)
+			if err != nil || h.nowTime().Sub(at) >= hedgeCloseRealertInterval {
+				return false, h.parkHedgeClose(ctx, tx, "hedge_close_working", "working hedge close overdue; reconcile without replacing")
+			}
+		}
 		// Even a flat snapshot cannot terminate a still-working order. Its
 		// remaining quantity could consume another trade's hedge later.
 		return false, nil
@@ -185,6 +232,9 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 				return false, h.parkHedgeClose(ctx, tx, "hedge_account_identity_mismatch", err.Error())
 			}
 			return false, err
+		}
+		if live == nil {
+			return false, fmt.Errorf("empty live hedge snapshot")
 		}
 		if !hedgeLiveFlat(live) {
 			return false, h.parkHedgeClose(ctx, tx, "hedge_close_live_residual", fmt.Sprintf("close orders filled %.8f BTC, but live %s position is still %s %.8f BTC; reconcile manually", closed, leg.venue, live.Side, live.SizeBTC))
@@ -212,20 +262,35 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 		return false, h.parkHedgeClose(ctx, tx, "hedge_close_ambiguous", "hedge close outcome is unconfirmed while exposure remains; parked for review without retry")
 	}
 
-	// Size the close from our own reconciled residual, capped by the live
-	// position when the venue reports less than we think is left: the
-	// difference was already removed (partial open fill, another trade's
-	// close, manual intervention) and a reduce-only order can only fill up to
-	// the live position anyway.
+	// A changed aggregate position cannot be attributed to this trade.
+	// Reduce-only alone cannot prevent closing someone else's short.
 	size := leg.sizeBTC - closed
-	if liveErr == nil && live != nil && strings.EqualFold(strings.TrimSpace(live.Side), leg.side) && live.SizeBTC < size {
-		size = live.SizeBTC
-	}
 	if liveErr != nil {
 		return false, liveErr
 	}
-	if live == nil || live.Side != leg.side || !(size > hedgeCloseFlatDustBTC) {
-		return false, h.parkHedgeClose(ctx, tx, "hedge_close_inconsistent", "live hedge is inconsistent with the recorded open position")
+	if live == nil || live.Side != leg.side || !(size > hedgeCloseFlatDustBTC) || !(math.Abs(live.SizeBTC-size) <= hedgeCloseFlatDustBTC) {
+		return false, h.parkHedgeClose(ctx, tx, "hedge_close_inconsistent", fmt.Sprintf("live hedge does not match expected residual %.8f BTC", size))
+	}
+	if len(absentAttempts) > 0 && len(attempts) >= maxBinanceNotFoundRetries {
+		return false, h.parkHedgeClose(ctx, tx, "hedge_close_retry_exhausted", "Binance retry budget exhausted")
+	}
+
+	// One negative lookup, even long after a timeout, cannot establish
+	// absence. Require two observations separated across sweeps, with
+	// matching exposure each time. A restart must preserve the first one.
+	for _, a := range absentAttempts {
+		now := h.nowTime().UTC()
+		if a.FirstNotFoundAt == nil {
+			a.FirstNotFoundAt = &now
+			return false, h.recordHedgeCloseAttempt(tx, a)
+		}
+		at, _ := time.Parse(time.RFC3339, a.At) // checked by binanceRetryCandidate
+		if a.FirstNotFoundAt.Before(at) || a.FirstNotFoundAt.After(now) {
+			return false, h.parkHedgeClose(ctx, tx, "hedge_close_bad_time", "invalid Binance absence observation")
+		}
+		if now.Sub(*a.FirstNotFoundAt) < hedgeCloseNotFoundGrace {
+			return false, nil
+		}
 	}
 
 	if err := h.placeHedgeClose(ctx, tx, leg, size); err != nil {
@@ -241,7 +306,7 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 
 	// The just-placed close was given a moment to fill; reconcile everything
 	// uniformly before deciding.
-	closed, _, working = h.reconcileCloseFills(ctx, leg, hedgeCloseAttemptsOf(tx))
+	closed, _, working, _ = h.reconcileCloseFills(ctx, leg, hedgeCloseAttemptsOf(tx))
 	if working {
 		// Even a flat snapshot cannot terminate a still-working order. Its
 		// remaining quantity could consume another trade's hedge later.
@@ -254,6 +319,9 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 				return false, h.parkHedgeClose(ctx, tx, "hedge_account_identity_mismatch", err.Error())
 			}
 			return false, err
+		}
+		if live == nil {
+			return false, fmt.Errorf("empty live hedge snapshot")
 		}
 		if !hedgeLiveFlat(live) {
 			return false, h.parkHedgeClose(ctx, tx, "hedge_close_live_residual", fmt.Sprintf("close orders filled %.8f BTC, but live %s position is still %s %.8f BTC; reconcile manually", closed, leg.venue, live.Side, live.SizeBTC))
@@ -282,8 +350,9 @@ type hedgeClosePark struct {
 
 func (e *hedgeClosePark) Error() string { return e.reason }
 
-// parkHedgeClose flags the row for review and alerts once, returning nil so
-// the tick ends quietly and retries (without spamming) on later ticks.
+// parkHedgeClose flags the row for review and alerts periodically (every
+// hedgeCloseRealertInterval while exposure remains open), returning nil so
+// the tick ends quietly and retries on later ticks.
 func (h *HealthChecker) parkHedgeClose(ctx context.Context, tx *db.Transaction, kind, reason string) error {
 	tradeID := ""
 	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil {
@@ -294,15 +363,46 @@ func (h *HealthChecker) parkHedgeClose(ctx context.Context, tx *db.Transaction, 
 	}
 	detail := fmt.Sprintf("tx=%d status=%s %s", tx.ID, tx.Status, reason)
 	_ = h.flagForReview(ctx, tx, "Hedge close needs review")
-	return h.notifyAnomalyOnce(ctx, tx, tradeID, kind, "hedge close needs review", detail)
+	return h.notifyAnomalyPeriodic(ctx, tx, tradeID, kind, "hedge close needs review", detail, hedgeCloseRealertInterval)
+}
+
+func (h *HealthChecker) nowTime() time.Time {
+	if h != nil && h.now != nil {
+		return h.now()
+	}
+	return time.Now()
+}
+
+// binanceRetryCandidate reports whether an unacknowledged Binance
+// close attempt may start or continue the two-observation waiting period.
+// Missing history is ambiguous outside the short retry window.
+func (h *HealthChecker) binanceRetryCandidate(leg *hedgeOpenLeg, attempt db.HedgeAttemptMeta, qerr error, now time.Time) bool {
+	if leg == nil || leg.venue != "binance_futures" {
+		return false
+	}
+	if strings.TrimSpace(attempt.OrderID) != "" {
+		return false
+	}
+	if !errors.Is(qerr, cexaccount.ErrHedgeOrderNotFound) {
+		return false
+	}
+	attemptAt, err := time.Parse(time.RFC3339, strings.TrimSpace(attempt.At))
+	if err != nil {
+		return false
+	}
+	age := now.Sub(attemptAt)
+	return age >= 0 && age < hedgeCloseRetryWindow
 }
 
 // reconcileCloseFills totals the proven fills of this trade's logged close
 // orders. Unqueryable attempts (Kraken only keeps seconds-old orders,
 // transport failures) contribute nothing and set pending; callers fall back
 // to the live residual read instead of treating an absence as a zero.
-func (h *HealthChecker) reconcileCloseFills(ctx context.Context, leg *hedgeOpenLeg, attempts []db.HedgeAttemptMeta) (closedBTC float64, pending, working bool) {
+// Recent unacknowledged Binance attempts with an explicit negative lookup
+// are returned separately for further checks by ensureHedgeClosed.
+func (h *HealthChecker) reconcileCloseFills(ctx context.Context, leg *hedgeOpenLeg, attempts []db.HedgeAttemptMeta) (closedBTC float64, pending, working bool, absentAttempts []db.HedgeAttemptMeta) {
 	closeSide := hedgeCloseSide(leg.side)
+	now := h.nowTime()
 	for _, attempt := range attempts {
 		if strings.TrimSpace(attempt.ClientOrderID) == "" && strings.TrimSpace(attempt.OrderID) == "" {
 			pending = true
@@ -310,6 +410,17 @@ func (h *HealthChecker) reconcileCloseFills(ctx context.Context, leg *hedgeOpenL
 		}
 		status, qerr := h.queryHedgeLegOrder(ctx, leg, attempt.OrderID, attempt.ClientOrderID)
 		if qerr != nil || status == nil {
+			if h.binanceRetryCandidate(leg, attempt, qerr, now) {
+				absentAttempts = append(absentAttempts, attempt)
+				continue
+			}
+			pending = true
+			continue
+		}
+		if (attempt.ClientOrderID != "" && status.ClientOrderID != "" && status.ClientOrderID != attempt.ClientOrderID) ||
+			(attempt.OrderID != "" && status.OrderID != "" && status.OrderID != attempt.OrderID) ||
+			(status.Instrument != "" && leg.instrument != "" && !strings.EqualFold(status.Instrument, leg.instrument)) ||
+			!(status.FilledBTC >= 0 && status.FilledBTC <= leg.sizeBTC+hedgeCloseFlatDustBTC) {
 			pending = true
 			continue
 		}
@@ -328,7 +439,7 @@ func (h *HealthChecker) reconcileCloseFills(ctx context.Context, leg *hedgeOpenL
 			pending = true // unknown: may yet fill
 		}
 	}
-	return closedBTC, pending, working
+	return closedBTC, pending, working, absentAttempts
 }
 
 // placeHedgeClose logs one reduce-only close attempt durably BEFORE sending
@@ -415,7 +526,7 @@ func (h *HealthChecker) recordHedgeCloseAttempt(tx *db.Transaction, attempt db.H
 		return fmt.Errorf("client order id is required")
 	}
 	if strings.TrimSpace(attempt.At) == "" {
-		attempt.At = time.Now().UTC().Format(time.RFC3339)
+		attempt.At = h.nowTime().UTC().Format(time.RFC3339)
 	}
 	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
 	if err != nil {
@@ -424,6 +535,9 @@ func (h *HealthChecker) recordHedgeCloseAttempt(tx *db.Transaction, attempt db.H
 	updated := false
 	for i := range meta.HedgeCloseAttempts {
 		if strings.EqualFold(strings.TrimSpace(meta.HedgeCloseAttempts[i].ClientOrderID), strings.TrimSpace(attempt.ClientOrderID)) {
+			if attempt.FirstNotFoundAt != nil {
+				meta.HedgeCloseAttempts[i].FirstNotFoundAt = attempt.FirstNotFoundAt
+			}
 			if strings.TrimSpace(attempt.OrderID) != "" {
 				meta.HedgeCloseAttempts[i].OrderID = strings.TrimSpace(attempt.OrderID)
 			}
@@ -471,7 +585,9 @@ func (h *HealthChecker) recordCloseProof(tx *db.Transaction, leg *hedgeOpenLeg, 
 	if details.Account == nil && live != nil && live.Account != nil && live.Account.IsPinned() {
 		details.Account = live.Account
 	}
-	if details.ResidualBTC < 0 {
+	// ClosedBTC is attributable fills only. A verified live-flat snapshot
+	// independently proves zero remaining exposure even without order history.
+	if proof == "live_flat" && hedgeLiveFlat(live) || details.ResidualBTC < 0 {
 		details.ResidualBTC = 0
 	}
 	for _, a := range hedgeCloseAttemptsOf(tx) {
@@ -573,7 +689,7 @@ func hedgeOpenLegOf(tx *db.Transaction) (*hedgeOpenLeg, error) {
 	if leg.sizeBTC <= 0 {
 		leg.sizeBTC = tx.CexBitcoinAmount
 	}
-	if leg.sizeBTC <= 0 {
+	if !(leg.sizeBTC > 0) || math.IsInf(leg.sizeBTC, 0) {
 		return nil, fmt.Errorf("hedge size is unknown (open details carry no notional and no spot fill is recorded)")
 	}
 	return leg, nil
@@ -623,9 +739,20 @@ func hedgeCloseVerified(tx *db.Transaction) bool {
 	if err := json.Unmarshal(tx.CexCounterPositionCloseDetails, &details); err != nil {
 		return false
 	}
-	return (details.Proof == "order_fills" || details.Proof == "live_flat") &&
-		strings.TrimSpace(details.VerifiedAt) != "" &&
-		hedgeResidualFlat(details.ResidualBTC)
+	leg, err := hedgeOpenLegOf(tx)
+	if err != nil || leg == nil || details.Venue != leg.venue || details.Instrument != leg.instrument || details.OpenSide != leg.side ||
+		math.Abs(details.OpenSizeBTC-leg.sizeBTC) > hedgeCloseFlatDustBTC || details.LiveSide != "flat" || details.LiveSizeBTC != 0 {
+		return false
+	}
+	if leg.account.IsPinned() && (details.Account == nil || *details.Account != *leg.account) {
+		return false
+	}
+	if _, err := time.Parse(time.RFC3339, details.VerifiedAt); err != nil {
+		return false
+	}
+	// Older live_flat records stored unattributed fills as a positive
+	// residual. Never let a later position resurrect that retired leg.
+	return details.Proof == "live_flat" || (details.Proof == "order_fills" && hedgeResidualFlat(details.ResidualBTC) && hedgeResidualFlat(leg.sizeBTC-details.ClosedBTC))
 }
 
 // hedgeCloseFillProven reports whether the venue confirms a close order

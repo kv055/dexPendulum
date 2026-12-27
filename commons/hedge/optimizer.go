@@ -49,7 +49,7 @@ type Config struct {
 	// For the current model this would typically be 0.10 for +10%.
 	StressMovePct float64
 
-	// MaxLeverage is capped internally at 10x. Values <= 0 are invalid.
+	// MaxLeverage is capped internally by MaxSupportedLeverage. Values <= 0 are invalid.
 	MaxLeverage float64
 
 	// TargetHedgeRatio is the preferred hedge ratio, typically 1.0 for full hedge.
@@ -107,7 +107,7 @@ type Result struct {
 }
 
 // Optimize returns the maximum BTC transfer notional that remains feasible under:
-// - leverage capped at 10x
+// - leverage capped by MaxSupportedLeverage
 // - hedge-ratio policy with optional partial fallback
 // - deterministic adverse stress move
 // - maintenance margin survival with a safety buffer

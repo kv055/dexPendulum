@@ -499,3 +499,31 @@ func (p *PaymentResolver) RoboSatsOrder(ctx context.Context, ref string) (*robos
 	}
 	return client.InspectPosition(ctx, orderID)
 }
+
+// RoboSatsEscrowReturned verifies that the exact previously locked hold
+// payment failed at LND. Cancellation on the coordinator alone isn't proof.
+func (p *PaymentResolver) RoboSatsEscrowReturned(ctx context.Context, id uint, ref, hash string, minimum int64) error {
+	c := p.roboCoordinator
+	if c == nil || c.Wallet == nil || hash == "" || minimum <= 0 {
+		return fmt.Errorf("missing escrow payment identity")
+	}
+	s, err := c.Progress(ctx, uint64(id))
+	if err != nil {
+		return err
+	}
+	if s == nil || !s.Funded || s.Request.RequestID != uint64(id) || s.TradeRef() != ref {
+		return fmt.Errorf("funded RoboSats session mismatch")
+	}
+	pay := s.Payments["escrow"]
+	if pay == nil || pay.Purpose != "escrow" || !pay.Submitted || pay.Hash != hash || pay.AmountSat != minimum || pay.Status != "IN_FLIGHT" {
+		return fmt.Errorf("escrow receipt mismatch")
+	}
+	status, err := c.Wallet.TrackHoldPayment(ctx, hash)
+	if err != nil {
+		return err
+	}
+	if status != "FAILED" {
+		return fmt.Errorf("escrow return not verified: %s", status)
+	}
+	return nil
+}

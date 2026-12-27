@@ -25,6 +25,7 @@ type FiatArrivalEvidence struct {
 	Provider          string                `json:"provider,omitempty"`
 	SourceEventID     string                `json:"source_event_id,omitempty"`
 	RawMessageHash    string                `json:"raw_message_hash,omitempty"`
+	ApprovalRequestID int64                 `json:"approval_request_id,omitempty"`
 	PaymentEventID    int64                 `json:"payment_event_id,omitempty"`
 	AccountID         int64                 `json:"account_id,omitempty"`
 	AccountProvider   string                `json:"account_provider,omitempty"`
@@ -162,36 +163,60 @@ func (r *TransactionRepository) VerifyFiatArrivalEvidence(ctx context.Context, t
 		return fmt.Errorf("%w: evidence account_provider %q does not match linked account provider %q", ErrInvalidFiatEvidence, ev.AccountProvider, accountProvider)
 	}
 
-	// When the fiat_transaction_confirmations table is present in the schema,
-	// independently verify durable channel confirmations for this transaction.
-	var confirmationsTable sql.NullString
-	if err := r.db.WithContext(ctx).Raw(`SELECT to_regclass('fiat_transaction_confirmations')::text`).Row().Scan(&confirmationsTable); err == nil && confirmationsTable.Valid && confirmationsTable.String != "" {
-		required := splitNotificationChannels(channelsRaw.String)
-		if len(required) == 0 {
-			return fmt.Errorf("%w: linked payment account %d has no configured notification channels", ErrInvalidFiatEvidence, accountID)
+	// Independently verify durable channel confirmations for this transaction.
+	// Always fail closed on query/schema errors rather than probing with to_regclass.
+	required := splitNotificationChannels(channelsRaw.String)
+	if len(required) == 0 {
+		return fmt.Errorf("%w: linked payment account %d has no configured notification channels", ErrInvalidFiatEvidence, accountID)
+	}
+	if ev.PaymentEventID <= 0 || ev.ApprovalRequestID <= 0 || ev.AccountID != accountID ||
+		!(tx.FiatAmount > 0) || strings.TrimSpace(tx.FiatCurrency) == "" || !containsFold(required, ev.Source) {
+		return fmt.Errorf("%w: incomplete notification or transaction identity", ErrInvalidFiatEvidence)
+	}
+	// Changing the account configuration must not silently drop a channel
+	// required when the bank evidence was assembled.
+	for _, ch := range ev.RequiredChannels {
+		if !containsFold(required, ch) {
+			return fmt.Errorf("%w: notification channels changed since confirmation", ErrInvalidFiatEvidence)
 		}
-		var present []string
-		if err := r.db.WithContext(ctx).Raw(`
-			SELECT channel::text
-			FROM fiat_transaction_confirmations
-			WHERE transaction_id = ? AND account_id = ?
-		`, tx.ID, accountID).Scan(&present).Error; err != nil {
-			return fmt.Errorf("%w: load fiat_transaction_confirmations: %v", ErrInvalidFiatEvidence, err)
-		}
-		for _, ch := range required {
-			if !containsFold(present, ch) {
-				return fmt.Errorf("%w: missing durable %s confirmation row for transaction %d on account %d", ErrInvalidFiatEvidence, ch, tx.ID, accountID)
+	}
+	// A matched event is not necessarily the event that actually confirmed a
+	// channel. Follow the confirmation FK and bind approval to the final event.
+	var rows []struct {
+		Channel, Provider, Currency, SourceEventID, RawMessageHash string
+		EventID, AmountMinor, ApprovalID                           int64
+	}
+	if err := r.db.WithContext(ctx).Raw(`
+        SELECT c.channel::text AS channel, e.id AS event_id, e.provider,
+               e.source_event_id, e.raw_message_hash, e.amount_minor, e.currency::text AS currency,
+               COALESCE(a.id,0) AS approval_id
+        FROM fiat_transaction_confirmations c
+        JOIN fiat_payment_events e ON e.id=c.payment_event_id AND e.account_id=c.account_id
+          AND e.matched_transaction_id=c.transaction_id AND e.source=c.channel
+        LEFT JOIN fiat_payment_confirmation_requests a ON a.transaction_id=c.transaction_id
+          AND a.payment_event_id=e.id AND a.decision_status='approved'
+        WHERE c.transaction_id=? AND c.account_id=?
+          AND e.amount_minor IS NOT NULL AND e.currency IS NOT NULL
+    `, tx.ID, accountID).Scan(&rows).Error; err != nil {
+		return fmt.Errorf("%w: load confirmed payment events: %v", ErrInvalidFiatEvidence, err)
+	}
+	for _, ch := range required {
+		valid := false
+		for _, row := range rows {
+			if row.Channel != ch {
+				continue
 			}
-		}
-		if ev.PaymentEventID > 0 {
-			var matched int64
-			if err := r.db.WithContext(ctx).Raw(`
-				SELECT count(*)
-				FROM fiat_payment_events
-				WHERE id = ? AND matched_transaction_id = ? AND account_id = ?
-			`, ev.PaymentEventID, tx.ID, accountID).Row().Scan(&matched); err != nil || matched == 0 {
-				return fmt.Errorf("%w: payment_event_id %d does not match transaction %d on account %d", ErrInvalidFiatEvidence, ev.PaymentEventID, tx.ID, accountID)
+			valid = row.AmountMinor == ev.AmountMinor && strings.EqualFold(row.Currency, strings.TrimSpace(ev.Currency)) &&
+				sameFiatProvider(row.Provider, accountProvider)
+			if ch == ev.Source {
+				valid = valid && row.EventID == ev.PaymentEventID && row.ApprovalID == ev.ApprovalRequestID &&
+					(ev.SourceEventID == "" || ev.SourceEventID == row.SourceEventID) &&
+					(ev.RawMessageHash == "" || ev.RawMessageHash == strings.TrimSpace(row.RawMessageHash))
 			}
+			break
+		}
+		if !valid {
+			return fmt.Errorf("%w: missing or inconsistent %s payment confirmation for transaction %d", ErrInvalidFiatEvidence, ch, tx.ID)
 		}
 	}
 	return nil

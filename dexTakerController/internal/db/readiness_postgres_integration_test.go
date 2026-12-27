@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 	"time"
 )
@@ -119,6 +120,12 @@ func TestPauseNewTradesImmediatelyBlocksAdmissionPostgres(t *testing.T) {
 		t.Fatalf("BeginTrade while paused: got err=%v, want ErrNewTradesPaused", err)
 	}
 
+	if err := database.Exec("UPDATE app_settings SET value='invalid' WHERE key=?", SettingPauseNewTrades).Error; err != nil {
+		t.Fatal(err)
+	}
+	if paused, err := repo.IsNewTradesPaused(ctx); err == nil || !paused {
+		t.Fatal("malformed pause setting allowed admission")
+	}
 	// Resume in DB: admission succeeds immediately.
 	if err := repo.SetNewTradesPaused(ctx, false, "operator-bob"); err != nil {
 		t.Fatalf("SetNewTradesPaused(false): %v", err)
@@ -139,29 +146,21 @@ func TestVerifyFiatArrivalEvidencePostgres(t *testing.T) {
 		ALTER TABLE accounts ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
 		ALTER TABLE accounts ADD COLUMN IF NOT EXISTS notification_channels TEXT[];
 		ALTER TABLE payment_methods ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
-		CREATE TABLE IF NOT EXISTS fiat_payment_events (
-			id BIGSERIAL PRIMARY KEY,
-			account_id BIGINT,
-			matched_transaction_id BIGINT
-		);
-		CREATE TABLE IF NOT EXISTS fiat_transaction_confirmations (
-			transaction_id BIGINT NOT NULL,
-			account_id BIGINT NOT NULL,
-			channel TEXT NOT NULL,
-			payment_event_id BIGINT NOT NULL,
-			PRIMARY KEY (transaction_id, channel)
-		);
-	`).Error; err != nil {
-		t.Fatalf("create fiat tables: %v", err)
+		CREATE TYPE notification_channel AS ENUM ('push','email');
+        CREATE TYPE fiat_currency AS ENUM ('EUR','USD');
+        INSERT INTO transactions(id,status) VALUES (77,'DexFiatHasArrived');
+    `).Error; err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = database.Exec(`
-			DELETE FROM fiat_transaction_confirmations;
-			DELETE FROM fiat_payment_events;
-			DELETE FROM payment_methods;
-			DELETE FROM accounts;
-		`)
-	})
+	for _, file := range []string{"schema/25_fiat_payment_events.sql", "migrations/20261221120000_operator_verification_reason.sql"} {
+		raw, err := os.ReadFile("../../../dexUnifiedApi/db/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := database.Exec(string(raw)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	var acctID int64
 	if err := database.Raw(`
@@ -176,26 +175,34 @@ func TestVerifyFiatArrivalEvidencePostgres(t *testing.T) {
 	`, acctID).Error; err != nil {
 		t.Fatalf("insert payment method: %v", err)
 	}
-	var eventID int64
-	if err := database.Raw(`
-		INSERT INTO fiat_payment_events (account_id, matched_transaction_id)
-		VALUES (?, 77) RETURNING id
-	`, acctID).Scan(&eventID).Error; err != nil {
-		t.Fatalf("insert event: %v", err)
+	event := func(source, id string) int64 {
+		var key int64
+		if err := database.Raw(`INSERT INTO fiat_payment_events
+            (source,provider,account_id,source_event_id,matched_transaction_id,amount_minor,currency,received_timestamp,status,raw_message_hash)
+            VALUES (?,'WISE',?,?,77,1234,'EUR',now(),'confirmed_waiting',repeat('a',64)) RETURNING id`, source, acctID, id).Scan(&key).Error; err != nil {
+			t.Fatal(err)
+		}
+		return key
 	}
-
+	pushID, eventID := event("push", "push-1"), event("email", "mail-1")
+	var approvalID int64
+	if err := database.Raw(`INSERT INTO fiat_payment_confirmation_requests(transaction_id,payment_event_id,reason,message_text,decision_status)
+        VALUES(77,?,'operator_verification','test','approved') RETURNING id`, eventID).Scan(&approvalID).Error; err != nil {
+		t.Fatal(err)
+	}
 	evBytes, _ := json.Marshal(map[string]any{
-		"source":             "email",
-		"provider":           "WISE",
-		"source_event_id":    "mail-1",
-		"payment_event_id":   eventID,
-		"account_id":         acctID,
-		"account_provider":   "WISE",
-		"amount_minor":       1234,
-		"currency":           "EUR",
-		"required_channels":  []string{"email", "push"},
-		"confirmed_channels": []string{"email", "push"},
-		"matched_tx":         map[string]any{"id": 77, "payment_method": "Wise Instant"},
+		"source":              "email",
+		"provider":            "WISE",
+		"source_event_id":     "mail-1",
+		"payment_event_id":    eventID,
+		"approval_request_id": approvalID,
+		"account_id":          acctID,
+		"account_provider":    "WISE",
+		"amount_minor":        1234,
+		"currency":            "EUR",
+		"required_channels":   []string{"email", "push"},
+		"confirmed_channels":  []string{"email", "push"},
+		"matched_tx":          map[string]any{"id": 77, "payment_method": "Wise Instant"},
 	})
 	tx := &Transaction{
 		ID:             77,
@@ -215,7 +222,7 @@ func TestVerifyFiatArrivalEvidencePostgres(t *testing.T) {
 	if err := database.Exec(`
 		INSERT INTO fiat_transaction_confirmations (transaction_id, account_id, channel, payment_event_id)
 		VALUES (77, ?, 'push', ?)
-	`, acctID, eventID).Error; err != nil {
+	`, acctID, pushID).Error; err != nil {
 		t.Fatalf("insert push confirmation: %v", err)
 	}
 	if err := repo.VerifyFiatArrivalEvidence(ctx, tx); !errors.Is(err, ErrInvalidFiatEvidence) {
@@ -231,5 +238,48 @@ func TestVerifyFiatArrivalEvidencePostgres(t *testing.T) {
 	}
 	if err := repo.VerifyFiatArrivalEvidence(ctx, tx); err != nil {
 		t.Fatalf("VerifyFiatArrivalEvidence failed on valid durable evidence: %v", err)
+	}
+
+	for _, q := range []string{
+		"UPDATE accounts SET notification_channels=ARRAY['email'] WHERE provider='WISE'",
+		"UPDATE fiat_payment_events SET amount_minor=9999 WHERE source='push'",
+		"UPDATE fiat_payment_events SET amount_minor=NULL WHERE source='email'",
+		"UPDATE fiat_payment_events SET currency=NULL WHERE source='email'",
+		"UPDATE fiat_payment_events SET currency='USD' WHERE source='push'",
+		"UPDATE fiat_payment_events SET source='push' WHERE source='email'",
+		"UPDATE fiat_payment_events SET source_event_id='wrong' WHERE source='email'",
+		"UPDATE fiat_payment_confirmation_requests SET decision_status='pending'",
+	} {
+		t.Run(q, func(t *testing.T) {
+			testDB := database.Begin()
+			defer testDB.Rollback()
+			if err := testDB.Exec(q).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := NewTransactionRepository(testDB).VerifyFiatArrivalEvidence(ctx, tx); !errors.Is(err, ErrInvalidFiatEvidence) {
+				t.Fatalf("accepted corrupted payment: %v", err)
+			}
+		})
+	}
+
+	// Dropping fiat_transaction_confirmations must fail closed (never silently skip).
+	if err := database.Exec(`DROP TABLE fiat_transaction_confirmations`).Error; err != nil {
+		t.Fatalf("drop fiat_transaction_confirmations: %v", err)
+	}
+	if err := repo.VerifyFiatArrivalEvidence(ctx, tx); !errors.Is(err, ErrInvalidFiatEvidence) {
+		t.Fatalf("expected ErrInvalidFiatEvidence when table is missing, got %v", err)
+	}
+}
+
+func TestIsNewTradesPausedFailsClosedWhenAppSettingsMissingPostgres(t *testing.T) {
+	repo, database := bisqPostgres(t)
+	ctx := context.Background()
+
+	if err := database.Exec(`DROP TABLE IF EXISTS app_settings`).Error; err != nil {
+		t.Fatalf("drop app_settings: %v", err)
+	}
+	paused, err := repo.IsNewTradesPaused(ctx)
+	if err == nil || !paused {
+		t.Fatalf("IsNewTradesPaused with missing table = (%v, %v), want (true, non-nil error)", paused, err)
 	}
 }

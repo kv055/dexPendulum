@@ -607,4 +607,32 @@ func TestActiveHedgeInstrumentAndCheckHedgeMarginUseConfiguredBaseURLAndInstrume
 	if err := svc.CheckHedgeMargin(context.Background(), "binance_futures", 0.005, 5, 70000); err != nil {
 		t.Fatalf("CheckHedgeMargin should pass with sufficient USDC margin, got %v", err)
 	}
+	// Passing leverage=10 must be clamped to 5x (not 10x), so 0.01 BTC still needs 161 USDC > 150 USDC -> must fail!
+	if err := svc.CheckHedgeMargin(context.Background(), "binance_futures", 0.01, 10, 70000); err == nil || !strings.Contains(err.Error(), "USDC") {
+		t.Fatalf("expected 10x leverage to be clamped to 5x and fail with insufficient USDC margin, got %v", err)
+	}
+}
+
+type refundRepo struct {
+	credentialRepo
+	tx db.Transaction
+}
+
+func (r refundRepo) GetTransactionsByCEX(string) ([]db.Transaction, error) {
+	return []db.Transaction{r.tx}, nil
+}
+
+func TestReplacementHedgeRemainsVisibleAfterOriginalClose(t *testing.T) {
+	tx := db.Transaction{ID: 42, Status: db.StatusTransactionNeedsReview, CexCounterPositionOpenDetails: json.RawMessage(`{"venue":"binance_futures","instrument":"BTCUSDT"}`), CexCounterPositionCloseDetails: json.RawMessage(`{"proof":"live_flat"}`)}
+	tx.DexOfferCreation, _ = db.MarshalDexOfferCreation(db.DexOfferMeta{RefundHedge: &db.RefundHedge{ClientOrderID: "tf-42-r1", SizeBTC: .01, StartedAt: time.Now()}})
+	got, err := NewService(refundRepo{tx: tx}, Config{}).HedgePositions(context.Background(), "binance")
+	if err != nil || len(got.Active) != 1 || len(got.Past) != 1 || got.Active[0].SizeBTC != .01 || got.Active[0].CloseDetails != nil || !strings.Contains(string(got.Active[0].OpenDetails), "tf-42-r1") {
+		t.Fatalf("positions %+v err=%v", got, err)
+	}
+}
+
+func TestMarketBuyMarksPreSubmissionFailure(t *testing.T) {
+	if _, err := (&Service{}).MarketBuyBTC(context.Background(), 0, PreTradeParams{}); !errors.Is(err, ErrSpotNotSubmitted) {
+		t.Fatalf("expected explicit non-submission: %v", err)
+	}
 }

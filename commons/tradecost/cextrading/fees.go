@@ -149,8 +149,8 @@ func parseKrakenWithdrawalFee(raw json.RawMessage) (float64, error) {
 }
 
 // fetchBinance fetches the on-chain BTC withdrawal fee via the official Wallet
-// SDK (GET /sapi/v1/capital/config/getall) and picks the BTC network
-// (btc/bitcoin/isDefault).
+// SDK (GET /sapi/v1/capital/config/getall) and picks only the native Bitcoin
+// network (never net.GetIsDefault(), which Binance frequently assigns to BSC).
 func (f *withdrawalFeeFetcher) fetchBinance() (float64, error) {
 	client := binanceclient.NewWallet(f.apiKey, f.apiSecret, binanceClientOptions())
 	resp, err := client.RestApi.CapitalAPI.AllCoinsInformation(context.Background()).Execute()
@@ -162,8 +162,8 @@ func (f *withdrawalFeeFetcher) fetchBinance() (float64, error) {
 			continue
 		}
 		for _, net := range coin.GetNetworkList() {
-			network := strings.ToLower(net.GetNetwork())
-			if network == "btc" || network == "bitcoin" || net.GetIsDefault() {
+			network := strings.ToLower(strings.TrimSpace(net.GetNetwork()))
+			if network == "btc" || network == "bitcoin" {
 				fee := net.GetWithdrawFee()
 				if fee == "" {
 					return 0, fmt.Errorf("binance: BTC %s network reports no withdrawal fee", net.GetNetwork())

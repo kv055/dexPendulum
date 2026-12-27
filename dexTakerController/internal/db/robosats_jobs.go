@@ -156,3 +156,37 @@ func (r *TransactionRepository) RoboSatsSessionForRef(ctx context.Context, coord
 	}
 	return r.LoadRoboSatsSession(ctx, row.TransactionID)
 }
+
+// AbortUnspentRoboSats atomically retires an unused admission and both
+// reservations. Its caller holds the job and financial locks and has positive
+// evidence that preparation stopped before submission.
+func (r *TransactionRepository) AbortUnspentRoboSats(ctx context.Context, id uint, reason string) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for _, q := range []struct {
+			sql  string
+			args []any
+		}{
+			{`UPDATE robosats_trade_sessions SET reservation_active=false,phase='needs_review',session_data=jsonb_set(session_data,'{phase}','"needs_review"'),updated_at=now()
+          WHERE transaction_id=? AND reservation_active AND phase='created'
+          AND session_data->>'phase'='created' AND session_data->>'funded'='false'
+          AND session_data->>'preparation_complete'='false' AND session_data->'payments'='{}'::jsonb AND NOT EXISTS (SELECT 1 FROM robosats_payments WHERE session_id=robosats_trade_sessions.id)`, []any{id}},
+			{`UPDATE robosats_execution_jobs SET state='done',last_error=?,updated_at=now()
+          WHERE transaction_id=? AND state IN ('queued','running')`, []any{reason, id}},
+			{`UPDATE transactions SET transaction_complete=true,status_reason=?,status=?,
+          btc_pool_refill_status=CASE WHEN trade_mode='hedgeless_double_collateral' THEN 'restored' ELSE btc_pool_refill_status END,updated_at=now()
+          WHERE id=? AND status IN (?,?,?) AND NOT transaction_complete AND COALESCE(cex_bitcoin_amount,0)=0
+          AND cex_transaction_details IS NULL AND cex_counter_position_open_details IS NULL AND cex_to_dex_withdrawal_tx_details IS NULL
+          AND dex_offer_creation->'execution' IS NULL AND dex_offer_creation->'take_intent' IS NULL
+          AND dex_offer_creation->'hedge_attempts' IS NULL`, []any{reason, StatusTransactionNeedsReview, id, StatusTransactionNeedsReview, StatusCexTradeflowStarted, StatusHedgelessTradeStarted}},
+		} {
+			res := tx.Exec(q.sql, q.args...)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				return fmt.Errorf("RoboSats admission %d cannot be proven unused", id)
+			}
+		}
+		return nil
+	})
+}

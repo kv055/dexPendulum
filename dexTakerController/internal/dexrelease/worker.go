@@ -31,6 +31,10 @@ const (
 	// DefaultMaxFailures is how many consecutive failed release jobs a trade may
 	// accumulate before the worker stops retrying it and parks it for review.
 	DefaultMaxFailures = 5
+	// DefaultAwaitingBuyerMaxAge bounds how long a paid trade may wait for the
+	// buyer to click "payment started/sent" on the DEX before parking for review.
+	// Benign awaiting-buyer responses do not count toward DefaultMaxFailures.
+	DefaultAwaitingBuyerMaxAge = 24 * time.Hour
 )
 
 // pendingLister finds rows that still await a BTC release (satisfied by
@@ -78,8 +82,10 @@ type Worker struct {
 	jobs       chan uint
 	maxRetries int
 
-	sweepInterval time.Duration
-	maxFailures   int
+	sweepInterval       time.Duration
+	maxFailures         int
+	awaitingBuyerMaxAge time.Duration
+	now                 func() time.Time
 
 	mu       sync.Mutex
 	pending  map[uint]struct{} // queued or in flight
@@ -90,14 +96,15 @@ type Worker struct {
 // real repository can), the worker sweeps for them on Run start and every sweep interval.
 func NewWorker(repo txStore, rel releaser) *Worker {
 	w := &Worker{
-		repo:          repo,
-		releaser:      rel,
-		jobs:          make(chan uint, defaultQueueSize),
-		maxRetries:    defaultMaxRetries,
-		sweepInterval: DefaultSweepInterval,
-		maxFailures:   DefaultMaxFailures,
-		pending:       make(map[uint]struct{}),
-		failures:      make(map[uint]int),
+		repo:                repo,
+		releaser:            rel,
+		jobs:                make(chan uint, defaultQueueSize),
+		maxRetries:          defaultMaxRetries,
+		sweepInterval:       DefaultSweepInterval,
+		maxFailures:         DefaultMaxFailures,
+		awaitingBuyerMaxAge: DefaultAwaitingBuyerMaxAge,
+		pending:             make(map[uint]struct{}),
+		failures:            make(map[uint]int),
 	}
 	if returner, ok := rel.(securityDepositReturner); ok {
 		w.returner = returner
@@ -187,6 +194,20 @@ func (w *Worker) sweep(ctx context.Context) {
 	}
 }
 
+func (w *Worker) nowTime() time.Time {
+	if w != nil && w.now != nil {
+		return w.now()
+	}
+	return time.Now()
+}
+
+func isAwaitingBuyerError(err error) bool {
+	return errors.Is(err, dexaccount.ErrRoboSatsAwaitingBuyerFiatSent) ||
+		errors.Is(err, dexaccount.ErrBisqAwaitingBuyerPaymentStarted) ||
+		errors.Is(err, dexaccount.ErrPeachAwaitingBuyerPaymentMade) ||
+		errors.Is(err, dexaccount.ErrHodlHodlAwaitingBuyerPaid)
+}
+
 // process runs one release job and tracks consecutive failures for the trade.
 func (w *Worker) process(ctx context.Context, txID uint) {
 	unlock, err := w.repo.LockExecution(ctx)
@@ -200,20 +221,39 @@ func (w *Worker) process(ctx context.Context, txID uint) {
 	defer unlock()
 	err = w.releaseWithRetry(ctx, txID)
 
-	w.mu.Lock()
-	delete(w.pending, txID)
-	failures := 0
 	if err == nil {
+		w.mu.Lock()
+		delete(w.pending, txID)
 		delete(w.failures, txID)
-	} else if ctx.Err() == nil {
-		w.failures[txID]++
-		failures = w.failures[txID]
-	}
-	w.mu.Unlock()
-
-	if err == nil || ctx.Err() != nil {
+		w.mu.Unlock()
 		return
 	}
+	if ctx.Err() != nil {
+		w.mu.Lock()
+		delete(w.pending, txID)
+		w.mu.Unlock()
+		return
+	}
+
+	if isAwaitingBuyerError(err) || errors.Is(err, errBuyerDeadline) {
+		w.mu.Lock()
+		delete(w.pending, txID)
+		delete(w.failures, txID)
+		w.mu.Unlock()
+		if errors.Is(err, errBuyerDeadline) {
+			w.giveUp(ctx, txID, 0, err)
+		} else {
+			log.Printf("dexrelease: tx %d awaiting buyer: %v", txID, err)
+		}
+		return
+	}
+
+	w.mu.Lock()
+	delete(w.pending, txID)
+	w.failures[txID]++
+	failures := w.failures[txID]
+	w.mu.Unlock()
+
 	log.Printf("dexrelease: tx %d release failed after retries (%d/%d): %v", txID, failures, w.maxFailures, err)
 	if errors.Is(err, errReleaseUncertain) || errors.Is(err, db.ErrInvalidFiatEvidence) || failures >= w.maxFailures {
 		if depositErr := w.markDepositReturnNeedsReview(ctx, txID, failures, err); depositErr != nil {
@@ -241,6 +281,9 @@ func (w *Worker) giveUp(ctx context.Context, txID uint, failures int, cause erro
 	exchange := deriveExchange(tx, meta)
 	reason := fmt.Sprintf("BTC release needs review after %d failed jobs. Check the venue before taking any action. %v", failures, cause)
 	alertTitle := "BTC release stuck"
+	if errors.Is(cause, errBuyerDeadline) {
+		reason = "BTC release paused for review. " + cause.Error()
+	}
 	if errors.Is(cause, db.ErrInvalidFiatEvidence) {
 		reason = fmt.Sprintf("BTC release blocked: fiat arrival evidence is missing or inconsistent. Verify payment receipt before releasing. %v", cause)
 		alertTitle = "BTC release blocked: invalid fiat evidence"
@@ -273,7 +316,7 @@ func (w *Worker) releaseWithRetry(ctx context.Context, txID uint) error {
 	for attempt := 1; attempt <= w.maxRetries; attempt++ {
 		if err := w.release(ctx, txID); err != nil {
 			lastErr = err
-			if errors.Is(err, errReleaseUncertain) || errors.Is(err, db.ErrInvalidFiatEvidence) {
+			if errors.Is(err, errReleaseUncertain) || errors.Is(err, db.ErrInvalidFiatEvidence) || isAwaitingBuyerError(err) || errors.Is(err, errBuyerDeadline) {
 				return err
 			}
 			log.Printf("dexrelease: tx %d release attempt %d/%d: %v", txID, attempt, w.maxRetries, err)
@@ -291,6 +334,7 @@ func (w *Worker) releaseWithRetry(ctx context.Context, txID uint) error {
 	return lastErr
 }
 
+var errBuyerDeadline = errors.New("buyer confirmation deadline expired")
 var errReleaseUncertain = errors.New("release may have succeeded")
 
 type releaseReader interface {
@@ -315,6 +359,11 @@ func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db
 		}
 		return nil, errReleaseUncertain
 	}
+	// Always reconcile an existing intent above, even after expiry. Never
+	// initiate a fresh release once the durable waiting window has closed.
+	if since := meta.AwaitingBuyerSince; since != nil && (since.IsZero() || since.After(w.nowTime()) || w.nowTime().Sub(*since) >= w.awaitingBuyerMaxAge) {
+		return nil, fmt.Errorf("%w (waiting since %s)", errBuyerDeadline, since.UTC().Format(time.RFC3339))
+	}
 	if db.DexPlatformFromSlug(in.Exchange) == db.DexBisq2 {
 		return w.releaser.Release(ctx, in)
 	}
@@ -329,16 +378,22 @@ func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db
 	}
 	result, err := w.releaser.Release(ctx, in)
 	if err != nil || result == nil {
-		// If Bisq, Peach, or HodlHodl explicitly reported the buyer has not marked
+		// If the venue explicitly reported the buyer has not marked
 		// payment made/started/paid yet, no release call was sent: clear the intent
 		// so the periodic sweep can retry cleanly once the buyer confirms.
-		if errors.Is(err, dexaccount.ErrBisqAwaitingBuyerPaymentStarted) ||
-			errors.Is(err, dexaccount.ErrPeachAwaitingBuyerPaymentMade) ||
-			errors.Is(err, dexaccount.ErrHodlHodlAwaitingBuyerPaid) {
+		if isAwaitingBuyerError(err) {
 			meta.ReleaseIntent = nil
-			if cleared, mErr := db.MarshalDexOfferCreation(*meta); mErr == nil {
-				tx.DexOfferCreation = cleared
-				_ = w.repo.UpdateTransaction(tx)
+			if meta.AwaitingBuyerSince == nil {
+				since := w.nowTime().UTC()
+				meta.AwaitingBuyerSince = &since
+			}
+			cleared, mErr := db.MarshalDexOfferCreation(*meta)
+			if mErr != nil {
+				return nil, fmt.Errorf("%w: encode wait: %v", errReleaseUncertain, mErr)
+			}
+			tx.DexOfferCreation = cleared
+			if saveErr := w.repo.UpdateTransaction(tx); saveErr != nil {
+				return nil, fmt.Errorf("%w: persist wait: %v", errReleaseUncertain, saveErr)
 			}
 			return nil, err
 		}
@@ -416,6 +471,7 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 			return fmt.Errorf("%w: transaction changed during release", errReleaseUncertain)
 		}
 		meta.ReleaseIntent = nil
+		meta.AwaitingBuyerSince = nil
 		tx.DexBtcRelease = time.Now().UTC()
 		tx.SetStatus(db.StatusDexPositionReleased, "")
 		if meta.Execution == nil {

@@ -30,9 +30,51 @@ one row is logged without blocking the remaining rows.
 | `CexTradeSuccessful` | After the grace period, retry the withdrawal through the idempotent tradeflow recovery path. |
 | CEX withdrawal states | No-op; owned by `dexrelay`. |
 | `DexPositionOpen` | Check venue-specific take/chat state. Bisq failures are reported as anomalies. |
-| `DexPositionTaken` | HodlHodl may advance when paid. Bisq polls for failures, disputes and the fiat-sent escalation described below. |
-| `DexFiatHasArrived` | Observe only; release is owned by `dexrelease`. Alerts when the release is not recorded within `DEX_FIAT_ARRIVED_ALERT_AFTER`; Bisq rows are also checked for disputes. |
-| `DexPositionReleased` | HodlHodl completion is verified. Bisq requires daemon payout publication plus mempool/block visibility. RoboSats completes when the coordinator reports the order finished (status 14). |
+| `DexPositionTaken` | Check the venue and unwind the short on a funded sale. Inspect failures and disputes before closing. |
+| `DexFiatHasArrived` | Retry an outstanding unwind, monitor disputes and alert on a stalled release. The release worker owns payout. |
+| `DexPositionReleased` | Resolve any outstanding hedge before waiting for DEX settlement. A Bisq trade still needs a visible payout transaction and RoboSats needs status 14. |
+| `TransactionNeedsReview` with `refund_hedge` | Read the replacement order and live position. Leave the trade open for operator reconciliation. |
+
+### Hedge lifecycle
+
+A funded sale fixes the fiat price. The short covers BTC price changes from
+the spot purchase until the take. Keeping it through fiat settlement adds
+directional and liquidation risk.
+
+After saving the take, the Bisq executor and DEX relay call `AfterTake` while
+holding the financial lock. The periodic worker resumes after a crash or
+timeout. On Bisq and RoboSats a failed or disputed sale stops the normal
+unwind. The worker checks for a refund and alerts the operator.
+
+Each reduce-only close has a durable client order ID. A working order blocks
+another close. A verified flat position retires the leg permanently, even
+when fill history is missing. A later short on that account belongs to a
+separate position.
+
+Binance Futures allows up to three total close attempts after an ambiguous
+submission. A retry requires an unacknowledged order less than 24 hours old,
+two explicit missing-order responses at least 15 seconds apart, and a live
+position matching the expected residual on both checks. Other venues and
+unresolved discrepancies require review. Alerts repeat every 15 minutes.
+
+### Returned BTC
+
+A cancellation alone cannot authorize a new short. Bisq requires a confirmed
+spend of the deposit to the taker payout address and a confirmed wallet
+balance covering the returned BTC. RoboSats requires LND to report
+`FAILED` for the exact previously locked escrow payment. Missing payment
+history is inconclusive.
+
+A replacement is limited to the original short on a pinned Binance Futures
+account. It requires sufficient returned BTC, a verified prior close, no
+pending close orders, no fiat or release evidence, a flat account, and fresh
+instrument and margin checks. The worker saves `refund_hedge` and enters
+`TransactionNeedsReview` before sending one order. Even a timeout or restart
+only triggers order and position lookups.
+
+Check the recorded client order ID, the live futures position and the returned
+BTC together before resolving the row. A verified replacement still requires
+operator action. An unresolved row blocks new trade admission.
 
 ### Tradeflow recovery
 
@@ -70,23 +112,22 @@ This safety net never changes `tx.Status` and never releases BTC. The normal
 For Bisq rows in `DexPositionTaken` or `DexFiatHasArrived`, healthcheck reads
 the trade's `dispute_state` (exposed by
 `dexUnifiedApi/bisq-patches/trade-dispute-state.patch`; stock daemons do not
-send it) and `trade_period_state`. Any state other than `NO_DISPUTE` sends one
-Telegram anomaly per trade and dispute state; `TRADE_PERIOD_OVER` (the peer may
-now open mediation; works on stock daemons too) sends one alert per trade.
-
-Either case also flags the row for review by writing `status_reason` (shown in
-the transactions log). The status itself is not changed: parking the row as
-`TransactionNeedsReview` would stop fiat matching, release and release
-verification with no way back. dexFiatController clears `status_reason` when it
-advances the row; the next tick writes it again while the condition holds.
+send it) and `trade_period_state`. A dispute or an expired trade period
+flags the row for attention. A hedged sale in dispute follows the refund
+checks above. The release worker independently refuses disputed trades.
 
 ### Stuck release
 
-A row in `DexFiatHasArrived` has matched fiat but no recorded BTC release. If it
-stays there longer than `DEX_FIAT_ARRIVED_ALERT_AFTER` (default `30m`), one
-anomaly is sent per row (including `release_error` when recorded). The timer
-starts at the row's `updated_at`, so a restart does not reset it; the dedupe is
-in memory, so a restart may send one more alert.
+The release worker checks the bank events for each required channel and the
+approval tied to the final event. A manual confirmation follows its own
+operator and timestamp checks. Bisq needs a buyer payment signal. RoboSats
+needs the bound seller order with locked escrow and status 10.
+
+When a venue is waiting for the buyer, the worker stores `awaiting_buyer_since`
+with the cleared release intent. After 24 hours it parks the row for review.
+An existing intent always goes through read-only reconciliation first.
+The earlier `DEX_FIAT_ARRIVED_ALERT_AFTER` reminder defaults to 30 minutes.
+A process restart can repeat the reminder but preserves the buyer deadline.
 
 ### RoboSats release verification
 

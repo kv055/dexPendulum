@@ -4,62 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"dexTakerController/internal/testdb"
 	"github.com/google/uuid"
-	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 // This suite uses the real migrations and PostgreSQL locks/constraints. The
 // supplied database is never truncated: all test objects live in a fresh schema.
 func bisqPostgres(t *testing.T) (*TransactionRepository, *gorm.DB) {
 	t.Helper()
-	dsn := os.Getenv("BISQ_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set BISQ_TEST_DATABASE_URL to a disposable PostgreSQL database")
-	}
-	config := &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
-	root, err := gorm.Open(postgres.Open(dsn), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rootPool, _ := root.DB()
-	t.Cleanup(func() { _ = rootPool.Close() })
-	schema := "bisq_test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
-	if err := root.Exec("CREATE SCHEMA " + schema).Error; err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := root.Exec("DROP SCHEMA " + schema + " CASCADE").Error; err != nil {
-			t.Error(err)
-		}
-	})
-	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-		u, err := url.Parse(dsn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		q := u.Query()
-		q.Set("search_path", schema)
-		u.RawQuery = q.Encode()
-		dsn = u.String()
-	} else {
-		dsn += " search_path=" + schema
-	}
-	database, err := gorm.Open(postgres.Open(dsn), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, _ := database.DB()
-	pool.SetMaxOpenConns(12)
-	t.Cleanup(func() { _ = pool.Close() })
+	database := testdb.Open(t)
 	if err := database.AutoMigrate(&Transaction{}); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +37,7 @@ func bisqPostgres(t *testing.T) (*TransactionRepository, *gorm.DB) {
 CREATE TABLE payment_methods(name TEXT, account_id BIGINT, is_active BOOLEAN)`).Error; err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"20260916190000_bisq_execution_safety.sql", "20260917090000_bisq_durable_actions.sql"} {
+	for _, name := range []string{"20260916190000_bisq_execution_safety.sql", "20260917090000_bisq_durable_actions.sql", "20260925120000_app_settings.sql"} {
 		raw, err := os.ReadFile("../../../dexUnifiedApi/db/migrations/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -388,5 +348,40 @@ func TestBisqPoolReservationReleaseAndDepositReturnSweepPostgres(t *testing.T) {
 	}
 	if len(ids) != 2 || ids[0] != idFiatArrived || ids[1] != idDepositPending {
 		t.Fatalf("ListReleasePendingTransactionIDs = %v, want [%d %d]", ids, idFiatArrived, idDepositPending)
+	}
+}
+
+func TestBisqUnsubmittedSpotReleasesAdmissionPostgres(t *testing.T) {
+	repo, database := bisqPostgres(t)
+	ctx := context.Background()
+	q := insertBisqQuote(t, repo)
+	row, err := repo.AcceptBisqQuote(ctx, q.ID, "unsubmitted", buildBisqTestRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := repo.ClaimBisqRun(ctx, row.ID, uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"pretrade_check", "spot_buy"} {
+		if ok, err := repo.BeginBisqAction(ctx, *l, BisqAction{Kind: kind, ExternalKey: kind, Request: json.RawMessage(`{}`)}); err != nil || !ok {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		if kind == "pretrade_check" {
+			if err := repo.CompleteBisqAction(ctx, *l, kind, json.RawMessage(`{}`)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := repo.AbortUnsubmittedBisqSpot(ctx, *l, "ask above limit"); err != nil {
+		t.Fatal(err)
+	}
+	var reserved int64
+	if err := database.Table("bisq_execution_reservations").Count(&reserved).Error; err != nil {
+		t.Fatal(err)
+	}
+	retired, err := repo.GetTransaction(row.ID)
+	if err != nil || !retired.TransactionComplete || reserved != 0 {
+		t.Fatalf("admission still active: %v %d %v", retired, reserved, err)
 	}
 }

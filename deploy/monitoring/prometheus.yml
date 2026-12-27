@@ -65,3 +65,7 @@ scrape_configs:
   - job_name: fiat-controller
     static_configs:
       - targets: ["fiat-controller:8080"]
+
+  - job_name: bitcoind-rpc-proxy
+    static_configs:
+      - targets: ["bitcoind-rpc-proxy:9332"]

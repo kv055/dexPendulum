@@ -60,6 +60,14 @@ func TestProveFunding(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("proof=%+v error=%v", p, err)
 			}
+			if tc.name == "valid" {
+				if _, err := f.ProveRefund(context.Background(), tc.hash, a.EncodeAddress(), tc.amount, strings.Repeat("0", 64)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.ProveRefund(context.Background(), tc.hash, a.EncodeAddress(), tc.amount, strings.Repeat("1", 64)); err == nil {
+					t.Fatal("unrelated payout accepted as escrow return")
+				}
+			}
 			if tc.waiting && !errors.Is(err, ErrFundingUnconfirmed) {
 				t.Fatal(err)
 			}

@@ -3,6 +3,7 @@ package dexaccount
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -158,11 +159,14 @@ func TestReconcileReleaseRoboSats(t *testing.T) {
 
 type rawBytesCodec struct{}
 
-func (rawBytesCodec) Marshal(v any) ([]byte, error)   { return v.([]byte), nil }
-func (rawBytesCodec) Unmarshal(b []byte, v any) error { *(v.(*[]byte)) = append([]byte(nil), b...); return nil }
-func (rawBytesCodec) Name() string                    { return "proto" }
+func (rawBytesCodec) Marshal(v any) ([]byte, error) { return v.([]byte), nil }
+func (rawBytesCodec) Unmarshal(b []byte, v any) error {
+	*(v.(*[]byte)) = append([]byte(nil), b...)
+	return nil
+}
+func (rawBytesCodec) Name() string { return "proto" }
 
-func encodeBisqGetTradeReply(tradeID, disputeState, payoutTxID string, hasFailed, payoutPublished bool) []byte {
+func encodeBisqGetTradeReply(tradeID, disputeState, payoutTxID string, hasFailed, payoutPublished, buyerSent bool) []byte {
 	var trade []byte
 	if tradeID != "" {
 		trade = protowire.AppendTag(trade, 2, protowire.BytesType)
@@ -171,6 +175,10 @@ func encodeBisqGetTradeReply(tradeID, disputeState, payoutTxID string, hasFailed
 	if payoutTxID != "" {
 		trade = protowire.AppendTag(trade, 11, protowire.BytesType)
 		trade = protowire.AppendString(trade, payoutTxID)
+	}
+	if buyerSent {
+		trade = protowire.AppendTag(trade, 20, protowire.VarintType)
+		trade = protowire.AppendVarint(trade, 1)
 	}
 	if payoutPublished {
 		trade = protowire.AppendTag(trade, 22, protowire.VarintType)
@@ -192,6 +200,7 @@ func encodeBisqGetTradeReply(tradeID, disputeState, payoutTxID string, hasFailed
 
 func TestReleaseBisqRefusesDisputeAndFailedTrade(t *testing.T) {
 	var (
+		buyerSent       bool
 		disputeState    string
 		hasFailed       bool
 		payoutPublished bool
@@ -210,7 +219,7 @@ func TestReleaseBisqRefusesDisputeAndFailedTrade(t *testing.T) {
 		}
 		switch method {
 		case "/io.bisq.protobuffer.Trades/GetTrade":
-			return stream.SendMsg(encodeBisqGetTradeReply("trade-1", disputeState, payoutTxID, hasFailed, payoutPublished))
+			return stream.SendMsg(encodeBisqGetTradeReply("trade-1", disputeState, payoutTxID, hasFailed, payoutPublished, buyerSent))
 		case "/io.bisq.protobuffer.Trades/ConfirmPaymentReceived":
 			confirmCalls++
 			payoutPublished = true
@@ -247,6 +256,10 @@ func TestReleaseBisqRefusesDisputeAndFailedTrade(t *testing.T) {
 
 	// 3. Clean trade proceeds to ConfirmPaymentReceived and returns payout txid.
 	hasFailed = false
+	if _, err := r.Release(ctx, ReleaseInput{Exchange: "bisq", ContractID: "trade-1"}); !errors.Is(err, ErrBisqAwaitingBuyerPaymentStarted) || confirmCalls != 0 {
+		t.Fatalf("missing buyer signal allowed release: %v calls=%d", err, confirmCalls)
+	}
+	buyerSent = true
 	res, err := r.Release(ctx, ReleaseInput{Exchange: "bisq", ContractID: "trade-1"})
 	if err != nil || res.ReleaseTxID != "payout-txid-1" || confirmCalls != 1 {
 		t.Fatalf("clean Bisq release = (%+v, %v) confirmCalls=%d", res, err, confirmCalls)
@@ -256,5 +269,45 @@ func TestReleaseBisqRefusesDisputeAndFailedTrade(t *testing.T) {
 	res, err = r.Release(ctx, ReleaseInput{Exchange: "bisq", ContractID: "trade-1"})
 	if err != nil || res.ReleaseTxID != "payout-txid-1" || confirmCalls != 1 {
 		t.Fatalf("idempotent Bisq release = (%+v, %v) confirmCalls=%d", res, err, confirmCalls)
+	}
+}
+
+type escrowObserver struct {
+	robosats.Wallet
+	status string
+}
+
+func (w *escrowObserver) TrackHoldPayment(_ context.Context, hash string) (string, error) {
+	if hash != "escrow-hash" {
+		return "", errors.New("wrong hash")
+	}
+	return w.status, nil
+}
+func TestRoboSatsReturnRequiresFailedPreviouslyLockedPayment(t *testing.T) {
+	w := &escrowObserver{}
+	pay := &robosats.Payment{Purpose: "escrow", Submitted: true, Hash: "escrow-hash", AmountSat: 1000, Status: "IN_FLIGHT"}
+	s := &robosats.Session{Request: robosats.TakeRequest{RequestID: 42, CoordinatorID: "lake", OrderID: "123"}, Funded: true, Payments: map[string]*robosats.Payment{"escrow": pay}}
+	resolver := &PaymentResolver{roboCoordinator: &robosats.Coordinator{Wallet: w, Store: &fakeRoboReconcileStore{session: s}}}
+	check := func() error {
+		return resolver.RoboSatsEscrowReturned(context.Background(), 42, "lake:123", "escrow-hash", 1000)
+	}
+	for _, w.status = range []string{"NOT_FOUND", "IN_FLIGHT", "SUCCEEDED", "FAILED"} {
+		if err := check(); (err == nil) != (w.status == "FAILED") {
+			t.Fatalf("status=%s err=%v", w.status, err)
+		}
+	}
+	pay.Status = "SUCCEEDED"
+	if check() == nil {
+		t.Fatal("already settled escrow treated as a refund")
+	}
+	pay.Status = "IN_FLIGHT"
+	pay.AmountSat++
+	if check() == nil {
+		t.Fatal("different amount treated as the same payment")
+	}
+	pay.AmountSat--
+	s.Request.OrderID = "124"
+	if check() == nil {
+		t.Fatal("unrelated funded order accepted")
 	}
 }

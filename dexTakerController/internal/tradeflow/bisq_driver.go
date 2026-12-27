@@ -658,7 +658,7 @@ func (d *ProductionBisqStepDriver) spotBuyStep(order Order, pre bisqPreTradeRece
 		Perform: func(ctx context.Context, _ string) (json.RawMessage, error) {
 			budget, err := spotBudget(order, pre.SpotAmountBTC)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, err)
 			}
 			spot, err := d.TF.svc.MarketBuyBTC(ctx, pre.SpotAmountBTC, pretrade.Params{
 				SpotBudget:           budget,
@@ -796,6 +796,12 @@ func (d *ProductionBisqStepDriver) openHedgeStep(order Order, spot bisqSpotRecei
 				return nil, fmt.Errorf("query hedge order %s on %s: %w", clientID, order.HedgeVenue, err)
 			}
 			if !hedgeFillEnough(status, side, order.HedgeNotionalBTC) {
+				if status != nil {
+					switch strings.ToLower(strings.TrimSpace(status.Status)) {
+					case "new", "pending", "open", "partially_filled":
+						return nil, ErrBisqWaiting
+					}
+				}
 				filled := 0.0
 				if status != nil {
 					filled = status.FilledBTC
@@ -897,7 +903,7 @@ func (d *ProductionBisqStepDriver) cexWithdrawStep(order Order, plan *db.BisqExe
 			return persistWD(wd.WithdrawalID, clientReq, wd.WalletAddress)
 		},
 		Reconcile: func(ctx context.Context, action db.BisqAction) (json.RawMessage, error) {
-			ws, err := d.TF.svc.WithdrawalAlreadySent(ctx, order.Provider, action.ExternalKey, spot.WithdrawBTC, plan.FundingAddress, 2*time.Hour)
+			ws, err := d.TF.svc.WithdrawalAlreadySent(ctx, order.Provider, action.ExternalKey, spot.WithdrawBTC, plan.FundingAddress, withdrawalLookback)
 			if err != nil {
 				return nil, err
 			}

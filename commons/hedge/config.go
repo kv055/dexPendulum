@@ -68,9 +68,24 @@ func loadHedgeConfig() (hedgeFileConfig, error) {
 func configuredMaxSupportedLeverage() float64 {
 	cfg, err := loadHedgeConfig()
 	if err != nil || cfg.OptimizerDefaults.MaxSupportedLeverage <= 0 {
-		return 10
+		return 5
 	}
 	return cfg.OptimizerDefaults.MaxSupportedLeverage
+}
+
+// MaxSupportedLeverage returns the global leverage cap from config.json.
+func MaxSupportedLeverage() float64 {
+	return configuredMaxSupportedLeverage()
+}
+
+// DefaultStressMovePct returns the configured adverse price move fraction
+// (e.g. 0.10 for a 10% move) that hedge collateral must survive.
+func DefaultStressMovePct() float64 {
+	cfg, err := loadHedgeConfig()
+	if err != nil || cfg.OptimizerDefaults.StressMovePct <= 0 {
+		return 0.1
+	}
+	return cfg.OptimizerDefaults.StressMovePct
 }
 
 func configuredKrakenFuturesBaseURL() string {

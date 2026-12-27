@@ -52,3 +52,32 @@ func TestHealthz(t *testing.T) {
 		t.Fatalf("status=%d", rec.Code)
 	}
 }
+
+func TestRPCReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{200, `{"result":{"chain":"main"},"error":null}`, true},
+		{200, `{"result":{"chain":"test"}}`, false},
+		{200, `{"error":{"code":-28}}`, false},
+		{200, "invalid", false},
+		{401, "", false},
+		{502, "unavailable", false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, pass, ok := r.BasicAuth()
+			if !ok || user != "probe" || pass != "test" || r.Method != "POST" {
+				t.Error("expected authenticated POST")
+			}
+			w.WriteHeader(tc.status)
+			fmt.Fprint(w, tc.body)
+		}))
+		got := probeRPC(server.URL, server.Client(), "probe", "test")
+		server.Close()
+		if got != tc.want {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}

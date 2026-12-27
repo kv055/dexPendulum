@@ -296,9 +296,11 @@ func listConfirmationStateTx(ctx context.Context, tx *sql.Tx, txID uint, account
 		       COALESCE(e.audit_metadata, '{}'::jsonb), COALESCE(e.template_version, ''),
 		       COALESCE(e.authentication_outcome, ''), e.raw_message_hash
 		FROM fiat_transaction_confirmations c
-		JOIN fiat_payment_events e ON e.id=c.payment_event_id
+		JOIN fiat_payment_events e ON e.id=c.payment_event_id AND e.account_id=c.account_id
+		  AND e.matched_transaction_id=c.transaction_id AND e.source=c.channel
 		WHERE c.transaction_id=$1 AND c.account_id=$2
 		ORDER BY c.channel
+		FOR SHARE OF c,e
 	`, txID, accountID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("payment events: list transaction confirmations: %w", err)

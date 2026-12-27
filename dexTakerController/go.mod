@@ -9,6 +9,7 @@ require (
 	github.com/binance/binance-connector-go/clients/derivativestradingusdsfutures v1.24.3
 	github.com/binance/binance-connector-go/clients/spot v1.21.0
 	github.com/binance/binance-connector-go/clients/wallet v1.20.0
+	github.com/binance/binance-connector-go/common/v2 v2.11.0
 	github.com/btcsuite/btcd v0.24.3-0.20250318170759-4f4ea81776d6
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
 	github.com/btcsuite/btcd/btcutil v1.1.5
@@ -41,7 +42,6 @@ require (
 	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/apapsch/go-jsonmerge/v2 v2.0.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
-	github.com/binance/binance-connector-go/common/v2 v2.11.0 // indirect
 	github.com/btcsuite/btcd/chainhash/v2 v2.0.0 // indirect
 	github.com/btcsuite/btclog v1.0.0 // indirect
 	github.com/btcsuite/btclog/v2 v2.0.1-0.20250728225537-6090e87c6c5b // indirect

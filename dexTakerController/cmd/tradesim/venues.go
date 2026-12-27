@@ -187,14 +187,17 @@ func (v *venue) OpenHedge(ctx context.Context, venue, side string, amount, lever
 
 func (v *venue) CloseHedge(ctx context.Context, venue, side string, amount float64, key string) (*cexaccount.HedgeCloseResult, error) {
 	v.Calls.Close++
-	if v.fault == "close-failed" {
-		return nil, errors.New("simulated close-failed")
-	}
 	if err := v.CheckHedgeInstrument(ctx, venue, amount); err != nil {
 		return nil, err
 	}
-	if !v.released || side != "long" || key == "" || v.close != nil || sats(amount) != v.Balances.ShortSat {
-		return nil, errors.New("close would increase exposure or precede release")
+	if v.contract == "" || v.Balances.EscrowSat != tradesim.PrincipalSat || v.released {
+		return nil, errors.New("expected hedge close on a funded offer before escrow release")
+	}
+	if side != "long" || key == "" || v.close != nil || sats(amount) != v.Balances.ShortSat {
+		return nil, errors.New("invalid or duplicate hedge close")
+	}
+	if v.fault == "close-failed" {
+		return nil, errors.New("simulated close-failed")
 	}
 	v.close = &cexaccount.HedgeOrderStatus{
 		Venue: venue, Instrument: "BTC-PERP", Side: side, OrderID: v.offer + "-close", ClientOrderID: key,

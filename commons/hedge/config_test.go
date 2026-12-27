@@ -10,8 +10,8 @@ func TestLoadHedgeConfig(t *testing.T) {
 	if cfg.API.KrakenFuturesBaseURL == "" {
 		t.Fatal("expected Kraken API base URL in config")
 	}
-	if cfg.OptimizerDefaults.MaxSupportedLeverage <= 0 {
-		t.Fatal("expected max supported leverage in config")
+	if cfg.OptimizerDefaults.MaxSupportedLeverage != 5 {
+		t.Fatalf("max supported leverage = %v, want 5", cfg.OptimizerDefaults.MaxSupportedLeverage)
 	}
 	if _, ok := cfg.Venues[string(VenueKrakenFutures)]; !ok {
 		t.Fatal("expected Kraken venue config")

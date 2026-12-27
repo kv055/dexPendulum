@@ -203,3 +203,29 @@ func TestConsumeSubscribesAndSetsPrice(t *testing.T) {
 		t.Fatalf("Get(binance) = %v, want 42753.93", got)
 	}
 }
+
+func TestManagerExpiresStalePrices(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	m := NewManager([]string{"binance"})
+	m.now = func() time.Time { return now }
+	m.SetMaxAge(5 * time.Minute)
+
+	m.Set("binance", 85000.5)
+	if got := m.Get("binance"); got != 85000.5 {
+		t.Fatalf("fresh Get = %v, want 85000.5", got)
+	}
+	if ts, ok := m.UpdatedAt("binance"); !ok || !ts.Equal(now) {
+		t.Fatalf("UpdatedAt = (%v, %v), want (%v, true)", ts, ok, now)
+	}
+
+	now = now.Add(5*time.Minute + time.Second)
+	if got := m.Get("binance"); got != 0 {
+		t.Fatalf("stale Get = %v, want 0", got)
+	}
+
+	// Fresh update restores availability.
+	m.Set("binance", 85100.0)
+	if got := m.Get("binance"); got != 85100.0 {
+		t.Fatalf("refreshed Get = %v, want 85100.0", got)
+	}
+}

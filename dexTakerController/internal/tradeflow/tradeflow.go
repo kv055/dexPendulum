@@ -5,7 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
@@ -355,21 +355,21 @@ type TradeFlow struct {
 	maxTradeBTC           float64
 	tradeLimitsConfigured bool
 	svc                   Service
-	store             transactionStore
-	directResolver    DirectDestinationResolver
-	hedgelessDEX      hedgelessDEX
-	hedgelessWallet   hedgelessWallet
-	chainSource       chainConfirmationSource
-	capabilities      capabilityStore
-	liquidity         liquidityExecutor
-	robo              *robosats.Coordinator
-	roboWorkerEnabled bool
-	roboRelay         func(context.Context, *db.Transaction) error
-	roboChat          func(context.Context, *db.Transaction) error
-	bisqDriver        BisqStepDriver
-	anomaly           anomalyAlerter
-	alertMu           sync.Mutex
-	alerted           map[string]struct{}
+	store                 transactionStore
+	directResolver        DirectDestinationResolver
+	hedgelessDEX          hedgelessDEX
+	hedgelessWallet       hedgelessWallet
+	chainSource           chainConfirmationSource
+	capabilities          capabilityStore
+	liquidity             liquidityExecutor
+	robo                  *robosats.Coordinator
+	roboWorkerEnabled     bool
+	roboRelay             func(context.Context, *db.Transaction) error
+	roboChat              func(context.Context, *db.Transaction) error
+	bisqDriver            BisqStepDriver
+	anomaly               anomalyAlerter
+	alertMu               sync.Mutex
+	alerted               map[string]struct{}
 }
 
 // WithAnomalyNotifier wires operator alerts whenever a tradeflow or recovery
@@ -903,6 +903,15 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Preview live ask/lot/withdrawal limits BEFORE creating a persistent row
+	// so a pre-submission price move or rule rejection fails cleanly without
+	// leaving an incomplete Started row that blocks all new trades.
+	if err := tf.svc.PreviewSpotBuy(ctx, spotAmountBTC, preTrade); err != nil {
+		return nil, spotBuyFailed(order.Provider, fmt.Errorf("tradeflow: spot preview failed: %w", err), err)
+	}
+	if order.roboQuoteExpired() {
+		return nil, errRoboQuoteExpired
+	}
 	var txID uint
 	if persist {
 		txID, err = createTradeflowRow(tf.store, order, target, settlement)
@@ -912,8 +921,12 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		}
 		if claimedKey != "" {
 			if err := tf.bindExecution(ctx, claimedKey, txID, order.QuoteID); err != nil {
+				// No funds have moved yet: mark complete so a pre-financial
+				// binding failure (e.g. quote expired during PreTradeCheck)
+				// does not wedge counts.Active and block all future trades.
 				_ = mutateRow(tf.store, txID, func(t *db.Transaction) {
 					t.SetStatus(db.StatusCexTradeflowNeedsReview, err.Error())
+					t.TransactionComplete = true
 				})
 				tf.notifyNeedsReview(txID, order.Dex, string(db.StatusCexTradeflowNeedsReview), "Tradeflow execution binding failed", err.Error())
 				return nil, &IdempotencyConflict{TransactionID: txID, Reason: err.Error()}
@@ -938,6 +951,14 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 	metrics.OrderDuration.WithLabelValues(order.Provider, "spot").Observe(time.Since(spotStart).Seconds())
 	metrics.OrdersPlaced.WithLabelValues(order.Provider, "spot", metrics.Result(err)).Inc()
 	if err != nil {
+		if persist && order.TransactionID == 0 && errors.Is(err, cexaccount.ErrSpotNotSubmitted) {
+			if saveErr := mutateRow(tf.store, txID, func(t *db.Transaction) {
+				t.SetStatus(db.StatusCexTradeflowNeedsReview, err.Error())
+				t.TransactionComplete = true
+			}); saveErr != nil {
+				return nil, errors.Join(err, saveErr)
+			}
+		}
 		return nil, spotBuyFailed(order.Provider, fmt.Errorf("tradeflow: spot buy failed: %w", err), err)
 	}
 	if !spotMatchesOrder(spot, spotAmountBTC) {

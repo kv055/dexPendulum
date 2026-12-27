@@ -257,6 +257,18 @@ func TestRoboSatsAtomicAdmissionPostgres(t *testing.T) {
 	// Completing an escrow_locked trade must also release the historical partial
 	// unique index so the next trade on the same robot and coordinator admits cleanly.
 	followUpQuote := makeQuote(time.Now().Add(time.Minute))
+	unused, err := repo.AdmitRoboSats(ctx, followUpQuote, json.RawMessage(`{}`), makeSession(followUpQuote))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.AbortUnspentRoboSats(ctx, unused, "expired before submission"); err != nil {
+		t.Fatal(err)
+	}
+	retired, err := repo.GetTransaction(unused)
+	if err != nil || !retired.TransactionComplete || retired.BTCPoolRefillStatus != "restored" {
+		t.Fatalf("unused job still active: %+v %v", retired, err)
+	}
+	followUpQuote = makeQuote(time.Now().Add(time.Minute))
 	if _, err := repo.AdmitRoboSats(ctx, followUpQuote, json.RawMessage(`{}`), makeSession(followUpQuote)); err != nil {
 		t.Fatalf("follow-up admission after completing escrow_locked trade failed: %v", err)
 	}

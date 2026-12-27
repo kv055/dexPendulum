@@ -27,6 +27,8 @@ type HodlHodlEscrowConfig struct {
 	PaymentPassword string
 }
 
+var ErrRoboSatsAwaitingBuyerFiatSent = robosats.ErrAwaitingBuyerFiatSent
+
 // ErrBisqAwaitingBuyerPaymentStarted is returned before ConfirmPaymentReceived
 // is called when Bisq explicitly reports the trade is still in an earlier phase
 // (before the buyer marked fiat sent), so the worker can retry safely without
@@ -153,7 +155,8 @@ func (r *Releaser) ReconcileRelease(ctx context.Context, in ReleaseInput) (*Rele
 			if err != nil {
 				return nil, err
 			}
-			if trade != nil && trade.TradeID == in.ContractID && strings.TrimSpace(trade.PayoutTxID) != "" {
+			if trade != nil && trade.TradeID == in.ContractID && trade.PayoutPublished() &&
+				!trade.HasFailed && trade.ErrorMessage == "" && !trade.InDispute() && strings.TrimSpace(trade.PayoutTxID) != "" {
 				return &ReleaseResult{ReleaseTxID: trade.PayoutTxID}, nil
 			}
 		}
@@ -395,6 +398,9 @@ func (r *Releaser) releaseBisq(ctx context.Context, tradeID string) (*ReleaseRes
 	if existing == nil {
 		return nil, fmt.Errorf("bisq: trade %s not found", tradeID)
 	}
+	if existing.TradeID != tradeID {
+		return nil, fmt.Errorf("bisq: trade identity mismatch before release")
+	}
 	if existing.InDispute() {
 		return nil, fmt.Errorf("bisq: refusing release for trade %s in dispute (%s)", tradeID, existing.DisputeState)
 	}
@@ -412,7 +418,7 @@ func (r *Releaser) releaseBisq(ctx context.Context, tradeID string) (*ReleaseRes
 			},
 		}, nil
 	}
-	if strings.TrimSpace(existing.Phase) != "" && !existing.FiatSent() {
+	if !existing.FiatSent() {
 		return nil, fmt.Errorf("%w (trade %s phase=%s)", ErrBisqAwaitingBuyerPaymentStarted, tradeID, existing.Phase)
 	}
 	if err := r.bisq.ConfirmPaymentReceived(ctx, tradeID); err != nil {
