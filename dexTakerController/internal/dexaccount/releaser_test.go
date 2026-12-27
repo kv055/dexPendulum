@@ -113,7 +113,7 @@ func TestReconcileReleaseRoboSats(t *testing.T) {
 		case "/api/robot/":
 			_, _ = fmt.Fprintf(w, `{"public_key":%q,"encrypted_private_key":%q}`, id.PublicKeyArmored, id.EncPrivKeyArmored)
 		case "/api/order/":
-			_, _ = fmt.Fprintf(w, `{"id":42,"type":0,"status":%d}`, status)
+			_, _ = fmt.Fprintf(w, `{"id":42,"type":0,"is_seller":true,"is_taker":true,"status":%d}`, status)
 		default:
 			http.NotFound(w, r)
 		}

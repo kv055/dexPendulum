@@ -24,6 +24,7 @@ type pinningCEXService struct {
 func (p *pinningCEXService) ActiveHedgeInstrument(_ context.Context, _ string) string {
 	return p.activeInst
 }
+func (p *pinningCEXService) PrepareHedge(context.Context, pretrade.Params) error { return nil }
 func (p *pinningCEXService) CheckHedgeInstrument(_ context.Context, _ string, _ float64) error {
 	return nil
 }

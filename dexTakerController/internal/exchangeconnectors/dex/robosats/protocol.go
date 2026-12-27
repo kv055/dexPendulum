@@ -74,6 +74,12 @@ const (
 	PhaseNeedsReview     = "needs_review"
 )
 
+// MatchesSeller checks the local robot's role on the original maker-buy order.
+func (p *Position) MatchesSeller(id, nick string) bool {
+	return p != nil && id != "" && p.ID == id && p.Type == TypeBuy && p.IsSeller && p.IsTaker && !p.IsBuyer && !p.IsMaker &&
+		(nick == "" || p.UrNick == "" || nick == p.UrNick)
+}
+
 // ValidateInspectResponse validates coordinator envelope fields and status
 // bounds without rejecting terminal order statuses (cancelled, expired, failed
 // lightning, dispute outcomes). Intended for read-only monitoring and release

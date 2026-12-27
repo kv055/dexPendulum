@@ -40,7 +40,7 @@ func TestOneFundingClaimPerReservationPostgres(t *testing.T) {
 	start := make(chan struct{})
 	results := make(chan error, 2)
 	for _, id := range []string{"first", "second"} {
-		go func() { <-start; results <- r.MarkFundingPending(ctx, id) }()
+		go func() { <-start; results <- r.MarkFundingPending(ctx, id, "lockup-"+id) }()
 	}
 	close(start)
 	a, b := <-results, <-results
@@ -51,10 +51,16 @@ func TestOneFundingClaimPerReservationPostgres(t *testing.T) {
 	if err := database.Where("state=?", swap.StateFundingPending).First(&winner).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := r.MarkFundingPending(ctx, winner.ID); err == nil {
+	if err := r.MarkFundingPending(ctx, winner.ID, "other"); err == nil {
 		t.Fatal("replayed the same funding claim")
 	}
-	if err := r.MarkFunded(ctx, winner.ID, "lockup"); err != nil {
+	if winner.LockupTxID != "lockup-"+winner.ID {
+		t.Fatal("missing transaction identity at funding claim")
+	}
+	if err := r.MarkFunded(ctx, winner.ID, "other"); err == nil {
+		t.Fatal("accepted a different transaction")
+	}
+	if err := r.MarkFunded(ctx, winner.ID, winner.LockupTxID); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.SetState(ctx, winner.ID, swap.StateSettled); err != nil {

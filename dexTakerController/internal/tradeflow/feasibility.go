@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"dexTakerController/internal/db"
+	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/pretrade"
 )
 
@@ -17,6 +18,13 @@ func (tf *TradeFlow) WithTradeLimits(limits db.TradeLimits) *TradeFlow {
 	return tf
 }
 
+func swapOverheadSat(report *pretrade.Report) int64 {
+	if report == nil || !report.SwapRequired {
+		return 0
+	}
+	return max(0, report.ExpectedLockupSat+report.EstimatedFundingFeeSat-report.SwapShortfallSat)
+}
+
 // Use the same sizing calculation for confirmation, the initial buy, and
 // the pre-funded wallet's replacement purchase. No hedge is rounded up.
 func (tf *TradeFlow) normalizedSpot(ctx context.Context, order Order, report *pretrade.Report) (float64, error) {
@@ -24,6 +32,9 @@ func (tf *TradeFlow) normalizedSpot(ctx context.Context, order Order, report *pr
 	hedgeless := order.TradeMode == pretrade.TradeModeHedgelessDoubleCollateral
 	if hedgeless {
 		amount = math.Max(amount, order.RequiredBTCLiquidity-order.SecurityDepositBTC)
+		if strings.EqualFold(order.Dex, "robosats") {
+			return tf.normalizedRoboRefill(ctx, order, dexaccount.BTCToSats(amount), order.RoutingFeeAllowanceSat, swapOverheadSat(report))
+		}
 		if plan := order.BisqPlan; plan != nil {
 			// Reserve the LND send and the return of the seller deposit.
 			amount += float64(plan.MaxFundingFeeSats) / 1e8
@@ -37,11 +48,24 @@ func (tf *TradeFlow) normalizedSpot(ctx context.Context, order Order, report *pr
 		amount = math.Max(amount, order.RequiredBTCLiquidity)
 	}
 	if report != nil && report.SwapRequired {
-		amount += float64(max(0, report.ExpectedLockupSat+report.EstimatedFundingFeeSat-report.SwapShortfallSat)) / 1e8
+		amount += float64(swapOverheadSat(report)) / 1e8
 		if !hedgeless {
 			amount += order.SwapSafetyHeadroomBTC
 		}
 	}
+	return tf.normalizedPurchase(ctx, order, amount)
+}
+
+// Use the same satoshi sum before commission and lot rounding in preview
+// (maximum allowed fees) and recovery (the funded session's fee budget).
+func (tf *TradeFlow) normalizedRoboRefill(ctx context.Context, order Order, escrow, fees, overhead int64) (float64, error) {
+	if escrow <= 0 || fees < 0 || overhead < 0 || fees > math.MaxInt64-escrow || overhead > math.MaxInt64-escrow-fees {
+		return 0, fmt.Errorf("invalid RoboSats refill amounts")
+	}
+	return tf.normalizedPurchase(ctx, order, float64(escrow+fees+overhead)/1e8)
+}
+
+func (tf *TradeFlow) normalizedPurchase(ctx context.Context, order Order, amount float64) (float64, error) {
 	amount += order.CEXWithdrawalFeeBTC
 	amount += spotFeeReserveBTC(order, amount)
 	if normalizer, ok := tf.svc.(spotSizeNormalizer); ok {

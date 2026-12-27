@@ -253,6 +253,8 @@ type OrderFill struct {
 
 // OrderResponse is the result of a Binance spot order placement.
 type OrderResponse struct {
+	Side    string `json:"side"`
+	OrigQty string `json:"origQty"`
 	// Symbol is the trading symbol the order was placed on.
 	Symbol string `json:"symbol"`
 	// OrderID is the exchange-assigned order id.
@@ -564,7 +566,7 @@ func (c *Client) MarketBuyWithClientID(ctx context.Context, symbol string, quant
 	if err != nil {
 		return nil, sharedbinance.WrapError("market buy", true, err)
 	}
-	return mapOrderResponse(resp.Data), nil
+	return checkedBuyResponse(resp.Data, symbol, clientOrderID, quantityBTC)
 }
 
 // NormalizeLimitPrice rounds maxPrice DOWN to the symbol's PRICE_FILTER
@@ -605,7 +607,7 @@ func (c *Client) LimitIOCBuyWithClientID(ctx context.Context, symbol string, qua
 	if err != nil {
 		return nil, sharedbinance.WrapError("limit ioc buy", true, err)
 	}
-	return mapOrderResponse(resp.Data), nil
+	return checkedBuyResponse(resp.Data, symbol, clientOrderID, quantityBTC)
 }
 
 // QueryOrder retrieves a spot order by exchange orderId or origClientOrderId
@@ -637,13 +639,18 @@ func (c *Client) QueryOrder(ctx context.Context, symbol, orderID, origClientOrde
 	}
 	out := &OrderResponse{
 		Symbol:              resp.Data.GetSymbol(),
+		Side:                resp.Data.GetSide(),
+		OrigQty:             resp.Data.GetOrigQty(),
 		OrderID:             resp.Data.GetOrderId(),
 		ClientOrderID:       resp.Data.GetClientOrderId(),
 		Status:              resp.Data.GetStatus(),
 		ExecutedQty:         resp.Data.GetExecutedQty(),
 		CummulativeQuoteQty: resp.Data.GetCummulativeQuoteQty(),
 	}
-	if out.OrderID > 0 && strings.EqualFold(out.Status, "FILLED") {
+	if err := out.validateBuy(sym, orderID, origClientOrderID, 0); err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(out.Status, "FILLED") {
 		tradesResp, tradesErr := c.spot.RestApi.AccountAPI.MyTrades(ctx).Symbol(sym).OrderId(out.OrderID).Execute()
 		if tradesErr != nil {
 			// Fail closed: silently dropping MyTrades would lose BTC-denominated
@@ -652,6 +659,9 @@ func (c *Client) QueryOrder(ctx context.Context, symbol, orderID, origClientOrde
 		}
 		fills := make([]OrderFill, 0, len(tradesResp.Data.Items))
 		for _, tr := range tradesResp.Data.Items {
+			if tr.GetSymbol() != sym || tr.GetOrderId() != out.OrderID || !tr.GetIsBuyer() || !tr.HasId() {
+				return nil, fmt.Errorf("binance: spot fill identity mismatch for order %d", out.OrderID)
+			}
 			fills = append(fills, OrderFill{
 				Price:           tr.GetPrice(),
 				Qty:             tr.GetQty(),
@@ -661,6 +671,9 @@ func (c *Client) QueryOrder(ctx context.Context, symbol, orderID, origClientOrde
 			})
 		}
 		out.Fills = fills
+		if err := out.validateFills(); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -767,9 +780,66 @@ func (c *Client) GetWithdrawHistory(ctx context.Context, params WithdrawHistoryP
 	return out, nil
 }
 
-func mapOrderResponse(data spotmodels.NewOrderResponse) *OrderResponse {
+// validateBuy binds both a submission response and a recovery lookup to
+// the requested buy. A recovery caller checks the original quantity against
+// its persisted intent before acting on the receipt.
+func (o *OrderResponse) validateBuy(symbol, orderID, clientID string, requested float64) error {
+	clientID = strings.TrimSpace(clientID)
+	if o.Symbol != strings.ToUpper(strings.TrimSpace(symbol)) || o.Side != "BUY" ||
+		o.OrderID <= 0 || (orderID != "" && strconv.FormatInt(o.OrderID, 10) != orderID) ||
+		strings.TrimSpace(o.ClientOrderID) == "" || (clientID != "" && o.ClientOrderID != clientID) {
+		return fmt.Errorf("binance: spot buy identity mismatch for %s (order %s, client %s)", symbol, orderID, clientID)
+	}
+	orig, err := strconv.ParseFloat(o.OrigQty, 64)
+	if err != nil || !(orig > 0) || math.IsInf(orig, 0) || (requested != 0 && math.Abs(orig-requested) > 1e-12) {
+		return fmt.Errorf("binance: spot buy original quantity mismatch")
+	}
+	switch o.Status {
+	case "NEW", "PENDING_NEW", "PARTIALLY_FILLED", "CANCELED", "PENDING_CANCEL", "REJECTED", "EXPIRED", "EXPIRED_IN_MATCH":
+		return nil
+	case "FILLED":
+		executed, err := strconv.ParseFloat(o.ExecutedQty, 64)
+		if err != nil || executed != orig {
+			return fmt.Errorf("binance: filled quantity differs from original buy")
+		}
+		return nil
+	default:
+		return fmt.Errorf("binance: unknown spot order status %q", o.Status)
+	}
+}
+
+// A partial or duplicated trade history cannot prove spendable BTC.
+func (o *OrderResponse) validateFills() error {
+	if !strings.EqualFold(o.Status, "FILLED") {
+		return nil
+	}
+	seen := make(map[int64]bool, len(o.Fills))
+	var total float64
+	for _, f := range o.Fills {
+		qty, qerr := strconv.ParseFloat(f.Qty, 64)
+		price, perr := strconv.ParseFloat(f.Price, 64)
+		commission, cerr := strconv.ParseFloat(f.Commission, 64)
+		if qerr != nil || perr != nil || cerr != nil || !(qty > 0) || !(price > 0) || math.IsInf(price*qty, 0) ||
+			!(commission >= 0) || math.IsInf(commission, 0) || strings.TrimSpace(f.CommissionAsset) == "" ||
+			f.TradeID < 0 || seen[f.TradeID] {
+			return fmt.Errorf("binance: invalid or duplicate spot fill for order %d", o.OrderID)
+		}
+		seen[f.TradeID] = true
+		total += qty
+	}
+	executed, _ := strconv.ParseFloat(o.ExecutedQty, 64)
+	if len(o.Fills) == 0 || math.Abs(total-executed) > 1e-12 {
+		return fmt.Errorf("binance: incomplete spot fills for order %d", o.OrderID)
+	}
+	return nil
+}
+
+func checkedBuyResponse(data spotmodels.NewOrderResponse, symbol, clientID string, quantity float64) (*OrderResponse, error) {
 	fills := make([]OrderFill, 0, len(data.Fills))
 	for _, fill := range data.Fills {
+		if !fill.HasTradeId() {
+			return nil, fmt.Errorf("binance: missing spot trade id")
+		}
 		fills = append(fills, OrderFill{
 			Price:           fill.GetPrice(),
 			Qty:             fill.GetQty(),
@@ -778,8 +848,10 @@ func mapOrderResponse(data spotmodels.NewOrderResponse) *OrderResponse {
 			TradeID:         fill.GetTradeId(),
 		})
 	}
-	return &OrderResponse{
+	out := &OrderResponse{
 		Symbol:              data.GetSymbol(),
+		Side:                data.GetSide(),
+		OrigQty:             data.GetOrigQty(),
 		OrderID:             data.GetOrderId(),
 		ClientOrderID:       data.GetClientOrderId(),
 		Status:              data.GetStatus(),
@@ -787,4 +859,11 @@ func mapOrderResponse(data spotmodels.NewOrderResponse) *OrderResponse {
 		CummulativeQuoteQty: data.GetCummulativeQuoteQty(),
 		Fills:               fills,
 	}
+	if err := out.validateBuy(symbol, "", clientID, quantity); err != nil {
+		return nil, err
+	}
+	if err := out.validateFills(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

@@ -177,7 +177,8 @@ func (r *TransactionRepository) AbortUnspentRoboSats(ctx context.Context, id uin
           WHERE id=? AND status IN (?,?,?) AND NOT transaction_complete AND COALESCE(cex_bitcoin_amount,0)=0
           AND cex_transaction_details IS NULL AND cex_counter_position_open_details IS NULL AND cex_to_dex_withdrawal_tx_details IS NULL
           AND dex_offer_creation->'execution' IS NULL AND dex_offer_creation->'take_intent' IS NULL
-          AND dex_offer_creation->'hedge_attempts' IS NULL`, []any{reason, StatusTransactionNeedsReview, id, StatusTransactionNeedsReview, StatusCexTradeflowStarted, StatusHedgelessTradeStarted}},
+          AND dex_offer_creation->'hedge_attempts' IS NULL
+          AND NOT EXISTS (SELECT 1 FROM submarine_swaps WHERE trade_id=transactions.id AND (state<>'prepared' OR lockup_txid<>''))`, []any{reason, StatusTransactionNeedsReview, id, StatusTransactionNeedsReview, StatusCexTradeflowStarted, StatusHedgelessTradeStarted}},
 		} {
 			res := tx.Exec(q.sql, q.args...)
 			if res.Error != nil {
@@ -187,6 +188,6 @@ func (r *TransactionRepository) AbortUnspentRoboSats(ctx context.Context, id uin
 				return fmt.Errorf("RoboSats admission %d cannot be proven unused", id)
 			}
 		}
-		return nil
+		return tx.Exec("UPDATE liquidity_reservations SET state='released' WHERE trade_id=? AND id=? AND state='active'", id, fmt.Sprintf("trade-%d", id)).Error
 	})
 }

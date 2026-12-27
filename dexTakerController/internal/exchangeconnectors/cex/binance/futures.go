@@ -251,6 +251,9 @@ func (c *FuturesClient) CheckPositionMode(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("binance futures position mode check: %w", err)
 	}
+	if !resp.Data.HasDualSidePosition() {
+		return fmt.Errorf("binance futures: missing position mode")
+	}
 	if resp.Data.GetDualSidePosition() {
 		return fmt.Errorf("binance futures: Hedge Mode (dual-side position) is enabled; switch to One-Way Mode before automated hedging")
 	}
@@ -265,6 +268,9 @@ func (c *FuturesClient) CheckMultiAssetsMode(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("binance futures multi-assets mode check: %w", err)
 	}
+	if !resp.Data.HasMultiAssetsMargin() {
+		return fmt.Errorf("binance futures: missing multi-assets mode")
+	}
 	if resp.Data.GetMultiAssetsMargin() {
 		return fmt.Errorf("binance futures: Multi-Assets Mode is enabled (incompatible with ISOLATED margin); switch to Single-Asset Mode before automated hedging")
 	}
@@ -278,10 +284,13 @@ func (c *FuturesClient) EnsureIsolatedMargin(ctx context.Context, symbol string)
 	if sym == "" {
 		sym = c.activeSymbol()
 	}
-	_, err := c.client.RestApi.TradeAPI.ChangeMarginType(ctx).
+	resp, err := c.client.RestApi.TradeAPI.ChangeMarginType(ctx).
 		Symbol(sym).
 		MarginType(models.ChangeMarginTypeMarginTypeParameterIsolated).
 		Execute()
+	if err == nil && resp.Data.GetCode() != 200 {
+		return fmt.Errorf("binance futures: isolated margin not confirmed for %s", sym)
+	}
 	if err != nil && !isBinanceNoNeedToChange(err) {
 		return fmt.Errorf("binance futures set isolated margin (%s): %w", sym, err)
 	}
@@ -426,6 +435,10 @@ func (c *FuturesClient) CheckSizeWithin(ctx context.Context, sym string, btcSize
 }
 
 func (c *FuturesClient) CurrentPosition(ctx context.Context) (cex.HedgePositionUpdate, error) {
+	return c.currentPosition(ctx, false)
+}
+
+func (c *FuturesClient) currentPosition(ctx context.Context, beforeBuy bool) (cex.HedgePositionUpdate, error) {
 	sym := c.activeSymbol()
 	currency := quoteAssetForSymbol(sym)
 	resp, err := c.client.RestApi.TradeAPI.PositionInformationV3(ctx).Symbol(sym).Execute()
@@ -433,13 +446,25 @@ func (c *FuturesClient) CurrentPosition(ctx context.Context) (cex.HedgePositionU
 		return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures position risk: %w", err)
 	}
 	update := cex.HedgePositionUpdate{Venue: "binance_futures", Instrument: sym, Side: "flat", Currency: currency, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
+	if beforeBuy && resp.Data.Items == nil {
+		return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures: missing position risk for %s", sym)
+	}
 	var netAmount float64
 	nonZeroRows := 0
 	hasLong := false
 	hasShort := false
 	for _, row := range resp.Data.Items {
 		if !strings.EqualFold(row.GetSymbol(), sym) {
+			if beforeBuy {
+				return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures: unexpected position symbol for %s", sym)
+			}
 			continue
+		}
+		if beforeBuy {
+			margin, err := strconv.ParseFloat(row.GetOpenOrderInitialMargin(), 64)
+			if err != nil || margin != 0 {
+				return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures: open-order margin is nonzero or unavailable for %s", sym)
+			}
 		}
 		rawAmt := strings.TrimSpace(row.GetPositionAmt())
 		if rawAmt == "" {
@@ -484,6 +509,58 @@ func (c *FuturesClient) CurrentPosition(ctx context.Context) (cex.HedgePositionU
 		update.Side = sideFromSignedSize(netAmount)
 	}
 	return update, nil
+}
+
+// PrepareHedge runs only during execution. Check both regular and conditional
+// orders, since a flat position can still have outstanding orders.
+func (c *FuturesClient) PrepareHedge(ctx context.Context, btcSize float64, leverage int) error {
+	sym := c.activeSymbol()
+	if err := c.CheckPositionMode(ctx); err != nil {
+		return err
+	}
+	if err := c.CheckMultiAssetsMode(ctx); err != nil {
+		return err
+	}
+	pos, err := c.currentPosition(ctx, true)
+	if err != nil {
+		return err
+	}
+	if pos.Side != "flat" || pos.SizeBTC != 0 {
+		return fmt.Errorf("binance futures: %s is no longer flat", sym)
+	}
+	orders, err := c.client.RestApi.TradeAPI.CurrentAllOpenOrders(ctx).Symbol(sym).Execute()
+	if err != nil {
+		return fmt.Errorf("binance futures check open orders: %w", err)
+	}
+	if orders.Data.Items == nil || len(orders.Data.Items) > 0 {
+		return fmt.Errorf("binance futures: cannot confirm zero open orders for %s", sym)
+	}
+	algo, err := c.client.RestApi.TradeAPI.CurrentAllAlgoOpenOrders(ctx).Symbol(sym).Execute()
+	if err != nil {
+		return fmt.Errorf("binance futures check conditional orders: %w", err)
+	}
+	if algo.Data.Items == nil || len(algo.Data.Items) > 0 {
+		return fmt.Errorf("binance futures: cannot confirm zero conditional orders for %s", sym)
+	}
+	mark, err := c.MarkPrice(ctx, sym)
+	if err != nil {
+		return err
+	}
+	if !(btcSize > 0) || leverage < 1 {
+		return fmt.Errorf("binance futures: invalid hedge size or leverage")
+	}
+	if err := c.EnsureIsolatedMargin(ctx, sym); err != nil {
+		return err
+	}
+	resp, err := c.client.RestApi.TradeAPI.ChangeInitialLeverage(ctx).Symbol(sym).Leverage(int64(leverage)).Execute()
+	if err != nil {
+		return fmt.Errorf("binance futures prepare leverage: %w", err)
+	}
+	limit, err := strconv.ParseFloat(resp.Data.GetMaxNotionalValue(), 64)
+	if err != nil || !(limit >= btcSize*mark) || math.IsInf(limit, 0) || resp.Data.GetLeverage() != int64(leverage) || resp.Data.GetSymbol() != sym {
+		return fmt.Errorf("binance futures: leverage or notional limit not confirmed for %s", sym)
+	}
+	return nil
 }
 
 func (c *FuturesClient) setLeverage(ctx context.Context, symbol string, leverage int) error {

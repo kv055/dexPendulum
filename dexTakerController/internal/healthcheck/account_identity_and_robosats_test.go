@@ -117,7 +117,7 @@ func TestRoboSatsUnwindsHedgeOnSellerEscrowSettlementBeforeBuyerPayout(t *testin
 	hedge := &accountAwareFakeHedge{
 		liveSnap: &cexaccount.HedgeSnapshot{Venue: "binance_futures", Side: "short", SizeBTC: 0.01, Account: pinned},
 	}
-	orders := &fakeRoboSatsOrders{pos: &robosats.Position{Status: robosats.StatusFailedLightning, StatusMessage: "buyer invoice routing failed"}}
+	orders := &fakeRoboSatsOrders{pos: &robosats.Position{ID: "4242", IsSeller: true, IsTaker: true, Status: robosats.StatusFailedLightning, StatusMessage: "buyer invoice routing failed"}}
 	h := &HealthChecker{repo: store, robosats: orders, hedge: hedge, anomaly: notifier, reviews: reviews}
 
 	tx := roboSatsReleasedTransaction(t)

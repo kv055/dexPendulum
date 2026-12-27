@@ -32,10 +32,14 @@ func (s *fakeSwapReservationStore) FinalizeReservation(context.Context, string, 
 	return nil
 }
 func (s *fakeSwapReservationStore) Create(context.Context, swap.Record, []byte) error { return nil }
-func (s *fakeSwapReservationStore) MarkFundingPending(context.Context, string) error  { return nil }
-func (s *fakeSwapReservationStore) MarkFunded(context.Context, string, string) error  { return nil }
-func (s *fakeSwapReservationStore) SetState(context.Context, string, string) error    { return nil }
-func (s *fakeSwapReservationStore) Incomplete(context.Context) ([]swap.Record, error) { return nil, nil }
+func (s *fakeSwapReservationStore) MarkFundingPending(context.Context, string, string) error {
+	return nil
+}
+func (s *fakeSwapReservationStore) MarkFunded(context.Context, string, string) error { return nil }
+func (s *fakeSwapReservationStore) SetState(context.Context, string, string) error   { return nil }
+func (s *fakeSwapReservationStore) Incomplete(context.Context) ([]swap.Record, error) {
+	return nil, nil
+}
 
 type failingLSPStatus struct{ calls int }
 

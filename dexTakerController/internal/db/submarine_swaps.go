@@ -124,16 +124,19 @@ func (r *SubmarineSwapRepository) Create(ctx context.Context, rec swap.Record, r
 	row := SubmarineSwap{ID: rec.ID, ReservationID: rec.ReservationID, TradeID: rec.TradeID, State: rec.State, LightningOutputSat: rec.LightningOutputSat, LockupAmountSat: rec.LockupAmountSat, InvoiceHash: rec.InvoiceHash, ServiceFeeSat: rec.ServiceFeeSat, MinerFeeSat: rec.MinerFeeSat, QuoteExpiresAt: rec.QuoteExpiresAt, RescueMaterialEncrypted: rescue, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt}
 	return r.db.WithContext(ctx).Create(&row).Error
 }
-func (r *SubmarineSwapRepository) MarkFundingPending(ctx context.Context, id string) error {
+func (r *SubmarineSwapRepository) MarkFundingPending(ctx context.Context, id, txid string) error {
+	if txid == "" {
+		return fmt.Errorf("missing funding transaction ID")
+	}
 	// The partial unique index also guards concurrent claims under different
 	// provider IDs. A stale, expired or previously spent reservation cannot pay.
-	res := r.db.WithContext(ctx).Exec(`UPDATE submarine_swaps s SET state=?, updated_at=now()
+	res := r.db.WithContext(ctx).Exec(`UPDATE submarine_swaps s SET state=?, lockup_txid=?, updated_at=now()
 		WHERE s.id=? AND s.state=? AND s.lockup_txid='' AND s.reservation_id<>''
 		AND EXISTS (SELECT 1 FROM liquidity_reservations r WHERE r.id=s.reservation_id
 			AND r.trade_id=s.trade_id AND r.state='active' AND r.expires_at>now()
 			AND r.onchain_sat>=s.lockup_amount_sat)
 		AND NOT EXISTS (SELECT 1 FROM submarine_swaps prior WHERE prior.reservation_id=s.reservation_id
-			AND (prior.state<>'prepared' OR prior.lockup_txid<>''))`, swap.StateFundingPending, id, swap.StatePrepared)
+			AND (prior.state<>'prepared' OR prior.lockup_txid<>''))`, swap.StateFundingPending, txid, id, swap.StatePrepared)
 	if res.Error != nil {
 		return res.Error
 	}
@@ -143,7 +146,7 @@ func (r *SubmarineSwapRepository) MarkFundingPending(ctx context.Context, id str
 	return nil
 }
 func (r *SubmarineSwapRepository) MarkFunded(ctx context.Context, id, txid string) error {
-	res := r.db.WithContext(ctx).Model(&SubmarineSwap{}).Where("id = ? AND state = ? AND lockup_txid = ''", id, swap.StateFundingPending).Updates(map[string]any{"state": swap.StateFunded, "lockup_txid": txid, "updated_at": time.Now().UTC()})
+	res := r.db.WithContext(ctx).Model(&SubmarineSwap{}).Where("id = ? AND state = ? AND lockup_txid = ? AND lockup_txid<>''", id, swap.StateFundingPending, txid).Updates(map[string]any{"state": swap.StateFunded, "updated_at": time.Now().UTC()})
 	if res.Error != nil {
 		return res.Error
 	}

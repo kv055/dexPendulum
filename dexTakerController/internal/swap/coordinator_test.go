@@ -2,6 +2,7 @@ package swap
 
 import (
 	"context"
+	lnd "dexTakerController/internal/wallethub"
 	"errors"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ func (f *fakeProvider) Quote(context.Context, int64) (Quote, error) {
 		q.ExpiresAt = time.Now().Add(time.Minute)
 		return q, nil
 	}
-	return Quote{LightningOutputSat: 1000, LockupAmountSat: 1030, ServiceFeeSat: 20, MinerFeeSat: 10, ExpiresAt: time.Now().Add(time.Minute)}, nil
+	return Quote{LightningOutputSat: 1000, LockupAmountSat: 1030, ServiceFeeSat: 20, MinerFeeSat: 10, FundingTxFeeSat: 10, ExpiresAt: time.Now().Add(time.Minute)}, nil
 }
 func (f *fakeProvider) Create(context.Context, Quote) (Prepared, error) {
 	f.creates++
@@ -42,15 +43,27 @@ func (f *fakeProvider) Refund(context.Context, string) error {
 }
 
 type fakeWallet struct {
-	calls    int
-	lastRate int64
+	calls      int
+	lastRate   int64
+	fee, cap   uint64
+	released   int
+	publishErr error
 }
 
-func (w *fakeWallet) SendOnChain(_ context.Context, _ string, _ int64, rate int64) (string, error) {
-	w.calls++
-	w.lastRate = rate
-	return "tx-1", nil
+func (w *fakeWallet) PrepareFunding(_ context.Context, address string, amount, cap, rate uint64, _ time.Time) (*lnd.PreparedFunding, error) {
+	w.lastRate = int64(rate)
+	w.cap = cap
+	fee := w.fee
+	if fee == 0 {
+		fee = cap
+	}
+	return &lnd.PreparedFunding{Address: address, AmountSats: amount, FeeSats: fee, TxID: "tx-1", RawTx: "signed"}, nil
 }
+func (w *fakeWallet) PublishPreparedFundingWithLabel(context.Context, lnd.PreparedFunding, string, time.Time) error {
+	w.calls++
+	return w.publishErr
+}
+func (w *fakeWallet) ReleasePreparedFunding(context.Context, lnd.PreparedFunding) { w.released++ }
 
 type fakeSealer struct{}
 
@@ -85,7 +98,7 @@ func (s *fakeStore) Create(_ context.Context, r Record, _ []byte) error {
 	s.rows[r.ID] = r
 	return nil
 }
-func (s *fakeStore) MarkFundingPending(context.Context, string) error { return nil }
+func (s *fakeStore) MarkFundingPending(context.Context, string, string) error { return nil }
 func (s *fakeStore) MarkFunded(_ context.Context, id, tx string) error {
 	s.funded++
 	r := s.rows[id]
@@ -150,7 +163,7 @@ type failedFundingStore struct {
 func (s failedFundingStore) Incomplete(context.Context) ([]Record, error) {
 	return s.incomplete, s.lookupErr
 }
-func (s failedFundingStore) MarkFundingPending(context.Context, string) error {
+func (s failedFundingStore) MarkFundingPending(context.Context, string, string) error {
 	return s.claimErr
 }
 

@@ -781,7 +781,7 @@ func (d *ProductionBisqStepDriver) spotBuyStep(order Order, pre bisqPreTradeRece
 			if err != nil {
 				return nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, err)
 			}
-			spot, err := d.TF.svc.MarketBuyBTC(ctx, pre.SpotAmountBTC, pretrade.Params{
+			spot, err := d.TF.buyHedgedSpot(ctx, order, pre.SpotAmountBTC, pretrade.Params{
 				SpotBudget:           budget,
 				Provider:             order.Provider,
 				FiatCurrency:         order.FiatCurrency,

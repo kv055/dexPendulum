@@ -425,7 +425,7 @@ func (r *Releaser) releaseBisq(ctx context.Context, tradeID string) (*ReleaseRes
 		return nil, fmt.Errorf("confirm payment received: %w", err)
 	}
 	result := &ReleaseResult{Raw: map[string]any{"exchange": "bisq", "trade_id": tradeID}}
-	if trade, err := r.bisq.GetPosition(ctx, tradeID); err == nil && trade != nil {
+	if trade, err := r.bisq.GetPosition(ctx, tradeID); err == nil && trade != nil && trade.TradeID == tradeID {
 		result.ReleaseTxID = trade.PayoutTxID
 		result.Raw["state"] = trade.State
 		result.Raw["phase"] = trade.Phase

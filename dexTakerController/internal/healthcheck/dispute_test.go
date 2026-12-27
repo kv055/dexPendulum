@@ -35,7 +35,7 @@ type fakeRoboSatsOrders struct {
 	ref   string
 }
 
-func (f *fakeRoboSatsOrders) RoboSatsOrder(_ context.Context, ref string) (*robosats.Position, error) {
+func (f *fakeRoboSatsOrders) RoboSatsOrder(_ context.Context, _ uint, ref string) (*robosats.Position, error) {
 	f.calls++
 	f.ref = ref
 	return f.pos, f.err
@@ -258,7 +258,7 @@ func TestRoboSatsReleaseVerification(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			orders := &fakeRoboSatsOrders{pos: &robosats.Position{Status: tc.status, StatusMessage: "msg"}}
+			orders := &fakeRoboSatsOrders{pos: &robosats.Position{ID: "4242", IsSeller: true, IsTaker: true, Status: tc.status, StatusMessage: "msg"}}
 			notifier := &fakeAnomalyNotifier{enabled: true}
 			store := &fakeTransactionStore{}
 			reviews := &fakeReviewFlagger{}
@@ -314,7 +314,7 @@ func TestRoboSatsReleaseVerificationErrors(t *testing.T) {
 	}
 
 	store := &fakeTransactionStore{updateErr: errors.New("db down")}
-	h = &HealthChecker{repo: store, robosats: &fakeRoboSatsOrders{pos: &robosats.Position{Status: robosats.StatusSuccessfulTrade}}}
+	h = &HealthChecker{repo: store, robosats: &fakeRoboSatsOrders{pos: &robosats.Position{ID: "4242", IsSeller: true, IsTaker: true, Status: robosats.StatusSuccessfulTrade}}}
 	if err := h.verifyDexPositionReleased(context.Background(), tx); err == nil {
 		t.Fatal("expected persist error")
 	}
@@ -435,11 +435,11 @@ func TestRoboSatsPositionTakenEscalatesStaleFiatSentOnce(t *testing.T) {
 
 func TestVerifyBisqPositionReleasedBlocksAndAlertsOnDispute(t *testing.T) {
 	source := &fakeBisqPositionSource{trade: &bisq.Trade{
-		TradeID:          "bisq-disputed-1",
-		DisputeState:     "MEDIATION_REQUESTED",
-		TradePeriodState: "SECOND_HALF",
+		TradeID:           "trade-1",
+		DisputeState:      "MEDIATION_REQUESTED",
+		TradePeriodState:  "SECOND_HALF",
 		IsPayoutPublished: true,
-		PayoutTxID:       "payout-tx-should-not-complete",
+		PayoutTxID:        "payout-tx-should-not-complete",
 	}}
 	notifier := &fakeAnomalyNotifier{enabled: true}
 	reviews := &fakeReviewFlagger{}

@@ -80,11 +80,12 @@ func (ndf *NetworkDataFetcher) FetchAddressBalance(ctx context.Context, address 
 
 // TxStatus is a normalized on-chain transaction status from mempool.space.
 type TxStatus struct {
-	TxID          string `json:"txid"`
-	Confirmed     bool   `json:"confirmed"`
-	Confirmations int    `json:"confirmations"`
-	BlockHeight   int64  `json:"block_height,omitempty"`
-	StatusLabel   string `json:"status_label"`
+	InputTxIDs    []string `json:"-"`
+	TxID          string   `json:"txid"`
+	Confirmed     bool     `json:"confirmed"`
+	Confirmations int      `json:"confirmations"`
+	BlockHeight   int64    `json:"block_height,omitempty"`
+	StatusLabel   string   `json:"status_label"`
 }
 
 // FetchTransaction returns mempool/confirmation status for a Bitcoin txid.
@@ -119,6 +120,9 @@ func (ndf *NetworkDataFetcher) FetchTransaction(ctx context.Context, txid string
 	}
 
 	var payload struct {
+		Vin []struct {
+			TxID string `json:"txid"`
+		} `json:"vin"`
 		TxID   string `json:"txid"`
 		Status struct {
 			Confirmed   bool  `json:"confirmed"`
@@ -134,8 +138,11 @@ func (ndf *NetworkDataFetcher) FetchTransaction(ctx context.Context, txid string
 		Confirmed:   payload.Status.Confirmed,
 		BlockHeight: payload.Status.BlockHeight,
 	}
-	if status.TxID == "" {
-		status.TxID = txid
+	if !strings.EqualFold(status.TxID, txid) {
+		return nil, fmt.Errorf("bitcoin: response transaction ID does not match request")
+	}
+	for _, input := range payload.Vin {
+		status.InputTxIDs = append(status.InputTxIDs, input.TxID)
 	}
 
 	if !status.Confirmed {

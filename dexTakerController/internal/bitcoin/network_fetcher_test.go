@@ -32,7 +32,7 @@ func TestFetchTransactionMempool(t *testing.T) {
 func TestFetchTransactionConfirmed(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/tx/confirmed1", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"txid":"confirmed1","status":{"confirmed":true,"block_height":100}}`))
+		_, _ = w.Write([]byte(`{"txid":"confirmed1","vin":[{"txid":"deposit"}],"status":{"confirmed":true,"block_height":100}}`))
 	})
 	mux.HandleFunc("/api/blocks/tip/height", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`102`))
@@ -49,7 +49,7 @@ func TestFetchTransactionConfirmed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchTransaction: %v", err)
 	}
-	if status.StatusLabel != "confirmed" || status.Confirmations != 3 {
+	if status.StatusLabel != "confirmed" || status.Confirmations != 3 || len(status.InputTxIDs) != 1 || status.InputTxIDs[0] != "deposit" {
 		t.Fatalf("status: %+v", status)
 	}
 }
@@ -77,7 +77,7 @@ func TestFetchTransactionNotFound(t *testing.T) {
 func TestFetchTransactionFailsWhenTipHeightUnavailable(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/tx/confirmed1", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"txid":"confirmed1","status":{"confirmed":true,"block_height":100}}`))
+		_, _ = w.Write([]byte(`{"txid":"confirmed1","vin":[{"txid":"deposit"}],"status":{"confirmed":true,"block_height":100}}`))
 	})
 	mux.HandleFunc("/api/blocks/tip/height", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream down", http.StatusBadGateway)
@@ -93,5 +93,17 @@ func TestFetchTransactionFailsWhenTipHeightUnavailable(t *testing.T) {
 	status, err := ndf.FetchTransaction(context.Background(), "confirmed1")
 	if err == nil {
 		t.Fatalf("expected error when tip height fetch fails, got status=%+v", status)
+	}
+}
+
+func TestFetchTransactionRejectsUnboundResponse(t *testing.T) {
+	for _, payload := range []string{`{"txid":"wrong"}`, `{"status":{"confirmed":false}}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(payload)) }))
+		ndf := &NetworkDataFetcher{client: srv.Client(), userAgent: "test", baseURL: srv.URL}
+		_, err := ndf.FetchTransaction(t.Context(), "expected")
+		srv.Close()
+		if err == nil {
+			t.Fatalf("accepted %s", payload)
+		}
 	}
 }

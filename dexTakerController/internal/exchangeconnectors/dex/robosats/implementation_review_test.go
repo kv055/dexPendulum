@@ -34,11 +34,11 @@ func TestImplementationReviewSequentialFeeBudgets(t *testing.T) {
 	store := &memoryStore{}
 	w := &reviewFeeWallet{}
 	c := reviewCoordinator(&fakeOrderAPI{}, w, store)
-	s, _ := store.CreateRoboSatsSession(ctx, &Session{Request: reviewRequest(), Payments: map[string]*Payment{"bond": {Invoice: "bond", Hash: "bond", Status: "requested"}}})
+	s, _ := store.CreateRoboSatsSession(ctx, &Session{Request: reviewRequest(), Payments: map[string]*Payment{"bond": {Purpose: "bond", Invoice: "bond", Hash: "bond", Status: "requested"}}})
 	if err := c.submitPending(ctx, s); err != nil {
 		t.Fatal(err)
 	}
-	s.Payments["escrow"] = &Payment{Invoice: "escrow", Hash: "escrow", Status: "requested"}
+	s.Payments["escrow"] = &Payment{Purpose: "escrow", Invoice: "escrow", Hash: "escrow", Status: "requested"}
 	if err := c.submitPending(ctx, s); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestImplementationReviewTerminalStatusParksSession(t *testing.T) {
 	ctx := context.Background()
 	store := &memoryStore{}
 	req := reviewRequest()
-	_, err := store.CreateRoboSatsSession(ctx, &Session{Request: req, Phase: PhaseBondSubmitted, Payments: map[string]*Payment{"bond": {Invoice: "bond", Hash: "bond", Status: "IN_FLIGHT", Submitted: true}}})
+	_, err := store.CreateRoboSatsSession(ctx, &Session{Request: req, Phase: PhaseBondSubmitted, Payments: map[string]*Payment{"bond": {Purpose: "bond", Invoice: "bond", Hash: "bond", Status: "IN_FLIGHT", Submitted: true}}})
 	if err != nil {
 		t.Fatal(err)
 	}
