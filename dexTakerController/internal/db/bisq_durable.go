@@ -411,12 +411,18 @@ func (r *TransactionRepository) FinishBisqRun(ctx context.Context, l BisqLease) 
 	})
 }
 
-// ReleaseBisqPoolReservation clears the hedgeless LND pool reservation for a
-// Bisq-managed transaction once its BTC pool refill and security deposit return
-// have been verified restored.
-func (r *TransactionRepository) ReleaseBisqPoolReservation(ctx context.Context, transactionID uint) error {
-	return r.db.WithContext(ctx).Exec(
-		"DELETE FROM bisq_execution_reservations WHERE transaction_id=? AND resource='lnd-pool'",
-		transactionID,
-	).Error
+// RestoreBisqPool commits the verified snapshot and releases its reservation
+// together. A stale snapshot or failed deletion must leave both untouched.
+func (r *TransactionRepository) RestoreBisqPool(ctx context.Context, row *Transaction) error {
+	if row.Dex != DexBisq || row.BTCPoolRefillStatus != "restored" || row.TradeMode != "hedgeless_double_collateral" {
+		return errors.New("invalid Bisq pool restoration")
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		repo := *r
+		repo.db = tx
+		if err := repo.UpdateTransaction(row); err != nil {
+			return err
+		}
+		return tx.Exec("DELETE FROM bisq_execution_reservations WHERE transaction_id=? AND resource='lnd-pool'", row.ID).Error
+	})
 }

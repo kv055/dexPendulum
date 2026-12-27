@@ -1,6 +1,8 @@
 package db
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -134,4 +136,47 @@ func TestWalletGuardBetweenWorkerTicks(t *testing.T) {
 	check(false)
 	exec("UPDATE submarine_swaps SET state='completed'")
 	check(true)
+}
+
+func TestHedgelessSettlementUsesRefillCostForLossLimits(t *testing.T) {
+	r, _ := bisqPostgres(t)
+	setupReservationTables(t, r)
+	r.WithTradeLimits(TradeLimits{Enabled: true, MaxBTC: .001, MaxTrades24h: 10, MinProfitMinor: 10, MaxTradeLossCents: 100, MaxDailyLossCents: 500})
+	tx := Transaction{Direction: "bid", Dex: DexBisq, Status: StatusDexPositionReleased, FiatAmount: 50, FiatCurrency: "EUR", TradeMode: "hedgeless_double_collateral", TransactionComplete: true, BTCPoolRefillStatus: "restored",
+		BTCPoolRefillDetails: json.RawMessage(`{"attempts":[{"attempt":1,"spot":{"execution":{"filled_fiat":52,"filled_btc":0.0008}}}]}`)}
+	if err := r.CreateTransaction(&tx); err != nil {
+		t.Fatal(err)
+	}
+	var credit, debit, zero int64 = 5000, 4900, 0
+	in := SettlementInput{Reference: "trial-01", FiatCredit: &credit, SpotDebit: &debit, HedgeNet: &zero, InventoryNet: &zero, OtherFees: &zero, Reconciled: true}
+	if _, err := r.RecordSettlement(t.Context(), tx.ID, "operator", in); err == nil {
+		t.Fatal("understated refill cost was accepted")
+	}
+	debit = 5200
+	s, err := r.RecordSettlement(t.Context(), tx.ID, "operator", in)
+	if err != nil || s.Net != -200 {
+		t.Fatalf("settlement = %+v, %v", s, err)
+	}
+	if unlock, err := r.BeginTrade(t.Context(), .0005); err == nil {
+		unlock()
+		t.Fatal("new trade admitted above single-loss limit")
+	} else if !strings.Contains(err.Error(), "realized loss limit") {
+		t.Fatal(err)
+	}
+}
+
+func TestRecordedSpotDebitIncludesEveryFillAndEURFee(t *testing.T) {
+	tx := Transaction{FiatCurrency: "EUR", CexTransactionDetails: json.RawMessage(`{"spot":{"execution":{"filled_fiat":10,"fees":[{"asset":"EUR","amount":0.2}]}}}`),
+		BTCPoolRefillDetails: json.RawMessage(`{"attempts":[{"spot":{"execution":{"filled_fiat":40,"fees":[{"asset":"btc","amount":0.1},{"asset":"eur","amount":0.005}]}}},{"spot":{"execution":{"filled_fiat":1}}}]}`)}
+	if cents, err := recordedSpotDebit(&tx); err != nil || cents != 5121 {
+		t.Fatalf("debit=%d err=%v", cents, err)
+	}
+	tx.TradeMode = "hedgeless_double_collateral"
+	tx.Status = StatusDexPositionReleased
+	for _, raw := range []string{"", "null", "{", `{"attempts":[{}]}`, `{"attempts":[{"spot":{"execution":{"filled_fiat":-1}}}]}`} {
+		tx.BTCPoolRefillDetails = json.RawMessage(raw)
+		if _, err := recordedSpotDebit(&tx); err == nil {
+			t.Fatalf("accepted invalid refill: %q", raw)
+		}
+	}
 }

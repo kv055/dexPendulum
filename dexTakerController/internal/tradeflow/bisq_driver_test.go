@@ -130,7 +130,7 @@ func (c *fakeBisqChainSource) ProveFunding(_ context.Context, txid, address stri
 }
 
 func (c *fakeBisqChainSource) TransactionConfirmations(context.Context, string) (int, error) {
-	if c.confs > 0 {
+	if c.confs != 0 {
 		return c.confs, nil
 	}
 	return 1, nil
@@ -176,9 +176,9 @@ type poolReleaseFakeStore struct {
 	releasedPoolIDs []uint
 }
 
-func (s *poolReleaseFakeStore) ReleaseBisqPoolReservation(_ context.Context, id uint) error {
-	s.releasedPoolIDs = append(s.releasedPoolIDs, id)
-	return nil
+func (s *poolReleaseFakeStore) RestoreBisqPool(_ context.Context, tx *db.Transaction) error {
+	s.releasedPoolIDs = append(s.releasedPoolIDs, tx.ID)
+	return s.UpdateTransaction(tx)
 }
 
 func sampleBisqPlan() *db.BisqExecutionPlan {
@@ -270,7 +270,7 @@ func TestProductionBisqDriverHedgefullFullCycleAndReconciliation(t *testing.T) {
 		walletSats: 0,
 		takeTrade: &bisq.Trade{
 			TradeID: "bisq-trade-99", OfferID: "bisq-offer-1", TradeAmountSats: 1_000_000,
-			TradeVolume: "550.00 EUR", TradePrice: "55000.00", DepositTxID: "dep-1",
+			TradeVolume: "550.00 EUR", TradePrice: "55000.00", DepositTxID: strings.Repeat("c", 64),
 		},
 		counterparty: json.RawMessage(`{"iban":"DE89"}`),
 	}
@@ -390,9 +390,9 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 	chain := &fakeBisqChainSource{err: bitcoin.ErrFundingUnconfirmed}
 	daemon := &fakeBisqDaemon{
 		walletSats: 1_160_000,
-		takeTrade:  &bisq.Trade{TradeID: "bisq-hl-1", OfferID: "bisq-offer-2", TradeAmountSats: 1_000_000, TradeVolume: "550.00 EUR"},
+		takeTrade:  &bisq.Trade{TradeID: "bisq-hl-1", OfferID: "bisq-offer-2", TradeAmountSats: 1_000_000, TradeVolume: "550.00 EUR", DepositTxID: strings.Repeat("b", 64)},
 	}
-
+	daemon.foundTrade = daemon.takeTrade
 	tf := New(svc, store).WithHedgelessExecution(&fakeHedgelessDEX{}, wallet).WithChainConfirmationSource(chain)
 	driver := &ProductionBisqStepDriver{TF: tf, Bisq: daemon}
 	tf.WithBisqStepDriver(driver)
@@ -439,6 +439,24 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 	chain.err = nil
 	runStep(bisqActionTake)
 
+	// A confirmed take from an earlier process cannot authorize spending
+	// if the trade failed or was replaced while offline.
+	daemon.foundTrade.HasFailed = true
+	if step, err := tf.NextBisqStep(t.Context(), order, actions); err == nil || step != nil {
+		t.Fatal("failed trade authorized refill after restart")
+	}
+	daemon.foundTrade.HasFailed = false
+	daemon.foundTrade.TradeID = "another"
+	if step, err := tf.NextBisqStep(t.Context(), order, actions); err == nil || step != nil {
+		t.Fatal("different trade authorized refill after restart")
+	}
+	daemon.foundTrade.TradeID = "bisq-hl-1"
+	chain.confs = -1
+	if step, err := tf.NextBisqStep(t.Context(), order, actions); !errors.Is(err, ErrBisqWaiting) || step != nil {
+		t.Fatal("unconfirmed deposit authorized refill")
+	}
+	chain.confs = 1
+
 	// Refill fails on Binance -> MUST NOT error out bisqexec; instead isolate to BTCPoolRefillStatus=needs_review!
 	refillReceipt := runStep(bisqActionRefillPool)
 	if !strings.Contains(string(refillReceipt), `"status":"needs_review"`) {
@@ -455,7 +473,17 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 	// Post-take BisqManaged rows must advance refill via RefillWorker and release the lnd-pool reservation when restored.
 	got.Status = db.StatusDexPositionReleased
 	got.BTCPoolRefillStatus = refillAwaitingDeposit
-	got.BTCPoolRefillDetails = json.RawMessage(`{"lnd_address":"bc1qlnd","security_deposit_return":{"status":"initiated","txid":"dep-return-tx"}}`)
+	// Model an independently reconciled fill, withdrawal and deposit.
+	amount := preRec.PlannedBuyBTC
+	spot, err := baseSvc.MarketBuyBTCForRefill(t.Context(), amount, pretrade.Params{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.wdStatus = &cexaccount.WithdrawalStatus{Provider: "binance", WithdrawalID: "wd", Address: "bc1qlnd", CexStatus: "completed", TxHash: "refill-tx"}
+	got.BTCPoolRefillDetails, _ = json.Marshal(refillDetails{LNDAddress: "bc1qlnd",
+		Attempts:              []refillAttempt{{Attempt: 1, RequestedBTC: amount, Spot: spot, Withdrawal: &WithdrawalResult{Provider: "binance", WithdrawalID: "wd", WalletAddress: "bc1qlnd", AmountBTC: amount}}},
+		SecurityDepositReturn: &securityDepositReturnDetails{Status: "initiated", Method: "bisq_withdraw_funds", Memo: "hedgeless-deposit-return-1", Destination: "bc1qlnd", TxID: "dep-return-tx"}})
+	tf.WithChainConfirmationSource(confirmedChain{})
 	_ = store.UpdateTransaction(got)
 	if err := tf.advanceRefill(context.Background(), got); err != nil {
 		t.Fatalf("advanceRefill post-take BisqManaged: %v", err)
@@ -552,3 +580,52 @@ func TestBisqFundingNeverFallsBackToEstimatedSend(t *testing.T) {
 // Both the fee-capped send and the read-only recovery method must survive
 // the production wallet adapter.
 var _ preparedFundingSender = dexrelay.LNDAdapter{}
+
+func TestBisqTakeRejectsUnsafeDaemonRepliesAndRecovery(t *testing.T) {
+	plan := sampleBisqPlan()
+	order := hedgelessOrder("bisq")
+	order.BisqPlan = plan
+	order.BTCAmount = .01
+	store := newFakeStore()
+	tx := &db.Transaction{Dex: db.DexBisq, Status: db.StatusHedgelessTradeStarted}
+	if err := store.CreateTransaction(tx); err != nil {
+		t.Fatal(err)
+	}
+	order.TransactionID = tx.ID
+	daemon := &fakeBisqDaemon{}
+	svc := hedgelessService()
+	driver := &ProductionBisqStepDriver{TF: New(svc, store), Bisq: daemon}
+	step, err := driver.bisqTakeStep(order, plan, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*bisq.Trade){
+		"failed before broadcast": func(tr *bisq.Trade) { tr.HasFailed = true; tr.DepositTxID = "" },
+		"failed after broadcast":  func(tr *bisq.Trade) { tr.HasFailed = true },
+		"error":                   func(tr *bisq.Trade) { tr.ErrorMessage = "failed" },
+		"dispute":                 func(tr *bisq.Trade) { tr.DisputeState = "MEDIATION_REQUESTED" },
+		"closed":                  func(tr *bisq.Trade) { tr.IsCompleted = true },
+		"offer":                   func(tr *bisq.Trade) { tr.OfferID = "other" },
+		"no amount":               func(tr *bisq.Trade) { tr.TradeAmountSats = 0 },
+		"below minimum":           func(tr *bisq.Trade) { tr.TradeVolume = "549.99 EUR" },
+		"wrong currency":          func(tr *bisq.Trade) { tr.TradeVolume = "550.00 USD" },
+		"no volume":               func(tr *bisq.Trade) { tr.TradeVolume = "" },
+		"no deposit":              func(tr *bisq.Trade) { tr.DepositTxID = "" },
+		"bad deposit":             func(tr *bisq.Trade) { tr.DepositTxID = "invalid" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr := &bisq.Trade{TradeID: "trade", OfferID: order.OfferID, TradeAmountSats: plan.TradeAmountSats, TradeVolume: plan.Volume, DepositTxID: strings.Repeat("a", 64)}
+			mutate(tr)
+			daemon.takeTrade, daemon.foundTrade = tr, tr
+			if receipt, err := step.Perform(t.Context(), "take"); err == nil || receipt != nil {
+				t.Fatalf("unsafe take receipt %s", receipt)
+			}
+			if receipt, err := step.Reconcile(t.Context(), db.BisqAction{State: "intent"}); err == nil || receipt != nil {
+				t.Fatalf("unsafe recovered receipt %s", receipt)
+			}
+			if store.only(t).CexBitcoinAmount != 0 || svc.refillCalls != 0 || svc.withdrawCallCount != 0 {
+				t.Fatal("failed trade advanced")
+			}
+		})
+	}
+}

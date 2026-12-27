@@ -2,6 +2,7 @@ package tradeflow
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -230,7 +231,7 @@ func (d *ProductionBisqStepDriver) nextHedgeless(ctx context.Context, order Orde
 		return nil, fmt.Errorf("bisq: unreadable LND funding receipt")
 	}
 
-	_, takeConfirmed := confirmedAction(byKind, bisqActionTake)
+	take, takeConfirmed := confirmedAction(byKind, bisqActionTake)
 	if !takeConfirmed {
 		// If a take intent is already recorded, skip funding wait and let
 		// bisqexec reconcile the recorded take directly.
@@ -248,6 +249,38 @@ func (d *ProductionBisqStepDriver) nextHedgeless(ctx context.Context, order Orde
 
 	_, refillConfirmed := confirmedAction(byKind, bisqActionRefillPool)
 	if !refillConfirmed {
+		// A persisted take may predate these checks or have failed since the
+		// last worker pass. Recheck before a new buy, never before reconciling
+		// a refill that may already have spent funds.
+		if _, started := byKind[bisqActionRefillPool]; !started {
+			var receipt struct {
+				TradeID     string `json:"trade_id"`
+				DepositTxID string `json:"deposit_tx_id"`
+			}
+			if err := json.Unmarshal(take.Receipt, &receipt); err != nil || receipt.TradeID == "" || receipt.DepositTxID == "" {
+				return nil, errors.New("bisq: missing funded take receipt")
+			}
+			active, err := d.Bisq.FindTradeByOfferID(ctx, order.OfferID)
+			if err != nil {
+				return nil, err
+			}
+			if active == nil || active.TradeID != receipt.TradeID || active.DepositTxID != receipt.DepositTxID {
+				return nil, errors.New("bisq: open trade no longer matches take receipt")
+			}
+			if _, err := validateBisqTake(order, plan, active); err != nil {
+				return nil, err
+			}
+			confirmations, err := d.TF.chainSource.TransactionConfirmations(ctx, active.DepositTxID)
+			if err != nil {
+				return nil, fmt.Errorf("bisq: verify escrow deposit: %w", err)
+			}
+			if !db.WithdrawalConfirmationsMet(confirmations) {
+				if !time.Now().Before(plan.DeadlineAt) {
+					return nil, errors.New("bisq: escrow deposit still unconfirmed at deadline")
+				}
+				return nil, ErrBisqWaiting
+			}
+		}
 		return d.hedgelessRefillStep(order, pre)
 	}
 
@@ -1081,6 +1114,32 @@ func (d *ProductionBisqStepDriver) verifyCexWithdrawalConfirmed(ctx context.Cont
 	return true, nil
 }
 
+// validateBisqTake applies the same checks to direct replies and crash recovery.
+// The quote alone is never evidence that Bisq actually accepted the sale.
+func validateBisqTake(order Order, plan *db.BisqExecutionPlan, trade *bisq.Trade) (float64, error) {
+	if trade == nil || strings.TrimSpace(trade.TradeID) == "" || order.OfferID == "" || trade.OfferID != order.OfferID {
+		return 0, errors.New("bisq: take does not identify the expected offer and trade")
+	}
+	if trade.HasFailed || strings.TrimSpace(trade.ErrorMessage) != "" || trade.InDispute() || trade.IsCompleted || trade.PayoutPublished() || trade.TradePeriodOver() {
+		return 0, errors.New("bisq: failed, disputed, expired or closed trade requires review")
+	}
+	if trade.TradeAmountSats == 0 || trade.TradeAmountSats != plan.TradeAmountSats {
+		return 0, fmt.Errorf("bisq: taken amount %d sats does not match confirmed %d sats", trade.TradeAmountSats, plan.TradeAmountSats)
+	}
+	volume := parseBisqVolumeAsLong(trade.TradeVolume)
+	fields := strings.Fields(trade.TradeVolume)
+	if volume <= 0 || volume < plan.MinVolumeAsLong || len(fields) > 2 || (len(fields) == 2 && !strings.EqualFold(fields[1], order.FiatCurrency)) {
+		return 0, errors.New("bisq: missing or mismatched trade volume")
+	}
+	if trade.DepositTxID == "" {
+		return 0, ErrBisqWaiting
+	}
+	if _, err := hex.DecodeString(trade.DepositTxID); err != nil || len(trade.DepositTxID) != 64 {
+		return 0, errors.New("bisq: invalid escrow deposit transaction ID")
+	}
+	return bisq.FiatAmountFromVolumeAsLong(volume), nil
+}
+
 func (d *ProductionBisqStepDriver) bisqTakeStep(order Order, plan *db.BisqExecutionPlan, hedgeless bool) (*BisqStep, error) {
 	req, err := json.Marshal(map[string]any{
 		"offer_id":              order.OfferID,
@@ -1093,15 +1152,9 @@ func (d *ProductionBisqStepDriver) bisqTakeStep(order Order, plan *db.BisqExecut
 		return nil, err
 	}
 	buildReceipt := func(ctx context.Context, trade *bisq.Trade) (json.RawMessage, error) {
-		if trade == nil || strings.TrimSpace(trade.TradeID) == "" {
-			return nil, errors.New("bisq: take returned no trade identity")
-		}
-		if trade.TradeAmountSats > 0 && trade.TradeAmountSats != plan.TradeAmountSats {
-			return nil, fmt.Errorf("bisq: taken amount %d sats does not match confirmed %d sats", trade.TradeAmountSats, plan.TradeAmountSats)
-		}
-		fiatAmount := bisq.FiatAmountFromVolumeAsLong(parseBisqVolumeAsLong(trade.TradeVolume))
-		if fiatAmount <= 0 {
-			fiatAmount = plan.FiatAmount
+		fiatAmount, err := validateBisqTake(order, plan, trade)
+		if err != nil {
+			return nil, err
 		}
 		execution := map[string]any{
 			"exchange":           "bisq",
@@ -1126,7 +1179,7 @@ func (d *ProductionBisqStepDriver) bisqTakeStep(order Order, plan *db.BisqExecut
 		} else if raw, err := d.Bisq.GetCounterpartyPayment(ctx, trade.TradeID); err == nil && len(raw) > 0 {
 			counterparty = raw
 		}
-		_ = mutateRow(d.TF.store, order.TransactionID, func(tx *db.Transaction) {
+		if err := mutateRow(d.TF.store, order.TransactionID, func(tx *db.Transaction) {
 			if len(counterparty) > 0 && len(tx.CounterpartyPaymentInfo) == 0 {
 				tx.CounterpartyPaymentInfo = counterparty
 			}
@@ -1144,7 +1197,9 @@ func (d *ProductionBisqStepDriver) bisqTakeStep(order Order, plan *db.BisqExecut
 					tx.CexToDexWithdrawalTxDetails = relay
 				}
 			}
-		})
+		}); err != nil {
+			return nil, fmt.Errorf("bisq: persist take evidence: %w", err)
+		}
 		return json.Marshal(execution)
 	}
 	return &BisqStep{

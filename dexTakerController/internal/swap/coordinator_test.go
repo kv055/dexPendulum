@@ -2,6 +2,7 @@ package swap
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -138,5 +139,36 @@ func TestRecoveryNeverCreatesOrFunds(t *testing.T) {
 	}
 	if p.creates != 0 || w.calls != 0 {
 		t.Fatalf("recovery created=%d funded=%d", p.creates, w.calls)
+	}
+}
+
+type failedFundingStore struct {
+	*fakeStore
+	lookupErr, claimErr error
+}
+
+func (s failedFundingStore) Incomplete(context.Context) ([]Record, error) {
+	return s.incomplete, s.lookupErr
+}
+func (s failedFundingStore) MarkFundingPending(context.Context, string) error {
+	return s.claimErr
+}
+
+func TestSwapUncertainFundingNeverBroadcastsOrReleases(t *testing.T) {
+	failure := errors.New("database unavailable")
+	for _, tc := range []struct {
+		stage               string
+		lookupErr, claimErr error
+	}{{"lookup", failure, nil}, {"funding_claim", nil, failure}} {
+		t.Run(tc.stage, func(t *testing.T) {
+			p, w := &fakeProvider{}, &fakeWallet{}
+			s := failedFundingStore{&fakeStore{reserved: true}, tc.lookupErr, tc.claimErr}
+			c := Coordinator{Provider: p, Wallet: w, Store: s, Sealer: fakeSealer{}, MaxFeeSat: 100, MaxFeePPM: 50000}
+			_, err := c.Execute(t.Context(), "relay-trade-9", 9, 1000, 2000, 1000, 2000, 2000)
+			var execErr *ExecutionError
+			if !errors.Is(err, failure) || !errors.As(err, &execErr) || execErr.Stage != tc.stage || !execErr.FundsMayHaveMoved || w.calls != 0 || s.released != 0 || (tc.lookupErr != nil && p.creates != 0) {
+				t.Fatalf("unsafe %s: err=%v wallet=%d releases=%d creates=%d", tc.stage, err, w.calls, s.released, p.creates)
+			}
+		})
 	}
 }

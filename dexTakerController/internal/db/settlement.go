@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strings"
 )
 
@@ -50,23 +51,80 @@ func (in SettlementInput) calculate(tx *Transaction, operator string) (Settlemen
 			return Settlement{}, errors.New("credit disagrees with settled EUR sale")
 		}
 	}
-	if strings.EqualFold(tx.FiatCurrency, "EUR") {
-		var receipt struct {
-			Spot struct {
-				Execution struct {
-					Filled float64 `json:"filled_fiat"`
-				} `json:"execution"`
-			} `json:"spot"`
+	if strings.EqualFold(strings.TrimSpace(tx.FiatCurrency), "EUR") {
+		minimum, err := recordedSpotDebit(tx)
+		if err != nil {
+			return Settlement{}, err
 		}
-		if len(tx.CexTransactionDetails) > 0 && json.Unmarshal(tx.CexTransactionDetails, &receipt) != nil {
-			return Settlement{}, errors.New("cannot verify stored spot receipt")
-		}
-		if int64(math.Round(receipt.Spot.Execution.Filled*100)) > *in.SpotDebit {
-			return Settlement{}, errors.New("debit below recorded spot cost")
+		if *in.SpotDebit < minimum {
+			return Settlement{}, errors.New("debit below recorded spot cost including EUR commission")
 		}
 	}
 	net := *in.FiatCredit - *in.SpotDebit + *in.HedgeNet + *in.InventoryNet - *in.OtherFees
 	return Settlement{in, operator, net}, nil
+}
+
+// The normal CEX purchase and each hedgeless replacement store the same
+// spot receipt under different envelopes. FilledFiat excludes commission.
+type settlementPurchase struct {
+	Spot *struct {
+		Execution *struct {
+			Filled json.Number `json:"filled_fiat"`
+			Fees   []struct {
+				Asset  string      `json:"asset"`
+				Amount json.Number `json:"amount"`
+			} `json:"fees"`
+		} `json:"execution"`
+	} `json:"spot"`
+}
+
+func recordedSpotDebit(tx *Transaction) (int64, error) {
+	var primary settlementPurchase
+	var refill struct {
+		Attempts []settlementPurchase `json:"attempts"`
+	}
+	if len(tx.CexTransactionDetails) > 0 && json.Unmarshal(tx.CexTransactionDetails, &primary) != nil {
+		return 0, errors.New("cannot verify stored spot receipt")
+	}
+	if len(tx.BTCPoolRefillDetails) > 0 && json.Unmarshal(tx.BTCPoolRefillDetails, &refill) != nil {
+		return 0, errors.New("cannot verify stored refill receipts")
+	}
+	if tx.TradeMode == "hedgeless_double_collateral" && tx.Status == StatusDexPositionReleased && len(refill.Attempts) == 0 {
+		return 0, errors.New("released hedgeless sale lacks refill evidence")
+	}
+	purchases := refill.Attempts
+	if primary.Spot != nil {
+		purchases = append(purchases, primary)
+	}
+	// Sum the exchange decimals exactly and round once to statement cents.
+	total := new(big.Rat)
+	for _, purchase := range purchases {
+		if purchase.Spot == nil || purchase.Spot.Execution == nil {
+			return 0, errors.New("missing spot execution receipt")
+		}
+		exec := purchase.Spot.Execution
+		fill, ok := new(big.Rat).SetString(exec.Filled.String())
+		if !ok || fill.Sign() <= 0 {
+			return 0, errors.New("invalid recorded spot cost")
+		}
+		total.Add(total, fill)
+		for _, fee := range exec.Fees {
+			amount, ok := new(big.Rat).SetString(fee.Amount.String())
+			if !ok || amount.Sign() < 0 || strings.TrimSpace(fee.Asset) == "" {
+				return 0, errors.New("invalid recorded spot commission")
+			}
+			if strings.EqualFold(strings.TrimSpace(fee.Asset), "EUR") {
+				total.Add(total, amount)
+			}
+		}
+	}
+	total.Mul(total, big.NewRat(100, 1))
+	total.Add(total, big.NewRat(1, 2))
+	cents := new(big.Int).Quo(total.Num(), total.Denom())
+	if !cents.IsInt64() {
+		return 0, errors.New("recorded spot cost exceeds settlement range")
+	}
+	return cents.Int64(), nil
 }
 
 // RecordSettlement never releases a reservation, marks a trade complete, or
