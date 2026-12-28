@@ -11,6 +11,12 @@ if [[ "$branch_checkout" != "1" ]]; then
 	exit 0
 fi
 
+# Linked worktrees share the Compose project name with the main checkout, so a
+# rebuild from one would replace the main checkout's running dev stack.
+if [[ "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" ]]; then
+	exit 0
+fi
+
 root_dir=$(git rev-parse --show-toplevel)
 compose_file="$root_dir/docker-compose.yml"
 
@@ -68,42 +74,21 @@ add_all_buildable_services() {
 	done
 }
 
-mapfile -t changed_paths < <(git diff --name-only "$old_revision" "$new_revision")
-for path in "${changed_paths[@]}"; do
-	case "$path" in
-		docker-compose.yml|docker-compose.override.yml|.gitmodules)
-			add_all_buildable_services
-			;;
-		commons/*)
-			add_service unified-api
-			add_service unified-snapshot
-			add_service taker-controller
-			add_service fiat-controller
-			add_service dexmonitor
-			;;
-		dexUnifiedApi/Dockerfile.tor)
-			add_service tor
-			;;
-		dexUnifiedApi|dexUnifiedApi/*)
-			add_service unified-api
-			add_service unified-snapshot
-			;;
-		dexMonitor|dexMonitor/*)
-			add_service dexmonitor
-			;;
-		dexTakerController|dexTakerController/*)
-			add_service taker-controller
-			;;
-		dexFiatController|dexFiatController/*)
-			add_service fiat-controller
-			;;
-		# Files outside known build inputs may still affect a Docker context or
-		# Compose behavior. Prefer a safe rebuild over a stale running image.
-		*)
-			add_all_buildable_services
-			;;
-	esac
-done
+# Same image-input map as CI and the VPS deploy, so docs, tests and other
+# services' folders do not trigger a rebuild.
+source "$root_dir/scripts/image-service-inputs.sh"
+
+cd "$root_dir"
+if parent_paths_changed "$old_revision" "$new_revision" \
+	docker-compose.yml docker-compose.override.yml; then
+	add_all_buildable_services
+else
+	for service in "${dev_services[@]}"; do
+		if image_service_inputs_changed "$service" "$old_revision" "$new_revision"; then
+			add_service "$service"
+		fi
+	done
+fi
 
 if ((${#affected_services[@]} == 0)); then
 	echo "dev-server: branch checkout changed no running dev service inputs"

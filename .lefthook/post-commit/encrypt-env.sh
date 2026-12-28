@@ -15,6 +15,7 @@ PROJECT_ROOT=$(git rev-parse --show-toplevel)
 GIT_DIR=$(git rev-parse --absolute-git-dir)
 VALIDATOR="$PROJECT_ROOT/scripts/validate-env-contract.sh"
 updated=()
+updated_files=()
 
 # encrypt_env <folder> <label> <hash file>
 encrypt_env() {
@@ -22,6 +23,11 @@ encrypt_env() {
   local -a removed_keys
   [[ -f "$PROJECT_ROOT/$dir/.env" ]] || return 0
   cd "$PROJECT_ROOT/$dir"
+
+  current=$(sha256sum .env | awk '{print $1}')
+  if [[ -f "$hash_file" && "$(cat "$hash_file")" == "$current" ]]; then
+    return 0 # .env has not changed, skip encryption
+  fi
 
   if [[ "$dir" == . && -x "$VALIDATOR" ]]; then
     "$VALIDATOR" file root values .env
@@ -45,11 +51,6 @@ encrypt_env() {
     fi
   fi
 
-  current=$(sha256sum .env | awk '{print $1}')
-  if [[ -f "$hash_file" && "$(cat "$hash_file")" == "$current" ]]; then
-    return 0 # .env has not changed, skip encryption
-  fi
-
   # Preserve the existing keypair across the cp. Plain `cp .env .env.enc` wipes the
   # DOTENV_PUBLIC_KEY_ENC header, so `dotenvx encrypt` would mint a BRAND-NEW keypair
   # on every .env change — and the new private key only ever lands in the gitignored
@@ -66,6 +67,7 @@ encrypt_env() {
   echo "$current" > "$hash_file"
   git add .env.enc
   updated+=("$label")
+  updated_files+=("$dir/.env.enc")
 }
 
 encrypt_env . "$(basename "$PROJECT_ROOT")" "$GIT_DIR/env.hash"
@@ -76,5 +78,6 @@ done
 cd "$PROJECT_ROOT"
 ((${#updated[@]})) || exit 0
 # Re-encrypting unchanged values can produce identical files.
-git diff --cached --quiet -- '*.env.enc' '.env.enc' && exit 0
-git commit -m ".env values update ${updated[*]}"
+git diff --cached --quiet -- "${updated_files[@]}" && exit 0
+# Name the paths so other staged work in the monorepo stays out of this commit.
+git commit -m ".env values update ${updated[*]}" -- "${updated_files[@]}"

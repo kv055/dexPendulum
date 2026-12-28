@@ -263,9 +263,13 @@ mkdir -p "$HOME/.local/bin"
 # dotenvx — encrypts/decrypts .env files
 curl -sfS "https://dotenvx.sh?directory=$HOME/.local/bin" | sh
 
-# lefthook — git hook manager
-curl -sL "https://github.com/evilmartians/lefthook/releases/latest/download/lefthook_Linux_x86_64" \
-  -o "$HOME/.local/bin/lefthook" && chmod +x "$HOME/.local/bin/lefthook"
+# lefthook 2.3.3 — git hook manager (Linux x64)
+curl -fsSL "https://github.com/evilmartians/lefthook/releases/download/v2.3.3/lefthook_2.3.3_Linux_x86_64" \
+  -o /tmp/lefthook_2.3.3
+printf '%s  %s\n' \
+  '4c3fe083094aac832cd739a7bc66db729d176c4094b5a6440de122634504d7d7' \
+  '/tmp/lefthook_2.3.3' | sha256sum -c -
+install -m 755 /tmp/lefthook_2.3.3 "$HOME/.local/bin/lefthook"
 
 # Gitleaks 8.30.1 — scans staged content for recognizable secrets (Linux x64)
 curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" \
@@ -285,19 +289,21 @@ lefthook install
 
 The repository also installs a `post-checkout` hook. When the local dev
 stack is already running, checking out another branch compares the old and new
-commits and rebuilds only the affected dev services. It does nothing when the
-dev stack is stopped. Re-run `lefthook install` after pulling this hook change.
+commits and rebuilds only the dev services whose image inputs changed, using the
+same map as CI (`scripts/image-service-inputs.sh`). It does nothing when the dev
+stack is stopped, or in a linked worktree (which shares the main checkout's
+Compose project).
 
 **Secret protection before every commit:**
 
-Each repository's `pre-commit` hook inspects added, modified, and renamed staged
+The `pre-commit` hook inspects added, modified, and renamed staged
 paths. It rejects plaintext dotenv names (`.env` and every `.env.*` variant)
 unless the filename ends in `.enc` or `.example`. For example, `.env.enc`,
 `.env.example`, `.env.production.enc`, and `.env.vps.example` are allowed;
 `.env`, `.env.local`, and `.env.production` are rejected.
 
 After the filename check, the hook runs
-`gitleaks git --pre-commit --staged --redact` with that repository's
+`gitleaks git --pre-commit --staged --redact` with the root
 `.gitleaks.toml`. Recognizable secrets in any other staged file block the
 commit, and values are redacted from output. Encrypted dotenv files and dotenv
 templates are excluded from content scanning. The hook fails closed with an
@@ -308,12 +314,13 @@ plaintext file local, and commit its encrypted `.env.enc` counterpart.
 
 **Encryption after every commit:**
 
-The `post-commit` hook defined in each repo's [`lefthook.yml`](../lefthook.yml) runs `.lefthook/post-commit/encrypt-env.sh` automatically after every commit. It:
+The `post-commit` hook defined in [`lefthook.yml`](../lefthook.yml) runs `.lefthook/post-commit/encrypt-env.sh` automatically after every commit. It handles the root `.env` and one `.env` per service folder:
 
 1. Skips if the commit message starts with `.env values update` (loop guard).
-2. Skips if no `.env` file exists in the repo root.
-3. Copies `.env` → `.env.enc` and encrypts the copy in-place with `dotenvx encrypt -f .env.enc`.
-4. Stages `.env.enc` and creates a follow-up commit: `.env values update <reponame>`.
+2. Skips each folder that has no `.env`, or whose `.env` is unchanged since the last run (hashes live in `.git/env*.hash`).
+3. Refuses if `.env` lacks a key that `.env.enc` has (`ALLOW_ENV_KEY_REMOVAL=1` overrides).
+4. Copies `.env` → `.env.enc` and encrypts the copy in-place with `dotenvx encrypt -f .env.enc`.
+5. Commits the changed `.env.enc` files as one follow-up commit: `.env values update <folders>`.
 
 The original `.env` is never modified. The private key is written to `.env.keys` (gitignored). Only `.env.enc` is committed.
 
