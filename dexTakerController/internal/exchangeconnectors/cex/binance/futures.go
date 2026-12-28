@@ -446,7 +446,9 @@ func (c *FuturesClient) currentPosition(ctx context.Context, beforeBuy bool) (ce
 		return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures position risk: %w", err)
 	}
 	update := cex.HedgePositionUpdate{Venue: "binance_futures", Instrument: sym, Side: "flat", Currency: currency, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Connected: true}
-	if beforeBuy && resp.Data.Items == nil {
+	// V3 can return [] for a flat symbol. A missing array or data for a
+	// different instrument cannot prove that a short has been closed.
+	if resp.Data.Items == nil {
 		return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures: missing position risk for %s", sym)
 	}
 	var netAmount float64
@@ -455,10 +457,7 @@ func (c *FuturesClient) currentPosition(ctx context.Context, beforeBuy bool) (ce
 	hasShort := false
 	for _, row := range resp.Data.Items {
 		if !strings.EqualFold(row.GetSymbol(), sym) {
-			if beforeBuy {
-				return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures: unexpected position symbol for %s", sym)
-			}
-			continue
+			return cex.HedgePositionUpdate{}, fmt.Errorf("binance futures: unexpected position symbol for %s", sym)
 		}
 		if beforeBuy {
 			margin, err := strconv.ParseFloat(row.GetOpenOrderInitialMargin(), 64)

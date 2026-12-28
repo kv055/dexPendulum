@@ -1451,3 +1451,12 @@ func (*fakeService) PreviewSpotBuy(context.Context, float64, pretrade.Params) er
 func (*fakeService) CheckHedgeSize(context.Context, string, string, float64, float64, float64) error {
 	return nil
 }
+
+func TestFirstSpotRechecksNewlyPersistedAdmission(t *testing.T) {
+	store := &roboMemory{fakeStore: newFakeStore(), firstSpendErr: db.ErrNewTradesPaused}
+	svc := happyFake()
+	_, err := New(svc, store).Run(t.Context(), persistOrder())
+	if !errors.Is(err, db.ErrNewTradesPaused) || !errors.Is(err, cexaccount.ErrSpotNotSubmitted) || !store.only(t).TransactionComplete || svc.spotCallCount+svc.hedgeCallCount+svc.withdrawCallCount != 0 {
+		t.Fatalf("first buy did not retire safely: %v", err)
+	}
+}

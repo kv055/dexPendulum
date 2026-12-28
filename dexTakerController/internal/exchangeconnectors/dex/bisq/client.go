@@ -1042,17 +1042,13 @@ func (c *Client) RemoveWalletPassword(ctx context.Context, password string) erro
 	return c.invoke(ctx, "/io.bisq.protobuffer.Wallets/RemoveWalletPassword", req, resp)
 }
 
-// EnsureWalletUnencrypted enforces the deployment policy that the bisq daemon wallet
-// stays unencrypted: encryption only adds failure modes for automated trading, and the
-// headless daemon has no UI to re-enter it. It probes the wallet with UnlockWallet —
-// the daemon answers "wallet is not encrypted with a password" when already clean —
-// and permanently strips the encryption via RemoveWalletPassword when the password
-// unlocks it. Returns removed=true when encryption was found and removed.
+// EnsureWalletUnencrypted permanently removes wallet encryption if the
+// supplied password unlocks it. Call only with explicit operator consent.
 func (c *Client) EnsureWalletUnencrypted(ctx context.Context, password string) (bool, error) {
 	err := c.UnlockWallet(ctx, password, 10)
 	if err == nil {
 		if err := c.RemoveWalletPassword(ctx, password); err != nil {
-			return true, fmt.Errorf("remove wallet password: %w", err)
+			return false, fmt.Errorf("remove wallet password: %w", err)
 		}
 		return true, nil
 	}

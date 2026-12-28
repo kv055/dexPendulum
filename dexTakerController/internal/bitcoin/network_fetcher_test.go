@@ -107,3 +107,33 @@ func TestFetchTransactionRejectsUnboundResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestTransactionConfirmationsRequireMinedHeight(t *testing.T) {
+	for _, tc := range []struct {
+		name, field string
+		want        int
+	}{
+		{"absent", "", 0},
+		{"null", `,"block_height":null`, 0},
+		{"zero", `,"block_height":0`, 0},
+		{"negative", `,"block_height":-1`, 0},
+		{"future", `,"block_height":900001`, 0},
+		{"tip", `,"block_height":900000`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/blocks/tip/height" {
+					_, _ = w.Write([]byte("900000"))
+					return
+				}
+				_, _ = w.Write([]byte(`{"txid":"abc","status":{"confirmed":true` + tc.field + `}}`))
+			}))
+			defer srv.Close()
+			ndf := NetworkDataFetcher{client: srv.Client(), baseURL: srv.URL}
+			got, err := ndf.TransactionConfirmations(t.Context(), "abc")
+			if got != tc.want || (err != nil) != (tc.want == 0) {
+				t.Fatalf("confirmations=%d err=%v", got, err)
+			}
+		})
+	}
+}

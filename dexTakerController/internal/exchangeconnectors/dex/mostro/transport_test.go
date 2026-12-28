@@ -159,3 +159,85 @@ func TestRelayOpenSkipsUnreachableDeadRelayWhenHealthyRelayEOSEs(t *testing.T) {
 		t.Fatalf("events=%+v, want [%s]", events, e.ID)
 	}
 }
+
+func TestRelayPublishRequiresMatchingAckAndPreservesLiveEvents(t *testing.T) {
+	for _, mode := range []string{"accepted", "rejected", "disconnected"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			e := nostr.Event{Kind: 14, CreatedAt: nostr.Now(), Content: "test"}
+			if err := e.Sign(nostr.GeneratePrivateKey()); err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				_, req, err := c.Read(ctx)
+				if err != nil {
+					return
+				}
+				var subscription nostr.ReqEnvelope
+				if err := subscription.FromJSON(string(req)); err != nil || len(subscription.Filters) != 1 {
+					t.Errorf("bad subscription: %s", req)
+					return
+				}
+				send := func(v any) {
+					raw, _ := json.Marshal(v)
+					if err := c.Write(ctx, websocket.MessageText, raw); err != nil {
+						t.Error(err)
+					}
+				}
+				send([]any{"EOSE", subscription.SubscriptionID})
+				_, raw, err := c.Read(ctx)
+				if err != nil {
+					return
+				}
+				var publication nostr.EventEnvelope
+				if err := publication.FromJSON(string(raw)); err != nil || publication.ID != e.ID || publication.SubscriptionID != nil {
+					t.Errorf("unexpected publication: %s", raw)
+					return
+				}
+				send([]any{"OK", "unrelated", true, ""})
+				if mode == "disconnected" {
+					return
+				}
+				send([]any{"EVENT", subscription.SubscriptionID, e})
+				send([]any{"OK", e.ID, mode == "accepted", "test result"})
+				_, _, _ = c.Read(ctx)
+			}))
+			defer srv.Close()
+			transport := RelayTransport{Relays: []string{"ws" + strings.TrimPrefix(srv.URL, "http")}}
+			conn, err := transport.Open(ctx, nostr.Filter{Kinds: []int{14}, Limit: 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			err = conn.Publish(ctx, e)
+			if (err == nil) != (mode == "accepted") || ctx.Err() != nil {
+				t.Fatalf("publish err=%v ctx=%v", err, ctx.Err())
+			}
+			if mode != "disconnected" {
+				select {
+				case live := <-conn.Events():
+					if live.ID != e.ID {
+						t.Fatal("missing live response")
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			conn.Close()
+			select {
+			case _, ok := <-conn.Events():
+				if ok {
+					t.Fatal("unexpected event")
+				}
+			case <-ctx.Done():
+				t.Fatal("reader failed to stop")
+			}
+		})
+	}
+}

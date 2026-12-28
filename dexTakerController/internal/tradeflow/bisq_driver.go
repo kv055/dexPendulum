@@ -270,12 +270,16 @@ func (d *ProductionBisqStepDriver) nextHedgeless(ctx context.Context, order Orde
 				return nil, err
 			}
 			confirmations, err := d.TF.chainSource.TransactionConfirmations(ctx, active.DepositTxID)
-			if err != nil {
-				return nil, fmt.Errorf("bisq: verify escrow deposit: %w", err)
-			}
-			if !db.WithdrawalConfirmationsMet(confirmations) {
-				if !time.Now().Before(plan.DeadlineAt) {
-					return nil, errors.New("bisq: escrow deposit still unconfirmed at deadline")
+			if err != nil || !db.WithdrawalConfirmationsMet(confirmations) {
+				// The deadline bounds the take. The confirmed receipt still
+				// owns this trade while deposit evidence is unavailable.
+				if err != nil {
+					slog.Warn("bisq: cannot verify escrow deposit", "transaction_id", order.TransactionID, "error", err)
+				}
+				if !plan.DeadlineAt.IsZero() && !time.Now().Before(plan.DeadlineAt) {
+					d.TF.notifyNeedsReview(order.TransactionID, "bisq", "deposit_pending",
+						"Bisq escrow deposit confirmation overdue",
+						fmt.Sprintf("Trade %s has been taken. Check deposit %s. Monitoring continues and the refill is blocked.", receipt.TradeID, receipt.DepositTxID))
 				}
 				return nil, ErrBisqWaiting
 			}

@@ -311,10 +311,21 @@ func (tf *TradeFlow) buyHedgedSpot(ctx context.Context, order Order, amount floa
 	if err := tf.svc.PrepareHedge(ctx, p); err != nil {
 		return nil, fmt.Errorf("%w: prepare hedge: %w", cexaccount.ErrSpotNotSubmitted, err)
 	}
-	if order.roboQuoteExpired() {
-		return nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, errRoboQuoteExpired)
+	// Preparation and the spot connector both make remote calls. Check after
+	// preparation and again once the connector is ready to post the order.
+	guard := func(ctx context.Context) error {
+		if !order.roboStartBefore.IsZero() {
+			return tf.checkRoboStart(ctx, order)
+		}
+		if gate, ok := tf.store.(FirstSpendGate); ok && order.TransactionID != 0 {
+			return CheckFirstSpend(ctx, gate, order)
+		}
+		return nil
 	}
-	return tf.svc.MarketBuyBTC(ctx, amount, p)
+	if err := guard(ctx); err != nil {
+		return nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, err)
+	}
+	return tf.svc.MarketBuyBTC(cexaccount.WithSpotSubmissionGuard(ctx, guard), amount, p)
 }
 
 func (tf *TradeFlow) checkHedgeInstrument(ctx context.Context, venue, instrument string, size float64, account *db.HedgeAccountIdentity) error {
@@ -977,7 +988,11 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		return nil, err
 	}
 	spotStart := time.Now()
-	spot, err := tf.buyHedgedSpot(execCtx, order, spotAmountBTC, preTrade)
+	// The guard needs the persisted ID. Keep order.TransactionID unchanged
+	// so the caller still owns cleanup of a newly created admission.
+	spotOrder := order
+	spotOrder.TransactionID = txID
+	spot, err := tf.buyHedgedSpot(execCtx, spotOrder, spotAmountBTC, preTrade)
 	metrics.OrderDuration.WithLabelValues(order.Provider, "spot").Observe(time.Since(spotStart).Seconds())
 	metrics.OrdersPlaced.WithLabelValues(order.Provider, "spot", metrics.Result(err)).Inc()
 	if err != nil {

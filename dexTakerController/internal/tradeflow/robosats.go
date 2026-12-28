@@ -32,10 +32,11 @@ type roboPreparer interface {
 
 var errRoboSettlementMismatch = errors.New("RoboSats settlement needs review")
 var errRoboPreparationUnspent = errors.New("RoboSats preparation stopped before submission")
+var errRoboPreparedQuote = errors.New("RoboSats prepared job requires quote review")
 var errRoboQuoteExpired = errors.New("RoboSats quote expired before execution started")
 
-// Only the queued worker sets this deadline. Never apply it to a recovery
-// or interrupt later legs after the first financial commitment.
+// This in-memory deadline covers the initial worker pass. Recovered
+// hedgeless jobs separately validate the bound quote before a new bond.
 func (o Order) roboQuoteExpired() bool {
 	return !o.roboStartBefore.IsZero() && !time.Now().Before(o.roboStartBefore)
 }
@@ -50,6 +51,10 @@ func (tf *TradeFlow) checkRoboStart(ctx context.Context, order Order) error {
 	}
 	if err := tf.checkRoboFirstSpend(ctx, order); err != nil {
 		return fmt.Errorf("%w: %w", errRoboPreparationUnspent, err)
+	}
+	// Gate queries can themselves outlive the quote.
+	if order.roboQuoteExpired() {
+		return errRoboQuoteExpired
 	}
 	return nil
 }
@@ -353,6 +358,9 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 					return err
 				}
 				_, stepErr = tf.run(ctx, order, true)
+				if errors.Is(stepErr, errRoboPreparedQuote) {
+					return park(stepErr.Error())
+				}
 				if errors.Is(stepErr, errRoboQuoteExpired) || errors.Is(stepErr, errRoboPreparationUnspent) || (order.TradeMode != cexaccount.TradeModeHedgelessDoubleCollateral && errors.Is(stepErr, cexaccount.ErrSpotNotSubmitted)) {
 					return abort(stepErr)
 				}
@@ -382,6 +390,9 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 						return park("liquidity preparation was interrupted; reconcile its outcome before resuming")
 					}
 					_, stepErr = tf.resumeRoboSatsHedgeless(ctx, tx.ID, order)
+					if errors.Is(stepErr, errRoboPreparedQuote) {
+						return park(stepErr.Error())
+					}
 				case db.StatusCexTradeflowStarted, db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview, db.StatusCexTradeSuccessful:
 					// A CEX call may have succeeded without a local receipt. Existing
 					// cross-venue recovery cannot prove absence of a delayed fill. Do not
@@ -465,7 +476,7 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 	return stepErr
 }
 
-func (tf *TradeFlow) markRoboSatsPrepared(ctx context.Context, id uint) error {
+func (tf *TradeFlow) markRoboSatsPrepared(ctx context.Context, id uint, swapSettled bool) error {
 	if tf.robo == nil {
 		return fmt.Errorf("RoboSats coordinator unavailable")
 	}
@@ -482,6 +493,7 @@ func (tf *TradeFlow) markRoboSatsPrepared(ctx context.Context, id uint) error {
 		return fmt.Errorf("RoboSats session unavailable")
 	}
 	s.PreparationComplete = true
+	s.PreparationSwapSettled = swapSettled
 	return tf.robo.Store.SaveRoboSatsSession(ctx, s)
 }
 
@@ -496,9 +508,38 @@ func (tf *TradeFlow) resumeRoboSatsHedgeless(ctx context.Context, id uint, order
 	if s == nil || !s.PreparationComplete {
 		return nil, fmt.Errorf("RoboSats liquidity preparation needs reconciliation")
 	}
-	// A restarted worker may have persisted preparation without ever
-	// submitting a bond. Recheck at the coordinator's actual send boundary.
-	ctx = robosats.WithBondGuard(ctx, func(ctx context.Context) error { return tf.checkRoboFirstSpend(ctx, order) })
+	// A settled swap has already committed capital. Otherwise preparation
+	// alone does not authorize spending after a restart. Reconcile any
+	// attempted bond by hash before applying the guard to a new send.
+	swapSettled := s.PreparationSwapSettled
+	guard := func(ctx context.Context) error {
+		if swapSettled {
+			return tf.checkRoboFirstSpend(ctx, order)
+		}
+		repo, ok := tf.store.(roboJobStore)
+		if !ok {
+			return errors.New("RoboSats quote store unavailable")
+		}
+		q, err := repo.LoadExecutionQuote(ctx, order.QuoteID)
+		if err != nil {
+			return err
+		}
+		if err := tf.checkRoboFirstSpend(ctx, order); err != nil {
+			return err
+		}
+		if _, err := roboStartDeadline(q, order, time.Now()); err != nil {
+			// Preparation is durable. Preserve reservations for review even
+			// when the worker cannot prove whether earlier calls succeeded.
+			return fmt.Errorf("%w: %v", errRoboPreparedQuote, err)
+		}
+		return nil
+	}
+	if s.Phase == robosats.PhaseCreated && !s.Funded && len(s.Payments) == 0 {
+		if err := guard(ctx); err != nil {
+			return nil, err
+		}
+	}
+	ctx = robosats.WithBondGuard(ctx, guard)
 	taken, err := tf.hedgelessDEX.Take(ctx, robosatsOfferInput(order, id))
 	if err != nil {
 		return nil, err

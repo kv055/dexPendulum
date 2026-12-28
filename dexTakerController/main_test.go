@@ -200,3 +200,27 @@ func TestRobosatsAuthTokenFromDBReturnsEmptyWithoutDBToken(t *testing.T) {
 		t.Fatalf("token = %q, want empty after db error", got)
 	}
 }
+
+func TestBisqWalletDecryptionRequiresExplicitOptIn(t *testing.T) {
+	t.Setenv("ENABLE_LIVE_TRADING", "true")
+	for _, tc := range []struct {
+		setting, password string
+		want              bool
+	}{
+		{"", "password", false}, {"false", "password", false}, {"yes", "password", false},
+		{"true", "", false}, {"true", "password", true},
+	} {
+		t.Setenv("BISQ_REMOVE_WALLET_ENCRYPTION_ON_STARTUP", tc.setting)
+		var started, removed bool
+		startBisqWalletDecryption(t.Context(), func(worker func()) { started = true; worker() }, tc.password, func(_ context.Context, pw string) (bool, error) {
+			if pw != tc.password {
+				t.Fatal("wrong wallet password")
+			}
+			removed = true
+			return true, nil
+		})
+		if started != tc.want || removed != tc.want {
+			t.Fatalf("setting=%q started=%t removed=%t", tc.setting, started, removed)
+		}
+	}
+}

@@ -61,6 +61,8 @@ type Session struct {
 	RecoveryEncrypted   string              `json:"recovery_encrypted,omitempty"`
 	ChatError           string              `json:"chat_error,omitempty"`
 	PreparationComplete bool                `json:"preparation_complete"`
+	// Set only after EnsureOutbound has verified a settled on-chain swap.
+	PreparationSwapSettled bool `json:"preparation_swap_settled,omitempty"`
 }
 
 // Store mutations commit before returning; network I/O never runs inside an

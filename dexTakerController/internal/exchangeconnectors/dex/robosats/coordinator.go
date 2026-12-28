@@ -237,6 +237,15 @@ func (c *Coordinator) takeOrder(ctx context.Context, s *Session, api OrderAPI) e
 	if err := c.Store.SaveRoboSatsSession(ctx, s); err != nil {
 		return err
 	}
+	// The lookups and intent write can outlive the quote. Only undo the
+	// intent here, while we still know no take was sent.
+	if err := checkBondGuard(ctx); err != nil {
+		s.Phase = PhaseCreated
+		if saveErr := c.Store.SaveRoboSatsSession(ctx, s); saveErr != nil {
+			return errors.Join(err, saveErr)
+		}
+		return err
+	}
 	pos, err := api.TakeOfferWithAmount(ctx, s.Request.OrderID, s.Request.FiatAmount)
 	if err != nil {
 		existing, lookupErr := api.GetPosition(ctx, s.Request.OrderID)
@@ -397,10 +406,17 @@ func (c *Coordinator) recordInvoice(ctx context.Context, s *Session, purpose, in
 type bondGuardKey struct{}
 
 // WithBondGuard installs the hedgeless worker's first-spend check for this
-// pass. Only a new bond needs authorization. Tracking and escrow of an
-// already bonded sale remain available while the service drains.
+// pass before a new take or bond. Tracking and escrow of an already
+// bonded sale remain available while the service drains.
 func WithBondGuard(ctx context.Context, check func(context.Context) error) context.Context {
 	return context.WithValue(ctx, bondGuardKey{}, check)
+}
+
+func checkBondGuard(ctx context.Context) error {
+	if guard, ok := ctx.Value(bondGuardKey{}).(func(context.Context) error); ok {
+		return guard(ctx)
+	}
+	return nil
 }
 
 func (c *Coordinator) submitPending(ctx context.Context, s *Session) error {
@@ -451,8 +467,8 @@ func (c *Coordinator) submitPending(ctx context.Context, s *Session) error {
 				return c.review(ctx, s, permanent("robosats: %s payment state %s", purpose, status))
 			}
 		}
-		if guard, ok := ctx.Value(bondGuardKey{}).(func(context.Context) error); ok && purpose == "bond" {
-			if err := guard(ctx); err != nil {
+		if purpose == "bond" {
+			if err := checkBondGuard(ctx); err != nil {
 				return err
 			}
 		}
@@ -473,6 +489,13 @@ func (c *Coordinator) submitPending(ctx context.Context, s *Session) error {
 		}
 		if !p.ExpiresAt.IsZero() && !p.ExpiresAt.After(c.now().Add(30*time.Second)) {
 			return c.review(ctx, s, permanent("robosats: %s invoice expired", purpose))
+		}
+		// Saving the attempt may take us beyond quote expiry or a pause.
+		// On restart reconcile this hash before considering another send.
+		if purpose == "bond" {
+			if err := checkBondGuard(ctx); err != nil {
+				return err
+			}
 		}
 		status, err := c.Wallet.HoldPayment(ctx, p.Invoice, p.Hash, fee)
 		if err != nil {

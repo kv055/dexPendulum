@@ -100,6 +100,21 @@ func (m *Manager) run(venue string, vs *venueState, ch <-chan cex.HedgePositionU
 		}
 		m.mu.Unlock()
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.venues[venue] == vs {
+		vs.cancel()
+		m.disconnectLocked(venue, vs)
+	}
+}
+
+// disconnectLocked wakes every subscriber so a failed source cannot leave
+// a healthy-looking WebSocket connected to an abandoned stream.
+func (m *Manager) disconnectLocked(venue string, vs *venueState) {
+	delete(m.venues, venue)
+	for sub := range vs.subscribers {
+		close(sub)
+	}
 }
 
 // ActiveVenues returns the venue names that currently have at least one subscriber.
@@ -134,7 +149,7 @@ func (m *Manager) Reset(venue string) error {
 	}
 	src, ok := m.sources[venue]
 	if !ok {
-		delete(m.venues, venue)
+		m.disconnectLocked(venue, vs)
 		return fmt.Errorf("unsupported hedge venue %q", venue)
 	}
 	next := &venueState{subscribers: vs.subscribers}
@@ -143,7 +158,7 @@ func (m *Manager) Reset(venue string) error {
 	ch, err := src(ctx)
 	if err != nil {
 		cancel()
-		delete(m.venues, venue)
+		m.disconnectLocked(venue, vs)
 		return err
 	}
 	m.venues[venue] = next
