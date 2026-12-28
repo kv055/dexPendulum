@@ -4,7 +4,8 @@ description: >-
   Commit this session's changes, push to develop, and monitor CI. Accepts
   destination github (default) or gitea. Use when asked for a session commit,
   to commit and push develop, to ship session work to GitHub or Gitea, or to
-  commit changes then watch the pipeline. Prefer this over the simple commit
+  commit changes then watch the pipeline. In a linked worktree it also merges
+  the worktree's branch into develop. Prefer this over the simple commit
   skill when a develop push or CI monitoring is in scope.
 ---
 
@@ -28,6 +29,7 @@ Anything else (or no destination) → GitHub.
 
 - Commit **this session's** dirty work on `develop` (services are plain folders
   in this monorepo; there are no submodules or pointer bumps).
+- From a linked worktree: land its branch on `develop`, then clean it up.
 - Push to the chosen remote, then monitor that host's Actions until done.
 - On pipeline failure: diagnose, then **ask before fixing**.
 
@@ -53,10 +55,11 @@ Anything else (or no destination) → GitHub.
 Session commit (destination = github|gitea):
 - [ ] 0. Resolve destination (default github)
 - [ ] 1. Inventory + classify (session vs other) — hard stop if other
-- [ ] 2. Commit on develop
+- [ ] 2. Commit on develop (linked worktree: commit on its branch, merge develop in)
 - [ ] 3. Push <remote> develop
 - [ ] 4. Monitor that host's Actions for the pushed SHA
 - [ ] 5. On failure: diagnose, ask permission to fix
+- [ ] 6. Linked worktree only, after CI passes: remove worktree + branch
 ```
 
 ## 1. Scope classification (hard stop)
@@ -70,11 +73,50 @@ Before staging anything:
 
 ## 2. Commit + push on `develop`
 
+First check where you are. If these two differ, this is a linked worktree: use
+section 2b instead of the steps below.
+
+```bash
+git rev-parse --path-format=absolute --git-dir --git-common-dir
+```
+
 1. Check out `develop` (track `<remote>/develop` if needed).
 2. Stage with `git add <specific-paths>`. Avoid `git add -A` unless the whole dirty tree is in scope.
 3. Commit with a conventional message (see Message template). Match the message to the staged diff; one commit may span `commons` and several service folders.
 4. Push: `git push <remote> develop` where `<remote>` is `origin` or `gitea` (lefthook blocks only `main`/`master`).
 5. Do not push `main`/`master`. Do not push the non-selected remote.
+
+## 2b. From a linked worktree
+
+`develop` is normally checked out in the main checkout, so do not check it out
+here. Merge it into the worktree's branch and push that to `develop`. Do not
+touch the main checkout: other sessions may be working there.
+
+1. Stage and commit on the current branch (steps 2 and 3 above).
+2. `git fetch <remote>`, then list what will land:
+   `git log --oneline <remote>/develop..HEAD`. If it holds commits that are not
+   from this session or this branch's task, **ask** before continuing.
+3. `git merge --no-edit <remote>/develop`. On conflicts: **stop**, show the
+   conflicting files and **ask** how to resolve them.
+4. If the merge brought in new commits, re-run the tests for the affected folders.
+5. `git push <remote> HEAD:develop`. If it is rejected because `develop` moved,
+   repeat from step 2. Never force.
+
+### Cleanup (only after CI passes, or no run is expected)
+
+Keep the worktree if CI failed; the fix happens there.
+
+1. `git fetch <remote>` and confirm that
+   `git merge-base --is-ancestor HEAD <remote>/develop` succeeds.
+2. Run `git status --short --ignored`. `git worktree remove` silently deletes
+   ignored files. Rebuildable ones (`node_modules`, `dist`) are fine; for
+   anything else, such as a `.env`, **ask** first.
+3. Keep the worktree and say so if another session or a running process uses
+   it, or if the app running this session manages it.
+4. From the main checkout: `git worktree remove <path>` (never `--force`), then
+   `git branch -D <branch>`. `-D` is safe only because step 1 passed; `-d` can
+   refuse when the local `develop` is behind. Never delete `develop` or `main`.
+5. Tell the user if the main checkout's `develop` is now behind (`git pull --ff-only`).
 
 ## 3. Monitor pipeline
 
@@ -156,5 +198,6 @@ When finished, report:
 
 - Destination used (`github` / `gitea`) and remote (`origin` / `gitea`)
 - Commit SHA(s) on `develop` and push result
+- If run from a worktree: branch merged, and whether the worktree was removed or kept (why)
 - Pipeline: run URL, conclusion (or “no run — paths-ignore”)
 - If failed: diagnosis + explicit ask for permission to fix

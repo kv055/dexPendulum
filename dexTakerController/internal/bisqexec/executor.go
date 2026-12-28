@@ -161,10 +161,14 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 			return
 		}
 		takeConfirmed := false
+		spotConfirmed := false
 		spent := false
 		for i := range actions {
 			if actions[i].State == "confirmed" && actions[i].Kind != "pretrade_check" {
 				spent = true
+			}
+			if actions[i].Kind == "spot_buy" && actions[i].State == "confirmed" {
+				spotConfirmed = true
 			}
 			if actions[i].Kind == "take" && actions[i].State == "confirmed" {
 				takeConfirmed = true
@@ -253,17 +257,29 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				return
 			}
 			if lockErr != nil {
-				if isTransientReconcileErr(lockErr) && (takeConfirmed || s.now().Before(run.DeadlineAt)) {
+				retryUntil := run.DeadlineAt
+				if step.Kind == "spot_buy" || step.Kind == "open_hedge" {
+					// Parking now could leave bought BTC unhedged after an outage.
+					retryUntil = retryUntil.Add(hedgeRecoveryGrace)
+				}
+				if isTransientReconcileErr(lockErr) && (takeConfirmed || s.now().Before(retryUntil)) {
 					slog.Warn("bisq: transient reconcile error; will retry on next tick", "transaction_id", id, "kind", step.Kind, "error", lockErr)
 					return
 				}
-				park("reconcile " + step.Kind + ": " + lockErr.Error())
+				reason := "reconcile " + step.Kind + ": " + lockErr.Error()
+				if step.Kind == "open_hedge" {
+					reason += "." + exposureDetail(actions)
+				}
+				park(reason)
 				return
 			}
 			continue
 		}
-		if !takeConfirmed && !s.now().Before(run.DeadlineAt) {
-			park("accepted Bisq execution deadline expired")
+		// The deadline limits new spending. A hedge only protects BTC that was
+		// already bought, so it must still open; the next step then parks.
+		protective := step.Kind == "open_hedge" && spotConfirmed
+		if !takeConfirmed && !protective && !s.now().Before(run.DeadlineAt) {
+			park("accepted Bisq execution deadline expired." + exposureDetail(actions))
 			return
 		}
 		if err := store.RenewBisqLease(ctx, *lease); err != nil {
@@ -296,9 +312,10 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 			// alone cannot undo an external request whose response was lost.
 			// Once the Bisq offer is already taken, post-take steps (e.g. hedgeless
 			// refill) use a bounded call timeout rather than the offer-take deadline.
+			// The same applies to a hedge for BTC that was already bought.
 			var actionCtx context.Context
 			var stop context.CancelFunc
-			if takeConfirmed {
+			if takeConfirmed || protective {
 				actionCtx, stop = context.WithTimeout(ctx, 3*time.Minute)
 			} else {
 				actionCtx, stop = context.WithDeadline(ctx, run.DeadlineAt)
@@ -332,6 +349,52 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		if errors.Is(lockErr, db.ErrExecutionBusy) || !performDone {
 			return
 		}
+	}
+}
+
+// hedgeRecoveryGrace bounds how long after the deadline a network error may
+// delay finding out what was bought or hedged.
+const hedgeRecoveryGrace = 30 * time.Minute
+
+// exposureDetail tells the operator what a parked run left on the exchange.
+func exposureDetail(actions []db.BisqAction) string {
+	var bought, hedged float64
+	withdrawn := false
+	for _, a := range actions {
+		if a.State != "confirmed" {
+			withdrawn = withdrawn || a.Kind == "cex_withdraw"
+			continue
+		}
+		switch a.Kind {
+		case "spot_buy":
+			var r struct {
+				FilledBTC float64 `json:"filled_btc"`
+			}
+			if json.Unmarshal(a.Receipt, &r) == nil {
+				bought = r.FilledBTC
+			}
+		case "open_hedge":
+			var r struct {
+				Hedge struct {
+					BTCNotional float64 `json:"btc_notional"`
+				} `json:"hedge"`
+			}
+			if json.Unmarshal(a.Receipt, &r) == nil {
+				hedged = r.Hedge.BTCNotional
+			}
+		case "cex_withdraw":
+			withdrawn = true
+		}
+	}
+	switch {
+	case bought <= 0:
+		return ""
+	case hedged <= 0:
+		return fmt.Sprintf(" UNHEDGED: %.8f BTC was bought and no hedge is confirmed. Check the futures account, then sell or hedge it", bought)
+	case withdrawn:
+		return fmt.Sprintf(" %.8f BTC was bought and a %.8f BTC short is open. The withdrawal was already started; reconcile it before closing the short", bought, hedged)
+	default:
+		return fmt.Sprintf(" %.8f BTC was bought and a %.8f BTC short is open. Nothing was withdrawn. Sell the BTC and close the short together", bought, hedged)
 	}
 }
 
