@@ -513,3 +513,46 @@ func TestQueuedRoboSatsFirstSpendChecksPauseUnderLock(t *testing.T) {
 		t.Fatal("queued job did not resume once")
 	}
 }
+
+func TestPreparedRoboSatsRecoveryChecksOriginalQuoteBeforeTake(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		swap, expired, mismatch bool
+	}{
+		{"expired without spend", false, true, false},
+		{"mismatched transaction", false, false, true},
+		{"still fresh", false, false, false},
+		{"swap already settled", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := hedgelessOrder("robosats")
+			o.ResolvedRoute = &db.ResolvedRoute{Provider: "binance", Settlement: "onchain_swap", MarketSide: "bid", TradeMode: o.TradeMode, BTCAmount: o.BTCAmount}
+			r, o := queuedRoboSats(t, o)
+			o.TransactionID = r.job.TransactionID
+			if tc.expired {
+				r.quote.ExpiresAt = time.Now().Add(-time.Hour)
+			}
+			if tc.mismatch {
+				r.quote.TransactionID++
+			}
+			if _, err := createHedgelessRow(r, o, .1, "lnd"); err != nil {
+				t.Fatal(err)
+			}
+			r.job.State = "running"
+			r.session.Phase = robosats.PhaseCreated
+			dex := &fakeHedgelessDEX{}
+			tf := New(hedgelessService(), r).WithHedgelessExecution(dex, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
+			if err := tf.markRoboSatsPrepared(t.Context(), o.TransactionID, tc.swap); err != nil {
+				t.Fatal(err)
+			}
+			err := tf.runRoboSatsJob(t.Context(), r, r.job)
+			if !tc.swap && (tc.expired || tc.mismatch) {
+				if err != nil || dex.takeCalls != 0 || r.job.State != "needs_review" || r.only(t).TransactionComplete {
+					t.Fatalf("unspent recovery: takes=%d state=%s err=%v", dex.takeCalls, r.job.State, err)
+				}
+			} else if dex.takeCalls != 1 {
+				t.Fatalf("eligible job failed to resume: %v", err)
+			}
+		})
+	}
+}

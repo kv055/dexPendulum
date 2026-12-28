@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -671,5 +674,40 @@ func TestHedgeCloseParkedAlertsRepeatPeriodically(t *testing.T) {
 	}
 	if len(notifier.calls) != 2 {
 		t.Fatalf("alerts after 16m = %d, want 2", len(notifier.calls))
+	}
+}
+
+type hedgeSnapshotKeys struct{}
+
+func (hedgeSnapshotKeys) GetActiveAPIKeysForProvider(context.Context, string) ([]db.APIKey, error) {
+	perms, _ := json.Marshal(map[string]string{cexaccount.PermHedgePositions: cexaccount.PermGranted})
+	return []db.APIKey{{ID: 1, APIKey: "test", APISecret: "test", Permissions: perms}}, nil
+}
+func (hedgeSnapshotKeys) GetTransactionsByCEX(string) ([]db.Transaction, error) { return nil, nil }
+
+func TestHedgeCloseRequiresValidBinanceSnapshotBeforePersistingProof(t *testing.T) {
+	var calls atomic.Int32
+	responses := []string{`null`, `[{"symbol":"ETHUSDT","positionAmt":"-1"}]`, `[]`}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/fapi/v3/positionRisk" || r.URL.Query().Get("symbol") != "BTCUSDT" {
+			t.Errorf("unexpected venue call: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(responses[calls.Add(1)-1]))
+	}))
+	defer srv.Close()
+	repo := &fakeTransactionStore{}
+	h := (&HealthChecker{repo: repo}).WithHedgeCloser(cexaccount.NewService(hedgeSnapshotKeys{}, cexaccount.Config{BinanceFuturesBaseURL: srv.URL}))
+	tx := hedgeReleaseTx(t, db.DexHodlHodl, nil)
+	for i := range 2 {
+		err := h.completeReleasedTransaction(t.Context(), tx)
+		if err == nil || calls.Load() != int32(i+1) || tx.TransactionComplete || len(tx.CexCounterPositionCloseDetails) != 0 || repo.updates != 0 {
+			t.Fatalf("invalid response %d: calls=%d err=%v completed=%v updates=%d", i, calls.Load(), err, tx.TransactionComplete, repo.updates)
+		}
+	}
+	if err := h.completeReleasedTransaction(t.Context(), tx); err != nil || repo.updated == nil || !repo.updated.TransactionComplete || closeProof(t, repo.updated).Proof != "live_flat" {
+		t.Fatalf("valid empty response failed to settle: %v", err)
 	}
 }

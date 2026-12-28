@@ -350,3 +350,46 @@ func TestBinanceSimulationDefaultCaps(t *testing.T) {
 		t.Fatal("preview moved money")
 	}
 }
+
+// Simulate a pause after admission, either during preparation or while the
+// connector is obtaining its final lot and price information.
+type pausingBinance struct {
+	*simulatedBinance
+	repo      *roboMemory
+	duringBuy bool
+}
+
+func (s pausingBinance) PrepareHedge(ctx context.Context, p pretrade.Params) error {
+	err := s.simulatedBinance.PrepareHedge(ctx, p)
+	if !s.duringBuy {
+		s.repo.firstSpendErr = db.ErrNewTradesPaused
+	}
+	return err
+}
+func (s pausingBinance) MarketBuyBTC(ctx context.Context, qty float64, p pretrade.Params) (*cexaccount.SpotOrderResult, error) {
+	if s.duringBuy {
+		s.repo.firstSpendErr = db.ErrNewTradesPaused
+	}
+	return s.simulatedBinance.MarketBuyBTC(ctx, qty, p)
+}
+
+func TestBinanceSimulationPauseBeforeFirstSpotSubmission(t *testing.T) {
+	for _, duringBuy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("during_buy_%t", duringBuy), func(t *testing.T) {
+			o := simulationOrder(t)
+			o.ResolvedRoute.Settlement = "onchain_swap"
+			o.ResolvedRoute.NeedsLightning = true
+			o.ResolvedRoute.RequiredBTCLiquidity = .0103
+			o.RequiredBTCLiquidity = .0103
+			o.RoutingFeeAllowanceSat = 30
+			o.ResolvedRoute.RoutingFeeAllowanceSat = 30
+			r, _ := queuedRoboSats(t, o)
+			svc := pausingBinance{simulateBinance(t, 50050, "0.01", false), r, duringBuy}
+			tf := New(svc, r).WithTradeLimits(db.TradeLimits{MaxBTC: .02}).WithHedgelessExecution(&fakeHedgelessDEX{}, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
+			err := tf.runRoboSatsJob(t.Context(), r, r.job)
+			if err != nil || svc.preparations.Load() == 0 || svc.spots.Load()+svc.hedges.Load()+svc.withdrawals.Load() != 0 || r.job.State != "done" || !r.only(t).TransactionComplete || !strings.Contains(r.job.LastError, db.ErrNewTradesPaused.Error()) {
+				t.Fatalf("spots=%d hedges=%d withdrawals=%d state=%s detail=%q err=%v", svc.spots.Load(), svc.hedges.Load(), svc.withdrawals.Load(), r.job.State, r.job.LastError, err)
+			}
+		})
+	}
+}

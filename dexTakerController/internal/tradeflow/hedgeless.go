@@ -297,7 +297,7 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	}
 
 	if order.QuoteID != "" && strings.EqualFold(order.Dex, "robosats") {
-		if err := tf.markRoboSatsPrepared(execCtx, txID); err != nil {
+		if err := tf.markRoboSatsPrepared(execCtx, txID, report.SwapRequired); err != nil {
 			return nil, err
 		}
 		return tf.resumeRoboSatsHedgeless(execCtx, txID, order)

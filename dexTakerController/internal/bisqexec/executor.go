@@ -88,7 +88,7 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 	if err != nil {
 		return
 	}
-	ctx, cancel := context.WithCancel(parent)
+	leaseCtx, cancel := context.WithCancel(parent)
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
@@ -96,10 +96,10 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-leaseCtx.Done():
 				return
 			case <-ticker.C:
-				if err := store.RenewBisqLease(ctx, *lease); err != nil {
+				if err := store.RenewBisqLease(leaseCtx, *lease); err != nil {
 					cancel()
 					return
 				}
@@ -114,7 +114,7 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		_ = store.ReleaseBisqLease(cleanup, *lease)
 	}()
 	park := func(reason string) {
-		if err := store.ParkBisqRun(ctx, *lease, reason); err != nil {
+		if err := store.ParkBisqRun(leaseCtx, *lease, reason); err != nil {
 			slog.Error("bisq: park execution", "transaction_id", id, "error", err)
 			return
 		}
@@ -127,7 +127,7 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		}
 	}
 	withExecLock := func(fn func() error) error {
-		unlock, lockErr := store.LockExecution(ctx)
+		unlock, lockErr := store.LockExecution(leaseCtx)
 		if lockErr != nil {
 			return lockErr
 		}
@@ -149,7 +149,7 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		return
 	}
 	order.TransactionID = id
-	ctx = cexaccount.WithRecordedSpot(ctx, order.SpotBinding)
+	ctx := cexaccount.WithRecordedSpot(leaseCtx, order.SpotBinding)
 	order.BisqPlan = meta.BisqExecution
 	// The database deadline is authoritative, not a stale JSON snapshot.
 	order.BisqPlan.DeadlineAt = run.DeadlineAt

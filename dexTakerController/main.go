@@ -317,40 +317,7 @@ func main() {
 		startTelegramSettingsPoller(ctx, telegramSettingsRepo, telegramStore, chatRelay, anomalyNotifier, onTelegramSettingsChange)
 	})
 
-	// The bisq wallet must stay unencrypted: encryption only adds failure modes for
-	// automated trading (locked-wallet errors on balance/withdrawal calls), and the
-	// headless daemon has no UI to re-enter a forgotten password. Probe once the
-	// daemon is up and strip any encryption found; the API password doubles as the
-	// candidate wallet password in deployments where they are configured together.
-	startWorker(func() {
-		const attempts = 60
-		const interval = 15 * time.Second
-		for i := 1; ; i++ {
-			removed, err := bq.EnsureWalletUnencrypted(ctx, bisqAPIPassword)
-			switch {
-			case err == nil && removed:
-				log.Printf("bisq wallet: removed wallet encryption (policy: wallets stay unencrypted)")
-				return
-			case err == nil:
-				log.Printf("bisq wallet: verified unencrypted")
-				return
-			case strings.Contains(err.Error(), "wallet is not yet available") || strings.Contains(err.Error(), "not yet initialized"):
-				if i == attempts {
-					log.Printf("warning: bisq wallet encryption check gave up after %d attempts: daemon wallet never became available", attempts)
-					return
-				}
-			default:
-				log.Printf("warning: bisq wallet stays encrypted and the API password does not unlock it "+
-					"(%v). Unlock it manually and call RemoveWalletPassword to enforce the unencrypted-wallet policy.", err)
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(interval):
-			}
-		}
-	})
+	startBisqWalletDecryption(ctx, startWorker, bisqAPIPassword, bq.EnsureWalletUnencrypted)
 
 	var mostroManager *mostro.Manager
 	if strings.TrimSpace(mostroMnemonic) != "" || strings.EqualFold(envOr("MOSTRO_ENABLED", "false"), "true") {
@@ -1660,6 +1627,46 @@ func startTelegramSettingsPoller(ctx context.Context, repo *db.TelegramSettingsR
 			apply()
 		}
 	}
+}
+
+// Permanent wallet decryption is a separate operator decision. Supplying
+// RPC credentials or enabling live execution must never imply consent.
+func startBisqWalletDecryption(ctx context.Context, startWorker func(func()), password string, remove func(context.Context, string) (bool, error)) {
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("BISQ_REMOVE_WALLET_ENCRYPTION_ON_STARTUP")), "true") {
+		return
+	}
+	if strings.TrimSpace(password) == "" {
+		log.Print("warning: skipping requested Bisq wallet decryption without a password")
+		return
+	}
+	startWorker(func() {
+		const attempts = 60
+		const interval = 15 * time.Second
+		for i := 1; ; i++ {
+			removed, err := remove(ctx, password)
+			switch {
+			case err == nil && removed:
+				log.Printf("bisq wallet: removed wallet encryption at operator request")
+				return
+			case err == nil:
+				log.Printf("bisq wallet: verified unencrypted")
+				return
+			case strings.Contains(err.Error(), "wallet is not yet available") || strings.Contains(err.Error(), "not yet initialized"):
+				if i == attempts {
+					log.Printf("warning: bisq wallet encryption check gave up after %d attempts: daemon wallet never became available", attempts)
+					return
+				}
+			default:
+				log.Printf("warning: requested Bisq wallet encryption removal failed: %v", err)
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(interval):
+			}
+		}
+	})
 }
 
 func venuePolicyFromEnv() api.VenuePolicy {

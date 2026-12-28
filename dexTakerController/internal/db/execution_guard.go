@@ -225,11 +225,6 @@ func (r *TransactionRepository) CheckFirstSpend(ctx context.Context, id uint, bt
 		r.limits.MinProfitMinor < 1 || r.limits.MaxTradeLossCents < 1 || r.limits.MaxDailyLossCents < 1 {
 		return errors.New("first spend disabled or outside configured limits")
 	}
-	if paused, err := r.IsNewTradesPaused(ctx); err != nil {
-		return err
-	} else if paused {
-		return ErrNewTradesPaused
-	}
 	var own, other, recent int64
 	err := r.db.WithContext(ctx).Raw(`SELECT
  count(*) FILTER (WHERE id = ? AND transaction_complete IS NOT TRUE),
@@ -243,5 +238,15 @@ func (r *TransactionRepository) CheckFirstSpend(ctx context.Context, id uint, bt
 	if own != 1 || other != 0 || recent >= int64(r.limits.MaxTrades24h) {
 		return errors.New("queued trade no longer eligible for first spend")
 	}
-	return r.checkLossLimits(ctx)
+	if err := r.checkLossLimits(ctx); err != nil {
+		return err
+	}
+	// Pause can change independently of the execution lock. Read it last,
+	// after the potentially slow exposure and settlement queries.
+	if paused, err := r.IsNewTradesPaused(ctx); err != nil {
+		return err
+	} else if paused {
+		return ErrNewTradesPaused
+	}
+	return nil
 }

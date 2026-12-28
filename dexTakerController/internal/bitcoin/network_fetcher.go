@@ -151,6 +151,9 @@ func (ndf *NetworkDataFetcher) FetchTransaction(ctx context.Context, txid string
 		return status, nil
 	}
 
+	if status.BlockHeight <= 0 {
+		return nil, fmt.Errorf("bitcoin: missing or invalid confirmed block height for %s", status.TxID)
+	}
 	tip, err := ndf.fetchTipHeight(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("bitcoin: fetch tip height for %s: %w", status.TxID, err)

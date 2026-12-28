@@ -319,9 +319,12 @@ func TestBinanceFuturesPositionModeMarginAndCheckInstrument(t *testing.T) {
 
 func TestBinanceFuturesCurrentPositionRejectsMalformedAndOpposingRows(t *testing.T) {
 	for name, payload := range map[string]string{
-		"unreadable": `[{"symbol":"BTCUSDT","positionAmt":"bad"}]`,
-		"empty":      `[{"symbol":"BTCUSDT","positionAmt":""}]`,
-		"opposing":   `[{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.001"},{"symbol":"BTCUSDT","positionSide":"SHORT","positionAmt":"-0.001"}]`,
+		"missing array":     `null`,
+		"wrong instrument":  `[{"symbol":"ETHUSDT","positionAmt":"-1"}]`,
+		"mixed instruments": `[{"symbol":"BTCUSDT","positionAmt":"0"},{"symbol":"ETHUSDT","positionAmt":"1"}]`,
+		"unreadable":        `[{"symbol":"BTCUSDT","positionAmt":"bad"}]`,
+		"empty":             `[{"symbol":"BTCUSDT","positionAmt":""}]`,
+		"opposing":          `[{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.001"},{"symbol":"BTCUSDT","positionSide":"SHORT","positionAmt":"-0.001"}]`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -334,5 +337,17 @@ func TestBinanceFuturesCurrentPositionRejectsMalformedAndOpposingRows(t *testing
 				t.Fatalf("expected error for %s, got snap=%+v", name, snap)
 			}
 		})
+	}
+}
+
+func TestBinanceFuturesCurrentPositionAcceptsEmptyArray(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("[]"))
+	}))
+	defer srv.Close()
+	pos, err := NewFuturesClientWithBaseURL(srv.URL, "k", "s").WithSymbol("BTCUSDT").CurrentPosition(t.Context())
+	if err != nil || pos.Side != "flat" || pos.SizeBTC != 0 || pos.Instrument != "BTCUSDT" {
+		t.Fatalf("empty positions = %+v, %v", pos, err)
 	}
 }

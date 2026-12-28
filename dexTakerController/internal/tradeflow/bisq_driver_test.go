@@ -130,6 +130,9 @@ func (c *fakeBisqChainSource) ProveFunding(_ context.Context, txid, address stri
 }
 
 func (c *fakeBisqChainSource) TransactionConfirmations(context.Context, string) (int, error) {
+	if c.err != nil {
+		return 0, c.err
+	}
 	if c.confs != 0 {
 		return c.confs, nil
 	}
@@ -455,6 +458,19 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 	if step, err := tf.NextBisqStep(t.Context(), order, actions); !errors.Is(err, ErrBisqWaiting) || step != nil {
 		t.Fatal("unconfirmed deposit authorized refill")
 	}
+	alerts := &recordingAnomalyAlerter{}
+	tf.WithAnomalyNotifier(alerts)
+	plan.DeadlineAt = time.Now().Add(-time.Second)
+	for _, lookupErr := range []error{nil, errors.New("invalid confirmed height")} {
+		chain.err = lookupErr
+		if step, err := tf.NextBisqStep(t.Context(), order, actions); !errors.Is(err, ErrBisqWaiting) || step != nil {
+			t.Fatalf("post-take deposit wait at deadline = (%v, %v)", step, err)
+		}
+	}
+	if len(alerts.events) != 1 || daemon.takeCalls != 1 {
+		t.Fatalf("alerts=%v takes=%d", alerts.events, daemon.takeCalls)
+	}
+	chain.err = nil
 	chain.confs = 1
 
 	// Refill fails on Binance -> MUST NOT error out bisqexec; instead isolate to BTCPoolRefillStatus=needs_review!

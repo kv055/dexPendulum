@@ -805,6 +805,14 @@ func spotLimitPrice(provider, pair string, qty, ask float64, p PreTradeParams, n
 	return limit, nil
 }
 
+type spotSubmissionGuardKey struct{}
+
+// WithSpotSubmissionGuard applies to this first buy only. It runs after the
+// last exchange lookup and before the order request can become ambiguous.
+func WithSpotSubmissionGuard(ctx context.Context, check func(context.Context) error) context.Context {
+	return context.WithValue(ctx, spotSubmissionGuardKey{}, check)
+}
+
 // ErrSpotNotSubmitted is positive proof of rejection before any order request.
 var ErrSpotNotSubmitted = errors.New("spot order not submitted")
 
@@ -831,6 +839,18 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		if !ok || binding.SpotKey == "" || binding.WithdrawalKey == "" || strings.TrimSpace(p.SpotClientOrderID) == "" {
 			return nil, fmt.Errorf("spot submission requires admitted credentials and a stable client order ID")
 		}
+	}
+	beginSubmission := func() error {
+		if check, ok := ctx.Value(spotSubmissionGuardKey{}).(func(context.Context) error); ok {
+			if err := check(ctx); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		submitted = true
+		return nil
 	}
 	provider, key, err := s.spotAPIKeyFor(ctx, p.Provider, PermSpotTrading)
 	if err != nil {
@@ -879,7 +899,9 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		}
 		result.RequestedBTC = qty
 		result.ClientOrderID = strings.TrimSpace(p.SpotClientOrderID)
-		submitted = true
+		if err := beginSubmission(); err != nil {
+			return nil, err
+		}
 		order, err := client.BuyWithOptions(ctx, pair, qty, maxLimitPrice, filter.PairDecimals, p.SpotClientOrderID)
 		if err != nil {
 			return nil, err
@@ -930,7 +952,9 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			return nil, nil
 		}
 		result.RequestedBTC = qty
-		submitted = true
+		if err := beginSubmission(); err != nil {
+			return nil, err
+		}
 		order, err := client.LimitIOCBuyWithClientID(ctx, pair, qty, maxLimitPrice, p.SpotClientOrderID)
 		if err != nil {
 			return nil, err
@@ -983,7 +1007,9 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 		}
 		result.RequestedBTC = qty
 		result.ClientOrderID = strings.TrimSpace(p.SpotClientOrderID)
-		submitted = true
+		if err := beginSubmission(); err != nil {
+			return nil, err
+		}
 		order, err := client.BuyWithOptions(ctx, pair, qty, maxLimitPrice, p.SpotClientOrderID)
 		if err != nil {
 			return nil, err

@@ -296,3 +296,40 @@ func TestBondGuardReconcilesBeforeBlockingNewSpend(t *testing.T) {
 		t.Fatal("existing bond was not reconciled while paused")
 	}
 }
+
+func TestBondGuardRechecksAfterAttemptIsSaved(t *testing.T) {
+	wallet := &fakeWallet{}
+	store := &memoryStore{}
+	c := &Coordinator{Store: store, Wallet: wallet}
+	p := &Payment{Purpose: "bond", Hash: "h", Status: "requested"}
+	s := &Session{Payments: map[string]*Payment{"bond": p}}
+	ctx := WithBondGuard(t.Context(), func(context.Context) error {
+		if len(store.data) > 0 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	if err := c.submitPending(ctx, s); err != context.DeadlineExceeded || !p.Attempted || p.Submitted || len(wallet.holds) != 0 {
+		t.Fatalf("late guard failed: err=%v payment=%+v holds=%v", err, p, wallet.holds)
+	}
+}
+
+func TestBondGuardBlocksNewTakeAfterIntentWrite(t *testing.T) {
+	api := &fakeOrderAPI{}
+	store := &memoryStore{}
+	c := &Coordinator{Store: store}
+	s := &Session{Phase: PhaseCreated}
+	ctx := WithBondGuard(t.Context(), func(ctx context.Context) error {
+		saved, err := store.LoadRoboSatsSession(ctx, 0)
+		if err != nil || saved == nil || saved.Phase != PhaseTaking {
+			t.Fatalf("missing take intent at final check: session=%+v err=%v", saved, err)
+		}
+		return context.DeadlineExceeded
+	})
+	if err := c.takeOrder(ctx, s, api); err != context.DeadlineExceeded || s.Phase != PhaseCreated || api.takeBody != nil {
+		t.Fatalf("late guard failed: err=%v phase=%s take=%v", err, s.Phase, api.takeBody)
+	}
+	if saved, err := store.LoadRoboSatsSession(ctx, 0); err != nil || saved == nil || saved.Phase != PhaseCreated {
+		t.Fatalf("unsent take left an ambiguous intent: session=%+v err=%v", saved, err)
+	}
+}
