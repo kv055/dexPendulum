@@ -397,7 +397,11 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 					// A CEX call may have succeeded without a local receipt. Existing
 					// cross-venue recovery cannot prove absence of a delayed fill. Do not
 					// re-buy, re-hedge or re-withdraw automatically in this ambiguity.
-					return park("CEX operation lacks a complete receipt; reconcile with exchange before resuming")
+					reason := "CEX operation lacks a complete receipt; reconcile with exchange before resuming"
+					if tx.StatusReason != nil && strings.TrimSpace(*tx.StatusReason) != "" {
+						reason = *tx.StatusReason // Names the exposure left on the exchange.
+					}
+					return park(reason)
 				case db.StatusCexCryptoWithdrawalInitiated, db.StatusCexCryptoWithdrawalArrived:
 					if tf.roboRelay == nil {
 						return fmt.Errorf("RoboSats relay unavailable")

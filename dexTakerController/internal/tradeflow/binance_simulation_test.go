@@ -34,6 +34,10 @@ type simulatedBinance struct {
 	spots, hedges, withdrawals atomic.Int32
 	limitCents                 atomic.Int64
 	preparations               atomic.Int32
+	hedgeQty                   atomic.Value
+	// Set these before the first order. Zero values keep the normal behavior.
+	fillShare, btcFeeRate                     float64
+	rejectHedge, loseHedgeResponse, hideHedge bool
 }
 
 func (*simulatedBinance) Enabled() bool                       { return true }
@@ -122,12 +126,19 @@ func simulateBinanceWithBlock(t *testing.T, ask float64, tick string, dropRespon
 				}
 			}
 			amount := float64(executed.Load()) / 1e8
-			fills := []map[string]any{{"price": fmt.Sprintf("%.2f", ask), "qty": fmt.Sprintf("%.8f", amount), "commission": "0.00", "commissionAsset": "EUR", "tradeId": 11, "isBuyer": true, "symbol": "BTCEUR", "orderId": 123, "id": 11}}
+			ordered, status, commission, asset := amount, "FILLED", "0.00", "EUR"
+			if s.fillShare > 0 { // An IOC order that ran out of depth expires partially filled.
+				amount, status = math.Round(amount*s.fillShare*1e5)/1e5, "EXPIRED"
+			}
+			if s.btcFeeRate > 0 {
+				commission, asset = fmt.Sprintf("%.8f", amount*s.btcFeeRate), "BTC"
+			}
+			fills := []map[string]any{{"price": fmt.Sprintf("%.2f", ask), "qty": fmt.Sprintf("%.8f", amount), "commission": commission, "commissionAsset": asset, "tradeId": 11, "isBuyer": true, "symbol": "BTCEUR", "orderId": 123, "id": 11}}
 			if r.URL.Path == "/api/v3/myTrades" {
 				respond(fills)
 				return
 			}
-			respond(map[string]any{"symbol": "BTCEUR", "orderId": 123, "clientOrderId": postedID.Load(), "side": "BUY", "origQty": fmt.Sprintf("%.8f", amount), "status": "FILLED", "executedQty": fmt.Sprintf("%.8f", amount), "cummulativeQuoteQty": fmt.Sprintf("%.8f", amount*ask), "fills": fills})
+			respond(map[string]any{"symbol": "BTCEUR", "orderId": 123, "clientOrderId": postedID.Load(), "side": "BUY", "origQty": fmt.Sprintf("%.8f", ordered), "status": status, "executedQty": fmt.Sprintf("%.8f", amount), "cummulativeQuoteQty": fmt.Sprintf("%.8f", amount*ask), "fills": fills})
 		case "/fapi/v1/positionSide/dual":
 			fmt.Fprint(w, `{"dualSidePosition":false}`)
 		case "/fapi/v1/multiAssetsMargin":
@@ -146,7 +157,7 @@ func simulateBinanceWithBlock(t *testing.T, ask float64, tick string, dropRespon
 				}
 				fmt.Fprint(w, "[]")
 			} else {
-				fmt.Fprint(w, `[{"symbol":"BTCUSDT","positionAmt":"-0.01","entryPrice":"60000"}]`)
+				fmt.Fprintf(w, `[{"symbol":"BTCUSDT","positionAmt":"-%s","entryPrice":"60000"}]`, s.hedgeQty.Load())
 			}
 		case "/api/v3/account":
 			fmt.Fprint(w, `{"uid":4242,"canTrade":true,"canWithdraw":true,"canDeposit":true,"balances":[{"asset":"EUR","free":"10000","locked":"0"}]}`)
@@ -180,12 +191,27 @@ func simulateBinanceWithBlock(t *testing.T, ask float64, tick string, dropRespon
 				return
 			}
 			if r.Method == http.MethodPost {
+				if s.rejectHedge {
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `{"code":-2019,"msg":"Margin is insufficient."}`)
+					return
+				}
+				s.hedgeQty.Store(q.Get("quantity"))
 				s.hedges.Add(1)
+				if s.loseHedgeResponse {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
 				if q.Get("symbol") != "BTCUSDT" || q.Get("side") != "SELL" {
 					t.Error("wrong hedge")
 				}
 			}
-			fmt.Fprint(w, `{"orderId":77,"clientOrderId":"tf-1-h1","symbol":"BTCUSDT","side":"SELL","status":"FILLED","executedQty":"0.01000000"}`)
+			if s.hedges.Load() == 0 || (s.hideHedge && r.Method == http.MethodGet) {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"code":-2013,"msg":"Order does not exist."}`)
+				return
+			}
+			fmt.Fprintf(w, `{"orderId":77,"clientOrderId":"tf-1-h1","symbol":"BTCUSDT","side":"SELL","status":"FILLED","executedQty":"%s"}`, s.hedgeQty.Load())
 		default:
 			t.Errorf("unexpected venue request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)

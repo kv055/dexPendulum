@@ -87,6 +87,10 @@ type bisqSpotReceipt struct {
 	FilledBTC     float64                     `json:"filled_btc"`
 	WithdrawBTC   float64                     `json:"withdraw_btc"`
 	Spot          *cexaccount.SpotOrderResult `json:"spot"`
+	// ReviewReason marks a fill the trade cannot use. Only the hedge may follow,
+	// sized to HedgeBTC (zero when below the venue minimum).
+	ReviewReason string  `json:"review_reason,omitempty"`
+	HedgeBTC     float64 `json:"hedge_btc,omitempty"`
 }
 
 type bisqHedgeReceipt struct {
@@ -328,14 +332,22 @@ func (d *ProductionBisqStepDriver) nextHedgefull(ctx context.Context, order Orde
 		return step, nil
 	}
 	var spot bisqSpotReceipt
-	if err := json.Unmarshal(spotAction.Receipt, &spot); err != nil || spot.Spot == nil || spot.WithdrawBTC <= 0 {
+	if err := json.Unmarshal(spotAction.Receipt, &spot); err != nil || spot.Spot == nil ||
+		(spot.ReviewReason == "" && spot.WithdrawBTC <= 0) || (spot.ReviewReason != "" && spot.Spot.Execution == nil) {
 		return nil, fmt.Errorf("bisq: unreadable spot buy receipt")
+	}
+	review := spot.ReviewReason != ""
+	if review {
+		if spot.HedgeBTC <= 0 {
+			return nil, errors.New(unhedgedDetail(spot.ReviewReason, spot.Spot.Execution.FilledBTC, order.HedgeVenue))
+		}
+		order.HedgeNotionalBTC = spot.HedgeBTC
 	}
 
 	// Older runs may have recorded the fill before spend validation was
 	// introduced. Check it before starting a new hedge. Always allow an
 	// already submitted action to reconcile.
-	if _, started := byKind[bisqActionOpenHedge]; !started {
+	if _, started := byKind[bisqActionOpenHedge]; !started && !review {
 		if !spotMatchesOrder(spot.Spot, pre.SpotAmountBTC) {
 			return nil, errors.New("bisq: stored fill does not match planned quantity")
 		}
@@ -355,6 +367,10 @@ func (d *ProductionBisqStepDriver) nextHedgefull(ctx context.Context, order Orde
 	var hedge bisqHedgeReceipt
 	if err := json.Unmarshal(hedgeAction.Receipt, &hedge); err != nil || hedge.Hedge == nil {
 		return nil, fmt.Errorf("bisq: unreadable hedge receipt")
+	}
+	if review {
+		// The executor parks the run, so nothing is withdrawn.
+		return nil, errors.New(reviewHedgedDetail(spot.ReviewReason, spot.Spot.Execution.FilledBTC, hedge.Hedge.BTCNotional, order.HedgeVenue))
 	}
 
 	wdAction, wdConfirmed := confirmedAction(byKind, bisqActionCexWithdraw)
@@ -773,24 +789,29 @@ func (d *ProductionBisqStepDriver) spotBuyStep(order Order, pre bisqPreTradeRece
 		return nil, err
 	}
 	clientOrderID := spotClientOrderID(order.TransactionID)
-	finalizeSpot := func(spot *cexaccount.SpotOrderResult) (json.RawMessage, error) {
-		if !spotMatchesOrder(spot, pre.SpotAmountBTC) {
+	finalizeSpot := func(ctx context.Context, spot *cexaccount.SpotOrderResult) (json.RawMessage, error) {
+		if !terminalSpotFill(spot, pre.SpotAmountBTC) {
 			return nil, fmt.Errorf("spot order on %s has no confirmed final fill matching %.8f BTC", order.Provider, pre.SpotAmountBTC)
 		}
 		if err := recordSpotBuy(d.TF.store, order.TransactionID, spot, spot.Execution.FilledBTC); err != nil {
 			return nil, err
 		}
-		withdrawBTC, err := spotWithdrawal(spot, order)
-		if err != nil {
-			return nil, err
-		}
-		return json.Marshal(bisqSpotReceipt{
+		receipt := bisqSpotReceipt{
 			OrderID:       spot.OrderID,
 			ClientOrderID: clientOrderID,
 			FilledBTC:     spot.Execution.FilledBTC,
-			WithdrawBTC:   withdrawBTC,
 			Spot:          spot,
-		})
+		}
+		withdrawBTC, err := checkSpotFill(spot, order, pre.SpotAmountBTC)
+		if err != nil {
+			receipt.ReviewReason = err.Error()
+			if receipt.HedgeBTC, err = d.TF.reviewHedgeSize(ctx, order, spot, pre.SpotAmountBTC); err != nil {
+				return nil, fmt.Errorf("%s. UNHEDGED: %.8f BTC: %w", receipt.ReviewReason, spot.Execution.FilledBTC, err)
+			}
+		} else {
+			receipt.WithdrawBTC = withdrawBTC
+		}
+		return json.Marshal(receipt)
 	}
 	return &BisqStep{
 		Kind:    bisqActionSpotBuy,
@@ -817,7 +838,7 @@ func (d *ProductionBisqStepDriver) spotBuyStep(order Order, pre bisqPreTradeRece
 			if err != nil {
 				return nil, err
 			}
-			return finalizeSpot(spot)
+			return finalizeSpot(ctx, spot)
 		},
 		Reconcile: func(ctx context.Context, _ db.BisqAction) (json.RawMessage, error) {
 			querier, ok := d.TF.svc.(spotOrderQuerier)
@@ -828,7 +849,7 @@ func (d *ProductionBisqStepDriver) spotBuyStep(order Order, pre bisqPreTradeRece
 			if err != nil {
 				return nil, fmt.Errorf("query spot order %s on %s: %w", clientOrderID, order.Provider, err)
 			}
-			return finalizeSpot(queried)
+			return finalizeSpot(ctx, queried)
 		},
 	}, nil
 }
@@ -867,6 +888,7 @@ func (d *ProductionBisqStepDriver) openHedgeStep(order Order, spot bisqSpotRecei
 				Venue:         order.HedgeVenue,
 				Instrument:    inst,
 				Account:       acct,
+				SizeBTC:       order.HedgeNotionalBTC,
 			}); err != nil {
 				return nil, err
 			}

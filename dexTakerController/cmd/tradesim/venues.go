@@ -506,3 +506,8 @@ func (v *venue) PublishPreparedFundingWithLabel(ctx context.Context, p lnd.Prepa
 	return err
 }
 func (*venue) ReleasePreparedFunding(context.Context, lnd.PreparedFunding) {}
+
+// Matches the 0.001 BTC futures lot used by the Binance simulation.
+func (*venue) HedgeSizeWithin(_ context.Context, _, _ string, maxBTC float64) (float64, error) {
+	return math.Floor(maxBTC*1000+1e-8) / 1000, nil
+}

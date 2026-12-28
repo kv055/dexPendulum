@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -451,8 +452,9 @@ func TestRun_PreTradeOKWithoutAddress_SkipsWithdraw(t *testing.T) {
 	}
 }
 
-func TestRun_UnexpectedTerminalFillStopsBeforeHedge(t *testing.T) {
-	for _, amount := range []float64{0.003, 0.00999999, 0.01000001, 0.02} {
+// More than the order asked for contradicts the receipt, so the amount is unknown.
+func TestRun_OverfillStopsBeforeHedge(t *testing.T) {
+	for _, amount := range []float64{0.01000001, 0.02} {
 		svc := happyFake()
 		svc.spotResult.Execution.FilledBTC = amount
 		store := newFakeStore()
@@ -486,7 +488,7 @@ func TestRun_CoinbaseGrossesUpAndWithdrawsNetTarget(t *testing.T) {
 	}
 }
 
-func TestRun_CoinbaseShortFillAbortsBeforeHedge(t *testing.T) {
+func TestRun_CoinbaseShortFillIsHedgedButNotWithdrawn(t *testing.T) {
 	svc := happyFake()
 	svc.spotResult.Execution.FilledBTC = 0.01005
 	o := validOrder()
@@ -500,8 +502,8 @@ func TestRun_CoinbaseShortFillAbortsBeforeHedge(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "matching the requested amount") {
 		t.Fatalf("error = %v", err)
 	}
-	if svc.hedgeCallCount != 0 || svc.withdrawCallCount != 0 {
-		t.Fatalf("hedge=%d withdraw=%d, want both zero", svc.hedgeCallCount, svc.withdrawCallCount)
+	if svc.hedgeCallCount != 1 || svc.withdrawCallCount != 0 {
+		t.Fatalf("hedge=%d withdraw=%d, want one hedge and no withdrawal", svc.hedgeCallCount, svc.withdrawCallCount)
 	}
 }
 
@@ -634,8 +636,8 @@ func TestRun_BisqShortFillDoesNotChangeTakeAmount(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected short-fill review error")
 	}
-	if svc.hedgeCallCount != 0 || svc.withdrawCallCount != 0 {
-		t.Fatalf("hedge/withdraw = %d/%d, want 0 after short fill", svc.hedgeCallCount, svc.withdrawCallCount)
+	if svc.hedgeCallCount != 1 || svc.withdrawCallCount != 0 {
+		t.Fatalf("hedge/withdraw = %d/%d, want 1/0 after short fill", svc.hedgeCallCount, svc.withdrawCallCount)
 	}
 }
 
@@ -1459,4 +1461,9 @@ func TestFirstSpotRechecksNewlyPersistedAdmission(t *testing.T) {
 	if !errors.Is(err, db.ErrNewTradesPaused) || !errors.Is(err, cexaccount.ErrSpotNotSubmitted) || !store.only(t).TransactionComplete || svc.spotCallCount+svc.hedgeCallCount+svc.withdrawCallCount != 0 {
 		t.Fatalf("first buy did not retire safely: %v", err)
 	}
+}
+
+// Matches the 0.001 BTC futures lot used by the Binance simulation.
+func (*fakeService) HedgeSizeWithin(_ context.Context, _, _ string, maxBTC float64) (float64, error) {
+	return math.Floor(maxBTC*1000+1e-8) / 1000, nil
 }

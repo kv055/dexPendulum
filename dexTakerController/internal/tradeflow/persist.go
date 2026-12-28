@@ -159,6 +159,16 @@ func recordSpotBuy(store transactionStore, id uint, spot *cexaccount.SpotOrderRe
 // recordHedge persists the hedge immediately after it opens, advancing the row to
 // StatusCexTradeSuccessful (spot + hedge done, withdrawal not yet sent).
 func recordHedge(store transactionStore, id uint, order Order, spot *cexaccount.SpotOrderResult, hedge *cexaccount.HedgeOpenResult) error {
+	return saveHedge(store, id, order, spot, hedge, db.StatusCexTradeSuccessful, "")
+}
+
+// recordReviewHedge keeps the open hedge on a trade whose spot fill cannot be
+// used. The review status stops recovery from continuing to the withdrawal.
+func recordReviewHedge(store transactionStore, id uint, order Order, spot *cexaccount.SpotOrderResult, hedge *cexaccount.HedgeOpenResult, reason string) error {
+	return saveHedge(store, id, order, spot, hedge, db.StatusCexTradeflowNeedsReview, reason)
+}
+
+func saveHedge(store transactionStore, id uint, order Order, spot *cexaccount.SpotOrderResult, hedge *cexaccount.HedgeOpenResult, status db.TransactionStatus, reason string) error {
 	if hedge == nil {
 		return fmt.Errorf("record hedge: no hedge result to persist")
 	}
@@ -171,7 +181,7 @@ func recordHedge(store transactionStore, id uint, order Order, spot *cexaccount.
 		return fmt.Errorf("marshal hedge open details: %w", err)
 	}
 	return mutateRow(store, id, func(tx *db.Transaction) {
-		tx.SetStatus(db.StatusCexTradeSuccessful, "")
+		tx.SetStatus(status, reason)
 		tx.CexHedgingPosition = db.CexExchangeFromProvider(hedgeVenueToCex(order.HedgeVenue))
 		tx.CexTransactionDetails = details
 		tx.CexCounterPositionOpenDetails = hedgeOpen

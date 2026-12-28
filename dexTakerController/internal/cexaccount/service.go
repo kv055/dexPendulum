@@ -1458,6 +1458,29 @@ func (s *Service) CheckHedgeSize(ctx context.Context, venue, instrument string, 
 	return s.CheckHedgeInstrumentFor(ctx, venue, instrument, size)
 }
 
+// HedgeSizeWithin returns the largest hedge the venue accepts without exceeding
+// maxBTC, or zero when maxBTC is below the venue minimum. It never rounds up.
+func (s *Service) HedgeSizeWithin(ctx context.Context, venue, instrument string, maxBTC float64) (float64, error) {
+	venue = strings.ToLower(strings.TrimSpace(venue))
+	if !supportedHedgeVenues[venue] {
+		return 0, fmt.Errorf("unsupported hedge venue %q", venue)
+	}
+	if !(maxBTC > 0) || math.IsInf(maxBTC, 0) {
+		return 0, fmt.Errorf("hedge size must be positive")
+	}
+	maxBTC = math.Min(maxBTC, maxHedgeBTC())
+	if venue == "binance_futures" {
+		instrument = strings.ToUpper(strings.TrimSpace(instrument))
+		if instrument == "" {
+			instrument = s.ActiveHedgeInstrument(ctx, venue)
+		}
+		return binance.NewFuturesClientWithBaseURL(s.cfg.BinanceFuturesBaseURL, "", "").LargestSizeWithin(ctx, instrument, maxBTC)
+	}
+	// Kraken and Coinbase linear perpetuals trade in 0.0001 BTC lots. The
+	// venue rejects the order if that ever changes.
+	return math.Floor(maxBTC*1e4+1e-8) / 1e4, nil
+}
+
 // CheckHedgeInstrument rejects an unusable hedge before committing spot capital.
 func (s *Service) CheckHedgeInstrument(ctx context.Context, venue string, size float64) error {
 	return s.CheckHedgeInstrumentFor(ctx, venue, "", size)
