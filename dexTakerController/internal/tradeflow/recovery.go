@@ -78,6 +78,36 @@ func (rc *recoveryContext) confirmedSpot() bool {
 	return rc.matchesPlannedSpot(rc.bundle.Spot)
 }
 
+func (rc *recoveryContext) requestedSpotBTC() float64 {
+	if rc.order.PlannedSpot != nil {
+		return rc.order.PlannedSpot.QuantityBTC
+	}
+	return rc.order.BTCAmount
+}
+
+// ownsFill reports whether a receipt proves how much BTC this trade's own order
+// bought, even when the trade cannot continue with that fill.
+func (rc *recoveryContext) ownsFill(spot *cexaccount.SpotOrderResult) bool {
+	requested := rc.requestedSpotBTC()
+	if !terminalSpotFill(spot, requested) || !strings.EqualFold(spot.Provider, rc.order.Provider) {
+		return false
+	}
+	return !strings.EqualFold(rc.order.Provider, "binance") || rc.matchesBinanceOrder(spot, requested)
+}
+
+func (rc *recoveryContext) matchesBinanceOrder(spot *cexaccount.SpotOrderResult, requested float64) bool {
+	return rc.id != 0 && spot.ClientOrderID == spotClientOrderID(rc.id) && strings.EqualFold(spot.Side, "buy") &&
+		strings.EqualFold(spot.Pair, "BTC"+rc.order.FiatCurrency) && sameBTC(spot.RequestedBTC, requested)
+}
+
+// reviewCause explains why recovery cannot continue with an owned fill.
+func (rc *recoveryContext) reviewCause() error {
+	if _, err := checkSpotFill(rc.bundle.Spot, rc.order, rc.requestedSpotBTC()); err != nil {
+		return err
+	}
+	return fmt.Errorf("spot fill does not match the approved purchase")
+}
+
 func (rc *recoveryContext) matchesPlannedSpot(spot *cexaccount.SpotOrderResult) bool {
 	plan := rc.order.PlannedSpot
 	if plan == nil || rc.id == 0 || plan.QuantityBTC < rc.order.BTCAmount-0.5e-8 ||
@@ -99,15 +129,15 @@ func (rc *recoveryContext) matchesPlannedSpot(spot *cexaccount.SpotOrderResult) 
 		}
 	}
 	if strings.EqualFold(rc.order.Provider, "binance") {
-		return spot.ClientOrderID == spotClientOrderID(rc.id) && strings.EqualFold(spot.Side, "buy") &&
-			strings.EqualFold(spot.Pair, "BTC"+rc.order.FiatCurrency) && sameBTC(spot.RequestedBTC, plan.QuantityBTC)
+		return rc.matchesBinanceOrder(spot, plan.QuantityBTC)
 	}
 	return true
 }
 
 // ResumeFromTradeflowStarted recovers a row stuck at CexTradeflowStarted. If the spot
 // fill was already recorded (so the buy definitely happened), it resumes from the
-// hedge step. If the spot outcome is unknown it cannot safely re-buy, so it parks the
+// hedge step. A proven fill the trade cannot use is hedged and parked for review.
+// If the spot outcome is unknown it cannot safely re-buy, so it parks the
 // row at CexTradeflowNeedsReview for a human. It never calls MarketBuyBTC.
 func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Transaction) (err error) {
 	defer func() { metrics.TradeflowRecoveries.WithLabelValues("tradeflow_started", metrics.Result(err)).Inc() }()
@@ -120,22 +150,21 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 	}
 	ctx = cexaccount.WithRecordedSpot(ctx, rc.order.SpotBinding)
 
-	if !rc.confirmedSpot() {
+	if !rc.confirmedSpot() && !rc.ownsFill(rc.bundle.Spot) {
 		if querier, ok := tf.svc.(spotOrderQuerier); ok {
-			if queried, qerr := querier.QuerySpotOrder(ctx, rc.order.Provider, rc.order.FiatCurrency, "", spotClientOrderID(tx.ID)); qerr == nil && rc.matchesPlannedSpot(queried) {
-				if _, werr := spotWithdrawal(queried, rc.order); werr == nil {
-					if err := recordSpotBuy(tf.store, tx.ID, queried, queried.Execution.FilledBTC); err != nil {
-						return fmt.Errorf("tradeflow recovery: persist reconciled spot buy: %w", err)
-					}
-					rc.bundle.Spot = queried
-					slog.Warn("tradeflow recovery: reconciled spot order by client_order_id",
-						"transaction_id", tx.ID, "provider", rc.order.Provider, "order_id", queried.OrderID, "filled_btc", queried.Execution.FilledBTC)
+			if queried, qerr := querier.QuerySpotOrder(ctx, rc.order.Provider, rc.order.FiatCurrency, "", spotClientOrderID(tx.ID)); qerr == nil && rc.ownsFill(queried) {
+				if err := recordSpotBuy(tf.store, tx.ID, queried, queried.Execution.FilledBTC); err != nil {
+					return fmt.Errorf("tradeflow recovery: persist reconciled spot buy: %w", err)
 				}
+				rc.bundle.Spot = queried
+				slog.Warn("tradeflow recovery: reconciled spot order by client_order_id",
+					"transaction_id", tx.ID, "provider", rc.order.Provider, "order_id", queried.OrderID, "filled_btc", queried.Execution.FilledBTC)
 			}
 		}
 	}
 
-	if !rc.confirmedSpot() {
+	usable := rc.confirmedSpot()
+	if !usable && !rc.ownsFill(rc.bundle.Spot) {
 		slog.Error("tradeflow recovery: spot-buy outcome unknown — parking for manual review",
 			"transaction_id", tx.ID, "provider", rc.order.Provider)
 		reason := "spot-buy outcome is missing and cannot be retried safely"
@@ -170,6 +199,10 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 			tf.notifyNeedsReview(tx.ID, rc.order.HedgeVenue, string(db.StatusHedgeFailedNeedsReview), "Recovery parked — missing hedge receipt", reason.Error())
 			return nil
 		}
+		if !usable {
+			_, err := tf.hedgeFillForReview(ctx, rc.order, tx.ID, rc.bundle.Spot, rc.requestedSpotBTC(), rc.reviewCause())
+			return err
+		}
 		hedge, err = tf.openHedgeWithRetry(ctx, rc.order, tx.ID)
 		if err != nil {
 			slog.Error("tradeflow recovery: hedge still failing — parking at HedgeFailedNeedsReview",
@@ -180,6 +213,10 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 			tf.notifyNeedsReview(tx.ID, rc.order.HedgeVenue, string(db.StatusHedgeFailedNeedsReview), "CRITICAL: Recovery hedge failed — unhedged BTC", err.Error())
 			return nil
 		}
+	}
+	if !usable {
+		_, err := tf.parkHedgedFill(rc.order, tx.ID, rc.bundle.Spot, hedge, rc.reviewCause())
+		return err
 	}
 	if err := recordHedge(tf.store, tx.ID, rc.order, rc.bundle.Spot, hedge); err != nil {
 		return fmt.Errorf("tradeflow recovery: persist hedge: %w", err)
@@ -208,7 +245,8 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 		return err
 	}
 	ctx = cexaccount.WithRecordedSpot(ctx, rc.order.SpotBinding)
-	if !rc.confirmedSpot() {
+	usable := rc.confirmedSpot()
+	if !usable && !rc.ownsFill(rc.bundle.Spot) {
 		return fmt.Errorf("tradeflow recovery: HedgeFailedNeedsReview row has no recorded spot fill")
 	}
 
@@ -247,7 +285,11 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 				"transaction_id", tx.ID, "instrument", attemptInst, "client_order_id", attempt.ClientOrderID, "err", qerr)
 			return nil
 		}
-		if hedgeFillEnough(status, side, rc.order.HedgeNotionalBTC) {
+		expected := attempt.SizeBTC
+		if expected <= 0 {
+			expected = rc.order.HedgeNotionalBTC // Logged before attempts stored their size.
+		}
+		if hedgeFillEnough(status, side, expected) {
 			if filled != nil {
 				slog.Warn("tradeflow recovery: multiple logged hedge orders filled; possible double hedge, leaving for manual review",
 					"transaction_id", tx.ID, "first_order_id", filled.OrderID, "second_order_id", status.OrderID)
@@ -297,6 +339,10 @@ func (tf *TradeFlow) RecoverHedge(ctx context.Context, tx *db.Transaction) (err 
 	}
 	if strings.TrimSpace(hedge.ClientOrderID) == "" {
 		hedge.ClientOrderID = filledClientOrderID(attempts, filled.OrderID)
+	}
+	if !usable {
+		_, err := tf.parkHedgedFill(rc.order, tx.ID, rc.bundle.Spot, hedge, rc.reviewCause())
+		return err
 	}
 	if err := recordHedge(tf.store, tx.ID, rc.order, rc.bundle.Spot, hedge); err != nil {
 		return fmt.Errorf("tradeflow recovery: persist recovered hedge: %w", err)

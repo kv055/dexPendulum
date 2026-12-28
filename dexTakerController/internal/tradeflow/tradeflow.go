@@ -200,6 +200,7 @@ type WithdrawalResult struct {
 type Service interface {
 	PreviewSpotBuy(context.Context, float64, pretrade.Params) error
 	CheckHedgeSize(ctx context.Context, venue, instrument string, size, available, spotOverhead float64) error
+	HedgeSizeWithin(ctx context.Context, venue, instrument string, maxBTC float64) (float64, error)
 	CheckHedgeInstrument(context.Context, string, float64) error
 	PrepareHedge(context.Context, pretrade.Params) error
 	CheckSpotSize(float64) error
@@ -697,11 +698,14 @@ func confirmedSpotFill(spot *cexaccount.SpotOrderResult) bool {
 	if filled := spot.Execution.FilledBTC; filled <= 0 || math.IsNaN(filled) || math.IsInf(filled, 0) {
 		return false
 	}
-	status := strings.TrimSpace(spot.Execution.OrderStatus)
-	if status == "" {
-		status = strings.TrimSpace(spot.Status)
+	return strings.EqualFold(spotFillStatus(spot), "filled") && (spot.RequestedBTC == 0 || sameBTC(spot.Execution.FilledBTC, spot.RequestedBTC))
+}
+
+func spotFillStatus(spot *cexaccount.SpotOrderResult) string {
+	if status := strings.TrimSpace(spot.Execution.OrderStatus); status != "" {
+		return status
 	}
-	return strings.EqualFold(status, "filled") && (spot.RequestedBTC == 0 || sameBTC(spot.Execution.FilledBTC, spot.RequestedBTC))
+	return strings.TrimSpace(spot.Status)
 }
 
 // Compare BTC at satoshi precision. Ignore floating point noise, never an
@@ -1006,7 +1010,7 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 		}
 		return nil, spotBuyFailed(order.Provider, fmt.Errorf("tradeflow: spot buy failed: %w", err), err)
 	}
-	if !spotMatchesOrder(spot, spotAmountBTC) {
+	if !terminalSpotFill(spot, spotAmountBTC) {
 		if persist {
 			if err := parkUnconfirmedSpot(tf.store, txID, spot); err != nil {
 				return nil, apierror.Wrap(err, CodeBookkeepingFailed, "The spot order is unconfirmed and its receipt could not be saved. Reconcile it on the exchange before continuing.").WithStatus(http.StatusInternalServerError).WithLeg(LegSpot)
@@ -1030,15 +1034,15 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 				WithStatus(http.StatusInternalServerError).WithLeg(LegSpot)
 		}
 	}
-	withdrawAmountBTC, err := spotWithdrawal(spot, order)
+	withdrawAmountBTC, err := checkSpotFill(spot, order, spotAmountBTC)
 	if err != nil {
-		if persist {
-			if saveErr := mutateRow(tf.store, txID, func(tx *db.Transaction) { tx.SetStatus(db.StatusCexTradeflowNeedsReview, err.Error()) }); saveErr != nil {
-				return nil, fmt.Errorf("%v; persist review: %w", err, saveErr)
-			}
-			tf.notifyNeedsReview(txID, order.Provider, string(db.StatusCexTradeflowNeedsReview), "Spot fill withdrawal check failed — manual review required", err.Error())
+		// The BTC is ours even though the trade cannot continue with it.
+		detail, saveErr := tf.hedgeFillForReview(execCtx, order, txID, spot, spotAmountBTC, err)
+		if saveErr != nil {
+			return nil, apierror.Wrap(fmt.Errorf("tradeflow: persist review: %w", saveErr), CodeBookkeepingFailed,
+				detail+". Saving this to the database failed. Reconcile the exchange before continuing.").WithStatus(http.StatusInternalServerError).WithLeg(LegSpot)
 		}
-		return nil, apierror.New(CodeNeedsReconcile, err.Error()).WithStatus(http.StatusBadGateway).WithLeg(LegSpot)
+		return nil, apierror.New(CodeNeedsReconcile, detail).WithStatus(http.StatusBadGateway).WithLeg(LegSpot)
 	}
 	// Step 3: open hedge with a guarded retry. From here on the spot is filled, so a
 	// hard failure means we hold unhedged BTC — recorded as HedgeFailedNeedsReview.
@@ -1271,7 +1275,7 @@ func (tf *TradeFlow) openHedgeWithRetry(ctx context.Context, order Order, txID u
 		attempt := startAttempt + i
 		clientID := clientIDFor(attempt)
 		if persistAttempts {
-			if err := recordHedgeAttempt(tf.store, txID, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: order.HedgeVenue, Instrument: order.HedgeInstrument, Account: order.HedgeAccount}); err != nil {
+			if err := recordHedgeAttempt(tf.store, txID, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: order.HedgeVenue, Instrument: order.HedgeInstrument, Account: order.HedgeAccount, SizeBTC: order.HedgeNotionalBTC}); err != nil {
 				return nil, fmt.Errorf("hedge attempt %d not logged (client_order_id=%s): %v; parked without placing", attempt, clientID, err)
 			}
 		}
@@ -1347,7 +1351,7 @@ func (tf *TradeFlow) openHedgeWithRetry(ctx context.Context, order Order, txID u
 // proves this trade's fill.
 func (tf *TradeFlow) openRoboHedge(ctx context.Context, order Order, side string, baseline float64, clientID string, attempt int, persistAttempts bool, txID uint) (*cexaccount.HedgeOpenResult, error) {
 	if persistAttempts {
-		if err := recordHedgeAttempt(tf.store, txID, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: order.HedgeVenue, Instrument: order.HedgeInstrument, Account: order.HedgeAccount}); err != nil {
+		if err := recordHedgeAttempt(tf.store, txID, db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: clientID, Venue: order.HedgeVenue, Instrument: order.HedgeInstrument, Account: order.HedgeAccount, SizeBTC: order.HedgeNotionalBTC}); err != nil {
 			return nil, fmt.Errorf("RoboSats hedge attempt not logged (client_order_id=%s): %v; parked without placing", clientID, err)
 		}
 	}

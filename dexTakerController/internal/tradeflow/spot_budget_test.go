@@ -45,11 +45,19 @@ func TestBisqApprovedSpendAppliesToFillAndReconciliation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, performed := step.Perform(t.Context(), "spot")
-			_, reconciled := step.Reconcile(t.Context(), db.BisqAction{})
-			for _, err := range []error{performed, reconciled} {
-				if (err == nil) != tc.ok {
-					t.Fatalf("accepted=%v expected=%v, error=%v", err == nil, tc.ok, err)
+			performed, performErr := step.Perform(t.Context(), "spot")
+			reconciled, reconcileErr := step.Reconcile(t.Context(), db.BisqAction{})
+			if performErr != nil || reconcileErr != nil {
+				t.Fatalf("perform=%v reconcile=%v", performErr, reconcileErr)
+			}
+			for _, raw := range []json.RawMessage{performed, reconciled} {
+				var got bisqSpotReceipt
+				if err := json.Unmarshal(raw, &got); err != nil {
+					t.Fatal(err)
+				}
+				// A rejected fill may only be hedged, never withdrawn.
+				if (got.ReviewReason == "") != tc.ok || (got.WithdrawBTC > 0) != tc.ok || (got.HedgeBTC == o.HedgeNotionalBTC) == tc.ok {
+					t.Fatalf("accepted=%v receipt=%+v", tc.ok, got)
 				}
 			}
 			// A previously confirmed action can also be loaded directly from the ledger.

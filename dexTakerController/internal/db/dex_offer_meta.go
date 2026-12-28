@@ -113,6 +113,7 @@ type HedgeAttemptMeta struct {
 	Venue           string                `json:"venue,omitempty"`
 	Instrument      string                `json:"instrument,omitempty"`
 	Account         *HedgeAccountIdentity `json:"account,omitempty"`
+	SizeBTC         float64               `json:"size_btc,omitempty"` // Open attempts only; can be below the planned notional.
 	At              string                `json:"at,omitempty"`
 	FirstNotFoundAt *time.Time            `json:"first_not_found_at,omitempty"`
 }

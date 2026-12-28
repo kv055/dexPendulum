@@ -10,13 +10,13 @@ import (
 	"dexTakerController/internal/pretrade"
 )
 
-func TestBTCCommissionParksBeforeHedgeAndWithdrawal(t *testing.T) {
+func TestUnbudgetedBTCCommissionIsHedgedButNotWithdrawn(t *testing.T) {
 	svc := happyFake()
 	svc.spotResult.Execution.Fees = []cexaccount.FeeLine{{Asset: "BTC", Amount: .00001}}
 	store := newFakeStore()
 	_, err := New(svc, store).Run(context.Background(), persistOrder())
-	if err == nil || svc.hedgeCallCount != 0 || svc.withdrawCallCount != 0 || store.only(t).Status != db.StatusCexTradeflowNeedsReview {
-		t.Fatalf("unfunded trade continued: %v", err)
+	if err == nil || svc.hedgeCallCount != 1 || svc.withdrawCallCount != 0 || store.only(t).Status != db.StatusCexTradeflowNeedsReview {
+		t.Fatalf("unfunded trade continued or stayed unhedged: %v", err)
 	}
 }
 

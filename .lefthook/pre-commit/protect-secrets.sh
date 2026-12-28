@@ -24,8 +24,10 @@ if ((${#offending_paths[@]})); then
   exit 1
 fi
 
+# deploy/README.md installs the tools here; not every shell has it on PATH.
+export PATH="$HOME/.local/bin:$PATH"
 if ! command -v gitleaks >/dev/null 2>&1; then
-  go_bin="$(go env GOPATH 2>/dev/null)/bin"
+  go_bin="$(go env GOPATH 2>/dev/null || true)/bin"
   if [[ -x "$go_bin/gitleaks" ]]; then
     export PATH="$go_bin:$PATH"
   fi
@@ -34,6 +36,7 @@ fi
 if ! command -v gitleaks >/dev/null 2>&1; then
   printf 'ERROR: gitleaks is required for commits. Install pinned version %s:\n' "$GITLEAKS_VERSION" >&2
   printf '  go install github.com/gitleaks/gitleaks/v8@v%s\n' "$GITLEAKS_VERSION" >&2
+  printf '  (or the release binary, see deploy/README.md)\n' >&2
   exit 1
 fi
 

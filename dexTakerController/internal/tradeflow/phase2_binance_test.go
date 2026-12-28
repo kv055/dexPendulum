@@ -127,8 +127,8 @@ func TestBinanceBTCCommissionExceedingBudgetStillParks(t *testing.T) {
 	if _, err := New(svc, store).Run(context.Background(), order); err == nil {
 		t.Fatal("expected excessive BTC commission to park trade")
 	}
-	if svc.hedgeCallCount != 0 || svc.withdrawCallCount != 0 || store.only(t).Status != db.StatusCexTradeflowNeedsReview {
-		t.Fatalf("excessive BTC fee was not parked: hedge=%d wd=%d status=%s", svc.hedgeCallCount, svc.withdrawCallCount, store.only(t).Status)
+	if svc.hedgeCallCount != 1 || svc.withdrawCallCount != 0 || store.only(t).Status != db.StatusCexTradeflowNeedsReview {
+		t.Fatalf("excessive BTC fee was not hedged and parked: hedge=%d wd=%d status=%s", svc.hedgeCallCount, svc.withdrawCallCount, store.only(t).Status)
 	}
 }
 
