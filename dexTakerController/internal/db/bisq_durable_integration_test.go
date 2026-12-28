@@ -226,6 +226,11 @@ func TestBisqPostgresDeadlineAndLinkedAccount(t *testing.T) {
 	if _, err := repo.BeginBisqAction(ctx, *lease, BisqAction{Kind: "take", ExternalKey: "take-key", Request: json.RawMessage(`{}`)}); !errors.Is(err, ErrBisqExpired) {
 		t.Fatalf("expired execution started an action: %v", err)
 	}
+	// A late hedge is allowed only for BTC that was already bought.
+	hedge := BisqAction{Kind: "open_hedge", ExternalKey: "hedge-key", Request: json.RawMessage(`{}`)}
+	if _, err := repo.BeginBisqAction(ctx, *lease, hedge); !errors.Is(err, ErrBisqExpired) {
+		t.Fatalf("late hedge without a purchase: %v", err)
+	}
 	if err := repo.ParkBisqRun(ctx, *lease, "expired before spending"); err != nil {
 		t.Fatal(err)
 	}
@@ -397,5 +402,41 @@ func TestBisqUnsubmittedSpotReleasesAdmissionPostgres(t *testing.T) {
 	retired, err := repo.GetTransaction(row.ID)
 	if err != nil || !retired.TransactionComplete || reserved != 0 {
 		t.Fatalf("admission still active: %v %d %v", retired, reserved, err)
+	}
+}
+
+func TestBisqPostgresHedgesBoughtBTCAfterDeadline(t *testing.T) {
+	repo, database := bisqPostgres(t)
+	ctx := context.Background()
+	quote := insertBisqQuote(t, repo)
+	row, err := repo.AcceptBisqQuote(ctx, quote.ID, "key", buildBisqTestRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := repo.ClaimBisqRun(ctx, row.ID, uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin := func(kind string) error {
+		_, err := repo.BeginBisqAction(ctx, *lease, BisqAction{Kind: kind, ExternalKey: kind + "-key", Request: json.RawMessage(`{}`)})
+		return err
+	}
+	if err := begin("spot_buy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Exec("UPDATE bisq_execution_runs SET deadline_at=clock_timestamp()-interval '1 second' WHERE transaction_id=?", row.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := begin("open_hedge"); !errors.Is(err, ErrBisqExpired) {
+		t.Fatalf("hedge started for an unconfirmed buy: %v", err)
+	}
+	if err := repo.CompleteBisqAction(ctx, *lease, "spot_buy", json.RawMessage(`{"filled_btc":0.01}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := begin("open_hedge"); err != nil {
+		t.Fatalf("late hedge blocked: %v", err)
+	}
+	if err := begin("cex_withdraw"); !errors.Is(err, ErrBisqExpired) {
+		t.Fatalf("late withdrawal started: %v", err)
 	}
 }
