@@ -65,6 +65,9 @@ type fakeHedgelessDEX struct {
 func (d *fakeHedgelessDEX) Take(_ context.Context, in dexaccount.OfferInput) (*dexaccount.TakeResult, error) {
 	d.takeCalls++
 	d.lastInput = in
+	if in.Exchange == "hodlhodl" && d.result != nil && d.result.Execution != nil && d.result.Execution["volume_sat"] == nil {
+		d.result.Execution["volume_sat"] = dexaccount.BTCToSats(in.BTCAmount)
+	}
 	return d.result, nil
 }
 func (d *fakeHedgelessDEX) CheckRoboSats(context.Context, dexaccount.OfferInput) error { return nil }
@@ -125,6 +128,13 @@ func hedgelessOrder(dex string) Order {
 	order := Order{Provider: "binance", MarketSide: "bid", BTCAmount: 0.018, RequiredBTCLiquidity: 0.02,
 		SecurityDepositBTC: 0.002, FiatCurrency: "EUR", RequiredCapital: 1000, OfferID: "offer-1",
 		Dex: dex, FiatAmount: 900, PaymentMethod: "SEPA", TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral}
+	if dex == "bisq" {
+		order.BisqPlan = &db.BisqExecutionPlan{TradeAmountSats: 1800000, TotalToPaySats: 2000000, SecurityDepositSats: 200000, MaxFundingFeeSats: 300, MaxCexFiatSpend: 1200}
+		order.ResolvedRoute = &ResolvedRoute{ConfigVersion: 1, Provider: "binance", Settlement: "onchain_direct", BTCAmount: .018, RequiredCapital: 910, FiatAmount: 1000, NetPremiumPercent: 6, CostInputs: db.RouteCostInputs{ReferencePrice: 50000}}
+	}
+	if dex == "hodlhodl" || dex == "peachbitcoin" {
+		order.ResolvedRoute = &db.ResolvedRoute{ConfigVersion: 1, Provider: order.Provider, RequiredCapital: order.RequiredCapital, BTCAmount: order.BTCAmount, Settlement: "onchain_hub", CostInputs: db.RouteCostInputs{MinerFeeBTC: .000006}}
+	}
 	if dex == "robosats" {
 		order.SelectedOffer, _ = json.Marshal(map[string]any{
 			"offer_id": "offer-1", "exchange": "robosats", "venue_coordinator_id": "expats",
@@ -191,11 +201,11 @@ func TestRunHedgelessCoinbaseRefillGrossesUpAndWithdrawsNet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if len(svc.refillAmounts) != 1 || math.Abs(svc.refillAmounts[0]-0.0181) > 1e-12 {
-		t.Fatalf("refill amounts = %v, want gross 0.01810000", svc.refillAmounts)
+	if len(svc.refillAmounts) != 1 || math.Abs(svc.refillAmounts[0]-0.018103) > 1e-12 {
+		t.Fatalf("refill amounts = %v, want gross 0.01810300", svc.refillAmounts)
 	}
-	if math.Abs(svc.lastWithdrawAmount-0.018) > 1e-12 {
-		t.Fatalf("withdraw amount = %.8f, want net 0.01800000", svc.lastWithdrawAmount)
+	if math.Abs(svc.lastWithdrawAmount-0.018003) > 1e-12 {
+		t.Fatalf("withdraw amount = %.8f, want net 0.01800300", svc.lastWithdrawAmount)
 	}
 }
 
@@ -280,6 +290,7 @@ func TestRunHedgelessBisqPlanFundsDepositAndFees(t *testing.T) {
 		TakerFeeSats:        8_000,
 		MiningFeeSats:       2_000,
 		TotalToPaySats:      1_160_000,
+		MaxFundingFeeSats:   300,
 		PaymentAccountID:    "acct-9",
 		FundingAddress:      "bc1qdesignated",
 		MaxWalletDebitSats:  1_160_000,
@@ -541,5 +552,69 @@ func TestManualRefillCannotSubstituteUnrelatedBalanceForReceipts(t *testing.T) {
 	restored, err := tf.ReconcilePoolRefill(t.Context(), id)
 	if err != nil || restored.BTCPoolRefillStatus != refillRestored || len(store.releasedPoolIDs) != 1 || svc.refillCalls != 1 || svc.withdrawCallCount != 1 {
 		t.Fatalf("verified refill: %v, releases=%v, buys=%d, withdrawals=%d", err, store.releasedPoolIDs, svc.refillCalls, svc.withdrawCallCount)
+	}
+}
+func TestAuditOnchainRefill(t *testing.T) {
+	svc := hedgelessService()
+	svc.balances = []float64{.1, .081997, .1}
+	svc.withdrawStatus = &cexaccount.WithdrawalStatus{Provider: "binance", WithdrawalID: "wd-789", CexStatus: "completed", TxHash: "refill", Address: "bc1qlnd"}
+	store := newFakeStore()
+	dex := &fakeHedgelessDEX{result: &dexaccount.TakeResult{Execution: map[string]any{"contract_id": "contract-1", "exchange": "hodlhodl"}, DepositAddress: "bc1qescrow"}}
+	tf := New(svc, store).WithHedgelessExecution(dex, &fakeHedgelessWallet{}).WithChainConfirmationSource(confirmedChain{})
+	o := hedgelessOrder("hodlhodl")
+	o.SecurityDepositBTC = 0
+	o.RequiredBTCLiquidity = o.BTCAmount
+	if _, err := tf.Run(t.Context(), o); err != nil {
+		t.Fatal(err)
+	}
+	if err := tf.advanceRefill(t.Context(), store.only(t)); err != nil {
+		t.Fatal(err)
+	}
+	if row := store.only(t); row.BTCPoolRefillStatus != refillRestored || len(svc.refillAmounts) != 1 || !sameBTC(svc.refillAmounts[0], .018003) {
+		t.Fatalf("sent .018 plus 300 sats fee, replacement=%v status=%s", svc.refillAmounts, row.BTCPoolRefillStatus)
+	}
+}
+func TestAuditContractVolume(t *testing.T) {
+	o := hedgelessOrder("hodlhodl")
+	o.SecurityDepositBTC = 0
+	o.RequiredBTCLiquidity = o.BTCAmount
+	dex := &fakeHedgelessDEX{result: &dexaccount.TakeResult{Execution: map[string]any{"contract_id": "contract-1", "exchange": "hodlhodl", "volume_sat": int64(1790000)}, DepositAddress: "bc1qescrow"}}
+	w := &fakeHedgelessWallet{}
+	_, err := New(hedgelessService(), newFakeStore()).WithHedgelessExecution(dex, w).Run(t.Context(), o)
+	if err != nil || w.lastSendSat != 1790000 {
+		t.Fatalf("contract=1790000 sent=%d error=%v", w.lastSendSat, err)
+	}
+}
+
+func (w *fakeHedgelessWallet) PrepareFunding(_ context.Context, a string, sats, _, _ uint64, _ time.Time) (*lnd.PreparedFunding, error) {
+	return &lnd.PreparedFunding{Address: a, TxID: "dex-funding-tx", AmountSats: sats, FeeSats: 300}, nil
+}
+func (w *fakeHedgelessWallet) PublishPreparedFundingWithLabel(ctx context.Context, p lnd.PreparedFunding, label string, _ time.Time) error {
+	_, err := w.SendOnChain(ctx, p.Address, int64(p.AmountSats), 2)
+	return err
+}
+func (*fakeHedgelessWallet) ReleasePreparedFunding(context.Context, lnd.PreparedFunding) {}
+
+func TestHodlFundingRejectsUnverifiedExcess(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		volume  int64
+		deposit float64
+	}{
+		{"above cap", 1800001, 0},
+		{"unconfirmed collateral", 1800000, .002},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := hedgelessOrder("hodlhodl")
+			o.SecurityDepositBTC = tc.deposit
+			o.RequiredBTCLiquidity = o.BTCAmount + tc.deposit
+			dex := &fakeHedgelessDEX{result: &dexaccount.TakeResult{Execution: map[string]any{"contract_id": "contract-1", "exchange": "hodlhodl", "volume_sat": tc.volume}, DepositAddress: "bc1qescrow"}}
+			wallet := &fakeHedgelessWallet{}
+			svc := hedgelessService()
+			_, err := New(svc, newFakeStore()).WithHedgelessExecution(dex, wallet).Run(t.Context(), o)
+			if err == nil || wallet.sendCalls != 0 || svc.refillCalls != 0 {
+				t.Fatalf("unapproved funding or refill: %v", err)
+			}
+		})
 	}
 }

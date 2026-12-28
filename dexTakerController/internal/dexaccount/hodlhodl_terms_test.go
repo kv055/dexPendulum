@@ -19,14 +19,15 @@ func TestHodlContractMustMatchApprovedSale(t *testing.T) {
 	if err := validateHodlContract(in, &c); err != nil {
 		t.Fatal(err)
 	}
-	// Tiny rounding/floating-price jitter within 25 bps (and pending empty escrow address) is accepted.
+	// A favorable move and a pending empty address are valid before funding.
 	withinTol := c
-	withinTol.Volume = "0.00100100" // +10 bps
+	withinTol.Volume = "0.00099900"
 	withinTol.Escrow.Address = ""
 	if err := validateHodlContract(in, &withinTol); err != nil {
 		t.Fatalf("valid contract within slippage tolerance rejected: %v", err)
 	}
 	for _, change := range []func(*hodlhodl.Contract){
+		func(c *hodlhodl.Contract) { c.Volume = "0.00100001" },
 		func(c *hodlhodl.Contract) { c.Volume = "0.00100500" }, // +50 bps unfavorable
 		func(c *hodlhodl.Contract) { c.Value = "99.90" },
 		func(c *hodlhodl.Contract) { c.YourRole = "buyer" },
@@ -99,5 +100,57 @@ func TestHodlHodlCreateContractOmitsEmptyVolumeAndFetchCounterpartyAndPrePaidRet
 	releaser := NewReleaser(nil, nil, client, nil, HodlHodlEscrowConfig{EncryptedSeed: "ES1:dummy", PaymentPassword: "pw"})
 	if _, err := releaser.Release(context.Background(), ReleaseInput{Exchange: "hodlhodl", ContractID: "hh-1"}); !errors.Is(err, ErrHodlHodlAwaitingBuyerPaid) {
 		t.Fatalf("Release before paid err = %v, want ErrHodlHodlAwaitingBuyerPaid", err)
+	}
+}
+
+func TestAuditHodlConfirmation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/contracts/hh-1" {
+			_, _ = w.Write([]byte(`{"status":"success","contract":{"id":"hh-1","status":"pending","your_role":"seller","offer_id":"offer-1","value":"100.00","volume":"0.00100000","currency_code":"EUR","asset_code":"BTC","escrow":{"address":"bc1qfixture"}}}`))
+			return
+		}
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	tk := &Taker{hodlhodl: hodlhodl.NewClient(srv.URL, "key")}
+	receipt := map[string]any{"contract_id": "hh-1", "offer_id": "offer-1", "hodl_sale": OfferInput{OfferID: "offer-1", BTCAmount: .001, FiatAmount: 100, FiatCurrency: "EUR"}}
+	addr, _, err := tk.pollHodlHodlDeposit(t.Context(), receipt)
+	if err == nil && addr != "" {
+		t.Fatalf("confirmation unavailable, returned funding address for status=%s", receipt["status"])
+	}
+}
+
+func TestHodlLostConfirmationRequiresMatchingDeposit(t *testing.T) {
+	for _, scenario := range []string{"confirmed", "wrong id", "changed address", "changed price", "pending"} {
+		t.Run(scenario, func(t *testing.T) {
+			in := OfferInput{OfferID: "offer", BTCAmount: .001, FiatAmount: 100, FiatCurrency: "EUR"}
+			pending := hodlhodl.Contract{ID: "receipt", OfferID: "offer", YourRole: "seller", Status: hodlhodl.ContractPending, AssetCode: "BTC", CurrencyCode: "EUR", Volume: "0.00100000", Value: "100.00"}
+			pending.Escrow.Address = "escrow"
+			final := pending
+			final.Status = hodlhodl.ContractDepositing
+			switch scenario {
+			case "wrong id":
+				final.ID = "other"
+			case "changed address":
+				final.Escrow.Address = "other"
+			case "changed price":
+				final.Value = "99"
+			case "pending":
+				final.Status = hodlhodl.ContractPending
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/contracts/receipt" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "contract": final})
+					return
+				}
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+			tk := &Taker{hodlhodl: hodlhodl.NewClient(srv.URL, "key")}
+			got, err := tk.fundableHodlContract(t.Context(), in, pending.ID, &pending)
+			if (err == nil) != (scenario == "confirmed") || (got != nil) != (err == nil) {
+				t.Fatalf("contract=%v error=%v", got, err)
+			}
+		})
 	}
 }

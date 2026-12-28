@@ -22,6 +22,7 @@ import (
 
 type DurableStore interface {
 	tradeflow.TradeGate
+	tradeflow.FirstSpendGate
 	LockExecution(context.Context) (func(), error)
 	AcceptBisqQuote(context.Context, string, string, func(*db.BisqExecutionQuote, time.Time) (*db.Transaction, error)) (*db.Transaction, error)
 	ClaimBisqRun(context.Context, uint, string) (*db.BisqLease, error)
@@ -160,7 +161,11 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 			return
 		}
 		takeConfirmed := false
+		spent := false
 		for i := range actions {
+			if actions[i].State == "confirmed" && actions[i].Kind != "pretrade_check" {
+				spent = true
+			}
 			if actions[i].Kind == "take" && actions[i].State == "confirmed" {
 				takeConfirmed = true
 				break
@@ -266,6 +271,15 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		}
 		var performDone bool
 		lockErr := withExecLock(func() error {
+			if !spent && step.Kind != "pretrade_check" {
+				if !s.enabled {
+					return nil
+				}
+				if err := tradeflow.CheckFirstSpend(ctx, store, order); err != nil {
+					slog.Warn("bisq: first spend deferred", "transaction_id", id, "error", err)
+					return nil
+				}
+			}
 			action := db.BisqAction{TransactionID: id, Kind: step.Kind, ExternalKey: fmt.Sprintf("bisq-%d-%s", id, step.Kind), Request: step.Request}
 			created, beginErr := store.BeginBisqAction(ctx, *lease, action)
 			if errors.Is(beginErr, db.ErrBisqExpired) {

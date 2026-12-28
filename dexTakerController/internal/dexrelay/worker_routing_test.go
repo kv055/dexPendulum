@@ -54,8 +54,12 @@ func (f fakeTaker) Take(_ context.Context, in dexaccount.OfferInput) (*dexaccoun
 	if f.events != nil {
 		*f.events = append(*f.events, "take")
 	}
+	method := "MAIN_CHAIN"
+	if f.invoice != "" {
+		method = "LN"
+	}
 	return &dexaccount.TakeResult{
-		Execution:      map[string]any{"offer_id": in.OfferID, "exchange": in.Exchange, "trade_id": "t1"},
+		Execution:      map[string]any{"requested_sats": dexaccount.BTCToSats(in.BTCAmount), "bitcoin_payment_method": method, "offer_id": in.OfferID, "exchange": in.Exchange, "trade_id": "t1", "volume_sat": dexaccount.BTCToSats(in.BTCAmount), "amount_sat": dexaccount.BTCToSats(in.BTCAmount)},
 		DepositAddress: f.deposit,
 		LNInvoice:      f.invoice,
 	}, nil
@@ -108,7 +112,7 @@ func metaFor(exchange string) json.RawMessage {
 	} else if exchange == "robosats" {
 		settlement = "onchain_swap"
 	}
-	raw, _ := db.MarshalDexOfferCreation(db.DexOfferMeta{SelectedOffer: sel, ResolvedRoute: &db.ResolvedRoute{ConfigVersion: 1, Provider: "binance", BTCAmount: 0.01, RequiredBTCLiquidity: 0.01, RequiredCapital: 1, Settlement: settlement}})
+	raw, _ := db.MarshalDexOfferCreation(db.DexOfferMeta{SelectedOffer: sel, ResolvedRoute: &db.ResolvedRoute{ConfigVersion: 1, Provider: "binance", BTCAmount: 0.01, RequiredBTCLiquidity: 0.01, RequiredCapital: 1, Settlement: settlement, CostInputs: db.RouteCostInputs{MinerFeeBTC: .000006}}})
 	return raw
 }
 
@@ -365,3 +369,12 @@ func TestRelayDurableRoboSatsKeepsReservationAcrossTimeoutPassAndReleasesOnCompl
 		t.Fatalf("status = %s, want %s", tx.Status, db.StatusDexPositionTaken)
 	}
 }
+
+func (f *fakeLND) PrepareFunding(_ context.Context, a string, sats, _, _ uint64, _ time.Time) (*lnd.PreparedFunding, error) {
+	return &lnd.PreparedFunding{Address: a, TxID: "txid-deadbeef", AmountSats: sats, FeeSats: 300}, nil
+}
+func (f *fakeLND) PublishPreparedFundingWithLabel(ctx context.Context, p lnd.PreparedFunding, label string, _ time.Time) error {
+	_, err := f.SendOnChainWithLabel(ctx, p.Address, int64(p.AmountSats), 2, label)
+	return err
+}
+func (*fakeLND) ReleasePreparedFunding(context.Context, lnd.PreparedFunding) {}

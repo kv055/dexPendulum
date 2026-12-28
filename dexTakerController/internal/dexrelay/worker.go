@@ -17,6 +17,7 @@ import (
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
+	"dexTakerController/internal/exchangeconnectors/dex/bisq2"
 	lnd "dexTakerController/internal/wallethub"
 )
 
@@ -83,10 +84,6 @@ func (w *Worker) notifyReview(tx *db.Transaction, reason, detail string) {
 
 type invoiceDecoder interface {
 	DecodeInvoice(context.Context, string) (*lnd.DecodedInvoice, error)
-}
-
-type labeledSender interface {
-	SendOnChainWithLabel(ctx context.Context, address string, amountSat, satPerVbyte int64, label string) (string, error)
 }
 
 type feeRateEstimator interface {
@@ -172,7 +169,7 @@ func reportVenueBtcSent(ctx context.Context, taker offerTaker, exchange string, 
 	}
 	reporter, ok := taker.(btcSentReporter)
 	if !ok {
-		return nil
+		return fmt.Errorf("bisq2: BTC notification adapter missing")
 	}
 	tradeID := dexaccount.StringField(execution, "trade_id")
 	if tradeID == "" {
@@ -359,17 +356,15 @@ func (w *Worker) confirmWithdrawal(ctx context.Context, tx *db.Transaction) erro
 	tx.DexOfferCreation = raw
 	// A fee deducted from the withdrawal may leave the wallet short. Never
 	// spend unrelated hub funds to make up the difference.
-	if tx.Dex != db.DexBisq2 {
-		required := math.Max(meta.ResolvedRoute.BTCAmount, meta.ResolvedRoute.RequiredBTCLiquidity)
-		if int64(proof.AmountSats) < dexaccount.BTCToSats(required) {
-			reason := fmt.Sprintf("withdrawal delivered %d sats, need %d sats before taking the offer", proof.AmountSats, dexaccount.BTCToSats(required))
-			tx.SetStatus(db.StatusCexTradeflowNeedsReview, reason)
-			if saveErr := w.repo.UpdateTransaction(tx); saveErr != nil {
-				return saveErr
-			}
-			w.notifyReview(tx, "CEX withdrawal arrived short — manual review required", reason)
-			return nil
+	required := math.Max(meta.ResolvedRoute.BTCAmount, meta.ResolvedRoute.RequiredBTCLiquidity)
+	if int64(proof.AmountSats) < dexaccount.BTCToSats(required) {
+		reason := fmt.Sprintf("withdrawal delivered %d sats, need %d sats before taking the offer", proof.AmountSats, dexaccount.BTCToSats(required))
+		tx.SetStatus(db.StatusCexTradeflowNeedsReview, reason)
+		if saveErr := w.repo.UpdateTransaction(tx); saveErr != nil {
+			return saveErr
 		}
+		w.notifyReview(tx, "CEX withdrawal arrived short — manual review required", reason)
+		return nil
 	}
 	tx.SetStatus(db.StatusCexCryptoWithdrawalArrived, "")
 	return w.repo.UpdateTransaction(tx)
@@ -395,6 +390,25 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 	if meta.ResolvedRoute == nil || !meta.ResolvedRoute.ValidForExecution() {
 		return fmt.Errorf("transaction has no valid resolved_route")
 	}
+	easy := db.DexPlatformFromSlug(exchange) == db.DexBisq2
+	if easy != (tx.Dex == db.DexBisq2) {
+		return fmt.Errorf("bisq2: inconsistent venue identity")
+	}
+	delivering := easy && tx.Status == db.StatusDexFiatHasArrived
+	if easy && meta.ResolvedRoute.IsDirect() {
+		return fmt.Errorf("bisq2: invalid direct wallet route")
+	}
+	if delivering {
+		if meta.ContractID() == "" || meta.Execution["bisq2_fiat_confirmed"] != meta.ContractID() || meta.Execution["trade_id"] != meta.ContractID() {
+			return fmt.Errorf("bisq2: fiat confirmation is missing")
+		}
+		if (meta.Execution["bitcoin_payment_method"] == bisq2.BitcoinRailLN) != meta.ResolvedRoute.UsesLightning() || tx.DexOfferID == "" || meta.OfferID() != tx.DexOfferID || intField(meta.Execution, "requested_sats") != dexaccount.BTCToSats(meta.ResolvedRoute.BTCAmount) {
+			return fmt.Errorf("bisq2: take receipt differs from the accepted offer")
+		}
+		if _, err := db.ValidateFiatArrivalEvidence(tx); err != nil {
+			return err
+		}
+	}
 	offerID := meta.OfferID()
 	if offerID == "" {
 		offerID = strings.TrimSpace(stringFromSelectedOffer(meta.SelectedOffer, "offer_id"))
@@ -412,6 +426,9 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 	// against LND history here — before Take (which re-runs and overwrites
 	// Execution on some routes) — and never auto-resend.
 	if _, recorded := meta.Execution[relayIntentKey]; recorded {
+		if easy && !delivering {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("bisq2: unexpected payment intent before fiat confirmation"))
+		}
 		intent, ok := relayIntentFromExecution(meta.Execution)
 		if !ok {
 			return w.parkTakenFundingReview(tx, fmt.Errorf("invalid recorded relay intent; refusing to auto-resend"))
@@ -443,7 +460,7 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		}
 	}
 	reservationID := fmt.Sprintf("relay-trade-%d", tx.ID)
-	if meta.ResolvedRoute.UsesLightning() && !prepared {
+	if meta.ResolvedRoute.UsesLightning() && !prepared && (!easy || delivering) {
 		if w.liquidity == nil {
 			return fmt.Errorf("lightning liquidity preparation is not configured")
 		}
@@ -486,8 +503,9 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 	if strings.EqualFold(exchange, "mostro") && meta.Execution != nil && meta.Execution["mostro_session_id"] == nil {
 		return w.parkTakenFundingReview(tx, fmt.Errorf("mostro: legacy execution needs manual recovery"))
 	}
+	resumingContract := meta.Execution != nil && (strings.EqualFold(exchange, "peachbitcoin") || strings.EqualFold(exchange, "hodlhodl"))
 	if meta.Execution == nil || strings.EqualFold(exchange, "mostro") || (strings.EqualFold(exchange, "robosats") && meta.Execution["robosats_funded"] != true) {
-		if strings.EqualFold(exchange, "hodlhodl") || strings.EqualFold(exchange, "bisq") || strings.EqualFold(exchange, "peachbitcoin") {
+		if easy || strings.EqualFold(exchange, "hodlhodl") || strings.EqualFold(exchange, "bisq") || strings.EqualFold(exchange, "peachbitcoin") {
 			meta.TakeIntent = &db.VenueIntent{Exchange: exchange, Reference: offerID, StartedAt: time.Now().UTC()}
 			raw, err := db.MarshalDexOfferCreation(meta)
 			if err != nil {
@@ -499,6 +517,7 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 			}
 		}
 		takeResult, takeErr := w.taker.Take(ctx, dexaccount.OfferInput{
+			Settlement:      meta.ResolvedRoute.Settlement,
 			Exchange:        exchange,
 			OfferID:         offerID,
 			FiatAmount:      takeFiatAmount(tx, meta),
@@ -548,6 +567,22 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		}
 	}
 
+	// Easy sends directly to the buyer. Exchange payment data now and wait
+	// for the fiat worker to verify and confirm the credit before delivery.
+	if easy && !delivering {
+		if meta.ContractID() == "" {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("bisq2: missing trade ID"))
+		}
+		tx.DexOfferTaken = time.Now().UTC()
+		tx.SetStatus(db.StatusDexPositionTaken, "")
+		if err := w.repo.UpdateTransaction(tx); err != nil {
+			return err
+		}
+		if w.OnTaken != nil {
+			w.OnTaken(ctx, tx.ID)
+		}
+		return nil
+	}
 	// Structured venues (Bisq) expose the counterparty's fiat details in the trade contract
 	// the moment the offer is taken, so capture them here before any BTC moves. Chat venues
 	// (Robosats) are handled by the healthcheck instead — their details arrive over a
@@ -592,7 +627,7 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 	}
 	depositAddr := meta.EscrowOrDepositAddress()
 	invoice := meta.LNInvoice()
-	if depositAddr == "" && invoice == "" {
+	if delivering || resumingContract || (depositAddr == "" && invoice == "") {
 		var resolveErr error
 		depositAddr, invoice, resolveErr = w.taker.ResolveDeposit(ctx, exchange, meta.Execution)
 		if resolveErr != nil {
@@ -611,15 +646,25 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 			meta.Execution["invoice"] = invoice
 		}
 	}
-	if strings.EqualFold(exchange, "hodlhodl") && meta.Execution != nil {
-		if volSat, ok := int64FromAny(meta.Execution["volume_sat"]); ok && volSat > 0 {
-			maxAllowed := int64(math.Ceil(float64(relayDetails.AmountSat) * 1.005))
-			if volSat <= maxAllowed {
-				relayDetails.AmountSat = volSat
-			}
+	if strings.EqualFold(exchange, "hodlhodl") {
+		relayDetails.AmountSat, err = dexaccount.HodlFundingSats(meta.Execution, relayDetails.AmountSat)
+		if err != nil {
+			return w.parkTakenFundingReview(tx, err)
 		}
 	}
-
+	if strings.EqualFold(exchange, "peachbitcoin") {
+		if sats, ok := int64FromAny(meta.Execution["amount_sat"]); !ok || sats != relayDetails.AmountSat {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("peach: contract volume mismatch"))
+		}
+		applyTakenFiatAmount(tx, meta.Execution)
+	}
+	if delivering {
+		method := meta.Execution["bitcoin_payment_method"]
+		if !(method == bisq2.BitcoinRailMainChain && depositAddr != "" && invoice == "") &&
+			!(method == bisq2.BitcoinRailLN && invoice != "" && depositAddr == "") {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("bisq2: payment data differs from the agreed Bitcoin method"))
+		}
+	}
 	if relayDetails.AmountSat <= 0 {
 		return w.parkTakenFundingReview(tx, fmt.Errorf("invalid relay amount"))
 	}
@@ -639,6 +684,9 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		if decodeErr != nil {
 			return w.parkTakenFundingReview(tx, fmt.Errorf("decode RoboSats invoice: %w", decodeErr))
 		}
+		if easy && (decoded == nil || decoded.NumSatoshis != strconv.FormatInt(relayDetails.AmountSat, 10) || routingFeeSat <= 0) {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("bisq2: invoice amount or routing fee budget is invalid"))
+		}
 		if validationErr := validateInvoice(invoice, decoded, relayDetails.AmountSat, time.Now()); validationErr != nil {
 			return w.parkTakenFundingReview(tx, validationErr)
 		}
@@ -654,38 +702,33 @@ func (w *Worker) relayToDEX(ctx context.Context, tx *db.Transaction) error {
 		relayDetails.SatPerVbyte = feeRate
 	}
 
-	// Persist the payment intent BEFORE any broadcast. If the DB is down the
-	// persist fails and nothing is sent, so a run can never leave an
-	// unreconciled broadcast behind. A resume finds the intent at the top of
-	// this function and reconciles instead of reaching this point again.
-	paymentHash := ""
-	if decoded != nil {
-		paymentHash = decoded.PaymentHash
-	}
-	if err := w.persistRelayIntent(tx, &meta, depositAddr, invoice, paymentHash, relayDetails); err != nil {
-		return err
-	}
-
+	// Persist the exact signed transaction identity before publishing.
 	switch {
 	case depositAddr != "":
-		sender, ok := w.lnd.(labeledSender)
-		intent, valid := relayIntentFromExecution(meta.Execution)
-		if !ok || !valid {
-			return w.parkTakenFundingReview(tx, fmt.Errorf("cannot send a traceable on-chain relay"))
+		sender, ok := w.lnd.(lnd.TradeFunder)
+		if !ok {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("fee-capped wallet funding unavailable"))
 		}
-		txid, sendErr := sender.SendOnChainWithLabel(ctx, depositAddr, relayDetails.AmountSat, relayDetails.SatPerVbyte, intent.Label)
-		if sendErr == nil && strings.TrimSpace(txid) == "" {
-			sendErr = fmt.Errorf("missing transaction ID")
-		}
+		label := "dexrelay-" + rand.Text()
+		prepared, sendErr := lnd.FundTrade(ctx, sender, depositAddr, relayDetails.AmountSat, meta.ResolvedRoute.HubFundingFeeSats(), relayDetails.SatPerVbyte, label, func(p lnd.PreparedFunding) error {
+			relayDetails.TxID = p.TxID
+			relayDetails.FeeSat = int64(p.FeeSats)
+			return w.persistRelayIntent(tx, &meta, depositAddr, "", "", relayDetails, label)
+		})
 		if sendErr != nil {
+			if _, recorded := meta.Execution[relayIntentKey]; recorded && !db.HasRelayCompleted(tx.CexToDexWithdrawalTxDetails) {
+				return fmt.Errorf("LND on-chain intent: %w", sendErr)
+			}
 			return w.parkTakenFundingReview(tx, fmt.Errorf("LND send on-chain: %w", sendErr))
 		}
-		relayDetails.TxID = txid
 		relayDetails.DepositAddress = depositAddr
 		relayDetails.PaymentMethod = "onchain"
 		tx.DestinationAddress = depositAddr
-		return w.completeRelayWithProof(ctx, tx, meta, exchange, relayDetails, txid)
+		return w.completeRelayWithProof(ctx, tx, meta, exchange, relayDetails, prepared.TxID)
 	case invoice != "":
+		if err := w.persistRelayIntent(tx, &meta, "", invoice, decoded.PaymentHash, relayDetails, ""); err != nil {
+			return err
+		}
 		_, payErr := w.lnd.PayInvoice(ctx, invoice, routingFeeSat)
 		if payErr != nil {
 			return w.parkTakenFundingReview(tx, fmt.Errorf("LND pay invoice: %w", payErr))
@@ -721,8 +764,11 @@ func relayLightningBudget(tx *db.Transaction, meta db.DexOfferMeta) (paymentSat,
 	}
 	// A withdrawal reserve or a lower actual network fee must never
 	// increase the principal sent to a HodlHodl or Peach contract.
-	if meta.ResolvedRoute != nil && (strings.EqualFold(meta.Exchange(), "hodlhodl") || strings.EqualFold(meta.Exchange(), "peachbitcoin")) {
+	if meta.ResolvedRoute != nil && (strings.EqualFold(meta.Exchange(), "hodlhodl") || strings.EqualFold(meta.Exchange(), "peachbitcoin") || tx.Dex == db.DexBisq2) {
 		amountBTC = meta.ResolvedRoute.BTCAmount
+	}
+	if tx.Dex == db.DexBisq2 && meta.ResolvedRoute != nil {
+		routingFeeSat = meta.ResolvedRoute.RoutingFeeAllowanceSat
 	}
 	return dexaccount.BTCToSats(amountBTC), routingFeeSat
 }
@@ -854,6 +900,10 @@ func (w *Worker) finishRelay(ctx context.Context, tx *db.Transaction, meta db.De
 
 	tx.CexToDexWithdrawalTxDetails = relayJSON
 	tx.DexOfferCreation = metaRaw
+	if tx.Dex == db.DexBisq2 && tx.Status == db.StatusDexFiatHasArrived {
+		// The release worker owns the final state transition after delivery.
+		return w.repo.UpdateTransaction(tx)
+	}
 	tx.SetStatus(db.StatusDexPositionTaken, "")
 	tx.DexOfferTaken = time.Now().UTC()
 	if err := w.repo.UpdateTransaction(tx); err != nil {
@@ -873,6 +923,8 @@ const relayIntentKey = "relay_intent"
 // relayIntent is the durable pre-broadcast record of one LND relay: what the
 // worker is about to send, persisted before SendOnChain/PayInvoice runs.
 type relayIntent struct {
+	TxID        string
+	FeeSat      int64
 	Label       string
 	Method      string
 	Address     string
@@ -898,6 +950,8 @@ func relayIntentFromExecution(execution map[string]any) (*relayIntent, bool) {
 		Address:     dexaccount.StringField(raw, "address"),
 		Invoice:     dexaccount.StringField(raw, "invoice"),
 		PaymentHash: dexaccount.StringField(raw, "payment_hash"),
+		TxID:        dexaccount.StringField(raw, "txid"),
+		FeeSat:      intField(raw, "fee_sat"),
 		AmountSat:   intField(raw, "amount_sat"),
 		SatPerVbyte: intField(raw, "sat_per_vbyte"),
 	}
@@ -941,7 +995,7 @@ func intField(m map[string]any, key string) int64 {
 
 // persistRelayIntent records what the worker is about to broadcast and returns
 // nil only once that intent is durable. Callers must not broadcast on error.
-func (w *Worker) persistRelayIntent(tx *db.Transaction, meta *db.DexOfferMeta, depositAddr, invoice, paymentHash string, relayDetails db.CexToDexRelayDetails) error {
+func (w *Worker) persistRelayIntent(tx *db.Transaction, meta *db.DexOfferMeta, depositAddr, invoice, paymentHash string, relayDetails db.CexToDexRelayDetails, label string) error {
 	if meta.Execution == nil {
 		meta.Execution = map[string]any{}
 	}
@@ -952,7 +1006,9 @@ func (w *Worker) persistRelayIntent(tx *db.Transaction, meta *db.DexOfferMeta, d
 	}
 	if depositAddr != "" {
 		intent["method"] = "onchain"
-		intent["label"] = "dexrelay-" + rand.Text()
+		intent["label"] = label
+		intent["txid"] = relayDetails.TxID
+		intent["fee_sat"] = relayDetails.FeeSat
 		intent["address"] = depositAddr
 	} else {
 		intent["method"] = "lightning"
@@ -989,7 +1045,11 @@ func (w *Worker) reconcileRelayIntent(ctx context.Context, tx *db.Transaction, m
 		if !found || strings.TrimSpace(txid) == "" {
 			return w.parkTakenFundingReview(tx, fmt.Errorf("relay intent already recorded for %s (%d sats) with no matching LND send; refusing to auto-resend", intent.Address, intent.AmountSat))
 		}
+		if intent.TxID != "" && intent.TxID != txid {
+			return w.parkTakenFundingReview(tx, fmt.Errorf("wallet transaction differs from prepared relay"))
+		}
 		relayDetails.TxID = txid
+		relayDetails.FeeSat = intent.FeeSat
 		relayDetails.DepositAddress = intent.Address
 		relayDetails.AmountSat = intent.AmountSat
 		relayDetails.PaymentMethod = "onchain"
@@ -1027,6 +1087,9 @@ func (w *Worker) reconcileRelayIntent(ctx context.Context, tx *db.Transaction, m
 func (w *Worker) completeRelayWithProof(ctx context.Context, tx *db.Transaction, meta db.DexOfferMeta, exchange string, relayDetails db.CexToDexRelayDetails, proof string) error {
 	if err := reportVenueBtcSent(ctx, w.taker, exchange, meta.Execution, proof); err != nil {
 		return w.parkBroadcastWithReceipt(tx, meta, relayDetails, err)
+	}
+	if tx.Dex == db.DexBisq2 {
+		meta.Execution["bisq2_delivery_proof"] = proof
 	}
 	if err := w.finishRelay(ctx, tx, meta, relayDetails); err != nil {
 		return w.parkBroadcastWithReceipt(tx, meta, relayDetails, fmt.Errorf("persist relay receipt: %w", err))
@@ -1160,4 +1223,13 @@ func int64FromAny(v any) (int64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// DeliverBisqEasy runs under the release worker's execution lock after
+// independent fiat verification and a durable daemon confirmation.
+func (w *Worker) DeliverBisqEasy(ctx context.Context, tx *db.Transaction) error {
+	if tx.Dex != db.DexBisq2 || tx.Status != db.StatusDexFiatHasArrived {
+		return fmt.Errorf("bisq2: delivery outside fiat release")
+	}
+	return w.relayToDEX(ctx, tx)
 }

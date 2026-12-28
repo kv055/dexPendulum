@@ -166,20 +166,15 @@ func (s *simulation) advance(ctx context.Context) error {
 			s.Next = "relay"
 			return s.read(db.StatusCexCryptoWithdrawalArrived, "")
 		}
-		s.Next = "reserve"
-		if v.deposit() > 0 {
-			// Restore the miner fee before testing the separate deposit-return gate.
-			return s.read(db.StatusDexPositionTaken, "withdrawal_initiated")
-		}
-		s.flow.SimulationRefillTick(ctx)
-		if err := s.read(db.StatusDexPositionTaken, "needs_review"); err != nil {
+		if err := v.restoreFee(); err != nil {
 			return err
 		}
-		if _, err := s.flow.ReconcilePoolRefill(ctx, s.ID); err == nil {
-			return errors.New("refill accepted a short pool")
+		s.flow.SimulationRefillTick(ctx)
+		s.Next = "receive"
+		if v.deposit() > 0 {
+			return s.read(db.StatusDexPositionTaken, "awaiting_security_deposit")
 		}
-		v.event("Refill blocked · pool is %d sat below target", initialPool-v.Balances.PoolSat)
-		return nil
+		return s.read(db.StatusDexPositionTaken, "restored")
 	case "relay":
 		s.relay.SimulationTick(ctx)
 		if err := s.read(db.StatusDexPositionTaken, ""); err != nil {
@@ -199,17 +194,7 @@ func (s *simulation) advance(ctx context.Context) error {
 			return err
 		}
 		s.Next = "receive"
-		if v.full() {
-			return s.read(db.StatusDexPositionTaken, "")
-		}
-		if v.deposit() > 0 {
-			s.flow.SimulationRefillTick(ctx)
-			return s.read(db.StatusDexPositionTaken, "awaiting_security_deposit")
-		}
-		if _, err := s.flow.ReconcilePoolRefill(ctx, s.ID); err != nil {
-			return err
-		}
-		return s.read(db.StatusDexPositionTaken, "restored")
+		return s.read(db.StatusDexPositionTaken, "")
 	case "receive":
 		if err := v.receive(); err != nil {
 			return err
@@ -279,7 +264,8 @@ func (s *simulation) advance(ctx context.Context) error {
 		credit := int64(paymentCents)
 		debit := r.FilledCents + r.SpotFeeCents
 		hedge := r.HedgePnLCents - r.OpenFeeCents - r.CloseFeeCents - r.FundingCents
-		fees := valueCents(r.MinerSat + r.DexSat)
+		// The replacement fill already includes the wallet fee.
+		fees := valueCents(r.MinerSat + r.DexSat - v.replacedFee())
 		inventory := int64(0)
 		statement, err := s.repo.RecordSettlement(ctx, tx.ID, "simulation", db.SettlementInput{
 			Reference: fmt.Sprintf("simulation-%d", tx.ID), FiatCredit: &credit, SpotDebit: &debit, HedgeNet: &hedge, OtherFees: &fees, InventoryNet: &inventory, Reconciled: true})

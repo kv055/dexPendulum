@@ -57,8 +57,7 @@ type labeledSendLookup interface {
 
 type preparedFundingSender interface {
 	labeledSendLookup
-	PrepareFunding(ctx context.Context, address string, amount, maxFee, satPerVByte uint64, deadline time.Time) (*lnd.PreparedFunding, error)
-	PublishPreparedFundingWithLabel(ctx context.Context, p lnd.PreparedFunding, label string, deadline time.Time) error
+	lnd.TradeFunder
 }
 
 // ProductionBisqStepDriver binds bisqexec's durable action ledger to real
@@ -380,6 +379,10 @@ func (d *ProductionBisqStepDriver) nextHedgefull(ctx context.Context, order Orde
 	return nil, nil
 }
 
+func bisqPoolRequired(order Order, plan *db.BisqExecutionPlan) float64 {
+	return math.Max(order.RequiredBTCLiquidity, (float64(max(plan.TotalToPaySats, plan.MaxWalletDebitSats))+float64(plan.MaxFundingFeeSats))/1e8)
+}
+
 func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.BisqExecutionPlan, persist bool) (*BisqStep, error) {
 	req, err := json.Marshal(map[string]any{
 		"mode":            "hedgeless",
@@ -415,11 +418,12 @@ func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.B
 		if err := d.Bisq.RequireFundingAddress(ctx, plan.FundingAddress); err != nil {
 			return nil, err
 		}
+		required := bisqPoolRequired(order, plan)
 		preParams := pretrade.Params{
 			Provider:                 order.Provider,
 			FiatCurrency:             order.FiatCurrency,
 			RequiredCapital:          order.RequiredCapital,
-			RequiredBTCLiquidity:     order.RequiredBTCLiquidity,
+			RequiredBTCLiquidity:     required,
 			PaymentMethod:            order.PaymentMethod,
 			PaymentMethods:           order.PaymentMethods,
 			Dex:                      "bisq",
@@ -456,8 +460,8 @@ func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.B
 		if err != nil {
 			return nil, fmt.Errorf("capture LND pool target: %w", err)
 		}
-		if poolTarget+1e-12 < order.RequiredBTCLiquidity {
-			return nil, fmt.Errorf("LND pool changed after pre-trade check: available %.8f, required %.8f", poolTarget, order.RequiredBTCLiquidity)
+		if poolTarget+1e-12 < required {
+			return nil, fmt.Errorf("LND pool changed after pre-trade check: available %.8f, required %.8f", poolTarget, required)
 		}
 		if persist {
 			if err := mutateRow(d.TF.store, order.TransactionID, func(tx *db.Transaction) {
@@ -631,7 +635,7 @@ func (d *ProductionBisqStepDriver) lndFundBisqStep(order Order, plan *db.BisqExe
 		Kind:    bisqActionLNDFundBisq,
 		Request: req,
 		Perform: func(ctx context.Context, externalKey string) (json.RawMessage, error) {
-			prep, ok := d.TF.hedgelessWallet.(preparedFundingSender)
+			_, ok := d.TF.hedgelessWallet.(preparedFundingSender)
 			if !ok || plan.MaxFundingFeeSats == 0 {
 				return nil, errors.New("bisq: prepared LND funding and a positive absolute fee cap are required")
 			}
@@ -642,24 +646,17 @@ func (d *ProductionBisqStepDriver) lndFundBisqStep(order Order, plan *db.BisqExe
 			if err := markHedgelessFundingInitiated(d.TF.store, order.TransactionID, plan.FundingAddress); err != nil {
 				return nil, err
 			}
-			// Keep the prepare/publish window inside LND's ten-minute input lease.
-			deadline := time.Now().Add(3 * time.Minute)
-			if !plan.DeadlineAt.IsZero() && plan.DeadlineAt.Before(deadline) {
-				deadline = plan.DeadlineAt
+			if !plan.DeadlineAt.IsZero() {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, plan.DeadlineAt)
+				defer cancel()
 			}
-			prepared, err := prep.PrepareFunding(ctx, plan.FundingAddress, plan.TotalToPaySats, plan.MaxFundingFeeSats, uint64(feeRate), deadline)
+			prepared, err := d.TF.fundPoolSpend(ctx, order.TransactionID, plan.FundingAddress, int64(plan.TotalToPaySats), int64(plan.MaxFundingFeeSats), feeRate, externalKey)
 			if err != nil {
-				return nil, fmt.Errorf("prepare fee-capped LND funding to Bisq wallet: %w", err)
-			}
-			if prepared == nil || prepared.Address != plan.FundingAddress || prepared.AmountSats != plan.TotalToPaySats ||
-				prepared.FeeSats == 0 || prepared.FeeSats > plan.MaxFundingFeeSats || strings.TrimSpace(prepared.TxID) == "" {
-				return nil, errors.New("prepared LND funding violates the accepted Bisq plan")
-			}
-			if err := prep.PublishPreparedFundingWithLabel(ctx, *prepared, externalKey, deadline); err != nil {
-				return nil, fmt.Errorf("publish LND funding to Bisq wallet: %w", err)
+				return nil, fmt.Errorf("fund Bisq wallet: %w", err)
 			}
 			txid := prepared.TxID
-			funding := &DEXFundingResult{
+			funding := &DEXFundingResult{FeeSat: int64(prepared.FeeSats),
 				Exchange:    "bisq",
 				Method:      "lnd_to_bisq_wallet",
 				AmountBTC:   dexaccount.SatsToBTC(int64(plan.TotalToPaySats)),
@@ -690,7 +687,23 @@ func (d *ProductionBisqStepDriver) lndFundBisqStep(order Order, plan *db.BisqExe
 			if !found || strings.TrimSpace(txid) == "" {
 				return nil, fmt.Errorf("LND send with label %q not found in wallet history; refusing to auto-resend", action.ExternalKey)
 			}
-			funding := &DEXFundingResult{
+			tx, err := d.TF.store.GetTransaction(order.TransactionID)
+			if err != nil {
+				return nil, err
+			}
+			meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+			if err != nil {
+				return nil, err
+			}
+			var fee int64
+			// Legacy intents used the unique wallet label alone.
+			if intent := meta.WalletFunding; intent != nil {
+				if intent.TxID != txid || intent.Address != plan.FundingAddress || intent.AmountSat != int64(plan.TotalToPaySats) || intent.Label != action.ExternalKey || intent.FeeSat <= 0 || uint64(intent.FeeSat) > plan.MaxFundingFeeSats {
+					return nil, errors.New("Bisq funding history differs from signed transaction")
+				}
+				fee = intent.FeeSat
+			}
+			funding := &DEXFundingResult{FeeSat: fee,
 				Exchange:    "bisq",
 				Method:      "lnd_to_bisq_wallet",
 				AmountBTC:   dexaccount.SatsToBTC(int64(plan.TotalToPaySats)),
@@ -739,6 +752,9 @@ func (d *ProductionBisqStepDriver) refreshPreTrade(ctx context.Context, order Or
 		fresh.HedgeInstrument != pre.HedgeInstrument || fresh.SpotAmountBTC != pre.SpotAmountBTC ||
 		fresh.LNDWithdrawAddress != pre.LNDWithdrawAddress || fresh.PlannedBuyBTC != pre.PlannedBuyBTC || fresh.PoolTargetBTC != pre.PoolTargetBTC {
 		return errors.New("Bisq preflight terms changed before commitment")
+	}
+	if gate, ok := d.TF.store.(FirstSpendGate); ok {
+		return CheckFirstSpend(ctx, gate, order)
 	}
 	return nil
 }

@@ -754,6 +754,8 @@ func main() {
 		WithPeachFactory(peachFactory).
 		WithHedgeCloser(cexAccountService)
 	bisqExec.OnTaken = hc.AfterTake
+	dexReleaseWorker.DeliverBisqEasy = dexRelayWorker.DeliverBisqEasy
+	hc.BisqEasyConfirmed = b2.BitcoinConfirmed
 	dexRelayWorker.OnTaken = hc.AfterTake
 	if limits.WorkersEnabled {
 		apiServer = apiServer.WithDexRelease(dexReleaseWorker, dexReleaseToken)

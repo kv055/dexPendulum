@@ -217,3 +217,31 @@ func (r *TransactionRepository) BeginWalletOperation(ctx context.Context) (func(
 	}
 	return unlock, nil
 }
+
+// CheckFirstSpend revalidates a queued admission under LockExecution. Its own
+// row and reservations are already present, so BeginTrade would reject it.
+func (r *TransactionRepository) CheckFirstSpend(ctx context.Context, id uint, btc float64) error {
+	if id == 0 || !r.limits.Enabled || !(btc > 0 && btc <= r.limits.MaxBTC) || r.limits.MaxTrades24h < 1 ||
+		r.limits.MinProfitMinor < 1 || r.limits.MaxTradeLossCents < 1 || r.limits.MaxDailyLossCents < 1 {
+		return errors.New("first spend disabled or outside configured limits")
+	}
+	if paused, err := r.IsNewTradesPaused(ctx); err != nil {
+		return err
+	} else if paused {
+		return ErrNewTradesPaused
+	}
+	var own, other, recent int64
+	err := r.db.WithContext(ctx).Raw(`SELECT
+ count(*) FILTER (WHERE id = ? AND transaction_complete IS NOT TRUE),
+ count(*) FILTER (WHERE id <> ? AND (transaction_complete IS NOT TRUE OR
+ (trade_mode='hedgeless_double_collateral' AND btc_pool_refill_status IS DISTINCT FROM 'restored'))),
+ count(*) FILTER (WHERE id <> ? AND created_at >= now() - interval '24 hours')
+ FROM transactions WHERE deleted_at IS NULL`, id, id, id).Row().Scan(&own, &other, &recent)
+	if err != nil {
+		return err
+	}
+	if own != 1 || other != 0 || recent >= int64(r.limits.MaxTrades24h) {
+		return errors.New("queued trade no longer eligible for first spend")
+	}
+	return r.checkLossLimits(ctx)
+}

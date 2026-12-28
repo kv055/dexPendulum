@@ -208,6 +208,7 @@ func simulationOrder(t *testing.T) Order {
 	r := o.ResolvedRoute
 	r.SnapshotRevision = 1
 	r.CostInputs.ReferencePrice = 50000
+	r.CostInputs.MinerFeeBTC = .000006
 	r.CostInputs.SpotTakerFeeBTC = .00001
 	r.TotalCostBTC = .0001
 	r.NetPremiumPercent = .8

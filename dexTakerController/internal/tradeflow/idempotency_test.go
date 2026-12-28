@@ -217,6 +217,8 @@ func TestRunHedgeless_DuplicateIdempotencyKeyFundsOnce(t *testing.T) {
 	tf := New(svc, store).WithHedgelessExecution(dex, wallet)
 
 	order := hedgelessOrder("hodlhodl")
+	order.SecurityDepositBTC = 0
+	order.RequiredBTCLiquidity = order.BTCAmount
 	order.IdempotencyKey = "hedge-key-1"
 	first, err := tf.Run(context.Background(), order)
 	if err != nil {

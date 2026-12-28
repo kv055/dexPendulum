@@ -3,10 +3,14 @@ package lnd
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 type paymentRoundTripper func(*http.Request) (*http.Response, error)
@@ -103,5 +107,46 @@ func TestPayInvoiceUsesFeeLimitFixed(t *testing.T) {
 	})}}
 	if _, err := c.PayInvoice(context.Background(), "lnbc1invoice", 17); err != nil {
 		t.Fatal(err)
+	}
+}
+func TestAuditHoldTimeout(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	path := t.TempDir() + "/test.pem"
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hc, err := buildHTTPClient(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var duration time.Duration
+	hc.Transport = paymentRoundTripper(func(req *http.Request) (*http.Response, error) {
+		deadline, _ := req.Context().Deadline()
+		duration = time.Until(deadline)
+		return paymentResponse(200, `{"result":{"status":"IN_FLIGHT","payment_hash":"abc"}}`), nil
+	})
+	c := &Client{host: srv.URL, httpClient: hc}
+	if _, err := c.routerPayment(t.Context(), "POST", "/v2/router/send", nil, "abc"); err != nil {
+		t.Fatal(err)
+	}
+	if duration < 60*time.Second {
+		t.Fatalf("effective deadline %v is shorter than 60s router timeout", duration)
+	}
+}
+
+func TestShortHoldDeadlineOnlyAllowsTracking(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	calls := 0
+	c := &Client{host: "https://lnd.test", httpClient: &http.Client{Transport: paymentRoundTripper(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.Method != "GET" {
+			t.Fatal("payment submitted with a short deadline")
+		}
+		return paymentResponse(404, `{"code":5,"message":"not found"}`), nil
+	})}}
+	if _, err := c.HoldPayment(ctx, "invoice", strings.Repeat("a", 64), 1); err == nil || calls != 1 {
+		t.Fatalf("err=%v calls=%d", err, calls)
 	}
 }

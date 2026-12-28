@@ -16,6 +16,7 @@ import (
 )
 
 type roboJobStore interface {
+	FirstSpendGate
 	AdmitRoboSats(context.Context, string, json.RawMessage, *robosats.Session) (uint, error)
 	LoadExecutionQuote(context.Context, string) (*db.ExecutionQuote, error)
 	RoboSatsJobs(context.Context) ([]db.RoboSatsJob, error)
@@ -37,6 +38,28 @@ var errRoboQuoteExpired = errors.New("RoboSats quote expired before execution st
 // or interrupt later legs after the first financial commitment.
 func (o Order) roboQuoteExpired() bool {
 	return !o.roboStartBefore.IsZero() && !time.Now().Before(o.roboStartBefore)
+}
+
+// Recheck after slow preflight, while the caller still owns the execution lock.
+func (tf *TradeFlow) checkRoboStart(ctx context.Context, order Order) error {
+	if order.roboStartBefore.IsZero() {
+		return nil
+	}
+	if order.roboQuoteExpired() {
+		return errRoboQuoteExpired
+	}
+	if err := tf.checkRoboFirstSpend(ctx, order); err != nil {
+		return fmt.Errorf("%w: %w", errRoboPreparationUnspent, err)
+	}
+	return nil
+}
+
+func (tf *TradeFlow) checkRoboFirstSpend(ctx context.Context, order Order) error {
+	gate, ok := tf.store.(FirstSpendGate)
+	if !ok || !tf.roboWorkerEnabled {
+		return robosats.ErrDisabled()
+	}
+	return CheckFirstSpend(ctx, gate, order)
 }
 
 func roboStartDeadline(q *db.ExecutionQuote, order Order, now time.Time) (time.Time, error) {
@@ -318,6 +341,13 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				if checkErr != nil {
 					return park(checkErr.Error())
 				}
+				if !tf.roboWorkerEnabled {
+					parked = true
+					return nil
+				}
+				if err := CheckFirstSpend(ctx, repo, order); err != nil {
+					return err
+				}
 				order.roboStartBefore = deadline
 				if err := repo.SetRoboSatsJob(ctx, tx.ID, "running", ""); err != nil {
 					return err
@@ -466,6 +496,9 @@ func (tf *TradeFlow) resumeRoboSatsHedgeless(ctx context.Context, id uint, order
 	if s == nil || !s.PreparationComplete {
 		return nil, fmt.Errorf("RoboSats liquidity preparation needs reconciliation")
 	}
+	// A restarted worker may have persisted preparation without ever
+	// submitting a bond. Recheck at the coordinator's actual send boundary.
+	ctx = robosats.WithBondGuard(ctx, func(ctx context.Context) error { return tf.checkRoboFirstSpend(ctx, order) })
 	taken, err := tf.hedgelessDEX.Take(ctx, robosatsOfferInput(order, id))
 	if err != nil {
 		return nil, err

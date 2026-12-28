@@ -74,13 +74,14 @@ type securityDepositReturner interface {
 // produced by Enqueue (webhook handler, other callers) and by the periodic sweep; a single
 // goroutine consumes them serially so concurrent signing can't race.
 type Worker struct {
-	repo       txStore
-	releaser   releaser
-	returner   securityDepositReturner
-	lister     pendingLister
-	notifier   anomalyNotifier
-	jobs       chan uint
-	maxRetries int
+	DeliverBisqEasy func(context.Context, *db.Transaction) error
+	repo            txStore
+	releaser        releaser
+	returner        securityDepositReturner
+	lister          pendingLister
+	notifier        anomalyNotifier
+	jobs            chan uint
+	maxRetries      int
 
 	sweepInterval       time.Duration
 	maxFailures         int
@@ -364,9 +365,6 @@ func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db
 	if since := meta.AwaitingBuyerSince; since != nil && (since.IsZero() || since.After(w.nowTime()) || w.nowTime().Sub(*since) >= w.awaitingBuyerMaxAge) {
 		return nil, fmt.Errorf("%w (waiting since %s)", errBuyerDeadline, since.UTC().Format(time.RFC3339))
 	}
-	if db.DexPlatformFromSlug(in.Exchange) == db.DexBisq2 {
-		return w.releaser.Release(ctx, in)
-	}
 	meta.ReleaseIntent = &db.VenueIntent{Exchange: in.Exchange, Reference: in.ContractID, StartedAt: time.Now().UTC()}
 	raw, err := db.MarshalDexOfferCreation(*meta)
 	if err != nil {
@@ -426,7 +424,7 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 	securityDepositBTC := hedgelessSecurityDepositBTC(tx)
 	needsDepositReturn := tx.TradeMode == "hedgeless_double_collateral" && securityDepositBTC > 1e-12
 	releaseDone := !tx.DexBtcRelease.IsZero() || tx.Status == db.StatusDexPositionReleased
-	if releaseDone && (!needsDepositReturn || tx.BTCPoolRefillStatus == "restored" || tx.BTCPoolRefillStatus == "needs_review") {
+	if releaseDone && (!needsDepositReturn || tx.BTCPoolRefillStatus == "restored" || readDepositReturnAudit(tx).Status == "needs_review") {
 		return nil
 	}
 	// Only release once the fiat controller has advanced the row to fiat-arrived
@@ -451,9 +449,35 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 	}
 
 	if !releaseDone {
-		result, err := w.submitRelease(ctx, tx, &meta, dexaccount.ReleaseInput{Exchange: exchange, ContractID: contractID, RequestID: uint64(tx.ID)})
-		if err != nil {
-			return fmt.Errorf("release on %s: %w", exchange, err)
+		easy := db.DexPlatformFromSlug(exchange) == db.DexBisq2
+		if easy != (tx.Dex == db.DexBisq2) {
+			return fmt.Errorf("bisq2: inconsistent release identity")
+		}
+		if easy && w.DeliverBisqEasy == nil {
+			return fmt.Errorf("bisq2: delivery worker unavailable")
+		}
+		var result *dexaccount.ReleaseResult
+		if !easy || meta.Execution["bisq2_fiat_confirmed"] != contractID {
+			result, err = w.submitRelease(ctx, tx, &meta, dexaccount.ReleaseInput{Exchange: exchange, ContractID: contractID, RequestID: uint64(tx.ID)})
+			if err != nil {
+				return fmt.Errorf("release on %s: %w", exchange, err)
+			}
+			if easy {
+				meta.ReleaseIntent = nil
+				meta.Execution["bisq2_fiat_confirmed"] = contractID
+				tx.DexOfferCreation, err = db.MarshalDexOfferCreation(meta)
+				if err != nil {
+					return err
+				}
+				if err = w.repo.UpdateTransaction(tx); err != nil {
+					return fmt.Errorf("persist Bisq Easy fiat confirmation: %w", err)
+				}
+			}
+		}
+		if easy {
+			if err = w.DeliverBisqEasy(ctx, tx); err != nil {
+				return fmt.Errorf("deliver Bisq Easy payment: %w", err)
+			}
 		}
 
 		// Persist the DEX release before initiating the separate collateral
@@ -466,6 +490,9 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 		meta, err = db.ParseDexOfferCreation(tx.DexOfferCreation)
 		if err != nil {
 			return fmt.Errorf("parse latest DexOfferCreation: %w", err)
+		}
+		if easy && !meta.HasBisqEasyDelivery(tx.CexToDexWithdrawalTxDetails) {
+			return fmt.Errorf("bisq2: missing durable delivery receipt")
 		}
 		if tx.Status != db.StatusDexFiatHasArrived || meta.ContractID() != contractID || deriveExchange(tx, meta) != exchange {
 			return fmt.Errorf("%w: transaction changed during release", errReleaseUncertain)
@@ -525,6 +552,9 @@ func hedgelessSecurityDepositBTC(tx *db.Transaction) float64 {
 	if tx == nil {
 		return 0
 	}
+	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.BisqExecution != nil {
+		return float64(meta.BisqExecution.SecurityDepositSats) / 1e8
+	}
 	return math.Max(0, tx.BTCRequiredLiquidity-tx.CexBitcoinAmount)
 }
 
@@ -569,7 +599,8 @@ func (w *Worker) returnSecurityDeposit(ctx context.Context, tx *db.Transaction, 
 		return fmt.Errorf("reload transaction before security-deposit return: %w", err)
 	}
 	tx = latest
-	if audit := readDepositReturnAudit(tx); audit.Status == "initiated" || audit.Status == "returned" {
+	audit := readDepositReturnAudit(tx)
+	if audit.Status == "initiated" || audit.Status == "returned" || audit.Status == "needs_review" {
 		return nil
 	}
 	destination := strings.TrimSpace(tx.HubAddress)
@@ -581,6 +612,9 @@ func (w *Worker) returnSecurityDeposit(ctx context.Context, tx *db.Transaction, 
 		return fmt.Errorf("transaction %d has no LND pool address", tx.ID)
 	}
 	memo := fmt.Sprintf("hedgeless-deposit-return-%d", tx.ID)
+	if (audit.Memo != "" && audit.Memo != memo) || (audit.Destination != "" && audit.Destination != destination) {
+		return errors.New("deposit return memo or destination changed")
+	}
 	if err := updateDepositReturnAudit(tx, func(a *depositReturnAudit) {
 		a.Status = "pending"
 		a.Destination = destination
@@ -598,7 +632,11 @@ func (w *Worker) returnSecurityDeposit(ctx context.Context, tx *db.Transaction, 
 
 	result, err := w.returner.ReturnSecurityDeposit(ctx, dexaccount.SecurityDepositReturnInput{
 		Exchange: exchange, ContractID: contractID, RequestID: uint64(tx.ID), PoolAddress: destination, Memo: memo,
+		LookupOnly: tx.Dex == db.DexBisq && (audit.Status == "pending" || audit.Attempts > 0),
 	})
+	if err == nil && (result == nil || result.Method == "" || (tx.Dex == db.DexBisq && strings.TrimSpace(result.TxID) == "")) {
+		err = errors.New("missing collateral return receipt")
+	}
 	if err != nil {
 		if latest, reloadErr := w.repo.GetTransaction(tx.ID); reloadErr == nil {
 			tx = latest
@@ -619,10 +657,8 @@ func (w *Worker) returnSecurityDeposit(ctx context.Context, tx *db.Transaction, 
 		a.Status = "initiated"
 		a.LastError = ""
 		a.UpdatedAt = time.Now().UTC()
-		if result != nil {
-			a.Method = result.Method
-			a.TxID = result.TxID
-		}
+		a.Method = result.Method
+		a.TxID = result.TxID
 	}); err != nil {
 		return err
 	}

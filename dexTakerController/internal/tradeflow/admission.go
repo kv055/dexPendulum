@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+
+	"dexTakerController/internal/pretrade"
 )
 
 type TradeGate interface {
@@ -32,7 +34,12 @@ func tradeExposure(order Order) (float64, error) {
 	}
 	size = math.Max(size+order.SecurityDepositBTC, order.RequiredBTCLiquidity)
 	if order.BisqPlan != nil {
-		size = math.Max(size, float64(max(order.BisqPlan.TotalToPaySats, order.BisqPlan.MaxWalletDebitSats))/1e8)
+		plan := order.BisqPlan
+		debit := float64(max(plan.TotalToPaySats, plan.MaxWalletDebitSats))
+		if order.TradeMode == pretrade.TradeModeHedgelessDoubleCollateral {
+			debit += float64(plan.MaxFundingFeeSats)
+		}
+		size = math.Max(size, debit/1e8)
 	}
 	if order.ResolvedRoute != nil && order.ResolvedRoute.UsesLightning() {
 		if routingFeeLimit(order) < 0 {
@@ -40,6 +47,27 @@ func tradeExposure(order Order) (float64, error) {
 		}
 		size += float64(routingFeeLimit(order)) / 1e8
 	}
+	if r := order.ResolvedRoute; r != nil && r.Settlement == "onchain_hub" {
+		fee := r.HubFundingFeeSats()
+		if r.SnapshotRevision > 0 && fee <= 0 {
+			return 0, fmt.Errorf("missing on-chain funding fee budget")
+		}
+		size += float64(fee) / 1e8
+	}
 	size += order.CEXWithdrawalFeeBTC + order.SwapSafetyHeadroomBTC
 	return math.Max(size, order.HedgeNotionalBTC), nil
+}
+
+type FirstSpendGate interface {
+	CheckFirstSpend(context.Context, uint, float64) error
+}
+
+// The caller holds the financial lock. Never apply this to reconciliation
+// or a later step that protects capital already committed.
+func CheckFirstSpend(ctx context.Context, gate FirstSpendGate, order Order) error {
+	size, err := tradeExposure(order)
+	if err != nil {
+		return err
+	}
+	return gate.CheckFirstSpend(ctx, order.TransactionID, size)
 }

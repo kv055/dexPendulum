@@ -179,10 +179,17 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 		}
 	}
 
+	poolRequired := order.RequiredBTCLiquidity + dexaccount.SatsToBTC(order.ResolvedRoute.HubFundingFeeSats())
+	if strings.EqualFold(order.Dex, "bisq") {
+		if order.BisqPlan == nil || order.BisqPlan.MaxFundingFeeSats == 0 || order.BisqPlan.TotalToPaySats == 0 {
+			return nil, errors.New("bisq: missing funding amount or absolute fee cap")
+		}
+		poolRequired = bisqPoolRequired(order, order.BisqPlan)
+	}
 	preTrade := pretrade.Params{
 		Provider: order.Provider, FiatCurrency: order.FiatCurrency,
 		RequiredCapital:      order.RequiredCapital,
-		RequiredBTCLiquidity: order.RequiredBTCLiquidity,
+		RequiredBTCLiquidity: poolRequired,
 		PaymentMethod:        order.PaymentMethod, PaymentMethods: order.PaymentMethods,
 		Dex: order.Dex, MarketSide: normalizeMarketSide(order.MarketSide), Settlement: order.ResolvedRouteSettlement(),
 		TradeMode:                order.TradeMode,
@@ -216,6 +223,16 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	if err != nil {
 		return nil, err
 	}
+	if order.ResolvedRoute.HubFundingFeeSats() > 0 {
+		// Store the upper bound before touching escrow. Lot sizes may
+		// change across a restart, even if the wallet debit did not.
+		budget, err := spotBudget(order, plannedBuy)
+		if err != nil {
+			return nil, err
+		}
+		budget.QuantityBTC = plannedBuy
+		order.PlannedSpot = &budget
+	}
 	if err := tf.previewSpot(ctx, order, plannedBuy); err != nil {
 		return nil, err
 	}
@@ -223,8 +240,8 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	if err != nil {
 		return nil, fmt.Errorf("tradeflow: capture LND pool target: %w", err)
 	}
-	if poolTarget+1e-12 < order.RequiredBTCLiquidity {
-		return nil, fmt.Errorf("tradeflow: LND pool changed after pre-trade check: available %.8f, required %.8f", poolTarget, order.RequiredBTCLiquidity)
+	if poolTarget+1e-12 < poolRequired {
+		return nil, fmt.Errorf("tradeflow: LND pool changed after pre-trade check: available %.8f, required %.8f", poolTarget, poolRequired)
 	}
 
 	// Persist the reservation before the first wallet call. From this point on,
@@ -248,8 +265,8 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 	execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Minute)
 	defer cancelExec()
 
-	if order.roboQuoteExpired() {
-		return nil, errRoboQuoteExpired
+	if err := tf.checkRoboStart(ctx, order); err != nil {
+		return nil, err
 	}
 	if report.SwapRequired {
 		reservationID := fmt.Sprintf("trade-%d", txID)
@@ -307,7 +324,13 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 		}
 		var refillErr error
 		// Unconfirmed change and unrelated pool movements never authorize a buy.
-		spot, withdrawal, refillErr = tf.startRefill(execCtx, txID, order, preTrade, report.LNDWithdrawAddress, plannedBuy, 1)
+		amount := plannedBuy
+		if funding.Method == "onchain" {
+			amount, refillErr = tf.onchainRefill(execCtx, order, dexaccount.BTCToSats(funding.AmountBTC), funding.FeeSat)
+		}
+		if refillErr == nil {
+			spot, withdrawal, refillErr = tf.startRefill(execCtx, txID, order, preTrade, report.LNDWithdrawAddress, amount, 1)
+		}
 		if refillErr != nil {
 			refillStatus = refillNeedsReview
 			slog.Error("tradeflow: hedgeless pool refill failed after LND funding; keeping DEX trade active and parking refill for review",
@@ -348,6 +371,9 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 
 func (tf *TradeFlow) fundHedgelessDEX(ctx context.Context, txID uint, order Order, onPoolSpent func(*DEXFundingResult) error) (*DEXFundingResult, map[string]any, error) {
 	exchange := strings.ToLower(strings.TrimSpace(order.Dex))
+	if db.DexPlatformFromSlug(exchange) == db.DexBisq2 {
+		return nil, nil, ErrHedgelessDEX(exchange)
+	}
 	amountSat := dexaccount.BTCToSats(order.RequiredBTCLiquidity)
 	if order.BisqPlan != nil && order.BisqPlan.TotalToPaySats > 0 {
 		amountSat = int64(order.BisqPlan.TotalToPaySats)
@@ -382,11 +408,14 @@ func (tf *TradeFlow) fundHedgelessDEX(ctx context.Context, txID uint, order Orde
 		if err := markHedgelessFundingInitiated(tf.store, txID, address); err != nil {
 			return nil, nil, err
 		}
-		txid, err := tf.hedgelessWallet.SendOnChain(ctx, address, amountSat, feeRate)
+		if order.BisqPlan == nil {
+			return nil, nil, errors.New("bisq: missing funding plan")
+		}
+		prepared, err := tf.fundPoolSpend(ctx, txID, address, amountSat, int64(order.BisqPlan.MaxFundingFeeSats), feeRate, fmt.Sprintf("hedgeless-%d", txID))
 		if err != nil {
 			return nil, nil, fmt.Errorf("LND to Bisq wallet: %w", err)
 		}
-		funding := &DEXFundingResult{Exchange: exchange, Method: "lnd_to_bisq_wallet", AmountBTC: dexaccount.SatsToBTC(amountSat), TxID: txid, Destination: address, Status: "funded"}
+		funding := &DEXFundingResult{Exchange: exchange, Method: "lnd_to_bisq_wallet", AmountBTC: dexaccount.SatsToBTC(amountSat), TxID: prepared.TxID, FeeSat: int64(prepared.FeeSats), Destination: address, Status: "funded"}
 		if err := recordHedgelessFundingReceipt(tf.store, txID, funding); err != nil {
 			return nil, nil, fmt.Errorf("record Bisq wallet funding: %w", err)
 		}
@@ -421,7 +450,7 @@ func (tf *TradeFlow) fundHedgelessDEX(ctx context.Context, txID uint, order Orde
 		return funding, taken.Execution, nil
 	}
 
-	// HodlHodl, Peach, RoboSats, and Bisq Easy create their deposit destination while
+	// HodlHodl, Peach and RoboSats create their deposit destination while
 	// taking the offer, so their ordering is take offer -> resolve address/invoice -> fund.
 	if exchange == "hodlhodl" || exchange == "peachbitcoin" {
 		if err := recordTakeIntent(tf.store, txID, order); err != nil {
@@ -467,6 +496,28 @@ func (tf *TradeFlow) fundHedgelessDEX(ctx context.Context, txID uint, order Orde
 			return nil, nil, err
 		}
 	}
+	if exchange == "hodlhodl" {
+		volume, err := dexaccount.HodlFundingSats(taken.Execution, dexaccount.BTCToSats(order.BTCAmount))
+		if err != nil {
+			return nil, nil, err
+		}
+		// A liquidity reserve is not permission to increase escrow.
+		// Require independent evidence for any additional collateral.
+		deposit := dexaccount.BTCToSats(order.SecurityDepositBTC)
+		if deposit > 0 && taken.Execution["security_deposit_sat"] != deposit {
+			return nil, nil, errors.New("hodlhodl: no matching contract collateral")
+		}
+		amountSat = volume + deposit
+		if amountSat > dexaccount.BTCToSats(order.RequiredBTCLiquidity) {
+			return nil, nil, errors.New("hodlhodl: funding exceeds accepted liquidity")
+		}
+	}
+	if exchange == "peachbitcoin" {
+		amountSat = dexaccount.BTCToSats(order.BTCAmount)
+		if taken.Execution["amount_sat"] != amountSat || order.SecurityDepositBTC != 0 {
+			return nil, nil, errors.New("peach: contract funding does not match the approved sale")
+		}
+	}
 	if err := markHedgelessFundingInitiated(tf.store, txID, address); err != nil {
 		return nil, nil, err
 	}
@@ -475,16 +526,14 @@ func (tf *TradeFlow) fundHedgelessDEX(ctx context.Context, txID uint, order Orde
 		if err != nil {
 			return nil, nil, err
 		}
-		txid, err := tf.hedgelessWallet.SendOnChain(ctx, address, amountSat, feeRate)
+		prepared, err := tf.fundPoolSpend(ctx, txID, address, amountSat, order.ResolvedRoute.HubFundingFeeSats(), feeRate, fmt.Sprintf("hedgeless-%d", txID))
 		if err != nil {
 			return nil, nil, err
 		}
-		funding := &DEXFundingResult{Exchange: exchange, Method: "onchain", AmountBTC: order.RequiredBTCLiquidity, TxID: txid, Destination: address, Status: "funded"}
+		txid := prepared.TxID
+		funding := &DEXFundingResult{Exchange: exchange, Method: "onchain", AmountBTC: dexaccount.SatsToBTC(amountSat), FeeSat: int64(prepared.FeeSats), TxID: txid, Destination: address, Status: "funded"}
 		if err := onPoolSpent(funding); err != nil {
 			return nil, nil, fmt.Errorf("start pool refill after on-chain funding: %w", err)
-		}
-		if err := reportHedgelessBtcSent(ctx, tf.hedgelessDEX, exchange, taken.Execution, txid); err != nil {
-			return nil, nil, err
 		}
 		return funding, taken.Execution, nil
 	}
@@ -511,29 +560,40 @@ func (tf *TradeFlow) fundHedgelessDEX(ctx context.Context, txID uint, order Orde
 		if err := onPoolSpent(funding); err != nil {
 			return nil, nil, fmt.Errorf("start pool refill after Lightning funding: %w", err)
 		}
-		if err := reportHedgelessBtcSent(ctx, tf.hedgelessDEX, exchange, taken.Execution, decoded.PaymentHash); err != nil {
-			return nil, nil, err
-		}
 		return funding, taken.Execution, nil
 	}
 	return nil, nil, fmt.Errorf("%s returned no funding destination", exchange)
 }
 
-func reportHedgelessBtcSent(ctx context.Context, dex hedgelessDEX, exchange string, execution map[string]any, proof string) error {
-	if db.DexPlatformFromSlug(exchange) != db.DexBisq2 {
-		return nil
-	}
-	reporter, ok := dex.(interface {
-		ReportBtcSent(context.Context, string, string, string) error
-	})
+// fundPoolSpend saves the signed transaction identity before publishing.
+// A failed publication has an ambiguous outcome and must never be resubmitted.
+func (tf *TradeFlow) fundPoolSpend(ctx context.Context, id uint, address string, amount, maxFee, rate int64, label string) (*lnd.PreparedFunding, error) {
+	wallet, ok := tf.hedgelessWallet.(lnd.TradeFunder)
 	if !ok {
-		return nil
+		return nil, errors.New("fee-capped trade funding unavailable")
 	}
-	tradeID := dexaccount.StringField(execution, "trade_id")
-	if tradeID == "" {
-		return fmt.Errorf("bisq2: trade_id missing from execution")
-	}
-	return reporter.ReportBtcSent(ctx, exchange, tradeID, proof)
+	return lnd.FundTrade(ctx, wallet, address, amount, maxFee, rate, label, func(p lnd.PreparedFunding) error {
+		if tf.tradeLimitsConfigured && !((float64(p.AmountSats)+float64(p.FeeSats))/1e8 <= tf.maxTradeBTC) {
+			return errors.New("prepared payment and fee exceed trade limit")
+		}
+		tx, err := tf.store.GetTransaction(id)
+		if err != nil {
+			return err
+		}
+		meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+		if err != nil {
+			return err
+		}
+		if meta.WalletFunding != nil || db.HasRelayCompleted(tx.CexToDexWithdrawalTxDetails) {
+			return errors.New("wallet funding already attempted")
+		}
+		meta.WalletFunding = &db.WalletFundingIntent{Address: address, AmountSat: amount, FeeSat: int64(p.FeeSats), TxID: p.TxID, Label: label}
+		tx.DexOfferCreation, err = db.MarshalDexOfferCreation(meta)
+		if err != nil {
+			return err
+		}
+		return tf.store.UpdateTransaction(tx)
+	})
 }
 
 func mostroOfferTransport(raw []byte) (string, int) {
@@ -860,7 +920,7 @@ func recordHedgelessFundingReceipt(store transactionStore, id uint, funding *DEX
 	}
 	relay, err := json.Marshal(db.CexToDexRelayDetails{
 		TxID: funding.TxID, PaymentHash: funding.PaymentHash,
-		AmountSat: dexaccount.BTCToSats(funding.AmountBTC), DepositAddress: funding.Destination,
+		FeeSat: funding.FeeSat, AmountSat: dexaccount.BTCToSats(funding.AmountBTC), DepositAddress: funding.Destination,
 		PaymentMethod: funding.Method, SentAt: time.Now().UTC(),
 	})
 	if err != nil {
@@ -870,7 +930,7 @@ func recordHedgelessFundingReceipt(store transactionStore, id uint, funding *DEX
 }
 
 func recordHedgelessDEXTaken(store transactionStore, id uint, order Order, funding *DEXFundingResult, execution map[string]any) error {
-	relay, err := json.Marshal(db.CexToDexRelayDetails{TxID: funding.TxID, PaymentHash: funding.PaymentHash, AmountSat: dexaccount.BTCToSats(funding.AmountBTC), DepositAddress: funding.Destination, PaymentMethod: funding.Method, SentAt: time.Now().UTC()})
+	relay, err := json.Marshal(db.CexToDexRelayDetails{TxID: funding.TxID, PaymentHash: funding.PaymentHash, FeeSat: funding.FeeSat, AmountSat: dexaccount.BTCToSats(funding.AmountBTC), DepositAddress: funding.Destination, PaymentMethod: funding.Method, SentAt: time.Now().UTC()})
 	if err != nil {
 		return err
 	}
@@ -1086,6 +1146,9 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 	}
 
 	if tx.BTCPoolRefillStatus == refillPending {
+		if tx.Dex == db.DexBisq2 {
+			return parkRefillReview("unsupported hedgeless Bisq Easy transaction")
+		}
 		// pending can survive a crash after DEX funding was recorded but before
 		// startRefill wrote its spot-buy intent. Only start it once the DEX status
 		// proves that spending the pool progressed far enough.
@@ -1118,6 +1181,22 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 				return parkRefillReview("RoboSats escrow or fee accounting exceeded approved refill bounds")
 			}
 			deficit, err = tf.normalizedRoboRefill(ctx, rc.order, escrow, fees, rc.order.SwapOverheadSat)
+		} else if rc.order.ResolvedRoute != nil && rc.order.ResolvedRoute.Settlement == "onchain_hub" {
+			var receipt db.CexToDexRelayDetails
+			if err = json.Unmarshal(tx.CexToDexWithdrawalTxDetails, &receipt); err != nil {
+				return parkRefillReview("invalid hub funding receipt")
+			}
+			meta, parseErr := db.ParseDexOfferCreation(tx.DexOfferCreation)
+			intent := meta.WalletFunding
+			if parseErr != nil || intent == nil || intent.Address == "" || intent.Address != receipt.DepositAddress || intent.TxID != receipt.TxID ||
+				intent.AmountSat != receipt.AmountSat || intent.FeeSat != receipt.FeeSat || rc.order.PlannedSpot == nil {
+				return parkRefillReview("wallet receipt does not match the recorded funding intent")
+			}
+			if receipt.TxID != "" && receipt.PaymentMethod == "onchain" {
+				deficit, err = tf.onchainRefill(ctx, rc.order, receipt.AmountSat, receipt.FeeSat)
+			} else {
+				return parkRefillReview("missing verified on-chain funding receipt")
+			}
 		} else {
 			deficit, err = tf.normalizedPurchase(ctx, rc.order, deficit)
 		}
@@ -1396,4 +1475,22 @@ func (tf *TradeFlow) ReconcilePoolRefill(ctx context.Context, transactionID uint
 		return nil, err
 	}
 	return tf.store.GetTransaction(tx.ID)
+}
+
+// Replace the verified wallet debit less refundable collateral. Never use
+// a transient wallet balance or a second guessed fee on crash recovery.
+func (tf *TradeFlow) onchainRefill(ctx context.Context, o Order, paid, fee int64) (float64, error) {
+	deposit := dexaccount.BTCToSats(o.SecurityDepositBTC)
+	if fee <= 0 || fee > o.ResolvedRoute.HubFundingFeeSats() || paid <= deposit ||
+		paid > dexaccount.BTCToSats(o.RequiredBTCLiquidity) || paid-deposit > dexaccount.BTCToSats(o.BTCAmount) {
+		return 0, errors.New("on-chain receipt outside accepted amount or miner fee budget")
+	}
+	amount, err := tf.normalizedPurchase(ctx, o, dexaccount.SatsToBTC(paid-deposit+fee))
+	if err != nil {
+		return 0, err
+	}
+	if o.PlannedSpot == nil || !(amount <= o.PlannedSpot.QuantityBTC+0.5e-8) {
+		return 0, errors.New("on-chain refill exceeds approved purchase")
+	}
+	return amount, tf.checkSpotSize(ctx, o, amount)
 }

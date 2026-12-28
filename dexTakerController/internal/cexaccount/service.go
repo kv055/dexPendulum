@@ -610,6 +610,10 @@ func (s *Service) QuerySpotOrder(ctx context.Context, rawProvider, fiatCurrency,
 		if err != nil {
 			return nil, err
 		}
+		requested, parseErr := strconv.ParseFloat(order.OrigQty, 64)
+		if parseErr != nil || !(requested > 0) || math.IsInf(requested, 0) {
+			return nil, fmt.Errorf("binance: invalid original spot quantity")
+		}
 		exec, execErr := executionFromBinance(*order)
 		if execErr != nil {
 			exec = ExecutionDetail{OrderStatus: "unknown", PollIncomplete: true}
@@ -619,7 +623,7 @@ func (s *Service) QuerySpotOrder(ctx context.Context, rawProvider, fiatCurrency,
 			Provider:      provider,
 			Pair:          order.Symbol,
 			Side:          order.Side,
-			RequestedBTC:  exec.FilledBTC,
+			RequestedBTC:  requested,
 			OrderID:       strconv.FormatInt(order.OrderID, 10),
 			ClientOrderID: order.ClientOrderID,
 			Status:        strings.ToLower(order.Status),

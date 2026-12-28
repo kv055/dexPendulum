@@ -50,7 +50,7 @@ func (s *simulation) reconcile(tx *db.Transaction, q *db.ExecutionQuote) *audit 
 		v.released, "Fiat receipt, release and completion persisted")
 	var relay db.CexToDexRelayDetails
 	a.check(json.Unmarshal(tx.CexToDexWithdrawalTxDetails, &relay) == nil && relay.TxID == v.txid(2) &&
-		relay.AmountSat == tradesim.PrincipalSat+v.deposit() &&
+		relay.AmountSat == tradesim.PrincipalSat+v.deposit() && relay.FeeSat == tradesim.NetworkSat &&
 		relay.DepositAddress == escrowAddress, "Escrow receipt matches funded output")
 	type order struct {
 		Spot       *cexaccount.SpotOrderResult
@@ -87,11 +87,11 @@ func (s *simulation) reconcile(tx *db.Transaction, q *db.ExecutionQuote) *audit 
 		int64(math.Round(spot.Execution.FilledFiat*100)) == r.FilledCents &&
 		int64(math.Round(spot.FeeInCurrency("EUR")*100)) == r.SpotFeeCents && wd != nil &&
 		wd.WithdrawalID == v.offer+"-withdraw" && wd.ClientRequestID == v.withdrawalKey && wd.WalletAddress == poolAddress &&
-		sats(wd.AmountBTC) == grossSat && v.proved, "Spot and withdrawal receipts match venue records")
-	a.check(b.PoolSat == initialPool && b.ReserveSat == initialReserve-r.MinerSat-r.DexSat && b.SpotSat == 0 &&
+		sats(wd.AmountBTC) == v.gross() && v.proved, "Spot and withdrawal receipts match venue records")
+	a.check(b.PoolSat == initialPool && b.ReserveSat == initialReserve-r.MinerSat-r.DexSat+v.replacedFee() && b.SpotSat == 0 &&
 		b.PendingSat == 0 && b.EscrowSat == 0 && b.ReturningSat == 0 && b.DepositSat == 0 &&
 		r.RefundedSat == r.PostedSat && r.PostedSat == v.deposit(), "Pool restored and all collateral returned")
-	a.check(r.PurchasedSat == grossSat && r.BuyerSat == tradesim.PrincipalSat &&
+	a.check(r.PurchasedSat == v.gross() && r.BuyerSat == tradesim.PrincipalSat &&
 		initialPool+initialReserve+r.PurchasedSat == b.PoolSat+b.ReserveSat+r.WithdrawalSat+r.MinerSat+r.DexSat+r.BuyerSat, "Every satoshi accounted for")
 	hedgeOK := v.Calls.Close == 0 && v.open == nil && v.close == nil && len(tx.CexCounterPositionOpenDetails) == 0 &&
 		len(tx.CexCounterPositionCloseDetails) == 0 && r.HedgePnLCents == 0
@@ -112,13 +112,13 @@ func (s *simulation) reconcile(tx *db.Transaction, q *db.ExecutionQuote) *audit 
 	if v.full() {
 		expectedHedgeFees = valueCents(tradesim.HedgeSat)
 	}
-	a.check(r.FilledCents == valueCents(grossSat) && r.SpotFeeCents == (r.FilledCents*tradesim.SpotBPS+5000)/10000 &&
+	a.check(r.FilledCents == valueCents(v.gross()) && r.SpotFeeCents == (r.FilledCents*tradesim.SpotBPS+5000)/10000 &&
 		r.WithdrawalSat == tradesim.WithdrawalSat && r.DexSat == dexFeeSat && r.MinerSat == 2*tradesim.NetworkSat &&
 		hedgeFees == expectedHedgeFees &&
 		r.OpenFeeCents == expectedHedgeFees*4/10 && r.CloseFeeCents == expectedHedgeFees/2 && r.FundingCents == expectedHedgeFees/10, "Spot, withdrawal, mining, DEX and futures costs included")
 	a.check(b.CashCents == initialCash-r.FilledCents-r.SpotFeeCents && b.MarginCents == initialMargin+r.HedgePnLCents-hedgeFees, "Cash and margin reconcile independently")
 	a.FeesCents = r.SpotFeeCents + hedgeFees + valueCents(r.WithdrawalSat+r.MinerSat+r.DexSat)
-	a.RealizedCents = paymentCents - r.FilledCents - r.SpotFeeCents + r.HedgePnLCents - hedgeFees - valueCents(r.MinerSat+r.DexSat)
+	a.RealizedCents = paymentCents - r.FilledCents - r.SpotFeeCents + r.HedgePnLCents - hedgeFees - valueCents(r.MinerSat+r.DexSat-v.replacedFee())
 	deltaSat := b.PoolSat + b.ReserveSat + b.SpotSat + b.PendingSat + b.DepositSat + b.EscrowSat + b.ReturningSat - initialPool - initialReserve
 	a.BalanceDeltaCents = b.BankCents + b.CashCents + b.MarginCents + b.LockedCents - initialCash - initialMargin + valueCents(deltaSat)
 	a.check(a.RealizedCents == a.BalanceDeltaCents &&
@@ -146,8 +146,14 @@ func (s simulation) checkDiscrepancies() error {
 		"extra hedge close":        func(v *venue, _ *db.Transaction) { v.Calls.Close++ },
 		"omitted mining fee":       func(v *venue, _ *db.Transaction) { v.Receipts.MinerSat = 0 },
 		"incorrect deposit refund": func(v *venue, _ *db.Transaction) { v.Receipts.RefundedSat++ },
-		"missing escrow receipt":   func(_ *venue, row *db.Transaction) { row.CexToDexWithdrawalTxDetails = nil },
-		"missing fiat evidence":    func(_ *venue, row *db.Transaction) { row.DexFiatArrival = nil },
+		"wrong funding fee": func(_ *venue, row *db.Transaction) {
+			var receipt db.CexToDexRelayDetails
+			_ = json.Unmarshal(row.CexToDexWithdrawalTxDetails, &receipt)
+			receipt.FeeSat++
+			row.CexToDexWithdrawalTxDetails, _ = json.Marshal(receipt)
+		},
+		"missing escrow receipt": func(_ *venue, row *db.Transaction) { row.CexToDexWithdrawalTxDetails = nil },
+		"missing fiat evidence":  func(_ *venue, row *db.Transaction) { row.DexFiatArrival = nil },
 	} {
 		v, row := original, *tx
 		change(&v, &row)

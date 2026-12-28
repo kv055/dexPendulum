@@ -36,7 +36,7 @@ func TestRefillIgnoresUnconfirmedChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(svc.refillAmounts) != 1 || svc.refillAmounts[0] != .0002 {
+	if len(svc.refillAmounts) != 1 || !sameBTC(svc.refillAmounts[0], .000203) {
 		t.Fatalf("sent %d sats, ordered %v BTC refill while change unconfirmed", wallet.lastSendSat, svc.refillAmounts)
 	}
 }
@@ -46,11 +46,19 @@ func TestPendingRefillCannotBuyUnrelatedDeficit(t *testing.T) {
 	svc.balances = []float64{0}
 	store := newFakeStore()
 	order := hedgelessOrder("hodlhodl")
+	order.PlannedSpot = &pretrade.SpotBudget{QuantityBTC: order.BTCAmount + .000003}
 	id, err := createHedgelessRow(store, order, 0.2, "pool")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := recordHedgelessDEXTaken(store, id, order, &DEXFundingResult{AmountBTC: order.RequiredBTCLiquidity, TxID: "spent"}, map[string]any{"contract_id": "c"}); err != nil {
+	row := store.only(t)
+	meta, _ := db.ParseDexOfferCreation(row.DexOfferCreation)
+	meta.WalletFunding = &db.WalletFundingIntent{Address: "escrow", TxID: "spent", AmountSat: 2000000, FeeSat: 300}
+	row.DexOfferCreation, _ = db.MarshalDexOfferCreation(meta)
+	if err := store.UpdateTransaction(row); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordHedgelessDEXTaken(store, id, order, &DEXFundingResult{AmountBTC: order.RequiredBTCLiquidity, TxID: "spent", Method: "onchain", FeeSat: 300, Destination: "escrow"}, map[string]any{"contract_id": "c"}); err != nil {
 		t.Fatal(err)
 	}
 	tf := New(svc, store)
@@ -61,7 +69,7 @@ func TestPendingRefillCannotBuyUnrelatedDeficit(t *testing.T) {
 	if err := tf.advanceRefill(context.Background(), &tx); err == nil {
 		t.Fatal("stale worker authorized a second purchase")
 	}
-	if len(svc.refillAmounts) != 1 || !sameBTC(svc.refillAmounts[0], order.BTCAmount) || svc.withdrawCallCount != 1 {
+	if len(svc.refillAmounts) != 1 || !sameBTC(svc.refillAmounts[0], order.BTCAmount+.000003) || svc.withdrawCallCount != 1 {
 		t.Fatalf("refill amounts %v", svc.refillAmounts)
 	}
 }

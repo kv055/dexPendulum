@@ -138,6 +138,45 @@ func TestPauseNewTradesImmediatelyBlocksAdmissionPostgres(t *testing.T) {
 	unlock()
 }
 
+func TestQueuedFirstSpendPostgres(t *testing.T) {
+	repo, _ := bisqPostgres(t)
+	ctx := t.Context()
+	repo.WithTradeLimits(TradeLimits{Enabled: true, MinProfitMinor: 1, MaxTradeLossCents: 100, MaxDailyLossCents: 200, WorkersEnabled: true, MaxBTC: 0.01, MaxTrades24h: 1})
+	row := &Transaction{Dex: DexBisq, Status: StatusCexTradeflowStarted}
+	if err := repo.CreateTransaction(row); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := repo.LockExecution(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if err = repo.CheckFirstSpend(ctx, row.ID, 0.01); err != nil {
+		t.Fatalf("own admission counted twice: %v", err)
+	}
+	if err = repo.SetNewTradesPaused(ctx, true, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if err = repo.CheckFirstSpend(ctx, row.ID, 0.01); !errors.Is(err, ErrNewTradesPaused) {
+		t.Fatalf("paused: %v", err)
+	}
+	if err = repo.SetNewTradesPaused(ctx, false, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if err = repo.CheckFirstSpend(ctx, row.ID, 0.01); err != nil {
+		t.Fatal(err)
+	}
+	if err = repo.CheckFirstSpend(ctx, row.ID, 0.01000001); err == nil {
+		t.Fatal("allowed over-cap spend")
+	}
+	if err = repo.CreateTransaction(&Transaction{Dex: DexBisq, Status: StatusCexTradeflowStarted}); err != nil {
+		t.Fatal(err)
+	}
+	if err = repo.CheckFirstSpend(ctx, row.ID, 0.01); err == nil {
+		t.Fatal("ignored conflicting admission")
+	}
+}
+
 func TestVerifyFiatArrivalEvidencePostgres(t *testing.T) {
 	repo, database := bisqPostgres(t)
 	ctx := context.Background()

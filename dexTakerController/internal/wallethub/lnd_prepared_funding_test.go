@@ -95,3 +95,60 @@ func TestPreparedFundingChecksCapBeforeSignAndSeparatesPublish(t *testing.T) {
 		})
 	}
 }
+
+type testTradeFunder struct {
+	prepared              PreparedFunding
+	releases, publishes   int
+	failPublish, recorded bool
+}
+
+func (w *testTradeFunder) PrepareFunding(context.Context, string, uint64, uint64, uint64, time.Time) (*PreparedFunding, error) {
+	return &w.prepared, nil
+}
+func (w *testTradeFunder) ReleasePreparedFunding(context.Context, PreparedFunding) { w.releases++ }
+func (w *testTradeFunder) PublishPreparedFundingWithLabel(_ context.Context, p PreparedFunding, label string, _ time.Time) error {
+	w.publishes++
+	if !w.recorded || p.TxID != w.prepared.TxID || label != "trade" {
+		return fmt.Errorf("unrecorded broadcast")
+	}
+	if w.failPublish {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+func TestTradeFundingBeforeAndAfterPublish(t *testing.T) {
+	for _, scenario := range []string{"wrong address", "wrong amount", "fee over cap", "missing ID", "record failed", "lost response", "success"} {
+		t.Run(scenario, func(t *testing.T) {
+			w := &testTradeFunder{prepared: PreparedFunding{Address: "dest", AmountSats: 100000, FeeSats: 300, TxID: "signed"}}
+			switch scenario {
+			case "wrong address":
+				w.prepared.Address = "other"
+			case "wrong amount":
+				w.prepared.AmountSats++
+			case "fee over cap":
+				w.prepared.FeeSats++
+			case "missing ID":
+				w.prepared.TxID = ""
+			case "lost response":
+				w.failPublish = true
+			}
+			p, err := FundTrade(t.Context(), w, "dest", 100000, 300, 2, "trade", func(p PreparedFunding) error {
+				if scenario == "record failed" {
+					return fmt.Errorf("database unavailable")
+				}
+				w.recorded = true
+				return nil
+			})
+			if (err == nil) != (scenario == "success") || (p != nil) != (err == nil) {
+				t.Fatalf("unexpected funding result: %v, %v", p, err)
+			}
+			if scenario == "success" || scenario == "lost response" {
+				if w.releases != 0 || w.publishes != 1 || !w.recorded {
+					t.Fatal("missing intent or discarded a possibly broadcast payment")
+				}
+			} else if w.releases != 1 || w.publishes != 0 || w.recorded {
+				t.Fatal("unpublished inputs not released or invalid spend accepted")
+			}
+		})
+	}
+}

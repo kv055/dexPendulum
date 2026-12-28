@@ -117,6 +117,7 @@ type tradeChatRegistrar interface {
 // HealthChecker queries incomplete transactions and verifies their actual state
 // against external systems, advancing their status where appropriate.
 type HealthChecker struct {
+	BisqEasyConfirmed       func(context.Context, string) (bool, error)
 	bisqPayoutConfirmations int
 	mostro                  mostroReconciler
 	repo                    transactionStore
@@ -758,6 +759,22 @@ func (h *HealthChecker) verifyDexPositionReleased(ctx context.Context, tx *db.Tr
 				return fmt.Errorf("verifyDexPositionReleased: %w", err)
 			}
 		}
+	case db.DexBisq2:
+		meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+		if err != nil || !meta.HasBisqEasyDelivery(tx.CexToDexWithdrawalTxDetails) {
+			return fmt.Errorf("bisq2: incomplete payment proof")
+		}
+		if _, err = db.ValidateFiatArrivalEvidence(tx); err != nil {
+			return err
+		}
+		if h.BisqEasyConfirmed == nil {
+			return fmt.Errorf("bisq2: completion source unavailable")
+		}
+		confirmed, err := h.BisqEasyConfirmed(ctx, meta.ContractID())
+		if err != nil || !confirmed {
+			return err
+		}
+		return h.completeReleasedTransaction(ctx, tx)
 	case db.DexBisq:
 		return h.verifyBisqPositionReleased(ctx, tx)
 	case db.DexMostro:

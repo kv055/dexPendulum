@@ -118,9 +118,9 @@ func (r *ReleaseResult) HasVerifiedPayout() bool {
 }
 
 // SecurityDepositReturnInput identifies the post-release collateral return for
-// a hedgeless bid. Memo is stable across retries and acts as the Bisq wallet
-// idempotency key.
+// a hedgeless bid. A memo allows lookup, but cannot enforce idempotency.
 type SecurityDepositReturnInput struct {
+	LookupOnly  bool
 	RequestID   uint64
 	Exchange    string
 	ContractID  string
@@ -252,6 +252,9 @@ func (r *Releaser) ReturnSecurityDeposit(ctx context.Context, in SecurityDeposit
 			return nil, fmt.Errorf("find prior Bisq deposit return: %w", err)
 		} else if existing != nil {
 			return &SecurityDepositReturnResult{Method: "bisq_withdraw_funds", TxID: existing.TxID}, nil
+		}
+		if in.LookupOnly {
+			return nil, fmt.Errorf("previous Bisq withdrawal with memo %q is not visible yet; refusing to resubmit", memo)
 		}
 		pollInterval := r.bisqPollInterval
 		if pollInterval <= 0 {
