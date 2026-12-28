@@ -217,6 +217,9 @@ func (c *Coordinator) takeOrder(ctx context.Context, s *Session, api OrderAPI) e
 		if !existing.MatchesSeller(s.Request.OrderID, s.RobotNick) {
 			return c.review(ctx, s, permanent("robosats: previous take outcome requires reconciliation"))
 		}
+		if err := s.Request.checkTakenTerms(existing); err != nil {
+			return c.review(ctx, s, err)
+		}
 		s.RobotNick = existing.UrNick
 		s.Phase = PhaseTaken
 		return c.Store.SaveRoboSatsSession(ctx, s)
@@ -244,6 +247,9 @@ func (c *Coordinator) takeOrder(ctx context.Context, s *Session, api OrderAPI) e
 	}
 	if !pos.MatchesSeller(s.Request.OrderID, s.RobotNick) {
 		return c.review(ctx, s, fmt.Errorf("coordinator returned a different order or participant"))
+	}
+	if err := s.Request.checkTakenTerms(pos); err != nil {
+		return c.review(ctx, s, err)
 	}
 	s.CoordinatorStatus = pos.Status
 	s.RobotNick = pos.UrNick
@@ -274,6 +280,21 @@ func (c *Coordinator) advancePayments(ctx context.Context, s *Session, api Order
 		bo.Reset()
 		if !pos.MatchesSeller(s.Request.OrderID, s.RobotNick) {
 			return c.review(ctx, s, permanent("robosats: unexpected order or participant role"))
+		}
+		if err := s.Request.checkTakenTerms(pos); err != nil {
+			// Preserve the last known state of previously attempted holds.
+			// Never call submitPending when the sale terms no longer match.
+			for _, p := range s.Payments {
+				if p != nil && (p.Attempted || p.Submitted) && p.Hash != "" {
+					if status, trackErr := c.Wallet.TrackHoldPayment(ctx, p.Hash); trackErr == nil {
+						p.Status = status
+						if status == "IN_FLIGHT" {
+							p.Submitted = true
+						}
+					}
+				}
+			}
+			return c.review(ctx, s, err)
 		}
 		if pos.ExpiresAt != "" {
 			deadline, err := time.Parse(time.RFC3339Nano, pos.ExpiresAt)
@@ -373,6 +394,15 @@ func (c *Coordinator) recordInvoice(ctx context.Context, s *Session, purpose, in
 	}, nil
 }
 
+type bondGuardKey struct{}
+
+// WithBondGuard installs the hedgeless worker's first-spend check for this
+// pass. Only a new bond needs authorization. Tracking and escrow of an
+// already bonded sale remain available while the service drains.
+func WithBondGuard(ctx context.Context, check func(context.Context) error) context.Context {
+	return context.WithValue(ctx, bondGuardKey{}, check)
+}
+
 func (c *Coordinator) submitPending(ctx context.Context, s *Session) error {
 	for _, purpose := range []string{"bond", "escrow"} {
 		p := s.Payments[purpose]
@@ -419,6 +449,11 @@ func (c *Coordinator) submitPending(ctx context.Context, s *Session) error {
 			}
 			if status != "NOT_FOUND" {
 				return c.review(ctx, s, permanent("robosats: %s payment state %s", purpose, status))
+			}
+		}
+		if guard, ok := ctx.Value(bondGuardKey{}).(func(context.Context) error); ok && purpose == "bond" {
+			if err := guard(ctx); err != nil {
+				return err
 			}
 		}
 		p.Attempted = true

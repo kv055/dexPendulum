@@ -198,6 +198,7 @@ func TestResumeFromTradeflowStartedReconcilesSpotByClientOrderID(t *testing.T) {
 	order := persistOrder()
 	order.Provider = "binance"
 	order.BTCAmount = 0.01
+	order.PlannedSpot = &pretrade.SpotBudget{QuantityBTC: 0.01}
 	txID, err := createTradeflowRow(store, order, "bc1qlnd", "onchain_hub")
 	if err != nil {
 		t.Fatalf("createTradeflowRow: %v", err)
@@ -219,5 +220,80 @@ func TestResumeFromTradeflowStartedReconcilesSpotByClientOrderID(t *testing.T) {
 	}
 	if store.rows[txID].Status != db.StatusCexTradeSuccessful {
 		t.Fatalf("recovered row status = %q, want %q", store.rows[txID].Status, db.StatusCexTradeSuccessful)
+	}
+}
+func TestAuditSpotRecovery(t *testing.T) {
+	o := simulationOrder(t)
+	budget, err := spotBudget(o, .01002)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.PlannedSpot = &budget
+	store := newFakeStore()
+	id, _ := createTradeflowRow(store, o, "bc1qtest", "onchain_hub")
+	tx, _ := store.GetTransaction(id)
+	f := happyFake()
+	f.livePositions = append([]*cexaccount.HedgeSnapshot{{Side: "flat"}}, f.livePositions...)
+	q := &cexaccount.SpotOrderResult{Provider: "binance", Pair: "BTCEUR", Side: "BUY", RequestedBTC: .03, OrderID: "123", ClientOrderID: spotClientOrderID(id), Status: "filled", Execution: &cexaccount.ExecutionDetail{FilledBTC: .03, FilledFiat: 1500, OrderStatus: "filled"}}
+	svc := &queryableSpotService{fakeService: f, queriedSpot: q}
+	err = New(svc, store).WithTradeLimits(db.TradeLimits{MaxBTC: .02}).ResumeFromTradeflowStarted(t.Context(), tx)
+	if err != nil || store.only(t).Status != db.StatusCexTradeflowNeedsReview || svc.hedgeCallCount > 0 {
+		t.Fatalf("order=%.5f cap=.02 fill=.03 hedge calls=%d status=%s err=%v", o.BTCAmount, svc.hedgeCallCount, store.only(t).Status, err)
+	}
+}
+func TestAuditBisqExposure(t *testing.T) {
+	o := simulationOrder(t)
+	o.Dex = "bisq"
+	o.TradeMode = pretrade.TradeModeHedgelessDoubleCollateral
+	o.HedgeNotionalBTC = 0
+	o.BisqPlan = sampleBisqPlan()
+	o.BisqPlan.MaxFundingFeeSats = 3000
+	o.RequiredBTCLiquidity = .0116
+	o.SecurityDepositBTC = .0015
+	o.ResolvedRoute.RequiredBTCLiquidity = .01163
+	o.ResolvedRoute.Settlement = "onchain_direct"
+	x, err := tradeExposure(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gross, err := New(happyFake(), nil).normalizedSpot(t.Context(), o, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameBTC(x, .01163+o.CEXWithdrawalFeeBTC) || gross >= .01163 {
+		t.Fatalf("exposure=%.8f replacement=%.8f wallet can debit .01163000", x, gross)
+	}
+}
+
+func TestSavedBinanceReceiptBoundToPlan(t *testing.T) {
+	order := simulationOrder(t)
+	budget, err := spotBudget(order, .01002)
+	if err != nil {
+		t.Fatal(err)
+	}
+	order.PlannedSpot = &budget
+	spot := &cexaccount.SpotOrderResult{Provider: "binance", Pair: "BTCEUR", Side: "BUY", RequestedBTC: .01002, OrderID: "123", ClientOrderID: spotClientOrderID(1), Status: "filled", Execution: &cexaccount.ExecutionDetail{FilledBTC: .01002, FilledFiat: 501, OrderStatus: "filled"}}
+	rc := &recoveryContext{id: 1, order: order, bundle: cexDetailsBundle{Spot: spot}}
+	if !rc.confirmedSpot() {
+		t.Fatalf("valid receipt rejected: %+v", budget)
+	}
+	for _, change := range []func(*cexaccount.SpotOrderResult){
+		func(p *cexaccount.SpotOrderResult) { p.Pair = "BTCUSD" },
+		func(p *cexaccount.SpotOrderResult) { p.Side = "SELL" },
+		func(p *cexaccount.SpotOrderResult) { p.ClientOrderID = "other" },
+		func(p *cexaccount.SpotOrderResult) { p.RequestedBTC = .03 },
+		func(p *cexaccount.SpotOrderResult) { p.Provider = "other" },
+	} {
+		changed := *spot
+		change(&changed)
+		rc.bundle.Spot = &changed
+		if rc.confirmedSpot() {
+			t.Fatalf("changed receipt accepted: %+v", changed)
+		}
+	}
+	rc.bundle.Spot = spot
+	budget.MaxDebitFiat = 500
+	if rc.confirmedSpot() {
+		t.Fatal("exceeded pinned debit")
 	}
 }

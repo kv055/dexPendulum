@@ -137,7 +137,7 @@ func TestCoordinatorPaysBondThenEscrowWithoutDuplicate(t *testing.T) {
 		positions: map[string]*Position{
 			"42": {
 				ID: "42", Type: TypeBuy, Status: StatusWaitingTakerBond, IsTaker: true, IsSeller: true,
-				BondInvoice: "lnbc1bond", PaymentMethod: "SEPA",
+				BondInvoice: "lnbc1bond", PaymentMethod: "SEPA", Amount: "100", Raw: json.RawMessage(`{"currency":2}`),
 			},
 		},
 	}
@@ -198,7 +198,7 @@ func TestCoordinatorDoesNotRaiseEscrowCap(t *testing.T) {
 	api := &fakeOrderAPI{
 		robot: map[string]any{},
 		positions: map[string]*Position{
-			"9": {ID: "9", Type: TypeBuy, Status: StatusWaitingSellerEscrow, IsTaker: true, IsSeller: true, TakerLocked: true, EscrowInvoice: "lnbc1big", PaymentMethod: "SEPA"},
+			"9": {ID: "9", Type: TypeBuy, Status: StatusWaitingSellerEscrow, IsTaker: true, IsSeller: true, TakerLocked: true, EscrowInvoice: "lnbc1big", PaymentMethod: "SEPA", Amount: "100", Raw: json.RawMessage(`{"currency":2}`)},
 		},
 	}
 	wallet := &fakeWallet{decoded: map[string]*lnd.DecodedInvoice{"lnbc1big": decoded(hex.EncodeToString(bytesN(32, 4)), 200_000)}}
@@ -241,4 +241,58 @@ func bytesN(n, fill byte) []byte {
 		b[i] = fill
 	}
 	return b
+}
+func TestAuditRoboTerms(t *testing.T) {
+	wallet := &fakeWallet{decoded: map[string]*lnd.DecodedInvoice{"lnbc1bond": decoded(hex.EncodeToString(bytesN(32, 1)), 10000)}}
+	api := &fakeOrderAPI{positions: map[string]*Position{"42": {ID: "42", Type: TypeBuy, Status: StatusWaitingTakerBond, IsTaker: true, IsSeller: true, UrNick: "alice", Amount: "10.00", PaymentMethod: "SEPA", Raw: json.RawMessage(`{"currency":2}`), BondInvoice: "lnbc1bond"}}}
+	s := &Session{Request: TakeRequest{RequestID: 7, CoordinatorID: "expats", OrderID: "42", FiatAmount: "100.00", FiatCurrency: "EUR", PaymentMethod: "SEPA", MaxBondSat: 20000, MaxEscrowSat: 100000, QuoteID: "q", NodePubKey: strings.Repeat("a", 66), Terms: &NativeTerms{FiatAmount: "100.00", Currency: "EUR", PaymentMethod: "SEPA"}}, RobotNick: "alice", Phase: PhaseTaken, Payments: map[string]*Payment{}}
+	c := &Coordinator{Enabled: true, Store: &memoryStore{}, Wallet: wallet, Sleep: func(context.Context, time.Duration) error { return context.Canceled }}
+	err := c.advancePayments(t.Context(), s, api)
+	if err == nil || s.Phase != PhaseNeedsReview || len(wallet.holds) > 0 {
+		t.Fatalf("expected 100 SEPA, coordinator returned 10 SEPA, holds=%d (poll stopped by test: %v)", len(wallet.holds), err)
+	}
+}
+
+func TestChangedRoboTermsAfterBond(t *testing.T) {
+	for _, field := range []string{"currency", "missing currency", "method", "amount"} {
+		t.Run(field, func(t *testing.T) {
+			p := &Position{ID: "42", Type: TypeBuy, Status: StatusWaitingSellerEscrow, IsTaker: true, IsSeller: true, TakerLocked: true, UrNick: "alice", Amount: "100.0", PaymentMethod: "SEPA", Raw: json.RawMessage(`{"currency":2}`), EscrowInvoice: "lnbc1escrow"}
+			req := TakeRequest{OrderID: "42", FiatAmount: "100.00", FiatCurrency: "EUR", PaymentMethod: "SEPA", MaxEscrowSat: 100000}
+			if err := req.checkTakenTerms(p); err != nil {
+				t.Fatal(err)
+			}
+			switch field {
+			case "currency":
+				p.Raw = json.RawMessage(`{"currency":1}`)
+			case "missing currency":
+				p.Raw = nil
+			case "method":
+				p.PaymentMethod = "Wise"
+			case "amount":
+				p.Amount = "99.99"
+			}
+			wallet := &fakeWallet{}
+			c := &Coordinator{Store: &memoryStore{}, Wallet: wallet}
+			s := &Session{Request: req, RobotNick: "alice", Phase: PhaseBondLocked, Payments: map[string]*Payment{"bond": {Hash: "bond", Attempted: true, Status: "requested"}}}
+			err := c.advancePayments(t.Context(), s, &fakeOrderAPI{positions: map[string]*Position{"42": p}})
+			if err == nil || s.Phase != PhaseNeedsReview || len(wallet.holds) > 0 || s.Payments["bond"].Status != "IN_FLIGHT" {
+				t.Fatalf("changed sale: %v, phase %s", err, s.Phase)
+			}
+		})
+	}
+}
+
+func TestBondGuardReconcilesBeforeBlockingNewSpend(t *testing.T) {
+	wallet := &fakeWallet{status: map[string]string{"h": "NOT_FOUND"}}
+	c := &Coordinator{Store: &memoryStore{}, Wallet: wallet}
+	p := &Payment{Purpose: "bond", Hash: "h", Attempted: true, Status: "requested"}
+	s := &Session{Payments: map[string]*Payment{"bond": p}}
+	ctx := WithBondGuard(t.Context(), func(context.Context) error { return context.Canceled })
+	if err := c.submitPending(ctx, s); err != context.Canceled || len(wallet.holds) != 0 {
+		t.Fatal("paused bond was submitted")
+	}
+	wallet.status["h"] = "IN_FLIGHT"
+	if err := c.submitPending(ctx, s); err != nil || !p.Submitted || len(wallet.holds) != 0 {
+		t.Fatal("existing bond was not reconciled while paused")
+	}
 }

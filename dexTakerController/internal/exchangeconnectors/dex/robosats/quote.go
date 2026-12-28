@@ -38,15 +38,15 @@ type QuoteInput struct {
 	PaymentMethod string `json:"payment_method"`
 }
 type NativeTerms struct {
-	CoordinatorID string    `json:"venue_coordinator_id"`
-	OrderID       string    `json:"offer_id"`
-	FiatAmount    string    `json:"fiat_amount"`
-	Currency      string    `json:"fiat_currency"`
-	PaymentMethod string    `json:"payment_method"`
-	Price         string    `json:"price"`
-	BondPercent   string    `json:"bond_percent"`
-	TakerFee      string    `json:"taker_fee"`
-	PrincipalSat  int64     `json:"principal_sat"`
+	CoordinatorID    string    `json:"venue_coordinator_id"`
+	OrderID          string    `json:"offer_id"`
+	FiatAmount       string    `json:"fiat_amount"`
+	Currency         string    `json:"fiat_currency"`
+	PaymentMethod    string    `json:"payment_method"`
+	Price            string    `json:"price"`
+	BondPercent      string    `json:"bond_percent"`
+	TakerFee         string    `json:"taker_fee"`
+	PrincipalSat     int64     `json:"principal_sat"`
 	MaxBondSat       int64     `json:"max_bond_sat"`
 	MaxEscrowSat     int64     `json:"max_escrow_sat"`
 	MaxPriceDriftBps int64     `json:"max_price_drift_bps,omitempty"`
@@ -357,6 +357,29 @@ func (t *NativeTerms) CheckPosition(p *Position, now time.Time) error {
 		return apierror.Newf(CodeTermsChanged,
 			"Offer #%s changed on RoboSats since your quote (price %s → %s, bond %s%% → %s%%). Review the new quote and confirm again.",
 			t.OrderID, t.Price, fresh.Price, t.BondPercent, fresh.BondPercent).WithStatus(http.StatusConflict)
+	}
+	return nil
+}
+
+// A taken range offer must now show the single agreed amount. Public listing
+// availability and price checks no longer apply once the offer is taken.
+func (req TakeRequest) checkTakenTerms(p *Position) error {
+	var wire struct {
+		Currency int `json:"currency"`
+	}
+	want, err := decimal(req.FiatAmount)
+	got, gotErr := decimal(p.Amount.String())
+	if err != nil || gotErr != nil || want.Sign() <= 0 || got.Cmp(want) != 0 ||
+		json.Unmarshal(p.Raw, &wire) != nil || wire.Currency == 0 || wire.Currency != fiat.RoboSatsCurrencyID(req.FiatCurrency) ||
+		!roboSatsPaymentMethodMatches(p.PaymentMethod, req.PaymentMethod) {
+		return permanent("robosats: taken amount, currency or payment method differs from the accepted trade")
+	}
+	if terms := req.Terms; terms != nil {
+		quoted, err := decimal(terms.FiatAmount)
+		if err != nil || want.Cmp(quoted) != 0 || !strings.EqualFold(terms.Currency, req.FiatCurrency) ||
+			!roboSatsPaymentMethodMatches(p.PaymentMethod, terms.PaymentMethod) {
+			return permanent("robosats: position does not match pinned native terms")
+		}
 	}
 	return nil
 }

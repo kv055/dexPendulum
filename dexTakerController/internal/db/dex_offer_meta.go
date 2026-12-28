@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -17,18 +18,29 @@ type VenueIntent struct {
 	StartedAt time.Time `json:"started_at"`
 }
 
+// WalletFundingIntent identifies the exact signed spend before publication.
+// Keep it separate from the DEX take receipt and wallet confirmation.
+type WalletFundingIntent struct {
+	Label     string `json:"label"`
+	TxID      string `json:"txid"`
+	Address   string `json:"address"`
+	AmountSat int64  `json:"amount_sat"`
+	FeeSat    int64  `json:"fee_sat"`
+}
+
 // DexOfferMeta is the structured DexOfferCreation JSON used by bid tradeflow and dexrelay.
 type DexOfferMeta struct {
-	RefundHedge        *RefundHedge       `json:"refund_hedge,omitempty"`
-	AwaitingBuyerSince *time.Time         `json:"awaiting_buyer_since,omitempty"`
-	TakeIntent         *VenueIntent       `json:"take_intent,omitempty"`
-	ReleaseIntent      *VenueIntent       `json:"release_intent,omitempty"`
-	SelectedOffer      json.RawMessage    `json:"selected_offer,omitempty"`
-	ResolvedRoute      *ResolvedRoute     `json:"resolved_route,omitempty"`
-	LNDReceiveAddress  string             `json:"lnd_receive_address,omitempty"`
-	CexWithdrawal      *CexWithdrawalMeta `json:"cex_withdrawal,omitempty"`
-	Execution          map[string]any     `json:"execution,omitempty"`
-	TradeflowAt        *time.Time         `json:"tradeflow_at,omitempty"`
+	WalletFunding      *WalletFundingIntent `json:"wallet_funding_intent,omitempty"`
+	RefundHedge        *RefundHedge         `json:"refund_hedge,omitempty"`
+	AwaitingBuyerSince *time.Time           `json:"awaiting_buyer_since,omitempty"`
+	TakeIntent         *VenueIntent         `json:"take_intent,omitempty"`
+	ReleaseIntent      *VenueIntent         `json:"release_intent,omitempty"`
+	SelectedOffer      json.RawMessage      `json:"selected_offer,omitempty"`
+	ResolvedRoute      *ResolvedRoute       `json:"resolved_route,omitempty"`
+	LNDReceiveAddress  string               `json:"lnd_receive_address,omitempty"`
+	CexWithdrawal      *CexWithdrawalMeta   `json:"cex_withdrawal,omitempty"`
+	Execution          map[string]any       `json:"execution,omitempty"`
+	TradeflowAt        *time.Time           `json:"tradeflow_at,omitempty"`
 	// TradeflowOrder is an opaque JSON snapshot of the tradeflow.Order that started
 	// this row, stashed at creation so the healthcheck recovery worker can rebuild
 	// the original parameters (hedge venue/side/notional, provider, …) and resume a
@@ -226,6 +238,19 @@ func (r ResolvedRoute) UsesHub() bool {
 func (r ResolvedRoute) UsesLightning() bool { return r.Settlement == "onchain_swap" }
 func (r ResolvedRoute) IsDirect() bool      { return r.Settlement == "onchain_direct" }
 
+// HubFundingFeeSats reserves the wallet hop of a two-hop on-chain quote.
+// txrouting prices both hops at the same per-transaction miner fee.
+func (r *ResolvedRoute) HubFundingFeeSats() int64 {
+	if r == nil || r.Settlement != "onchain_hub" {
+		return 0
+	}
+	sats := math.Round(r.CostInputs.MinerFeeBTC * 1e8)
+	if !(sats >= 2 && sats <= 21_000_000*1e8) {
+		return 0
+	}
+	return int64(sats) / 2
+}
+
 // CexWithdrawalMeta tracks the CEX→LND withdrawal leg for confirmation polling.
 type CexWithdrawalMeta struct {
 	WithdrawalID    string `json:"withdrawal_id"`
@@ -237,6 +262,7 @@ type CexWithdrawalMeta struct {
 
 // CexToDexRelayDetails records the LND→DEX on-chain (or LN) relay leg.
 type CexToDexRelayDetails struct {
+	FeeSat         int64     `json:"fee_sat,omitempty"`
 	TxID           string    `json:"txid,omitempty"`
 	PaymentHash    string    `json:"payment_hash,omitempty"`
 	AmountSat      int64     `json:"amount_sat"`
@@ -368,6 +394,28 @@ func HasRelayCompleted(raw json.RawMessage) bool {
 		return false
 	}
 	return strings.TrimSpace(details.TxID) != "" || strings.TrimSpace(details.PaymentHash) != ""
+}
+
+// HasBisqEasyDelivery binds a completed venue notification to the exact
+// trade and wallet receipt. An unrelated txid or failed notification is not proof.
+func (m DexOfferMeta) HasBisqEasyDelivery(raw json.RawMessage) bool {
+	id := m.ContractID()
+	var receipt CexToDexRelayDetails
+	if id == "" || m.Execution["bisq2_fiat_confirmed"] != id || m.ResolvedRoute == nil ||
+		json.Unmarshal(raw, &receipt) != nil || receipt.AmountSat <= 0 || receipt.AmountSat != int64(math.Round(m.ResolvedRoute.BTCAmount*1e8)) {
+		return false
+	}
+	proof := stringFieldMap(m.Execution, "bisq2_delivery_proof")
+	if proof == "" {
+		return false
+	}
+	switch receipt.PaymentMethod {
+	case "onchain":
+		return receipt.TxID == proof && receipt.DepositAddress != "" && receipt.DepositAddress == m.EscrowOrDepositAddress()
+	case "lightning":
+		return receipt.PaymentHash == proof && receipt.Invoice != "" && receipt.Invoice == m.LNInvoice()
+	}
+	return false
 }
 
 // DexPlatformFromSlug maps a frontend/API exchange slug to DexPlatform.

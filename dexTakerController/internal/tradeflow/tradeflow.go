@@ -45,6 +45,9 @@ const (
 // must be supplied by the caller — hedge sizing and venue selection live in
 // dexUnifiedApi/commons, not here.
 type Order struct {
+	// PlannedSpot pins the lot-rounded quantity and spend ceilings before
+	// submission. The client ID derives from the transaction primary key.
+	PlannedSpot    *pretrade.SpotBudget    `json:"planned_spot,omitempty"`
 	MinProfitMinor int64                   `json:"min_profit_minor,omitempty"`
 	FiatAccountID  int64                   `json:"fiat_account_id,omitempty"`
 	SpotBinding    *cexaccount.SpotBinding `json:"spot_binding,omitempty"`
@@ -164,6 +167,7 @@ type Result struct {
 
 // DEXFundingResult describes the BTC commitment made from the LND pool.
 type DEXFundingResult struct {
+	FeeSat      int64   `json:"-"` // Internal accounting, persisted in the relay receipt.
 	Exchange    string  `json:"exchange"`
 	Method      string  `json:"method"`
 	AmountBTC   float64 `json:"amount_btc"`
@@ -233,7 +237,6 @@ type hedgelessDEX interface {
 // hedgelessWallet is deliberately separate from dexaccount.LNDRelay so the
 // existing hedgefull relay remains independently testable.
 type hedgelessWallet interface {
-	SendOnChain(ctx context.Context, toAddress string, amountSat, satPerVbyte int64) (string, error)
 	PayInvoice(ctx context.Context, paymentRequest string, feeLimitSat int64) (string, error)
 }
 
@@ -933,11 +936,14 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 	if err := tf.svc.PreviewSpotBuy(ctx, spotAmountBTC, preTrade); err != nil {
 		return nil, spotBuyFailed(order.Provider, fmt.Errorf("tradeflow: spot preview failed: %w", err), err)
 	}
-	if order.roboQuoteExpired() {
-		return nil, errRoboQuoteExpired
+	if err := tf.checkRoboStart(ctx, order); err != nil {
+		return nil, err
 	}
 	var txID uint
 	if persist {
+		budget := preTrade.SpotBudget
+		budget.QuantityBTC = spotAmountBTC
+		order.PlannedSpot = &budget
 		txID, err = createTradeflowRow(tf.store, order, target, settlement)
 		if err != nil {
 			return nil, apierror.Wrap(fmt.Errorf("tradeflow: persist tradeflow start: %w", err), CodeBookkeepingFailed,
@@ -967,8 +973,8 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 	execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
 	defer cancelExec()
 
-	if order.roboQuoteExpired() {
-		return nil, errRoboQuoteExpired
+	if err := tf.checkRoboStart(ctx, order); err != nil {
+		return nil, err
 	}
 	spotStart := time.Now()
 	spot, err := tf.buyHedgedSpot(execCtx, order, spotAmountBTC, preTrade)

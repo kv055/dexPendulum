@@ -98,3 +98,9 @@ func (a LNDAdapter) PublishPreparedFundingWithLabel(ctx context.Context, funding
 	}
 	return a.Client.PublishPreparedFundingWithLabel(ctx, funding, label, deadline)
 }
+
+func (a LNDAdapter) ReleasePreparedFunding(ctx context.Context, p lnd.PreparedFunding) {
+	if a.Client != nil {
+		a.Client.ReleasePreparedFunding(ctx, p)
+	}
+}

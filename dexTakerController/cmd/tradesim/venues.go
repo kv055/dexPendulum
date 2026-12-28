@@ -72,6 +72,14 @@ func newVenue(scenario, offer string) *venue {
 
 func (v *venue) event(s string, args ...any) { v.Events = append(v.Events, fmt.Sprintf(s, args...)) }
 func (v *venue) full() bool                  { return v.scenario == pretrade.TradeModeHedgefullSingleCollateral }
+func (v *venue) replacedFee() int64 {
+	if v.full() {
+		return 0
+	}
+	return tradesim.NetworkSat
+}
+func (v *venue) gross() int64 { return grossSat + v.replacedFee() }
+func (v *venue) net() int64   { return tradesim.PrincipalSat + v.replacedFee() }
 func (v *venue) deposit() int64 {
 	if v.scenario == tradesim.DepositScenario {
 		return tradesim.DepositSat
@@ -85,8 +93,8 @@ func (v *venue) PreTradeCheck(ctx context.Context, p pretrade.Params) (*pretrade
 }
 
 func (v *venue) CheckSpotSize(amount float64) error {
-	if sats(amount) != grossSat {
-		return fmt.Errorf("expected gross purchase of %d sat, got %.8f BTC", grossSat, amount)
+	if sats(amount) != v.gross() {
+		return fmt.Errorf("expected gross purchase of %d sat, got %.8f BTC", v.gross(), amount)
 	}
 	return nil
 }
@@ -249,7 +257,7 @@ func (v *venue) LiveHedgePosition(_ context.Context, venue string) (*cexaccount.
 func (v *venue) WithdrawSpotToLND(_ context.Context, provider string, amount float64, address, key string) (*lnd.WithdrawFromExchangeResult, error) {
 	v.Calls.Withdraw++
 	if !strings.EqualFold(provider, "kraken") || address != poolAddress || key == "" || v.withdrawalKey != "" ||
-		sats(amount) != grossSat || v.Balances.SpotSat != sats(amount) ||
+		sats(amount) != v.gross() || v.Balances.SpotSat != sats(amount) ||
 		v.full() && v.Balances.ShortSat != tradesim.PrincipalSat {
 		return nil, errors.New("invalid withdrawal or missing hedge")
 	}
@@ -281,7 +289,7 @@ func (v *venue) WithdrawalAlreadySent(ctx context.Context, provider, key string,
 	if v.withdrawalKey == "" {
 		return nil, nil
 	}
-	if address != poolAddress || sats(amount) != grossSat || key != v.withdrawalKey {
+	if address != poolAddress || sats(amount) != v.gross() || key != v.withdrawalKey {
 		return nil, errors.New("withdrawal mismatch")
 	}
 	return v.GetWithdrawalStatus(ctx, provider, v.offer+"-withdraw", key)
@@ -294,24 +302,24 @@ func (v *venue) ProveFunding(_ context.Context, hash, address string, min uint64
 		}
 		return &bitcoin.FundingProof{TxID: hash, Address: address, AmountSats: min, Confirmations: 1}, nil
 	}
-	if hash != v.txid(1) || address != poolAddress || min != tradesim.PrincipalSat {
+	if hash != v.txid(1) || address != poolAddress || min != uint64(v.net()) {
 		return nil, errors.New("unexpected withdrawal proof")
 	}
 	if !v.confirmed || depth > 1 {
 		return nil, bitcoin.ErrFundingUnconfirmed
 	}
 	v.proved = true
-	return &bitcoin.FundingProof{TxID: hash, Address: address, AmountSats: tradesim.PrincipalSat, Confirmations: 1}, nil
+	return &bitcoin.FundingProof{TxID: hash, Address: address, AmountSats: uint64(v.net()), Confirmations: 1}, nil
 }
 
 func (v *venue) confirm() error {
-	if v.confirmed || v.Balances.PendingSat != tradesim.PrincipalSat {
+	if v.confirmed || v.Balances.PendingSat != v.net() {
 		return errors.New("no matching unconfirmed output")
 	}
 	v.confirmed = true
 	v.Balances.PoolSat += v.Balances.PendingSat
 	v.Balances.PendingSat = 0
-	v.event("One Bitcoin confirmation credited %d sat to the pool", tradesim.PrincipalSat)
+	v.event("One Bitcoin confirmation credited %d sat to the pool", v.net())
 	return nil
 }
 
@@ -332,7 +340,7 @@ func (v *venue) Take(_ context.Context, in dexaccount.OfferInput) (*dexaccount.T
 	v.requestID = in.RequestID
 	v.contract = fmt.Sprintf("sim-contract-%d", in.RequestID)
 	v.event("Accepted HodlHodl offer · %s", v.contract)
-	return &dexaccount.TakeResult{DepositAddress: escrowAddress, Execution: map[string]any{"exchange": in.Exchange, "contract_id": v.contract, "offer_id": in.OfferID, "fiat_amount": in.FiatAmount}}, nil
+	return &dexaccount.TakeResult{DepositAddress: escrowAddress, Execution: map[string]any{"exchange": in.Exchange, "contract_id": v.contract, "volume_sat": tradesim.PrincipalSat, "security_deposit_sat": v.deposit(), "offer_id": in.OfferID, "fiat_amount": in.FiatAmount}}, nil
 }
 
 func (v *venue) ResolveDeposit(_ context.Context, exchange string, execution map[string]any) (string, string, error) {
@@ -369,9 +377,16 @@ func (v *venue) PayInvoice(context.Context, string, int64) (string, error) {
 	return "", errors.New("this fixture only supports on-chain payments")
 }
 
-// A confirmed refill covers principal only. An explicit, separate reserve
-// transfer pays for the wallet debit. It never credits unaccounted funds.
+// A hedgeless refill now covers the exact wallet fee. Only the hedged
+// fixture needs an explicit reserve transfer.
 func (v *venue) restoreFee() error {
+	if !v.full() {
+		if !v.confirmed || v.Balances.PoolSat+v.Balances.DepositSat != initialPool {
+			return errors.New("replacement did not cover the wallet debit")
+		}
+		v.event("Replacement purchase covered the %d sat wallet fee", tradesim.NetworkSat)
+		return nil
+	}
 	if v.replenished || !v.confirmed || v.Balances.PoolSat+v.Balances.DepositSat+tradesim.NetworkSat != initialPool ||
 		v.Balances.ReserveSat < tradesim.NetworkSat {
 		return errors.New("pool difference does not equal the funding fee")
@@ -479,3 +494,15 @@ func (v *venue) PreviewSpotBuy(_ context.Context, amount float64, p pretrade.Par
 func (v *venue) CheckHedgeSize(ctx context.Context, venue, _ string, size, _, _ float64) error {
 	return v.CheckHedgeInstrument(ctx, venue, size)
 }
+
+func (v *venue) PrepareFunding(_ context.Context, address string, amount, maxFee, rate uint64, _ time.Time) (*lnd.PreparedFunding, error) {
+	if maxFee < tradesim.NetworkSat || rate == 0 {
+		return nil, errors.New("insufficient simulated miner budget")
+	}
+	return &lnd.PreparedFunding{Address: address, AmountSats: amount, FeeSats: tradesim.NetworkSat, TxID: v.txid(2)}, nil
+}
+func (v *venue) PublishPreparedFundingWithLabel(ctx context.Context, p lnd.PreparedFunding, label string, _ time.Time) error {
+	_, err := v.SendOnChainWithLabel(ctx, p.Address, int64(p.AmountSats), 2, label)
+	return err
+}
+func (*venue) ReleasePreparedFunding(context.Context, lnd.PreparedFunding) {}

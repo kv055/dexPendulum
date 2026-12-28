@@ -547,7 +547,7 @@ func TestBisqFundingNeverFallsBackToEstimatedSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	order := Order{TransactionID: tx.ID, BisqPlan: plan, TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral}
-	legacy := &fakeLabeledWallet{}
+	legacy := &fakeLegacyWallet{}
 	tf := New(hedgelessService(), store).WithHedgelessExecution(&fakeHedgelessDEX{}, legacy).WithChainConfirmationSource(&fakeBisqChainSource{})
 	driver := &ProductionBisqStepDriver{TF: tf, Bisq: &fakeBisqDaemon{}}
 	if err := driver.Ready(context.Background(), order); err == nil {
@@ -628,4 +628,10 @@ func TestBisqTakeRejectsUnsafeDaemonRepliesAndRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Shadow the prepared-funding method to exercise an old rate-only wallet.
+type fakeLegacyWallet struct {
+	fakeLabeledWallet
+	PrepareFunding struct{}
 }

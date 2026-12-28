@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"dexTakerController/internal/db"
 )
@@ -299,7 +300,11 @@ func TestRelayPostBroadcastReportFailurePreservesReceipt(t *testing.T) {
 		ID: 3, Status: db.StatusCexCryptoWithdrawalArrived, Dex: db.DexBisq2,
 		CexBitcoinAmount: 0.01, DexOfferCreation: metaFor("bisq2"),
 	}
-	err := w.relayToDEX(context.Background(), tx)
+	if err := w.relayToDEX(t.Context(), tx); err != nil || lndClient.sendCalls != 0 {
+		t.Fatalf("before fiat: %v", err)
+	}
+	confirmEasyFiat(t, tx)
+	err := w.DeliverBisqEasy(context.Background(), tx)
 	if err == nil || !strings.Contains(err.Error(), "daemon down") {
 		t.Fatalf("err = %v, want report failure", err)
 	}
@@ -348,7 +353,7 @@ func TestRelayIntentSurvivesJSONRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if err := w.persistRelayIntent(tx, &meta, "bc1qdeposit", "", "", db.CexToDexRelayDetails{AmountSat: 1000000, SatPerVbyte: 2}); err != nil {
+	if err := w.persistRelayIntent(tx, &meta, "bc1qdeposit", "", "", db.CexToDexRelayDetails{AmountSat: 1000000, SatPerVbyte: 2}, "saved-relay"); err != nil {
 		t.Fatalf("persist: %v", err)
 	}
 	reparsed, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
@@ -390,7 +395,7 @@ func TestRelayReloadsStaleSnapshotsBeforeSend(t *testing.T) {
 		if crash {
 			store.fail = map[int]error{4: errors.New("outage"), 5: errors.New("outage")}
 		}
-		wallet := &reconcileLND{fakeLND: &fakeLND{}, findTxid: "txid", findFound: true}
+		wallet := &reconcileLND{fakeLND: &fakeLND{}, findTxid: "txid-deadbeef", findFound: true}
 		worker := &Worker{repo: store, taker: fakeTaker{deposit: "deposit"}, lnd: wallet, satPerVb: 2, liquidity: fakeLiquidity{}}
 		stale := tx
 		if err := worker.process(context.Background(), &tx); (err != nil) != crash {
@@ -417,4 +422,82 @@ func TestExistingWalletBalanceCannotConfirmWithdrawal(t *testing.T) {
 	if err := w.confirmWithdrawal(context.Background(), &tx); err == nil || tx.Status != db.StatusCexCryptoWithdrawalInitiated || store.calls != 0 {
 		t.Fatal("old funds were attributed to this withdrawal")
 	}
+}
+func TestAuditEasy(t *testing.T) {
+	for _, test := range []struct {
+		name, address, invoice, amount string
+		valid                          bool
+	}{
+		{"onchain", "bc1qdeposit", "", "", true},
+		{"lightning", "", "lnbc1test", "1000000", true},
+		{"wrong invoice amount", "", "lnbc1test", "999999", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			wallet := &fakeLND{decodedSat: test.amount}
+			w := &Worker{repo: fakeStore{}, taker: reportingTaker{fakeTaker: fakeTaker{deposit: test.address, invoice: test.invoice}}, lnd: wallet, satPerVb: 2, liquidity: fakeLiquidity{}}
+			tx := &db.Transaction{ID: 3, Status: db.StatusCexCryptoWithdrawalArrived, Dex: db.DexBisq2, CexBitcoinAmount: .01, DexOfferCreation: metaFor("bisq2")}
+			if test.invoice != "" {
+				meta, _ := db.ParseDexOfferCreation(tx.DexOfferCreation)
+				meta.ResolvedRoute.Settlement = "onchain_swap"
+				meta.ResolvedRoute.RoutingFeeAllowanceSat = 100
+				tx.DexOfferCreation, _ = db.MarshalDexOfferCreation(meta)
+			}
+			if err := w.relayToDEX(t.Context(), tx); err != nil || tx.Status != db.StatusDexPositionTaken || wallet.sendCalls+wallet.payCalls != 0 {
+				t.Fatalf("take before fiat: %v, %s", err, tx.Status)
+			}
+			confirmEasyFiat(t, tx)
+			evidence := tx.DexFiatArrival
+			tx.DexFiatArrival = nil
+			if err := w.DeliverBisqEasy(t.Context(), tx); err == nil || wallet.sendCalls+wallet.payCalls != 0 {
+				t.Fatal("missing fiat proof allowed delivery")
+			}
+			tx.DexFiatArrival = evidence
+			err := w.DeliverBisqEasy(t.Context(), tx)
+			if !test.valid {
+				if err == nil || wallet.sendCalls+wallet.payCalls != 0 {
+					t.Fatal("wrong amount allowed")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+			if err != nil || !meta.HasBisqEasyDelivery(tx.CexToDexWithdrawalTxDetails) {
+				t.Fatalf("missing proof after delivery: %v", err)
+			}
+			if err = w.DeliverBisqEasy(t.Context(), tx); err != nil || wallet.sendCalls+wallet.payCalls != 1 {
+				t.Fatalf("replayed delivery: %v", err)
+			}
+		})
+	}
+}
+
+func TestAuditEasyTakeRetry(t *testing.T) {
+	events := []string{}
+	store := &scriptStore{fail: map[int]error{2: errors.New("lost take receipt")}}
+	w := &Worker{repo: store, taker: fakeTaker{events: &events}}
+	tx := &db.Transaction{ID: 3, Status: db.StatusCexCryptoWithdrawalArrived, Dex: db.DexBisq2, CexBitcoinAmount: .01, DexOfferCreation: metaFor("bisq2")}
+	if err := w.relayToDEX(t.Context(), tx); err == nil {
+		t.Fatal("missing receipt error")
+	}
+	resumed := resumeRow(t, store, tx)
+	if err := w.relayToDEX(t.Context(), resumed); err == nil || resumed.Status != db.StatusDexTakenFundingNeedsReview || len(events) != 1 {
+		t.Fatalf("retry: %v, %s, %v", err, resumed.Status, events)
+	}
+}
+
+func confirmEasyFiat(t *testing.T, tx *db.Transaction) {
+	t.Helper()
+	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.Execution["bisq2_fiat_confirmed"] = meta.ContractID()
+	tx.DexOfferCreation, err = db.MarshalDexOfferCreation(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.Status = db.StatusDexFiatHasArrived
+	tx.DexFiatArrival, _ = json.Marshal(db.ManualFiatEvidence{AccountID: 1, Source: db.ManualFiatSource, Operator: "test", Timestamp: time.Now().UTC()})
 }

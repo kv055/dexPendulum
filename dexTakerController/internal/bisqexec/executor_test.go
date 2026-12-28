@@ -15,6 +15,7 @@ import (
 )
 
 type durableFake struct {
+	firstSpendErr error
 	*fakeStore
 	mu      sync.Mutex
 	runs    map[uint]*db.BisqExecutionRun
@@ -596,5 +597,38 @@ func TestExecuteDurableRetriesTransientNextStepErrorWithoutParking(t *testing.T)
 	svc.Execute(context.Background(), id)
 	if driver.calls != 2 || base.runs[id].Stage != db.BisqStageTaken {
 		t.Fatalf("follow-up tick failed: calls=%d stage=%s", driver.calls, base.runs[id].Stage)
+	}
+}
+func TestAuditDrainBisq(t *testing.T) {
+	store := newDurableFake()
+	id := seededRun(t, store)
+	driver := &recordingRunner{}
+	New(nil, store, nil, driver).WithEnabled(false).WithWorkerEnabled(true).Execute(context.Background(), id)
+	if len(driver.orders) > 0 {
+		t.Fatalf("new take calls=%d", len(driver.orders))
+	}
+}
+
+func (f *durableFake) CheckFirstSpend(context.Context, uint, float64) error { return f.firstSpendErr }
+
+func TestFirstSpendPauseDoesNotBlockIntentReconciliation(t *testing.T) {
+	store := newDurableFake()
+	id := seededRun(t, store)
+	driver := &crashDriver{recordingRunner: &recordingRunner{}}
+	svc := New(nil, store, nil, driver).WithEnabled(true)
+	store.firstSpendErr = db.ErrNewTradesPaused
+	svc.Execute(t.Context(), id)
+	if driver.calls != 0 {
+		t.Fatal("paused accepted run spent")
+	}
+	store.firstSpendErr = nil
+	svc.Execute(t.Context(), id)
+	if driver.calls != 1 {
+		t.Fatal("expected one new request")
+	}
+	store.firstSpendErr = db.ErrNewTradesPaused
+	svc.WithEnabled(false).WithWorkerEnabled(true).Execute(t.Context(), id)
+	if driver.reconcile != 1 || driver.calls != 1 {
+		t.Fatal("lost response was not reconciled exactly once in drain mode")
 	}
 }

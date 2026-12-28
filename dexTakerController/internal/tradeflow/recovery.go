@@ -27,6 +27,7 @@ type cexDetailsBundle struct {
 // recoveryContext is the rebuilt view of a stuck row: its original order plus the
 // step results recorded so far.
 type recoveryContext struct {
+	id      uint
 	order   Order
 	bundle  cexDetailsBundle
 	lndAddr string
@@ -63,18 +64,45 @@ func loadRecoveryContext(tx *db.Transaction) (*recoveryContext, error) {
 	if lndAddr == "" {
 		lndAddr = strings.TrimSpace(tx.DestinationAddress)
 	}
-	return &recoveryContext{order: order, bundle: bundle, lndAddr: lndAddr}, nil
+	return &recoveryContext{id: tx.ID, order: order, bundle: bundle, lndAddr: lndAddr}, nil
 }
 
 func (rc *recoveryContext) confirmedSpot() bool {
 	if _, err := spotWithdrawal(rc.bundle.Spot, rc.order); err != nil {
 		return false
 	}
-	requested := rc.bundle.Spot.RequestedBTC
-	if requested == 0 {
-		requested = rc.order.BTCAmount
+	if rc.order.PlannedSpot == nil {
+		// Legacy stored receipts can establish only the known principal.
+		return spotMatchesOrder(rc.bundle.Spot, rc.order.BTCAmount)
 	}
-	return requested >= rc.order.BTCAmount-0.5e-8 && spotMatchesOrder(rc.bundle.Spot, requested)
+	return rc.matchesPlannedSpot(rc.bundle.Spot)
+}
+
+func (rc *recoveryContext) matchesPlannedSpot(spot *cexaccount.SpotOrderResult) bool {
+	plan := rc.order.PlannedSpot
+	if plan == nil || rc.id == 0 || plan.QuantityBTC < rc.order.BTCAmount-0.5e-8 ||
+		!spotMatchesOrder(spot, plan.QuantityBTC) || !strings.EqualFold(spot.Provider, rc.order.Provider) {
+		return false
+	}
+	if rc.order.ResolvedRoute != nil && rc.order.ResolvedRoute.SnapshotRevision > 0 {
+		if !positiveFinite(plan.MaxPrice) || !positiveFinite(plan.MaxDebitFiat) {
+			return false
+		}
+		cost := spot.Execution.FilledFiat
+		if cost == 0 {
+			cost = spot.Execution.FilledBTC * spot.Execution.AverageRate
+		}
+		if !positiveFinite(cost) || cost > plan.MaxPrice*plan.QuantityBTC+1e-9 ||
+			cost+spot.FeeInCurrency(rc.order.FiatCurrency) > plan.MaxDebitFiat+1e-9 ||
+			spot.FeeInCurrency("BTC") > plan.MaxCommissionBTC {
+			return false
+		}
+	}
+	if strings.EqualFold(rc.order.Provider, "binance") {
+		return spot.ClientOrderID == spotClientOrderID(rc.id) && strings.EqualFold(spot.Side, "buy") &&
+			strings.EqualFold(spot.Pair, "BTC"+rc.order.FiatCurrency) && sameBTC(spot.RequestedBTC, plan.QuantityBTC)
+	}
+	return true
 }
 
 // ResumeFromTradeflowStarted recovers a row stuck at CexTradeflowStarted. If the spot
@@ -94,7 +122,7 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 
 	if !rc.confirmedSpot() {
 		if querier, ok := tf.svc.(spotOrderQuerier); ok {
-			if queried, qerr := querier.QuerySpotOrder(ctx, rc.order.Provider, rc.order.FiatCurrency, "", spotClientOrderID(tx.ID)); qerr == nil && confirmedSpotFill(queried) && queried.Execution.FilledBTC >= rc.order.BTCAmount-0.5e-8 {
+			if queried, qerr := querier.QuerySpotOrder(ctx, rc.order.Provider, rc.order.FiatCurrency, "", spotClientOrderID(tx.ID)); qerr == nil && rc.matchesPlannedSpot(queried) {
 				if _, werr := spotWithdrawal(queried, rc.order); werr == nil {
 					if err := recordSpotBuy(tf.store, tx.ID, queried, queried.Execution.FilledBTC); err != nil {
 						return fmt.Errorf("tradeflow recovery: persist reconciled spot buy: %w", err)

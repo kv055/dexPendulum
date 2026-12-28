@@ -344,7 +344,7 @@ func TestBisqPoolReservationReleaseAndDepositReturnSweepPostgres(t *testing.T) {
 	idFiatArrived := mustCreate(&Transaction{Dex: DexBisq, Status: StatusDexFiatHasArrived})
 	idDepositPending := mustCreate(&Transaction{
 		Dex: DexBisq, Status: StatusDexPositionReleased, TradeMode: "hedgeless_double_collateral",
-		BTCRequiredLiquidity: 0.0116, CexBitcoinAmount: 0.01, BTCPoolRefillStatus: "awaiting_security_deposit",
+		BTCRequiredLiquidity: 0.0116, CexBitcoinAmount: 0.01, BTCPoolRefillStatus: "needs_review",
 		BTCPoolRefillDetails: json.RawMessage(`{"security_deposit_return":{"status":"pending"}}`),
 	})
 	_ = mustCreate(&Transaction{

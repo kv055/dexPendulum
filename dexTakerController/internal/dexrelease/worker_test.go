@@ -3,6 +3,7 @@ package dexrelease
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -656,5 +657,69 @@ func TestBuyerDeadlineSurvivesPostgresWritesAndRestarts(t *testing.T) {
 	}
 	if rel.callCount() != 2 {
 		t.Fatalf("release requests=%d", rel.callCount())
+	}
+}
+func TestAuditReturn(t *testing.T) {
+	tx := hedgelessBisqFiatArrivedTx()
+	tx.BTCPoolRefillStatus = "needs_review"
+	store := newFakeStore(tx)
+	rel := &fakeReleaser{result: &dexaccount.ReleaseResult{ReleaseTxID: "payout"}, returnErr: fmt.Errorf("temporary outage")}
+	w := NewWorker(store, rel)
+	if err := w.release(t.Context(), tx.ID); err == nil {
+		t.Fatal("expected outage")
+	}
+	rel.returnErr = nil
+	rel.returnResult = &dexaccount.SecurityDepositReturnResult{Method: "bisq_withdraw_funds", TxID: "deposit"}
+	err := w.release(t.Context(), tx.ID)
+	audit := readDepositReturnAudit(store.snapshot())
+	if err != nil || !rel.lastReturn.LookupOnly || rel.calls != 1 || rel.returnCalls != 2 || audit.Status != "initiated" || audit.TxID != "deposit" {
+		t.Fatalf("retry returned success, return calls=%d, status=%s, last error=%s", rel.returnCalls, audit.Status, audit.LastError)
+	}
+}
+
+func TestAuditDepositAccounting(t *testing.T) {
+	tx := hedgelessBisqFiatArrivedTx()
+	// 1,000,000 principal + 150,000 deposit + 8,000 taker + 2,000 mining.
+	tx.CexBitcoinAmount, tx.BTCRequiredLiquidity = .01, .0116
+	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.BisqExecution = &db.BisqExecutionPlan{Version: db.BisqExecutionVersion, TradeAmountSats: 1000000, SecurityDepositSats: 150000, TakerFeeSats: 8000, MiningFeeSats: 2000, TotalToPaySats: 1160000}
+	tx.DexOfferCreation, err = db.MarshalDexOfferCreation(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := hedgelessSecurityDepositBTC(tx)
+	if got < .001499995 || got > .001500005 {
+		t.Fatalf("refundable deposit=150000 sats, calculated %.0f sats", got*1e8)
+	}
+}
+
+func TestEasyRestartAfterFiatConfirmation(t *testing.T) {
+	tx := fiatArrivedTx()
+	tx.Dex = db.DexBisq2
+	tx.DexOfferCreation, _ = db.MarshalDexOfferCreation(db.DexOfferMeta{Execution: map[string]any{"exchange": "bisq2", "trade_id": "t1"}, ResolvedRoute: &db.ResolvedRoute{BTCAmount: 0.01}})
+	store := newFakeStore(tx)
+	rel := &fakeReleaser{result: &dexaccount.ReleaseResult{}}
+	w := NewWorker(store, rel)
+	w.DeliverBisqEasy = func(context.Context, *db.Transaction) error { return context.DeadlineExceeded }
+	if err := w.release(t.Context(), 42); !errors.Is(err, context.DeadlineExceeded) || rel.calls != 1 || store.snapshot().Status != db.StatusDexFiatHasArrived {
+		t.Fatalf("interrupted delivery: %v", err)
+	}
+	restarted := NewWorker(store, rel)
+	restarted.DeliverBisqEasy = func(_ context.Context, tx *db.Transaction) error {
+		meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+		if err != nil || meta.Execution["bisq2_fiat_confirmed"] != "t1" {
+			t.Fatal("missing confirmation")
+		}
+		meta.Execution["bisq2_delivery_proof"] = "sent"
+		meta.Execution["deposit_address"] = "buyer"
+		tx.DexOfferCreation, _ = db.MarshalDexOfferCreation(meta)
+		tx.CexToDexWithdrawalTxDetails = json.RawMessage(`{"txid":"sent","payment_method":"onchain","amount_sat":1000000,"deposit_address":"buyer"}`)
+		return store.UpdateTransaction(tx)
+	}
+	if err := restarted.release(t.Context(), 42); err != nil || rel.calls != 1 || store.snapshot().Status != db.StatusDexPositionReleased {
+		t.Fatalf("resumed release: %v, confirmations=%d", err, rel.calls)
 	}
 }

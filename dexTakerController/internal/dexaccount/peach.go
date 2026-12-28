@@ -104,7 +104,7 @@ func (t *Taker) takePeach(ctx context.Context, in OfferInput) (*TakeResult, erro
 	if buyOffer == nil || buyOffer.AmountSats <= 0 {
 		return nil, fmt.Errorf("peach: buy offer %s is unavailable", offerID)
 	}
-	if wantSats := BTCToSats(in.BTCAmount); wantSats > 0 && buyOffer.AmountSats != wantSats {
+	if wantSats := BTCToSats(in.BTCAmount); buyOffer.ID != buyOfferID || buyOffer.AmountSats != wantSats || !(in.FiatAmount > 0) || math.IsInf(in.FiatAmount, 0) {
 		return nil, fmt.Errorf("peach: buy offer %s amount %d sats does not match confirmed %d sats", offerID, buyOffer.AmountSats, wantSats)
 	}
 	peachMethod, err := peach.MatchOfferPaymentMethod(paymentMethod, currency, buyOffer.MeansOfPayment)
@@ -128,6 +128,9 @@ func (t *Taker) takePeach(ctx context.Context, in OfferInput) (*TakeResult, erro
 	if err != nil {
 		return nil, fmt.Errorf("peach: fetch buyer %s: %w", buyOffer.UserID, err)
 	}
+	if buyerUser == nil || buyerUser.ID == "" || buyerUser.ID != buyOffer.UserID || selfUser == nil || selfUser.ID != client.Identity().UserID() {
+		return nil, fmt.Errorf("peach: inconsistent buyer or seller identity")
+	}
 	bundle, err := client.Identity().EncryptPaymentDataForTrade(
 		peachMethod, payoutData, acctInfo.BankCountry, selfUser.PublicUser, *buyerUser,
 	)
@@ -140,6 +143,7 @@ func (t *Taker) takePeach(ctx context.Context, in OfferInput) (*TakeResult, erro
 		return nil, fmt.Errorf("peach: check instant trade eligibility for offer %s: %w", offerID, err)
 	}
 
+	terms := peachSale{Offer: buyOfferID, Buyer: buyOffer.UserID, Seller: client.Identity().UserID(), Amount: buyOffer.AmountSats, Minimum: in.FiatAmount, Method: peachMethod, Currency: currency}
 	if canInstant {
 		contract, err := client.PerformInstantTradeWithBuyOffer(ctx, offerID, peach.PerformInstantTradeBuyOfferRequest{
 			PaymentMethod:         peachMethod,
@@ -154,24 +158,12 @@ func (t *Taker) takePeach(ctx context.Context, in OfferInput) (*TakeResult, erro
 		if err != nil {
 			return nil, fmt.Errorf("peach: instant trade buy offer %s: %w", offerID, err)
 		}
-		return t.finalizePeachEscrowV4(ctx, client, offerID, buyOfferID, peachMethod, currency, contract)
+		return t.finalizePeachEscrowV4(ctx, client, terms, contract)
 	}
 
 	// Non-instant trade: submit a signed Buy Offer trade request. ResolveDeposit
 	// will poll hasTurnedToMyContract until the buyer accepts and then submit
 	// Escrow V4 seller data to obtain the deposit address.
-	fiatPrice := in.FiatAmount
-	if fiatPrice <= 0 {
-		prices, priceErr := client.GetMarketPrices(ctx)
-		if priceErr != nil {
-			return nil, fmt.Errorf("peach: fetch market prices for trade request: %w", priceErr)
-		}
-		spot := prices[currency]
-		if spot <= 0 {
-			return nil, fmt.Errorf("peach: market price unavailable for %s", currency)
-		}
-		fiatPrice = math.Round((float64(buyOffer.AmountSats)/1e8)*spot*(1+buyOffer.Premium/100)*100) / 100
-	}
 	encDetails, detailsSig, err := client.Identity().CreateBuyOfferTradeDetails(
 		peach.BuyOfferTradeDetails{
 			Buyer:         buyerUser.ID,
@@ -179,7 +171,7 @@ func (t *Taker) takePeach(ctx context.Context, in OfferInput) (*TakeResult, erro
 			OfferID:       buyOfferID,
 			PaymentMethod: peachMethod,
 			Amount:        strconv.FormatInt(buyOffer.AmountSats, 10),
-			Price:         fiatPrice,
+			Price:         in.FiatAmount,
 			Premium:       buyOffer.Premium,
 			Currency:      currency,
 		},
@@ -213,46 +205,56 @@ func (t *Taker) takePeach(ctx context.Context, in OfferInput) (*TakeResult, erro
 			"payment_method":   peachMethod,
 			"currency":         currency,
 			"amount_sat":       buyOffer.AmountSats,
-			"fiat_amount":      reqResp.Price,
+			"fiat_amount":      in.FiatAmount,
+			"peach_sale":       terms,
 			"escrow_version":   peach.EscrowVersionV4,
 			"instant_trade":    false,
 		},
 	}, nil
 }
 
-func (t *Taker) finalizePeachEscrowV4(
-	ctx context.Context,
-	client *peach.Client,
-	offerID string,
-	buyOfferID int64,
-	peachMethod, currency string,
-	contract *peach.Contract,
-) (*TakeResult, error) {
-	if contract == nil || strings.TrimSpace(contract.ID) == "" {
-		return nil, fmt.Errorf("peach: missing contract after taking buy offer %s", offerID)
+// peachSale survives the asynchronous buyer acceptance and any restart.
+type peachSale struct {
+	Offer                           int64
+	Buyer, Seller, Method, Currency string
+	Amount                          int64
+	Minimum                         float64
+}
+
+func (sale peachSale) validate(c *peach.Contract, contractID string) error {
+	if c == nil || contractID == "" || c.ID != contractID || c.BuyOffer69ID == nil || *c.BuyOffer69ID != sale.Offer ||
+		sale.Offer <= 0 || sale.Seller == "" || sale.Buyer == "" || c.Seller.ID != sale.Seller || c.Buyer.ID != sale.Buyer ||
+		sale.Amount <= 0 || c.Amount != sale.Amount || sale.Currency == "" || !strings.EqualFold(c.Currency, sale.Currency) ||
+		sale.Method == "" || c.PaymentMethod != sale.Method || !(sale.Minimum > 0 && c.Price >= sale.Minimum) || math.IsInf(c.Price, 0) ||
+		c.EscrowVersion != peach.EscrowVersionV4 || c.EscrowV4 == nil || c.TradeStatus != "fundEscrow" {
+		return fmt.Errorf("peach: contract does not match the confirmed sale or is not ready to fund")
 	}
-	// Ensure we have full contract fields (escrowV4.peachFeeAddress, buyerPublicKey, etc.).
+	return nil
+}
+
+func (t *Taker) finalizePeachEscrowV4(ctx context.Context, client *peach.Client, sale peachSale, contract *peach.Contract) (*TakeResult, error) {
+	if contract == nil || strings.TrimSpace(contract.ID) == "" {
+		return nil, fmt.Errorf("peach: missing contract")
+	}
+	id := contract.ID
 	if contract.EscrowV4 == nil || strings.TrimSpace(contract.EscrowV4.PeachFeeAddress) == "" {
-		fresh, err := client.GetContract(ctx, contract.ID)
+		fresh, err := client.GetContract(ctx, id)
 		if err != nil {
-			return nil, fmt.Errorf("peach: reload contract %s: %w", contract.ID, err)
+			return nil, fmt.Errorf("peach: reload contract %s: %w", id, err)
 		}
 		contract = fresh
 	}
-	if contract.BuyOffer69ID == nil {
-		idCopy := buyOfferID
-		contract.BuyOffer69ID = &idCopy
+	if err := sale.validate(contract, id); err != nil {
+		return nil, err
 	}
-
-	escrowAddr := strings.TrimSpace(contract.Escrow)
-	returnAddr := ""
-	if contract.EscrowV4 != nil {
-		returnAddr = strings.TrimSpace(contract.EscrowV4.ReturnAddress)
+	if client.Identity() == nil || client.Identity().UserID() != sale.Seller {
+		return nil, fmt.Errorf("peach: seller identity changed")
 	}
-
-	if contract.EscrowVersion == peach.EscrowVersionV4 && (contract.EscrowV4 == nil || !contract.EscrowV4.SellerDataSubmitted || escrowAddr == "") {
-		var err error
-		returnAddr, err = t.peachReturnAddr(ctx)
+	if !contract.EscrowV4.SellerDataSubmitted {
+		if t.peachReturnAddr == nil {
+			return nil, fmt.Errorf("peach: return address unavailable")
+		}
+		returnAddr, err := t.peachReturnAddr(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("peach: resolve return address: %w", err)
 		}
@@ -269,52 +271,36 @@ func (t *Taker) finalizePeachEscrowV4(
 		if err != nil {
 			return nil, fmt.Errorf("peach: build escrow v4 seller data: %w", err)
 		}
-		resp, err := client.PostEscrowV4SellerData(ctx, contract.ID, *sellerData)
-		if err != nil {
-			return nil, fmt.Errorf("peach: submit escrow v4 seller data for contract %s: %w", contract.ID, err)
+		if _, err = client.PostEscrowV4SellerData(ctx, id, *sellerData); err != nil {
+			return nil, fmt.Errorf("peach: submit seller data: %w", err)
 		}
-		escrowAddr = strings.TrimSpace(resp.Escrow)
-		// Re-fetch contract and cryptographically verify the returned Taproot escrow
-		// address against our locally reconstructed MuSig2 + dispute-leaf output.
-		verified, err := client.GetContract(ctx, contract.ID)
+		contract, err = client.GetContract(ctx, id)
 		if err != nil {
-			return nil, fmt.Errorf("peach: reload contract %s to verify escrow: %w", contract.ID, err)
+			return nil, fmt.Errorf("peach: reload escrow: %w", err)
 		}
-		contract = verified
-		if contract.BuyOffer69ID == nil {
-			idCopy := buyOfferID
-			contract.BuyOffer69ID = &idCopy
-		}
-		sellerKey, leafKey, err := client.Identity().OwnEscrowV4Keys(contract, "seller")
-		if err != nil {
+		if err = sale.validate(contract, id); err != nil {
 			return nil, err
 		}
-		if _, _, err := peach.VerifyEscrowV4(contract, "seller", sellerKey.PubKey(), leafKey.PubKey(), client.Identity().Network()); err != nil {
-			return nil, fmt.Errorf("peach: refuse to fund unverified escrow for contract %s: %w", contract.ID, err)
+		if contract.EscrowV4.ReturnAddress != returnAddr {
+			return nil, fmt.Errorf("peach: return address changed")
 		}
-		escrowAddr = strings.TrimSpace(contract.Escrow)
 	}
-	if !LooksLikeOnChainAddress(escrowAddr) {
-		return nil, fmt.Errorf("peach: invalid escrow address %q for contract %s", escrowAddr, contract.ID)
+	if !contract.EscrowV4.SellerDataSubmitted || strings.TrimSpace(contract.EscrowV4.ReturnAddress) == "" {
+		return nil, fmt.Errorf("peach: incomplete seller data")
 	}
-
-	return &TakeResult{
-		DepositAddress: escrowAddr,
-		Execution: map[string]any{
-			"exchange":       "peachbitcoin",
-			"offer_id":       offerID,
-			"buy_offer_id":   buyOfferID,
-			"contract_id":    contract.ID,
-			"escrow_address": escrowAddr,
-			"escrow_version": contract.EscrowVersion,
-			"amount_sat":     contract.Amount,
-			"fiat_amount":    contract.Price,
-			"currency":       currency,
-			"payment_method": peachMethod,
-			"return_address": returnAddr,
-			"instant_trade":  true,
-		},
-	}, nil
+	sellerKey, leafKey, err := client.Identity().OwnEscrowV4Keys(contract, "seller")
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err = peach.VerifyEscrowV4(contract, "seller", sellerKey.PubKey(), leafKey.PubKey(), client.Identity().Network()); err != nil {
+		return nil, fmt.Errorf("peach: refuse to fund unverified escrow for contract %s: %w", id, err)
+	}
+	return &TakeResult{DepositAddress: contract.Escrow, Execution: map[string]any{
+		"exchange": "peachbitcoin", "offer_id": strconv.FormatInt(sale.Offer, 10), "buy_offer_id": sale.Offer,
+		"contract_id": id, "escrow_address": contract.Escrow, "escrow_version": contract.EscrowVersion,
+		"amount_sat": contract.Amount, "fiat_amount": contract.Price, "currency": sale.Currency,
+		"payment_method": sale.Method, "return_address": contract.EscrowV4.ReturnAddress, "instant_trade": true, "peach_sale": sale,
+	}}, nil
 }
 
 func (t *Taker) pollPeachDeposit(ctx context.Context, execution map[string]any) (string, string, error) {
@@ -330,8 +316,31 @@ func (t *Taker) pollPeachDeposit(ctx context.Context, execution map[string]any) 
 	if err != nil {
 		return "", "", err
 	}
-	peachMethod := StringField(execution, "payment_method")
-	currency := StringField(execution, "currency")
+	var sale peachSale
+	raw, err := json.Marshal(execution["peach_sale"])
+	if err != nil || json.Unmarshal(raw, &sale) != nil || sale.Offer != buyOfferID {
+		return "", "", fmt.Errorf("peach: missing original sale terms")
+	}
+	if id := StringField(execution, "contract_id"); id != "" {
+		c, err := client.GetContract(ctx, id)
+		if err != nil {
+			return "", "", err
+		}
+		if err = sale.validate(c, id); err != nil {
+			return "", "", err
+		}
+		res, err := t.finalizePeachEscrowV4(ctx, client, sale, c)
+		if err != nil {
+			return "", "", err
+		}
+		if previous := StringField(execution, "escrow_address"); previous != "" && previous != res.DepositAddress {
+			return "", "", fmt.Errorf("peach: escrow changed")
+		}
+		for k, v := range res.Execution {
+			execution[k] = v
+		}
+		return res.DepositAddress, "", nil
+	}
 
 	deadline := time.Now().Add(depositPollTimeout)
 	for time.Now().Before(deadline) {
@@ -343,7 +352,7 @@ func (t *Taker) pollPeachDeposit(ctx context.Context, execution map[string]any) 
 			return "", "", fmt.Errorf("peach: poll trade request status: %w", err)
 		}
 		if turned != nil && turned.Success && turned.Contract != nil {
-			res, err := t.finalizePeachEscrowV4(ctx, client, offerID, buyOfferID, peachMethod, currency, turned.Contract)
+			res, err := t.finalizePeachEscrowV4(ctx, client, sale, turned.Contract)
 			if err != nil {
 				return "", "", err
 			}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
@@ -232,4 +233,46 @@ func (c *Client) PreparedFundingPublished(ctx context.Context, p PreparedFunding
 		return false, errors.New("LND returned a different funding transaction")
 	}
 	return true, nil
+}
+
+// TradeFunder separates wallet selection and signing from broadcast so the
+// caller can record the exact transaction identity and enforce the trade cap.
+type TradeFunder interface {
+	PrepareFunding(context.Context, string, uint64, uint64, uint64, time.Time) (*PreparedFunding, error)
+	PublishPreparedFundingWithLabel(context.Context, PreparedFunding, string, time.Time) error
+	ReleasePreparedFunding(context.Context, PreparedFunding)
+}
+
+func FundTrade(ctx context.Context, w TradeFunder, address string, amount, maxFee, rate int64, label string, record func(PreparedFunding) error) (*PreparedFunding, error) {
+	if w == nil || address == "" || amount <= 0 || maxFee <= 0 || rate <= 0 || label == "" || record == nil {
+		return nil, errors.New("missing on-chain trade funding terms or fee cap")
+	}
+	deadline := time.Now().Add(3 * time.Minute)
+	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+		deadline = end
+	}
+	p, err := w.PrepareFunding(ctx, address, uint64(amount), uint64(maxFee), uint64(rate), deadline)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, errors.New("missing prepared trade transaction")
+	}
+	if p.Address != address || p.AmountSats != uint64(amount) || strings.TrimSpace(p.TxID) == "" || p.FeeSats == 0 || p.FeeSats > uint64(maxFee) {
+		w.ReleasePreparedFunding(ctx, *p)
+		return nil, errors.New("prepared trade transaction exceeds accepted terms")
+	}
+	if err = ctx.Err(); err == nil {
+		err = record(*p)
+	}
+	if err != nil {
+		w.ReleasePreparedFunding(ctx, *p)
+		return nil, err
+	}
+	// Once attempted, a failed response is ambiguous. Keep the intent and
+	// never recreate a payment from an inconclusive wallet lookup.
+	if err = w.PublishPreparedFundingWithLabel(ctx, *p, label, deadline); err != nil {
+		return nil, err
+	}
+	return p, nil
 }

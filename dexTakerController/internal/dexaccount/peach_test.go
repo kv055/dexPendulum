@@ -101,11 +101,11 @@ func TestPeachTakeReleaseChatAndCounterpartyLifecycle(t *testing.T) {
 	buyerReleaseAddr := testRegtestTaprootAddr(t)
 
 	var (
-		contract          *peach.Contract
-		funding           peach.FundingStatus
-		fundingTxHex      string
-		confirmedPartial  string
-		chatMessages      []peach.ChatMessage
+		contract         *peach.Contract
+		funding          peach.FundingStatus
+		fundingTxHex     string
+		confirmedPartial string
+		chatMessages     []peach.ChatMessage
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -295,6 +295,26 @@ func TestPeachTakeReleaseChatAndCounterpartyLifecycle(t *testing.T) {
 		t.Fatalf("contract_id = %v, want %s", res.Execution["contract_id"], contractID)
 	}
 
+	// A resumed take must re-check the live contract even with a cached address.
+	saved, err := json.Marshal(res.Execution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored map[string]any
+	if err = json.Unmarshal(saved, &restored); err != nil {
+		t.Fatal(err)
+	}
+	restored["deposit_address"] = "stale"
+	if addr, _, err := taker.ResolveDeposit(t.Context(), "peachbitcoin", restored); err != nil || addr != res.DepositAddress {
+		t.Fatalf("resumed deposit: %q, %v", addr, err)
+	}
+	escrow := contract.Escrow
+	contract.Escrow = "unverified"
+	if addr, _, err := taker.ResolveDeposit(t.Context(), "peachbitcoin", restored); err == nil || addr != "" {
+		t.Fatal("accepted a changed escrow on resume")
+	}
+	contract.Escrow = escrow
+
 	// 2. PaymentResolver decrypts counterparty payment details and relays encrypted chat.
 	resolver := NewPaymentResolver(nil, nil, nil, nil, nil).WithPeach(client)
 	if !resolver.IsStructuredVenue("peachbitcoin") {
@@ -355,5 +375,40 @@ func TestPeachTakeReleaseChatAndCounterpartyLifecycle(t *testing.T) {
 	recRes, err := releaser.ReconcileRelease(context.Background(), ReleaseInput{Exchange: "peachbitcoin", ContractID: contractID})
 	if err != nil || !recRes.HasVerifiedPayout() || recRes.ReleaseTxID != "deadbeefrelease123" {
 		t.Fatalf("ReconcileRelease = (%+v, %v)", recRes, err)
+	}
+}
+func TestAuditPeach(t *testing.T) {
+	c := &peach.Contract{ID: "c", EscrowVersion: peach.EscrowVersionV4, Escrow: "bc1qfixture", EscrowV4: &peach.EscrowV4ContractInfo{PeachFeeAddress: "fixture", SellerDataSubmitted: true}}
+	result, err := (&Taker{}).finalizePeachEscrowV4(t.Context(), &peach.Client{}, peachSale{Offer: 42, Method: "SEPA", Currency: "EUR", Amount: 100, Minimum: 5, Buyer: "buyer", Seller: "seller"}, c)
+	if err == nil && result.DepositAddress != "" {
+		t.Fatalf("returned destination without required seller proof or keys")
+	}
+}
+
+func TestAuditPeachTerms(t *testing.T) {
+	id, other := int64(42), int64(93)
+	sale := peachSale{Offer: id, Method: "SEPA", Currency: "EUR", Amount: 100, Minimum: 5, Buyer: "buyer", Seller: "seller"}
+	valid := peach.Contract{ID: "c", BuyOffer69ID: &id, Amount: 100, Currency: "EUR", PaymentMethod: "SEPA", Price: 5,
+		Buyer: peach.PublicUser{ID: "buyer"}, Seller: peach.PublicUser{ID: "seller"}, TradeStatus: "fundEscrow", EscrowVersion: peach.EscrowVersionV4, EscrowV4: &peach.EscrowV4ContractInfo{}}
+	if err := sale.validate(&valid, "c"); err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range []func(*peach.Contract){
+		func(c *peach.Contract) { c.BuyOffer69ID = &other },
+		func(c *peach.Contract) { c.ID = "other" },
+		func(c *peach.Contract) { c.Seller.ID = "other" },
+		func(c *peach.Contract) { c.Buyer.ID = "other" },
+		func(c *peach.Contract) { c.Amount++ },
+		func(c *peach.Contract) { c.Price = 4.99 },
+		func(c *peach.Contract) { c.Currency = "USD" },
+		func(c *peach.Contract) { c.PaymentMethod = "Wise" },
+		func(c *peach.Contract) { c.TradeStatus = "tradeCompleted" },
+		func(c *peach.Contract) { c.EscrowV4 = nil },
+	} {
+		changed := valid
+		change(&changed)
+		if sale.validate(&changed, "c") == nil {
+			t.Fatalf("accepted changed contract: %+v", changed)
+		}
 	}
 }

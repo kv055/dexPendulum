@@ -158,3 +158,16 @@ func TestWsURLRewritesScheme(t *testing.T) {
 		t.Fatalf("wsURL = %q", got)
 	}
 }
+
+func TestBitcoinConfirmedRequiresMatchingTerminalTrade(t *testing.T) {
+	c := NewClient("http://localhost", "", nil)
+	c.wsCancel = func() {} // Feed the subscription directly without a live daemon.
+	c.ingestTopicPayload("TRADES", `[{"trade":{"id":"other","tradeState":"BTC_CONFIRMED"}},{"trade":{"id":"ours","tradeState":"BTC_SENT"}}]`, false)
+	if ok, err := c.BitcoinConfirmed(t.Context(), "ours"); err != nil || ok {
+		t.Fatalf("pending: %v %v", ok, err)
+	}
+	c.ingestTopicPayload("TRADE_PROPERTIES", `[{"ours":{"tradeState":"BTC_CONFIRMED"}}]`, false)
+	if ok, err := c.BitcoinConfirmed(t.Context(), "ours"); err != nil || !ok {
+		t.Fatalf("confirmed: %v %v", ok, err)
+	}
+}

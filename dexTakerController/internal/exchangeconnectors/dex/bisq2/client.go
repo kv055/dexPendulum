@@ -523,3 +523,24 @@ func (t TradeChat) Messages(ctx context.Context, orderID string) ([]telegram.Mes
 	}
 	return t.Client.GetChatMessages(ctx, orderID)
 }
+
+// BitcoinConfirmed requires the terminal protocol state from the trade
+// subscription. Seller notification alone does not establish buyer receipt.
+func (c *Client) BitcoinConfirmed(ctx context.Context, id string) (bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return false, errors.New("bisq2: missing trade ID")
+	}
+	if err := c.ensureWebSocket(ctx); err != nil {
+		return false, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	switch c.tradeState[id] {
+	case "BTC_CONFIRMED":
+		return true, nil
+	case "CANCELLED", "PEER_CANCELLED", "FAILED", "FAILED_AT_PEER", "REJECTED", "PEER_REJECTED":
+		return false, fmt.Errorf("bisq2: trade %s ended in %s", id, c.tradeState[id])
+	default:
+		return false, nil
+	}
+}

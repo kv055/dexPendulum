@@ -773,3 +773,30 @@ func (f *fakeTransactionStore) GetTransaction(id uint) (*db.Transaction, error) 
 	}
 	return nil, errors.New("missing transaction")
 }
+
+func TestAuditEasyCompletion(t *testing.T) {
+	meta := db.DexOfferMeta{Execution: map[string]any{"exchange": "bisq2", "trade_id": "t1", "bisq2_fiat_confirmed": "t1", "bisq2_delivery_proof": "sent", "deposit_address": "buyer"}, ResolvedRoute: &db.ResolvedRoute{BTCAmount: 0.01}}
+	tx := &db.Transaction{ID: 1, Dex: db.DexBisq2, Status: db.StatusDexPositionReleased}
+	tx.DexOfferCreation, _ = db.MarshalDexOfferCreation(meta)
+	tx.DexFiatArrival, _ = json.Marshal(db.ManualFiatEvidence{AccountID: 1, Source: db.ManualFiatSource, Operator: "test", Timestamp: time.Now().UTC()})
+	store := &fakeTransactionStore{}
+	confirmed := false
+	h := &HealthChecker{repo: store, BisqEasyConfirmed: func(_ context.Context, id string) (bool, error) {
+		if id != "t1" {
+			t.Fatalf("checked wrong trade %q", id)
+		}
+		return confirmed, nil
+	}}
+	tx.CexToDexWithdrawalTxDetails = json.RawMessage(`{"txid":"unrelated","payment_method":"onchain","amount_sat":1000000,"deposit_address":"buyer"}`)
+	if err := h.verifyDexPositionReleased(t.Context(), tx); err == nil || tx.TransactionComplete {
+		t.Fatal("unrelated receipt accepted")
+	}
+	tx.CexToDexWithdrawalTxDetails = json.RawMessage(`{"txid":"sent","payment_method":"onchain","amount_sat":1000000,"deposit_address":"buyer"}`)
+	if err := h.verifyDexPositionReleased(t.Context(), tx); err != nil || tx.TransactionComplete {
+		t.Fatalf("pending: %v", err)
+	}
+	confirmed = true
+	if err := h.verifyDexPositionReleased(t.Context(), tx); err != nil || !tx.TransactionComplete || store.updates != 1 {
+		t.Fatalf("confirmed: %v, updated %d times", err, store.updates)
+	}
+}

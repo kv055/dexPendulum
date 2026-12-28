@@ -33,6 +33,7 @@ func TestRoboSatsDoesNotRetryAnAmbiguousInitialHedge(t *testing.T) {
 }
 
 type roboMemory struct {
+	firstSpendErr error
 	*fakeStore
 	job     db.RoboSatsJob
 	session *robosats.Session
@@ -483,5 +484,32 @@ func TestRoboSatsReturnRequiresOriginalBondUnlock(t *testing.T) {
 	r.session.Payments["bond"].Status = "FAILED"
 	if returned, err := tf.depositReturned(t.Context(), tx, rc, ret, "withdrawal"); returned || err == nil {
 		t.Fatal("a payment that never locked was counted as a returned bond")
+	}
+}
+func TestAuditDrainRobo(t *testing.T) {
+	r, _ := queuedRoboSats(t, persistOrder())
+	svc := happyFake()
+	tf := New(svc, r).WithHedgelessExecution(&fakeHedgelessDEX{}, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, false, nil, nil)
+	tf.runRoboSatsOnce(context.Background())
+	if svc.spotCallCount > 0 {
+		t.Fatalf("spot=%d hedge=%d withdrawal=%d", svc.spotCallCount, svc.hedgeCallCount, svc.withdrawCallCount)
+	}
+}
+
+func (r *roboMemory) CheckFirstSpend(context.Context, uint, float64) error { return r.firstSpendErr }
+
+func TestQueuedRoboSatsFirstSpendChecksPauseUnderLock(t *testing.T) {
+	r, _ := queuedRoboSats(t, persistOrder())
+	r.firstSpendErr = db.ErrNewTradesPaused
+	svc := happyFake()
+	tf := New(svc, r).WithHedgelessExecution(&fakeHedgelessDEX{}, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
+	tf.runRoboSatsOnce(t.Context())
+	if r.job.State != "queued" || svc.spotCallCount != 0 {
+		t.Fatal("paused job started or lost its reservation")
+	}
+	r.firstSpendErr = nil
+	tf.runRoboSatsOnce(t.Context())
+	if svc.spotCallCount != 1 {
+		t.Fatal("queued job did not resume once")
 	}
 }

@@ -120,6 +120,7 @@ func (t *Taker) WithPeachReturnAddress(fn PeachReturnAddressFunc) *Taker {
 
 // OfferInput identifies an offer to take.
 type OfferInput struct {
+	Settlement         string `json:",omitempty"`
 	Exchange           string
 	OfferID            string
 	FiatAmount         float64
@@ -221,6 +222,17 @@ func (t *Taker) ResolveDeposit(ctx context.Context, exchange string, execution m
 	if execution == nil {
 		return "", "", fmt.Errorf("dexaccount: execution payload is required")
 	}
+	platform := db.DexPlatformFromSlug(exchange)
+	switch platform {
+	case db.DexBisq:
+		return "", "", nil
+	case db.DexHodlHodl:
+		return t.pollHodlHodlDeposit(ctx, execution)
+	case db.DexPeachBitcoin:
+		return t.pollPeachDeposit(ctx, execution)
+	case db.DexBisq2:
+		return t.pollBisq2Deposit(ctx, execution)
+	}
 	if addr := StringField(execution, "escrow_address"); addr != "" {
 		return addr, "", nil
 	}
@@ -229,19 +241,6 @@ func (t *Taker) ResolveDeposit(ctx context.Context, exchange string, execution m
 	}
 	if inv := StringField(execution, "invoice"); inv != "" {
 		return "", inv, nil
-	}
-	platform := db.DexPlatformFromSlug(exchange)
-	if platform == db.DexBisq {
-		return "", "", nil
-	}
-	if platform == db.DexHodlHodl {
-		return t.pollHodlHodlDeposit(ctx, execution)
-	}
-	if platform == db.DexBisq2 {
-		return t.pollBisq2Deposit(ctx, execution)
-	}
-	if platform == db.DexPeachBitcoin {
-		return t.pollPeachDeposit(ctx, execution)
 	}
 	if platform != db.DexRoboSats {
 		return "", "", nil
@@ -275,11 +274,11 @@ func (t *Taker) ResolveDeposit(ctx context.Context, exchange string, execution m
 // callers should retry on a future pass instead of parking the trade.
 var ErrDepositPending = errors.New("dexaccount: deposit destination pending venue provisioning")
 
-// hodlMaxUnfavorableSlippageBps caps how much MORE BTC a live HodlHodl
-// contract may require compared to the quoted BTCAmount (25 bps = 0.25%),
-// preventing floating-price or rounding noise from orphaning contracts while
-// still blocking adverse price moves.
-const hodlMaxUnfavorableSlippageBps = 25
+// Seller-side trades may improve in price. Never increase a signed-off
+// debit or fund more than a five percent change without a fresh quote.
+func validHodlVolume(sats, approved int64) bool {
+	return sats > 0 && sats <= approved && sats >= approved-approved/20
+}
 
 func validateHodlContract(in OfferInput, contract *hodlhodl.Contract) error {
 	if contract == nil || strings.TrimSpace(contract.ID) == "" {
@@ -287,16 +286,12 @@ func validateHodlContract(in OfferInput, contract *hodlhodl.Contract) error {
 	}
 	btc, btcErr := strconv.ParseFloat(contract.Volume, 64)
 	fiat, fiatErr := strconv.ParseFloat(contract.Value, 64)
-	fiatDiff := math.Abs(fiat - in.FiatAmount)
-	maxBTC := in.BTCAmount * (1.0 + float64(hodlMaxUnfavorableSlippageBps)/10000.0)
-	// Seller-side bid: fewer BTC for the same fiat is favorable (capped at -5%
-	// sanity guard); slightly more BTC is bounded by hodlMaxUnfavorableSlippageBps.
-	minBTC := in.BTCAmount * 0.95
+	volume := BTCToSats(btc)
 	if contract.OfferID != strings.TrimSpace(in.OfferID) || !strings.EqualFold(contract.YourRole, "seller") ||
 		!strings.EqualFold(contract.AssetCode, "BTC") || !strings.EqualFold(contract.CurrencyCode, in.FiatCurrency) ||
 		(contract.Status != hodlhodl.ContractPending && contract.Status != hodlhodl.ContractDepositing) ||
-		btcErr != nil || fiatErr != nil || btc <= 0 || fiat <= 0 ||
-		fiatDiff > 0.01+1e-9 || btc > maxBTC+1e-8 || btc < minBTC-1e-8 {
+		btcErr != nil || fiatErr != nil || !(btc > 0 && fiat > 0 && in.FiatAmount > 0 && in.BTCAmount > 0) || math.IsInf(fiat, 0) || math.IsInf(btc, 0) ||
+		math.Abs(fiat-in.FiatAmount) > 1e-9 || math.Abs(btc*1e8-float64(volume)) > 1e-6 || !validHodlVolume(volume, BTCToSats(in.BTCAmount)) {
 		return fmt.Errorf("hodlhodl: contract %s does not match the confirmed sale. Check the contract before funding", contract.ID)
 	}
 	return nil
@@ -317,16 +312,17 @@ func (t *Taker) pollHodlHodlDeposit(ctx context.Context, execution map[string]an
 	if contract == nil {
 		return "", "", fmt.Errorf("hodlhodl: contract %s not found", contractID)
 	}
-	if contract.Status == hodlhodl.ContractCanceled || contract.Status == hodlhodl.ContractDisputed {
-		return "", "", fmt.Errorf("hodlhodl: contract %s ended in status %s before funding", contract.ID, contract.Status)
+	var in OfferInput
+	raw, err := json.Marshal(execution["hodl_sale"])
+	if err != nil || json.Unmarshal(raw, &in) != nil || in.OfferID == "" || in.OfferID != StringField(execution, "offer_id") {
+		return "", "", fmt.Errorf("hodlhodl: missing approved sale")
 	}
-	if strings.TrimSpace(contract.Escrow.Address) == "" {
-		return "", "", fmt.Errorf("%w: hodlhodl contract %s awaiting escrow address", ErrDepositPending, contract.ID)
+	contract, err = t.fundableHodlContract(ctx, in, contractID, contract)
+	if err != nil {
+		return "", "", err
 	}
-	if contract.Status == hodlhodl.ContractPending {
-		if confirmed, confErr := t.hodlhodl.ConfirmContract(ctx, contract.ID); confErr == nil && confirmed != nil {
-			contract = confirmed
-		}
+	if previous := StringField(execution, "escrow_address"); previous != "" && contract.Escrow.Address != previous {
+		return "", "", fmt.Errorf("hodlhodl: escrow changed")
 	}
 	execution["escrow_address"] = contract.Escrow.Address
 	execution["status"] = string(contract.Status)
@@ -335,6 +331,51 @@ func (t *Taker) pollHodlHodlDeposit(ctx context.Context, execution map[string]an
 		execution["volume_sat"] = BTCToSats(vol)
 	}
 	return contract.Escrow.Address, "", nil
+}
+
+// Never derive a payment from an unconfirmed or changed contract.
+func (t *Taker) fundableHodlContract(ctx context.Context, in OfferInput, id string, c *hodlhodl.Contract) (*hodlhodl.Contract, error) {
+	if err := validateHodlContract(in, c); err != nil {
+		return nil, err
+	}
+	if c.ID != id {
+		return nil, fmt.Errorf("hodlhodl: contract identity changed")
+	}
+	if strings.TrimSpace(c.Escrow.Address) == "" {
+		return nil, ErrDepositPending
+	}
+	if c.Status == hodlhodl.ContractPending {
+		confirmed, err := t.hodlhodl.ConfirmContract(ctx, id)
+		if err != nil {
+			// A lost response can hide a successful confirmation. Read
+			// the original contract once and never trust the pending address.
+			current, lookupErr := t.hodlhodl.GetContract(ctx, id)
+			if lookupErr != nil || current == nil || current.Status != hodlhodl.ContractDepositing {
+				return nil, fmt.Errorf("hodlhodl: confirm contract %s: %w", id, err)
+			}
+			confirmed = current
+		}
+		if err = validateHodlContract(in, confirmed); err != nil {
+			return nil, err
+		}
+		if confirmed.ID != id || confirmed.Escrow.Address != c.Escrow.Address {
+			return nil, fmt.Errorf("hodlhodl: confirmation changed contract or escrow")
+		}
+		c = confirmed
+	}
+	if c.Status != hodlhodl.ContractDepositing {
+		return nil, ErrDepositPending
+	}
+	return c, nil
+}
+
+// HodlFundingSats applies the same contract limit in both funding paths.
+func HodlFundingSats(execution map[string]any, approved int64) (int64, error) {
+	v, err := strconv.ParseFloat(StringField(execution, "volume_sat"), 64)
+	if err != nil || v != math.Trunc(v) || !validHodlVolume(int64(v), approved) {
+		return 0, fmt.Errorf("hodlhodl: missing or out-of-budget final contract volume")
+	}
+	return int64(v), nil
 }
 
 func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, error) {
@@ -359,9 +400,8 @@ func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, e
 	if liveOffer, err := t.hodlhodl.GetOffer(ctx, offerID); err == nil && liveOffer != nil && in.BTCAmount > 0 && fiatAmount > 0 {
 		if livePrice, pErr := strconv.ParseFloat(liveOffer.Price, 64); pErr == nil && livePrice > 0 {
 			liveBTC := fiatAmount / livePrice
-			maxBTC := in.BTCAmount * (1.0 + float64(hodlMaxUnfavorableSlippageBps)/10000.0)
-			if liveBTC > maxBTC+1e-8 {
-				return nil, fmt.Errorf("hodlhodl: live offer %s price %.2f requires %.8f BTC (exceeds approved %.8f BTC + %d bps)", offerID, livePrice, liveBTC, in.BTCAmount, hodlMaxUnfavorableSlippageBps)
+			if !validHodlVolume(BTCToSats(liveBTC), BTCToSats(in.BTCAmount)) {
+				return nil, fmt.Errorf("hodlhodl: live offer %s requires %.8f BTC outside approved %.8f BTC sale", offerID, liveBTC, in.BTCAmount)
 			}
 		}
 	}
@@ -373,13 +413,12 @@ func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, e
 	if err := validateHodlContract(in, contract); err != nil {
 		return nil, err
 	}
-	if escrowAddress != "" && contract.Status == hodlhodl.ContractPending {
-		if confirmed, confErr := t.hodlhodl.ConfirmContract(ctx, contract.ID); confErr == nil && confirmed != nil {
-			contract = confirmed
-			if confirmed.Escrow.Address != "" {
-				escrowAddress = confirmed.Escrow.Address
-			}
+	if escrowAddress != "" {
+		contract, err = t.fundableHodlContract(ctx, in, contract.ID, contract)
+		if err != nil {
+			return nil, err
 		}
+		escrowAddress = contract.Escrow.Address
 	}
 	exec := map[string]any{
 		"exchange":                      "hodlhodl",
@@ -388,6 +427,7 @@ func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, e
 		"fiat_amount":                   fiatStr,
 		"escrow_address":                escrowAddress,
 		"payment_method_instruction_id": mapping.HodlHodlInstructionID,
+		"hodl_sale":                     OfferInput{OfferID: offerID, BTCAmount: in.BTCAmount, FiatAmount: in.FiatAmount, FiatCurrency: in.FiatCurrency},
 		"status":                        string(contract.Status),
 		"value":                         contract.Value,
 		"volume":                        contract.Volume,
@@ -420,8 +460,12 @@ func (t *Taker) takeBisq2(ctx context.Context, in OfferInput) (*TakeResult, erro
 		return nil, err
 	}
 	bitcoinMethod := bisq2.PickBitcoinRail(offer.BitcoinRails)
+	if in.Settlement != "" && !(in.Settlement == "onchain_hub" && bitcoinMethod == bisq2.BitcoinRailMainChain) &&
+		!(in.Settlement == "onchain_swap" && bitcoinMethod == bisq2.BitcoinRailLN) {
+		return nil, fmt.Errorf("bisq2: offer has no compatible payment method for %s", in.Settlement)
+	}
 	fiatMethod := bisq2.MatchFiatRail(in.PaymentMethod, offer.FiatRails)
-	if fiatMethod == "" {
+	if fiatMethod == "" || bisq2.FiatRailName(in.PaymentMethod) != bisq2.FiatRailName(fiatMethod) {
 		return nil, fmt.Errorf("bisq2: no fiat payment method selected for offer %s", in.OfferID)
 	}
 

@@ -769,8 +769,10 @@ func (r *TransactionRepository) ListReleasePendingTransactionIDs(ctx context.Con
 				OR (
 					status = ?
 					AND trade_mode = ?
-					AND btc_required_liquidity > cex_bitcoin_amount
-					AND COALESCE(btc_pool_refill_status, '') NOT IN ?
+					AND CASE WHEN dex_offer_creation->'bisq_execution' IS NOT NULL
+                         THEN (dex_offer_creation->'bisq_execution'->>'security_deposit_sats')::numeric > 0
+                         ELSE btc_required_liquidity > cex_bitcoin_amount END
+                    AND COALESCE(btc_pool_refill_status, '') <> ?
 					AND COALESCE(btc_pool_refill_details->'security_deposit_return'->>'status', '') NOT IN ?
 				)
 			)`,
@@ -778,7 +780,7 @@ func (r *TransactionRepository) ListReleasePendingTransactionIDs(ctx context.Con
 			StatusDexFiatHasArrived,
 			StatusDexPositionReleased,
 			"hedgeless_double_collateral",
-			[]string{"restored", "needs_review"},
+			"restored",
 			[]string{"initiated", "returned", "needs_review"},
 		).
 		Order("created_at ASC").

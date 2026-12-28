@@ -287,6 +287,9 @@ func (c *Client) GetContract(ctx context.Context, contractID string) (*Contract,
 	if err := c.get(ctx, "/api/v1/contracts/"+contractID, &resp); err != nil {
 		return nil, err
 	}
+	if contractID == "" || resp.Contract.ID != contractID {
+		return nil, fmt.Errorf("hodlhodl: contract lookup returned a different identity")
+	}
 	return &resp.Contract, nil
 }
 

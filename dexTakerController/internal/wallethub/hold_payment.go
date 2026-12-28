@@ -43,6 +43,11 @@ func (c *Client) HoldPayment(ctx context.Context, invoice, hash string, feeSat i
 	if feeSat < 0 {
 		return "", fmt.Errorf("negative routing fee limit")
 	}
+	// Do not start a new payment late in a worker pass. A fresh pass can
+	// still track any existing payment by hash under a shorter deadline.
+	if end, ok := ctx.Deadline(); ok && time.Until(end) < 75*time.Second {
+		return "", fmt.Errorf("insufficient time to observe a new hold payment: %w", context.DeadlineExceeded)
+	}
 	// Mainnet RoboSats and Mostro hold invoices require 288-720+ CLTV blocks
 	// plus multi-hop routing deltas; 2016 blocks (14 days, LND's standard
 	// mainnet ceiling) accommodates them while still bounding locktime.
@@ -72,7 +77,11 @@ func (c *Client) routerPayment(ctx context.Context, method, path string, body []
 	}
 	req.Header.Set("Grpc-Metadata-macaroon", c.macaroon)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.httpClient.Do(req)
+	// A dedicated request deadline must outlive the router timeout. Reuse
+	// the transport without mutating the shared client's shorter RPC timeout.
+	client := *c.httpClient
+	client.Timeout = 0
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
