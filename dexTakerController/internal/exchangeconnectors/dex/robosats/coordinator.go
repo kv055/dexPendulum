@@ -75,8 +75,14 @@ func (c *Coordinator) Check(ctx context.Context, req TakeRequest) error {
 	if err := validateTakeRequest(req); err != nil {
 		return err
 	}
-	if _, err := c.resolveURL(req.CoordinatorID); err != nil {
+	endpoint, err := c.resolveURL(req.CoordinatorID)
+	if err != nil {
 		return ErrCoordinatorUnknown(req.CoordinatorID, err)
+	}
+	// Taking and releasing are both signed for the coordinator's name. Without
+	// it the coordinator refuses them, so stop before any money moves.
+	if c.signingAlias(req.CoordinatorID, endpoint) == "" {
+		return ErrCoordinatorUnknown(req.CoordinatorID, fmt.Errorf("robosats: no federation name known for %s", endpoint))
 	}
 	token, err := c.Token(ctx, req.CredentialID)
 	if err != nil || strings.TrimSpace(token) == "" {
@@ -611,6 +617,28 @@ func (c *Coordinator) resolveURL(id string) (string, error) {
 	return url, nil
 }
 
+// signingAlias returns the federation name (e.g. "lake") the coordinator expects
+// in signed actions, or "" when unknown. Listings normally carry that name as
+// their coordinator ID. A fallback listing carries the onion host or
+// "configured" instead, so use the one name registered for the same endpoint.
+func (c *Coordinator) signingAlias(id, endpoint string) string {
+	isName := func(id string) bool { return id != "configured" && identity.ValidAlias(id, "") }
+	if isName(id) {
+		return id
+	}
+	found := ""
+	for name, url := range c.Registry {
+		if url != endpoint || !isName(name) {
+			continue
+		}
+		if found != "" {
+			return "" // two names for one endpoint: don't guess
+		}
+		found = name
+	}
+	return found
+}
+
 func validateTakeRequest(r TakeRequest) error {
 	if r.RequestID == 0 {
 		return fmt.Errorf("robosats: durable transaction id required")
@@ -702,8 +730,24 @@ func (c *Coordinator) SnapshotIdentity(ctx context.Context, s *Session) error {
 	return err
 }
 
-// SessionAPI never consults rotating credentials when durable recovery material exists.
+// SessionAPI returns the trade's coordinator client, signing for that coordinator.
 func (c *Coordinator) SessionAPI(ctx context.Context, s *Session) (OrderAPI, error) {
+	api, err := c.dialSession(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	if client, ok := api.(*Client); ok {
+		endpoint := s.Request.CoordinatorURL
+		if endpoint == "" {
+			endpoint = client.baseURL
+		}
+		client.alias = c.signingAlias(s.Request.CoordinatorID, endpoint)
+	}
+	return api, nil
+}
+
+// dialSession never consults rotating credentials when durable recovery material exists.
+func (c *Coordinator) dialSession(ctx context.Context, s *Session) (OrderAPI, error) {
 	if s.RecoveryEncrypted == "" {
 		if s.Request.QuoteID != "" {
 			return nil, permanent("robosats: legacy session lacks recovery identity; manual review required")

@@ -21,13 +21,11 @@ type TelegramClient struct {
 	inner *telegram.Client
 }
 
-// NewTelegramClient creates a Telegram client. Returns nil if token or chatID is empty.
+// NewTelegramClient creates a Telegram client wrapper. When token or chatID is
+// empty the wrapper starts disabled so the settings poller can enable it later
+// without a restart.
 func NewTelegramClient(token, chatID string, client *http.Client) *TelegramClient {
-	inner := telegram.NewClient(token, chatID, client)
-	if inner == nil {
-		return nil
-	}
-	return &TelegramClient{inner: inner}
+	return &TelegramClient{inner: telegram.NewClient(token, chatID, client)}
 }
 
 // SetClient swaps the inner Telegram client. Pass nil to disable escalation.

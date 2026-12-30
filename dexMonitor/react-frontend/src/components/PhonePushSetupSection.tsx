@@ -13,6 +13,9 @@ import { LocalQrCode } from './LocalQrCode';
 
 const notifyBody = '{"app":"<bank-app>","title":"<notification-title>","text":"<notification-text>","time":"<optional-ISO-8601>"}';
 const heartbeatBody = '{"device_id":"<stable-phone-name>"}';
+// MacroDroid Magic Text: posting app and the time (ms) the notification was
+// posted. https://macrodroidforum.com/wiki/index.php/Magic_text
+const notificationEventId = '{not_app_package}-{not_timestamp}';
 type CallbackHistoryFilter = 'all' | 'heartbeat' | 'payment';
 
 function PhoneIcon() {
@@ -109,7 +112,7 @@ function SetupGuide({
         )}
       </Step>
       <Step number={4} title="Forward matching notifications">
-        Add an HTTP Request action using POST and the shared header secret above.
+        Add an HTTP Request action using POST, the shared header secret above, and an <code>X-Event-ID</code> header set to <code>{notificationEventId}</code>. It is unique per notification, so repeat payments with identical text are not discarded as duplicates, and MacroDroid will reuse it when it retries.
         <InlineValue copyValue={setup.notify_url}>{setup.notify_url}</InlineValue>
       </Step>
       <Step number={5} title="Keep the phone online">
@@ -185,6 +188,8 @@ PAYMENT NOTIFICATION MACRO
    URL: ${setup.notify_url}
    Content type: application/json
    Header: X-Webhook-Secret = <Notification secret>
+   Header: X-Event-ID = ${notificationEventId}
+   (Unique per notification; reused when a request is retried. Keeps repeat payments with identical text apart.)
    Body: {"app":"{not_app_name}","title":"{not_title}","text":"{notification}"}
 4. Save and test with a harmless real notification. Use MacroDroid's Magic Text picker for the values above.
 
@@ -558,6 +563,7 @@ PHONE SETTINGS
                 <div className="mt-3 rounded-lg border border-border/70 bg-surface px-3">
                   <TechnicalRow label="Method" value="POST" />
                   <TechnicalRow label="Header" value="X-Webhook-Secret" />
+                  <TechnicalRow label="Event ID Header" value={`X-Event-ID: ${notificationEventId}`} />
                   <TechnicalRow label="Notification JSON" value={notifyBody} />
                   <TechnicalRow label="Heartbeat JSON" value={heartbeatBody} />
                 </div>

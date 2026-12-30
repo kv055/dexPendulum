@@ -210,7 +210,7 @@ export function TradingAccountsPanel() {
               >
                 {adding ? 'Cancel' : 'Add Account'}
               </button>
-              <button type="button" className={compactButtonCls} onClick={() => { setError(null); void context.reload(); }}>
+              <button type="button" className={compactButtonCls} onClick={() => { setError(null); secrets.forget(); void context.reload(); }}>
                 Refresh
               </button>
             </div>

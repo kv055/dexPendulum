@@ -376,7 +376,7 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*QuoteResult, er
 	}
 	exactFiat := float64(daemonQuote.VolumeAsLong) / 1e4
 	fiatMatches := math.Abs(route.FiatAmount-exactFiat) <= 0.00001 || math.Abs(route.FiatAmount-fiat) <= 0.00001
-	if route.ValidateAuthoritativeSnapshot() != nil || !strings.EqualFold(route.Provider, req.Provider) || route.TradeMode != req.TradeMode || route.MarketSide != "bid" || route.Settlement != "onchain_direct" ||
+	if route.ValidateAuthoritativeSnapshot() != nil || !strings.EqualFold(route.Provider, req.Provider) || route.TradeMode != req.TradeMode || route.MarketSide != "bid" || !bisqroute.MatchesSettlement(req.TradeMode, route.Settlement) ||
 		!strings.EqualFold(route.FiatCurrency, currency) || dexaccount.BTCToSats(route.BTCAmount) != int64(daemonQuote.TradeAmountSats) || !fiatMatches || route.RequiredCapital <= 0 || math.IsNaN(route.RequiredCapital) || math.IsInf(route.RequiredCapital, 0) {
 		return nil, quoteMismatch(errors.New("authoritative route does not match daemon quote"))
 	}
@@ -393,7 +393,7 @@ func (s *Service) Quote(ctx context.Context, req QuoteRequest) (*QuoteResult, er
 		limits.MinFiatProceeds = fiat
 	}
 	if limits.MaxCexFiatSpend == 0 {
-		limits.MaxCexFiatSpend = route.RequiredCapital
+		limits.MaxCexFiatSpend = tradeflow.DefaultBisqCexSpend(route)
 	}
 	if daemonQuote.TotalToPaySats > limits.MaxWalletDebitSats {
 		return nil, limitExceeded(fmt.Errorf("total to pay %d exceeds max wallet debit %d", daemonQuote.TotalToPaySats, limits.MaxWalletDebitSats),

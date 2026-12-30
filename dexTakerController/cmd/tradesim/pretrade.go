@@ -31,7 +31,7 @@ func (v *venue) bidChecker() *pretrade.BidChecker {
 				id := int64(1)
 				return &pretrade.PaymentMethodSnapshot{Name: name, Category: "Bank", IsActive: true, IsLinked: true, AccountID: &id}, nil
 			},
-			BankFn: func(context.Context, int64) (*pretrade.BankAccountSnapshot, error) {
+			BankFn: func(context.Context, int64, string) (*pretrade.BankAccountSnapshot, error) {
 				return &pretrade.BankAccountSnapshot{Scheme: "iban_bic", Details: map[string]string{"iban": "SIMULATED"}, IsActive: true}, nil
 			},
 		}, nil)

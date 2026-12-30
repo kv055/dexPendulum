@@ -30,9 +30,9 @@ type PeachFactory func(ctx context.Context) (*peach.Client, error)
 type PeachReturnAddressFunc func(ctx context.Context) (string, error)
 
 // PeachPayoutInfoLoader loads local receiving-account payout details for a
-// canonical payment method name.
+// canonical payment method name and the trade's fiat currency.
 type PeachPayoutInfoLoader interface {
-	GetPeachAccountPayoutInfo(ctx context.Context, paymentMethodName string) (*peach.AccountPayoutInfo, error)
+	GetPeachAccountPayoutInfo(ctx context.Context, paymentMethodName, currency string) (*peach.AccountPayoutInfo, error)
 }
 
 // PeachRawTxFetcher fetches raw Bitcoin transaction hex to verify the Escrow V4
@@ -114,7 +114,7 @@ func (t *Taker) takePeach(ctx context.Context, in OfferInput) (*TakeResult, erro
 		return nil, err
 	}
 
-	acctInfo, err := loader.GetPeachAccountPayoutInfo(ctx, paymentMethod)
+	acctInfo, err := loader.GetPeachAccountPayoutInfo(ctx, paymentMethod, currency)
 	if err != nil {
 		return nil, fmt.Errorf("peach: load payout info for %q: %w", paymentMethod, err)
 	}

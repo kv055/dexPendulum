@@ -141,9 +141,9 @@ export function useRevealedSecrets(setError: (message: string | null) => void) {
       toggle: (id: number, field: string) => void toggle(id, field),
       toggleCredential: (id: number, field: keyof TradingAccountCredentialReveal) => void toggle(id, field, revealCredentials),
       toggleSecret: (id: number, field: string) => void toggle(id, field, revealAccount),
-      /** Drops what was revealed before a change, so an edit never starts from an old value. */
-      forget: (id: number) => {
-        const drop = <T>(current: Record<number, T>) => Object.fromEntries(Object.entries(current).filter(([key]) => Number(key) !== id));
+      /** Drops what was revealed, of one account or all, so an edit never starts from an old value. */
+      forget: (id?: number) => {
+        const drop = <T>(current: Record<number, T>) => Object.fromEntries(Object.entries(current).filter(([key]) => id != null && Number(key) !== id));
         setCredentials(drop);
         setAccounts(drop);
         setVisible(drop);

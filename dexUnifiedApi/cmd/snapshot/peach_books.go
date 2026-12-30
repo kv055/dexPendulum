@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -110,6 +111,15 @@ func sweepPeachBook(ctx context.Context, client *http.Client, baseURL, direction
 	if !complete && !failed {
 		fmt.Printf("[PeachBitcoin] pagination incomplete after %d pages\n", peachSearchMaxPages)
 	}
+	// Offers that arrive but cannot be read in any currency mean Peach changed
+	// the format (e.g. renamed a field), not that the book is empty. Fail, so
+	// the run does not confirm every live offer of this side as closed. This
+	// looks at the whole book: one odd offer alone on a page is harmless.
+	if complete && len(all) > 0 && !slices.ContainsFunc(all, func(o peachOffer) bool { return peachOfferReadable(o, direction) }) {
+		slog.ErrorContext(ctx, "peach book unreadable: no offer has the expected fields",
+			"exchange", "peachbitcoin", "direction", direction, "offers", len(all))
+		all, complete = nil, false
+	}
 	slog.InfoContext(ctx, "peach book download",
 		"exchange", "peachbitcoin",
 		"direction", direction,
@@ -118,6 +128,17 @@ func sweepPeachBook(ctx context.Context, client *http.Client, baseURL, direction
 		"complete", complete,
 		"duration_ms", time.Since(started).Milliseconds())
 	return all, complete
+}
+
+// peachOfferReadable reports whether the offer maps to a quote in at least one
+// of its currencies.
+func peachOfferReadable(o peachOffer, direction string) bool {
+	for currency := range o.Prices {
+		if _, ok := mapPeachOfferCurrency(o, direction, currency); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // fetchPeachPageWithRetry fetches one page and retries it once, after
@@ -213,11 +234,13 @@ func decodePeachBidPage(body []byte) (peachSearchResponse, bool, error) {
 	}
 	result := peachSearchResponse{Total: page.Total, Remaining: *page.Remaining}
 	for _, bid := range page.Offers {
-		if bid.ID <= 0 || bid.Type != "bid" || bid.Premium == nil || len(bid.Prices) == 0 {
-			continue
-		}
+		// Without a valid ID and type the ID stays empty and the mapper skips
+		// the offer. It is kept so sweepPeachBook can tell an unreadable book
+		// from an empty one.
 		o := bid.peachOffer
-		o.ID = fmt.Sprintf("%s%d", offerprice.PeachBidPrefix, bid.ID)
+		if bid.ID > 0 && bid.Type == "bid" {
+			o.ID = fmt.Sprintf("%s%d", offerprice.PeachBidPrefix, bid.ID)
+		}
 		if o.User.ID == "" {
 			o.User.ID = bid.UserID
 		}

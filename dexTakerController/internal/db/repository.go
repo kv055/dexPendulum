@@ -101,8 +101,10 @@ func normalizeChatTradeDirection(direction string) string {
 
 // GetChatTemplateVariables resolves the optional account values used by chat
 // templates. Bank details are decrypted here and returned as compact,
-// deterministic JSON; the encrypted database value is never exposed.
-func (r *TransactionRepository) GetChatTemplateVariables(ctx context.Context, paymentMethodName string) (map[string]string, error) {
+// deterministic JSON; the encrypted database value is never exposed. currency is
+// the trade's fiat currency: a bank transfer without an account in that currency
+// is an error, never another currency's IBAN.
+func (r *TransactionRepository) GetChatTemplateVariables(ctx context.Context, paymentMethodName, currency string) (map[string]string, error) {
 	variables := map[string]string{"email": "", "phone": "", "payment_tag": "", "currency": "", "owner_name": "", "details_encrypted": ""}
 	method, err := r.GetPaymentMethodByName(ctx, paymentMethodName)
 	if err != nil || method == nil || method.AccountID == nil {
@@ -121,9 +123,15 @@ func (r *TransactionRepository) GetChatTemplateVariables(ctx context.Context, pa
 	if method.Category != "Bank" {
 		return variables, nil
 	}
-	bank, err := r.GetBankAccountForAccount(ctx, *method.AccountID)
-	if err != nil || bank == nil {
-		return variables, err
+	bank, err := r.GetBankAccountForAccount(ctx, *method.AccountID, currency)
+	if err != nil {
+		return nil, err
+	}
+	if bank == nil {
+		if currency = strings.TrimSpace(currency); currency != "" {
+			return nil, fmt.Errorf("no %s bank account is linked to %s", strings.ToUpper(currency), paymentMethodName)
+		}
+		return variables, nil
 	}
 	variables["currency"] = bank.Currency
 	if strings.TrimSpace(bank.OwnerName) != "" {
@@ -228,13 +236,17 @@ func (r *TransactionRepository) GetBankAccountByID(ctx context.Context, id int64
 }
 
 // GetBankAccountForAccount retrieves one bank_accounts row for a parent
-// accounts.id. Prefers active rows, then lowest id. Returns (nil, nil) when
-// none exist.
-func (r *TransactionRepository) GetBankAccountForAccount(ctx context.Context, accountID int64) (*BankAccount, error) {
+// accounts.id in the given fiat currency (any currency when empty). Prefers
+// active rows, then lowest id. Returns (nil, nil) when none exist.
+func (r *TransactionRepository) GetBankAccountForAccount(ctx context.Context, accountID int64, currency string) (*BankAccount, error) {
 	var account BankAccount
-	err := r.db.WithContext(ctx).
-		Where("account_id = ?", accountID).
-		Order("is_active DESC, id ASC").
+	query := r.db.WithContext(ctx).Where("account_id = ?", accountID)
+	if currency = strings.ToUpper(strings.TrimSpace(currency)); currency != "" {
+		// Compare as text: the column is an enum on fresh databases and would
+		// reject a currency it doesn't list instead of matching nothing.
+		query = query.Where("UPPER(CAST(currency AS TEXT)) = ?", currency)
+	}
+	err := query.Order("is_active DESC, id ASC").
 		First(&account).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -301,8 +313,9 @@ func (r *TransactionRepository) GetLatestSeedForProvider(ctx context.Context, pr
 
 // GetPeachAccountPayoutInfo resolves the decrypted local receiving account and
 // bank-account payout fields for an active, linked catalog payment method so
-// Peach can encrypt and hash them for a trade.
-func (r *TransactionRepository) GetPeachAccountPayoutInfo(ctx context.Context, paymentMethodName string) (*peach.AccountPayoutInfo, error) {
+// Peach can encrypt and hash them for a trade. Bank details are only filled from
+// an account in the given fiat currency (any currency when empty).
+func (r *TransactionRepository) GetPeachAccountPayoutInfo(ctx context.Context, paymentMethodName, currency string) (*peach.AccountPayoutInfo, error) {
 	method, err := r.GetPaymentMethodByName(ctx, paymentMethodName)
 	if err != nil {
 		return nil, err
@@ -324,7 +337,7 @@ func (r *TransactionRepository) GetPeachAccountPayoutInfo(ctx context.Context, p
 		PaymentTag:  account.PaymentTag,
 		BankDetails: map[string]string{},
 	}
-	bank, err := r.GetBankAccountForAccount(ctx, *method.AccountID)
+	bank, err := r.GetBankAccountForAccount(ctx, *method.AccountID, currency)
 	if err != nil {
 		return nil, err
 	}

@@ -15,11 +15,13 @@ import (
 // methods link to, mirroring the DB-backed fetcher's (nil, nil) not-found
 // semantics.
 type fakePaymentSetup struct {
-	methods   map[string]*PaymentMethodSnapshot
-	aliases   map[string][]string // canonical name -> operator aliases
-	accounts  map[int64]*FiatAccountSnapshot
-	banks     map[int64]*BankAccountSnapshot
-	methodErr error
+	methods  map[string]*PaymentMethodSnapshot
+	aliases  map[string][]string // canonical name -> operator aliases
+	accounts map[int64]*FiatAccountSnapshot
+	banks    map[int64]*BankAccountSnapshot
+	// bankCurrency is the only currency banks holds; empty matches any.
+	bankCurrency string
+	methodErr    error
 }
 
 func (f *fakePaymentSetup) findMethod(name string) *PaymentMethodSnapshot {
@@ -57,7 +59,10 @@ func (f *fakePaymentSetup) FiatAccountByID(_ context.Context, id int64) (*FiatAc
 	return f.accounts[id], nil
 }
 
-func (f *fakePaymentSetup) BankAccountForAccount(_ context.Context, accountID int64) (*BankAccountSnapshot, error) {
+func (f *fakePaymentSetup) BankAccountForAccount(_ context.Context, accountID int64, currency string) (*BankAccountSnapshot, error) {
+	if currency != "" && f.bankCurrency != "" && currency != f.bankCurrency {
+		return nil, nil
+	}
 	return f.banks[accountID], nil
 }
 
@@ -453,6 +458,11 @@ func TestCheckEvaluationErrorReportedAsFailure(t *testing.T) {
 // runPaymentCheck runs the checker with all non-payment checks passing.
 func runPaymentCheck(t *testing.T, setup PaymentSetupFetcher, method string, methods []string) (Report, CheckResult) {
 	t.Helper()
+	return runPaymentCheckIn(t, setup, method, methods, "EUR")
+}
+
+func runPaymentCheckIn(t *testing.T, setup PaymentSetupFetcher, method string, methods []string, currency string) (Report, CheckResult) {
+	t.Helper()
 	c := newTestChecker(
 		func() (float64, error) { return 1000, nil },
 		func() ([]string, error) { return []string{"bc1qwalletaddr"}, nil },
@@ -461,7 +471,7 @@ func runPaymentCheck(t *testing.T, setup PaymentSetupFetcher, method string, met
 		setup,
 	)
 	report := c.Run(context.Background(), PreTradeParams{
-		Provider: "kraken", FiatCurrency: "EUR", RequiredCapital: 500,
+		Provider: "kraken", FiatCurrency: currency, RequiredCapital: 500,
 		PaymentMethod: method, PaymentMethods: methods, Dex: "",
 	})
 	return report, paymentCheck(t, report)
@@ -527,6 +537,18 @@ func TestPaymentSetupBankAccountInactive(t *testing.T) {
 	_, chk := runPaymentCheck(t, setup, "SEPA", nil)
 	if chk.Passed || !strings.Contains(chk.Message, "inactive") {
 		t.Fatalf("payment_setup check = %+v", chk)
+	}
+}
+
+// A CHF buyer must never be sent to the EUR account.
+func TestPaymentSetupNeedsBankAccountInTradeCurrency(t *testing.T) {
+	setup := okPaymentSetup()
+	setup.bankCurrency = "EUR"
+	for currency, ok := range map[string]bool{"EUR": true, "CHF": false} {
+		_, chk := runPaymentCheckIn(t, setup, "SEPA", nil, currency)
+		if chk.Passed != ok || (!ok && !strings.Contains(chk.Message, "no CHF bank account")) {
+			t.Fatalf("%s payment_setup check = %+v", currency, chk)
+		}
 	}
 }
 

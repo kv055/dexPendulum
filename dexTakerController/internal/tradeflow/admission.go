@@ -47,7 +47,8 @@ func tradeExposure(order Order) (float64, error) {
 		}
 		size += float64(routingFeeLimit(order)) / 1e8
 	}
-	if r := order.ResolvedRoute; r != nil && r.Settlement == "onchain_hub" {
+	// Bisq already reserves its explicit wallet funding cap above.
+	if r := order.ResolvedRoute; order.BisqPlan == nil && r != nil && r.Settlement == "onchain_hub" {
 		fee := r.HubFundingFeeSats()
 		if r.SnapshotRevision > 0 && fee <= 0 {
 			return 0, fmt.Errorf("missing on-chain funding fee budget")

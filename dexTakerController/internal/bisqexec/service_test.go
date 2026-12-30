@@ -38,6 +38,7 @@ func (fakeRouteQuoter) RequoteBisq(_ context.Context, q bisqroute.Request) (*db.
 	r := testRoute()
 	r.TradeMode = q.TradeMode
 	if q.TradeMode == "hedgeless_double_collateral" {
+		r.Settlement, r.NeedsHub = "onchain_hub", true
 		r.HedgeVenue = ""
 		r.HedgeSide = ""
 		r.HedgeNotional = 0
@@ -48,6 +49,7 @@ func (fakeRouteQuoter) RequoteBisq(_ context.Context, q bisqroute.Request) (*db.
 	r.RequiredBTCLiquidity = float64(q.TotalToPaySats) / 1e8
 	r.SecurityDepositBTC = float64(q.SecurityDepositSats) / 1e8
 	r.RequiredCapital = 725
+	r.NetPremiumPercent = 6
 	return r, nil
 }
 func (d *fakeDaemon) QuoteTakeOffer(context.Context, string, bisq.QuoteTakeOfferParams) (*bisq.TakeOfferQuote, error) {
@@ -199,10 +201,12 @@ func TestQuoteAndAcceptUseDaemonAmounts(t *testing.T) {
 	if quoted.TotalToPaySats != 1_160_000 || quoted.FiatAmount != 550 {
 		t.Fatalf("quote = %+v", quoted)
 	}
-	if runner.preview.BisqPlan == nil || runner.preview.BisqPlan.TotalToPaySats != 1160000 || runner.preview.BisqPlan.MaxCexFiatSpend != 725 || runner.preview.RequiredBTCLiquidity != .0116 {
+	// No limit was given: the quoted capital plus the default 1.5% slippage.
+	const wantLimit = 725 * 1.015
+	if runner.preview.BisqPlan == nil || runner.preview.BisqPlan.TotalToPaySats != 1160000 || runner.preview.BisqPlan.MaxCexFiatSpend != wantLimit || runner.preview.RequiredBTCLiquidity != .0116 {
 		t.Fatalf("preview missed the authoritative Bisq funding plan: %+v", runner.preview)
 	}
-	if quoted.Limits.MaxCexFiatSpend != 725 {
+	if quoted.Limits.MaxCexFiatSpend != wantLimit {
 		t.Fatalf("client capital was trusted: %+v", quoted.Limits)
 	}
 	if daemon.quoteCalls != 1 {
@@ -337,6 +341,7 @@ func TestQuoteRejectsUnsyncedDaemonAndSizesDynamicHedgelessFee(t *testing.T) {
 	}
 	route := testRoute()
 	route.TradeMode = "hedgeless_double_collateral"
+	route.Settlement, route.NeedsHub = "onchain_hub", true
 	route.RequiredBTCLiquidity = 0.0116
 	route.SecurityDepositBTC = 0.0015
 	route.HedgeVenue = ""

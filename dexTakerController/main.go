@@ -541,8 +541,8 @@ func main() {
 					PaymentTag: acct.PaymentTag,
 				}, nil
 			},
-			BankFn: func(ctx context.Context, accountID int64) (*cexaccount.BankAccountSnapshot, error) {
-				row, err := repo.GetBankAccountForAccount(ctx, accountID)
+			BankFn: func(ctx context.Context, accountID int64, currency string) (*cexaccount.BankAccountSnapshot, error) {
+				row, err := repo.GetBankAccountForAccount(ctx, accountID, currency)
 				if err != nil || row == nil {
 					return nil, err
 				}
@@ -1014,8 +1014,8 @@ func main() {
 				if !status.LSPHealthy {
 					return fmt.Errorf("registered LSP channel unavailable: %s", status.Reason)
 				}
-				if status.LSPInboundSat < quote.LightningOutputSat {
-					return fmt.Errorf("registered LSP inbound liquidity changed: available %d sats, required %d sats", status.LSPInboundSat, quote.LightningOutputSat)
+				if err := status.CheckSwapLiquidity(quote.LightningOutputSat); err != nil {
+					return err
 				}
 				if err := quote.Validate(time.Now(), cfg.MaxSwapFeeSat, cfg.MaxSwapFeePPM); err != nil {
 					return err

@@ -55,6 +55,9 @@ type Status struct {
 	HeadroomSat       int64  `json:"headroom_sat"`
 	MaxSwapFeeSat     int64  `json:"max_swap_fee_sat"`
 	MaxSwapFeePPM     int64  `json:"max_swap_fee_ppm"`
+	// Part of an incoming payment that would restore the selected channel's
+	// reserve or node headroom before any new sats become spendable.
+	swapDeficitSat int64
 }
 
 // Inspect matches the configured point and pubkey exactly (ignoring case),
@@ -78,15 +81,17 @@ func Inspect(cfg Config, channels []*lnd.Channel) Status {
 		if !ch.Active {
 			continue
 		}
-		local, remote := usable(ch, cfg.HeadroomSat)
+		local, remote, deficit := usable(ch)
 		s.UsableOutboundSat += local
 		s.UsableInboundSat += remote
 		if same(ch.ChannelPoint, cfg.ChannelPoint) && same(ch.RemotePubkey, cfg.RemotePubkey) {
 			s.LSPHealthy = true
 			s.LSPOutboundSat = local
 			s.LSPInboundSat = remote
+			s.swapDeficitSat = deficit
 		}
 	}
+	s.swapDeficitSat += max(0, cfg.HeadroomSat-s.UsableOutboundSat)
 	s.UsableOutboundSat = ApplyHeadroom(s.UsableOutboundSat, cfg.HeadroomSat)
 	s.UsableInboundSat = ApplyHeadroom(s.UsableInboundSat, cfg.HeadroomSat)
 	s.LSPOutboundSat = ApplyHeadroom(s.LSPOutboundSat, cfg.HeadroomSat)
@@ -97,6 +102,19 @@ func Inspect(cfg Config, channels []*lnd.Channel) Status {
 	return s
 }
 
+// CheckSwapLiquidity applies to a swap sized at the trade's exact outbound
+// shortfall. Spending more than that to replenish reserves would draw extra
+// wallet funds outside the trade budget.
+func (s Status) CheckSwapLiquidity(outputSat int64) error {
+	if s.swapDeficitSat > 0 {
+		return fmt.Errorf("a %d sat swap would leave insufficient spendable outbound liquidity: cover %d sats of LSP reserve, commitment fees, pending HTLCs and node headroom before trading", outputSat, s.swapDeficitSat)
+	}
+	if s.LSPInboundSat < outputSat {
+		return fmt.Errorf("insufficient registered LSP inbound liquidity for submarine swap: available %d sats, required %d sats", s.LSPInboundSat, outputSat)
+	}
+	return nil
+}
+
 // UsableChannelBalances sums conservative spendable outbound and inbound
 // balances across all active channels, excluding channel reserves, commitment
 // fees, and pending HTLC amounts.
@@ -105,19 +123,18 @@ func UsableChannelBalances(channels []*lnd.Channel) (outboundSat, inboundSat int
 		if !ch.Active {
 			continue
 		}
-		local, remote := usable(ch, 0)
+		local, remote, _ := usable(ch)
 		outboundSat += local
 		inboundSat += remote
 	}
 	return outboundSat, inboundSat
 }
 
-func usable(ch *lnd.Channel, headroom int64) (int64, int64) {
-	local := max(ch.LocalBalance-ch.LocalChanReserveSat-ch.CommitFee-pending(ch), 0)
-	remote := max(ch.RemoteBalance-ch.RemoteChanReserveSat-pending(ch), 0)
-	// Headroom is a node-level safety amount. Applying it once per direction is
-	// conservative without multiplying it by the number of channels.
-	return local, remote
+func usable(ch *lnd.Channel) (outbound, inbound, deficit int64) {
+	held := pending(ch)
+	local := ch.LocalBalance - ch.LocalChanReserveSat - ch.CommitFee - held
+	remote := ch.RemoteBalance - ch.RemoteChanReserveSat - held
+	return max(0, local), max(0, remote), max(0, -local)
 }
 
 func pending(ch *lnd.Channel) int64 {

@@ -519,7 +519,7 @@ func (t *Taker) takeBisq2(ctx context.Context, in OfferInput) (*TakeResult, erro
 		return nil, err
 	}
 
-	if accountData := t.bisq2PaymentAccountData(ctx, in.PaymentMethod); accountData != "" {
+	if accountData := t.bisq2PaymentAccountData(ctx, in.PaymentMethod, in.FiatCurrency); accountData != "" {
 		if err := t.bisq2.SendSellerPaymentAccount(ctx, taken.TradeID, accountData); err != nil {
 			log.Printf("dexaccount: bisq2 send seller payment account for trade %s: %v", taken.TradeID, err)
 		}
@@ -538,11 +538,11 @@ func (t *Taker) takeBisq2(ctx context.Context, in OfferInput) (*TakeResult, erro
 	}, nil
 }
 
-func (t *Taker) bisq2PaymentAccountData(ctx context.Context, paymentMethod string) string {
+func (t *Taker) bisq2PaymentAccountData(ctx context.Context, paymentMethod, currency string) string {
 	if t.repo == nil {
 		return ""
 	}
-	vars, err := t.repo.GetChatTemplateVariables(ctx, paymentMethod)
+	vars, err := t.repo.GetChatTemplateVariables(ctx, paymentMethod, currency)
 	if err != nil {
 		log.Printf("dexaccount: bisq2 payment account variables: %v", err)
 		return ""

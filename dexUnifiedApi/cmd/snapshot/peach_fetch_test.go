@@ -160,3 +160,40 @@ func TestPeachBidInvalidBookIsNotConfirmedEmpty(t *testing.T) {
 		}
 	}
 }
+
+// Every field a quote needs can be renamed by Peach, on either side. Offers
+// that arrive but cannot be read must not be reported as an empty book.
+func TestPeachBookWithUnreadableOffersIsFailed(t *testing.T) {
+	for name, tc := range map[string]struct{ direction, offer string }{
+		"bid premium renamed": {"bid", `{"id":1,"type":"bid","amount":100000,"prices":{"EUR":47},"meansOfPayment":{"EUR":["sepa"]}}`},
+		"bid prices renamed":  {"bid", `{"id":1,"type":"bid","amount":100000,"premium":1,"meansOfPayment":{"EUR":["sepa"]}}`},
+		"bid type renamed":    {"bid", `{"id":1,"amount":100000,"premium":1,"prices":{"EUR":47},"meansOfPayment":{"EUR":["sepa"]}}`},
+		"bid id renamed":      {"bid", `{"type":"bid","amount":100000,"premium":1,"prices":{"EUR":47},"meansOfPayment":{"EUR":["sepa"]}}`},
+		"bid amount renamed":  {"bid", `{"id":1,"type":"bid","premium":1,"prices":{"EUR":47},"meansOfPayment":{"EUR":["sepa"]}}`},
+		"bid methods renamed": {"bid", `{"id":1,"type":"bid","amount":100000,"premium":1,"prices":{"EUR":47}}`},
+		"ask prices renamed":  {"ask", `{"id":"1","type":"ask","amount":100000,"premium":1,"meansOfPayment":{"EUR":["sepa"]}}`},
+		"ask methods renamed": {"ask", `{"id":"1","type":"ask","amount":100000,"premium":1,"prices":{"EUR":47}}`},
+	} {
+		client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{"offers":[`+tc.offer+`],"total":1,"remaining":0}`), nil
+		})}
+		if got := fetchPeachBitcoinCurrencyFrom(context.Background(), client, "https://peach.test", tc.direction, "EUR", 50000); got != nil {
+			t.Errorf("%s: status = %q with %d offers, want a failed fetch", name, got.status(), len(got.Offers))
+		}
+	}
+}
+
+// One odd bid that happens to be alone on the last page must not mark the
+// whole book incomplete: closed bids would then stay live on every run.
+func TestPeachBookToleratesUnusableLastPage(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Query().Get("page") == "0" {
+			return jsonResponse(http.StatusOK, `{"offers":[{"id":1,"type":"bid","amount":100000,"premium":1,"prices":{"EUR":47},"meansOfPayment":{"EUR":["sepa"]}}],"total":2,"remaining":1}`), nil
+		}
+		return jsonResponse(http.StatusOK, `{"offers":[{"id":2,"type":"bid","amount":100000,"prices":{"EUR":47},"meansOfPayment":{"EUR":["sepa"]}}],"total":2,"remaining":0}`), nil
+	})}
+	got := fetchPeachBitcoinCurrencyFrom(context.Background(), client, "https://peach.test", "bid", "EUR", 50000)
+	if got == nil || got.status() != fetchStatusComplete || len(got.Offers) != 1 {
+		t.Fatalf("got %+v, want a complete book with one bid", got)
+	}
+}

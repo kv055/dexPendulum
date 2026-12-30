@@ -20,8 +20,8 @@ import (
 const defaultFuturesBaseURL = "https://fapi.binance.com"
 
 // FuturesClient adapts Binance's official USDⓈ-M Futures SDK to the controller's
-// hedge interface. Authentication, signing, HTTP transport, and WebSocket
-// transport remain owned by the SDK.
+// hedge interface. The SDK handles authentication, signing and REST calls,
+// including listen-key management.
 type FuturesClient struct {
 	client    *futures.BinanceDerivativesTradingUsdsFuturesClient
 	apiKey    string
@@ -507,6 +507,8 @@ func (c *FuturesClient) currentPosition(ctx context.Context, beforeBuy bool) (ce
 		nonZeroRows++
 		netAmount += amount
 		if nonZeroRows == 1 {
+			update.MarkPrice = parseStringFloat(row.GetMarkPrice())
+			update.Margin = parseStringFloat(row.GetIsolatedWallet())
 			if rawEntry := strings.TrimSpace(row.GetEntryPrice()); rawEntry != "" {
 				entry, entryErr := strconv.ParseFloat(rawEntry, 64)
 				if entryErr != nil || math.IsNaN(entry) || math.IsInf(entry, 0) {

@@ -137,8 +137,21 @@ while (( i < ${#args[@]} )); do
 done
 [[ -n "$remote_cmd" ]] || exit 2
 
-docker() { return 0; }
+docker() { cat >/dev/null; }
 export -f docker
+
+# Finish-race injection: during a poll, let the deploy finish between the
+# result check and the pid check, then report the pid as gone.
+if [[ -n "${TEST_FINISH_DURING_POLL:-}" && "$remote_cmd" == RUN_DIR=* ]]; then
+  kill() {
+    local i
+    for ((i = 0; i < 100; i++)); do
+      [[ -f "$RUN_DIR/result" ]] && break
+      sleep 0.05
+    done
+    return 1
+  }
+fi
 
 if [[ "$remote_cmd" == *'bash -s'* ]]; then
   prefix="${remote_cmd%% bash -s*}"
@@ -161,7 +174,7 @@ chmod 700 "$fake_bin/ssh"
 
 cat >"$fake_bin/docker" <<'EOF'
 #!/usr/bin/env bash
-exit 0
+cat >/dev/null
 EOF
 chmod 700 "$fake_bin/docker"
 
@@ -204,6 +217,11 @@ export FAKE_DEPLOY_EXIT=0
 bash "$repo_root/deploy/ci-activate.sh"
 [[ "$(tr -d '[:space:]' <"$run_dir/result")" == "0" ]]
 grep -q "fake deploy done" "$run_dir/deploy.log"
+
+echo "== deploy finishing during a poll is not reported as a crash =="
+rm -f "$run_dir/result" "$run_dir/pid" "$run_dir/deploy.log" "$run_dir/wrapper.sh"
+TEST_FINISH_DURING_POLL=1 bash "$repo_root/deploy/ci-activate.sh"
+[[ "$(tr -d '[:space:]' <"$run_dir/result")" == "0" ]]
 
 export CI_SSH_RETRY_DELAY_SEC=0
 calls="$fixture/ssh-calls"
