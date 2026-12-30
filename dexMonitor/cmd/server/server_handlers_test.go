@@ -1517,9 +1517,6 @@ func TestDashboardAnalyticsFastSectionsDoNotWaitOnCappedBuild(t *testing.T) {
 		done: make(chan struct{}),
 	}
 	analyticsResultCache.Lock()
-	if analyticsResultCache.inFlight == nil {
-		analyticsResultCache.inFlight = make(map[string][]*analyticsInFlightEntry)
-	}
 	analyticsResultCache.inFlight[key] = append(analyticsResultCache.inFlight[key], stuck)
 	analyticsResultCache.Unlock()
 	t.Cleanup(func() { resetAnalyticsCaches() })
@@ -2225,22 +2222,16 @@ func TestGeneralStatsContextCacheIgnoresMaxFiatLimit(t *testing.T) {
 
 func resetAnalyticsCaches() {
 	analyticsResultCache.Lock()
-	analyticsResultCache.entries = nil
-	analyticsResultCache.inFlight = nil
+	analyticsResultCache.entries.Purge()
+	clear(analyticsResultCache.inFlight)
 	analyticsResultCache.Unlock()
 
 	statisticsResultCache.Lock()
 	statisticsResultCache.entries = nil
 	statisticsResultCache.Unlock()
 
-	generalStatsCache.Lock()
-	generalStatsCache.entries = nil
-	generalStatsCache.Unlock()
-
-	lifecycleAggCache.Lock()
-	lifecycleAggCache.entries = nil
-	lifecycleAggCache.fifo = nil
-	lifecycleAggCache.Unlock()
+	generalStatsCache.entries.Purge()
+	lifecycleAggCache.Purge()
 }
 
 func withTempOrdersDB(t *testing.T) {

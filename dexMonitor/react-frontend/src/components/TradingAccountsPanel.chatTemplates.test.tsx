@@ -1,5 +1,6 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { render, stubWideScreen } from '../test/render';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -67,6 +68,7 @@ function renderPanel() {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.restoreAllMocks();
   window.localStorage.clear();
 });
 
@@ -77,9 +79,10 @@ describe('TradingAccountsPanel chat templates', () => {
     mocks.fetchPaymentMethodChatTemplates.mockImplementation((id: number) => Promise.resolve({ chat_templates: templatesFor(id) }));
     mocks.updatePaymentMethodChatTemplate.mockImplementation((id: number) => Promise.resolve({ chat_templates: templatesFor(id) }));
 
+    stubWideScreen();
     const user = userEvent.setup();
     renderPanel();
-    await user.click(await screen.findByRole('button', { name: /Trading/ }));
+    await user.click(await screen.findByRole('tab', { name: /Trading/ }));
     await user.click(await screen.findByTestId('account-summary-card-1'));
     await user.click(screen.getAllByTestId('account-detail-tab-methods')[0]);
     await user.click(screen.getAllByRole('button', { name: /Chat payment methods/ })[0]);

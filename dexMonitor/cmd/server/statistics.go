@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"commons/pgbind"
 	"dexmonitor/internal/pastorders"
 )
 
@@ -304,7 +305,7 @@ func loadStatisticsContextForParams(p dashboardAnalyticsParams) (statisticsConte
 		args = append(args, time.Now().Add(-time.Duration(historyHours)*time.Hour))
 	}
 
-	rows, err := db.Query(rebind(query), args...)
+	rows, err := db.Query(pgbind.Rebind(query), args...)
 	if err != nil {
 		return statisticsContext{}, err
 	}
@@ -396,7 +397,7 @@ func loadLiveLifecyclePremiums(windowStart, windowEnd, cutoff time.Time) (map[in
 		args = append(args, windowEnd.Format("2006-01-02 15:04:05"))
 	}
 
-	rows, err := db.Query(rebind(query), args...)
+	rows, err := db.Query(pgbind.Rebind(query), args...)
 	if err != nil {
 		// Non-fatal: without lifecycle rows (or the table itself) the chart
 		// simply loses its live-offer fallback, as before this lookup existed.

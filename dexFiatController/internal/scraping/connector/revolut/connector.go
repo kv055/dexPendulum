@@ -42,7 +42,7 @@ func New(cfg models.ConnectorConfig, inst *browser.Instance, shCfg browser.Stage
 	RegisterSelectors(registry)
 	sh := browser.NewStagehand(serviceName, shCfg, registry)
 
-	resolver := auth.NewResolver(nil, passkey, sms, email)
+	resolver := auth.NewResolver("", passkey, sms, email)
 
 	return &Connector{
 		sh:      sh,

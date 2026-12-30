@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,10 +16,10 @@ import (
 
 type lndWalletClient interface {
 	NodeInfo(ctx context.Context) (*lnd.NodeInfoResponse, error)
-	ListChannels(ctx context.Context) ([]lnd.Channel, error)
+	ListChannels(ctx context.Context) ([]*lnd.Channel, error)
 	ListPendingChannels(ctx context.Context) (*lnd.PendingChannelsResponse, error)
-	ListPeers(ctx context.Context) ([]lnd.Peer, error)
-	ListWalletAddresses(ctx context.Context) ([]lnd.WalletAddressProperty, error)
+	ListPeers(ctx context.Context) ([]*lnd.Peer, error)
+	ListWalletAddresses(ctx context.Context) ([]*lnd.WalletAddressProperty, error)
 	NewAddress(ctx context.Context) (string, error)
 	GraphNode(ctx context.Context, pubKey string) (*lnd.GraphNode, error)
 	ConnectPeer(ctx context.Context, pubkey, host string) error
@@ -374,7 +373,7 @@ func isConnectedPeer(ctx context.Context, client lndWalletClient, pubkey string)
 	return false
 }
 
-func hasChannelWithPeer(channels []lnd.Channel, pending *lnd.PendingChannelsResponse, pubkey string) bool {
+func hasChannelWithPeer(channels []*lnd.Channel, pending *lnd.PendingChannelsResponse, pubkey string) bool {
 	for _, channel := range channels {
 		if strings.EqualFold(strings.TrimSpace(channel.RemotePubkey), pubkey) {
 			return true
@@ -384,17 +383,17 @@ func hasChannelWithPeer(channels []lnd.Channel, pending *lnd.PendingChannelsResp
 		return false
 	}
 	for _, entry := range pending.PendingOpenChannels {
-		if strings.EqualFold(strings.TrimSpace(entry.Channel.RemoteNodePub), pubkey) {
+		if strings.EqualFold(strings.TrimSpace(entry.GetChannel().GetRemoteNodePub()), pubkey) {
 			return true
 		}
 	}
 	for _, entry := range pending.PendingClosingChannels {
-		if strings.EqualFold(strings.TrimSpace(entry.Channel.RemoteNodePub), pubkey) {
+		if strings.EqualFold(strings.TrimSpace(entry.GetChannel().GetRemoteNodePub()), pubkey) {
 			return true
 		}
 	}
 	for _, entry := range pending.PendingForceClosingChannels {
-		if strings.EqualFold(strings.TrimSpace(entry.Channel.RemoteNodePub), pubkey) {
+		if strings.EqualFold(strings.TrimSpace(entry.GetChannel().GetRemoteNodePub()), pubkey) {
 			return true
 		}
 	}
@@ -638,10 +637,10 @@ func buildLNDWalletStatus(
 	go func() { value, err := client.ListWalletAddresses(ctx); results <- rpcResult{"addresses", value, err} }()
 
 	nodeInfo := &lnd.NodeInfoResponse{}
-	var channels []lnd.Channel
+	var channels []*lnd.Channel
 	var pending *lnd.PendingChannelsResponse
-	var peers []lnd.Peer
-	var onChain []lnd.WalletAddressProperty
+	var peers []*lnd.Peer
+	var onChain []*lnd.WalletAddressProperty
 	warnings := make([]string, 0)
 	for received := 0; received < 5; received++ {
 		select {
@@ -656,13 +655,13 @@ func buildLNDWalletStatus(
 					nodeInfo = value
 				}
 			case "channels":
-				channels = result.value.([]lnd.Channel)
+				channels = result.value.([]*lnd.Channel)
 			case "pending channels":
 				pending = result.value.(*lnd.PendingChannelsResponse)
 			case "peers":
-				peers = result.value.([]lnd.Peer)
+				peers = result.value.([]*lnd.Peer)
 			case "addresses":
-				onChain = result.value.([]lnd.WalletAddressProperty)
+				onChain = result.value.([]*lnd.WalletAddressProperty)
 			}
 		case <-ctx.Done():
 			warnings = append(warnings, "LND wallet data is still loading; some fields may be temporarily unavailable")
@@ -670,7 +669,7 @@ func buildLNDWalletStatus(
 		}
 	}
 
-	peerByPubkey := make(map[string]lnd.Peer, len(peers))
+	peerByPubkey := make(map[string]*lnd.Peer, len(peers))
 	for _, peer := range peers {
 		peerByPubkey[peer.PubKey] = peer
 	}
@@ -701,7 +700,7 @@ func buildLNDWalletStatus(
 			PubKey:   peer.PubKey,
 			Address:  peer.Address,
 			Inbound:  peer.Inbound,
-			SyncType: peer.SyncType,
+			SyncType: peer.SyncType.String(),
 		})
 	}
 
@@ -715,49 +714,49 @@ func buildLNDWalletStatus(
 			RemotePubkey:     ch.RemotePubkey,
 			RemoteAlias:      alias,
 			PeerAddress:      peerAddr,
-			CapacitySat:      parseSatString(ch.Capacity),
-			LocalBalanceSat:  parseSatString(ch.LocalBalance),
-			RemoteBalanceSat: parseSatString(ch.RemoteBalance),
+			CapacitySat:      ch.Capacity,
+			LocalBalanceSat:  ch.LocalBalance,
+			RemoteBalanceSat: ch.RemoteBalance,
 			Active:           ch.Active,
 			Private:          ch.Private,
 			Health:           channelHealth(ch),
 			ChannelPoint:     ch.ChannelPoint,
-			TotalSentSat:     parseSatString(ch.TotalSatoshisSent),
-			TotalReceivedSat: parseSatString(ch.TotalSatoshisReceived),
+			TotalSentSat:     ch.TotalSatoshisSent,
+			TotalReceivedSat: ch.TotalSatoshisReceived,
 		})
 	}
 
 	if pending != nil {
 		for _, item := range pending.PendingOpenChannels {
-			ch := item.Channel
+			ch := item.GetChannel()
 			resp.PendingChannels = append(resp.PendingChannels, lndPendingChannelSummary{
 				RemotePubkey:  ch.RemoteNodePub,
 				RemoteAlias:   lookupNodeAlias(ctx, client, aliasCache, ch.RemoteNodePub),
-				CapacitySat:   parseSatString(ch.Capacity),
-				LocalBalance:  parseSatString(ch.LocalBalance),
-				RemoteBalance: parseSatString(ch.RemoteBalance),
+				CapacitySat:   ch.Capacity,
+				LocalBalance:  ch.LocalBalance,
+				RemoteBalance: ch.RemoteBalance,
 				State:         "opening",
 			})
 		}
 		for _, item := range pending.PendingClosingChannels {
-			ch := item.Channel
+			ch := item.GetChannel()
 			resp.PendingChannels = append(resp.PendingChannels, lndPendingChannelSummary{
 				RemotePubkey:  ch.RemoteNodePub,
 				RemoteAlias:   lookupNodeAlias(ctx, client, aliasCache, ch.RemoteNodePub),
-				CapacitySat:   parseSatString(ch.Capacity),
-				LocalBalance:  parseSatString(ch.LocalBalance),
-				RemoteBalance: parseSatString(ch.RemoteBalance),
+				CapacitySat:   ch.Capacity,
+				LocalBalance:  ch.LocalBalance,
+				RemoteBalance: ch.RemoteBalance,
 				State:         "closing",
 			})
 		}
 		for _, item := range pending.PendingForceClosingChannels {
-			ch := item.Channel
+			ch := item.GetChannel()
 			resp.PendingChannels = append(resp.PendingChannels, lndPendingChannelSummary{
 				RemotePubkey:  ch.RemoteNodePub,
 				RemoteAlias:   lookupNodeAlias(ctx, client, aliasCache, ch.RemoteNodePub),
-				CapacitySat:   parseSatString(ch.Capacity),
-				LocalBalance:  parseSatString(ch.LocalBalance),
-				RemoteBalance: parseSatString(ch.RemoteBalance),
+				CapacitySat:   ch.Capacity,
+				LocalBalance:  ch.LocalBalance,
+				RemoteBalance: ch.RemoteBalance,
 				State:         "force_closing",
 			})
 		}
@@ -793,7 +792,7 @@ func buildLNDWalletStatus(
 	seenOnChain := make(map[string]struct{}, len(onChain))
 	for _, addr := range onChain {
 		seenOnChain[addr.Address] = struct{}{}
-		balance := parseSatString(addr.Balance)
+		balance := addr.Balance
 		if !shouldDisplayWalletAddress(addr.Address, primaryAddress, balance) {
 			continue
 		}
@@ -846,31 +845,19 @@ func lookupNodeAlias(
 		cache[pubkey] = ""
 		return ""
 	}
-	alias := strings.TrimSpace(node.Node.Alias)
+	alias := strings.TrimSpace(node.GetNode().GetAlias())
 	cache[pubkey] = alias
 	return alias
 }
 
-func channelHealth(ch lnd.Channel) string {
+func channelHealth(ch *lnd.Channel) string {
 	if !ch.Active {
 		return "inactive"
 	}
-	capacity := parseSatString(ch.Capacity)
-	local := parseSatString(ch.LocalBalance)
+	capacity := ch.Capacity
+	local := ch.LocalBalance
 	if capacity > 0 && local*100/capacity < 10 {
 		return "low_outbound"
 	}
 	return "healthy"
-}
-
-func parseSatString(raw string) int64 {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return v
 }

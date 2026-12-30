@@ -9,18 +9,14 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/cenkalti/backoff/v5"
 )
 
 // ReleaseClient triggers BTC release on dexTakerController via the existing
 // POST /api/webhooks/dex-release webhook (bearer-token auth, body {transaction_id}).
 type ReleaseClient struct {
-	url      string
-	token    string
-	client   *http.Client
-	maxTries int
-	backoff  time.Duration
+	url    string
+	token  string
+	client *http.Client
 }
 
 // NewReleaseClient creates a release client. A nil/empty url returns nil (release
@@ -33,12 +29,12 @@ func NewReleaseClient(url, token string, client *http.Client) *ReleaseClient {
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
-	return &ReleaseClient{url: url, token: token, client: client, maxTries: 3, backoff: 3 * time.Second}
+	return &ReleaseClient{url: url, token: token, client: client}
 }
 
 // Release posts the release webhook for txID. 200 (already_released) and 202 (accepted)
-// are success; 503 (queue full) is retried with backoff. The neutral payment
-// coordinator calls it only after the atomic channel gate advances a transaction;
+// are success; anything else is an error, which the neutral payment coordinator
+// retries. It calls Release only after the atomic channel gate advances a transaction;
 // the dexTakerController webhook is independently idempotent.
 func (r *ReleaseClient) Release(ctx context.Context, txID uint) error {
 	if r == nil {
@@ -49,27 +45,6 @@ func (r *ReleaseClient) Release(ctx context.Context, txID uint) error {
 		return fmt.Errorf("marshal release body: %w", err)
 	}
 
-	maxTries := uint(r.maxTries)
-	if maxTries == 0 {
-		maxTries = 1
-	}
-	_, err = backoff.Retry(ctx, func() (struct{}, error) {
-		if err := r.doOnce(ctx, body); err != nil {
-			if !isRetryable(err) {
-				return struct{}{}, backoff.Permanent(err)
-			}
-			return struct{}{}, err
-		}
-		return struct{}{}, nil
-	},
-		backoff.WithBackOff(backoff.NewConstantBackOff(r.backoff)),
-		backoff.WithMaxTries(maxTries),
-		backoff.WithMaxElapsedTime(0),
-	)
-	return err
-}
-
-func (r *ReleaseClient) doOnce(ctx context.Context, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.url, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("build release request: %w", err)
@@ -86,27 +61,8 @@ func (r *ReleaseClient) doOnce(ctx context.Context, body []byte) error {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
-	switch {
-	case resp.StatusCode == http.StatusOK, resp.StatusCode == http.StatusAccepted:
-		return nil
-	case resp.StatusCode == http.StatusServiceUnavailable:
-		return releaseErr{status: resp.StatusCode, body: string(raw), retryable: true}
-	default:
-		return releaseErr{status: resp.StatusCode, body: string(raw)}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		return fmt.Errorf("dex-release webhook returned status %d: %s", resp.StatusCode, raw)
 	}
-}
-
-type releaseErr struct {
-	status    int
-	body      string
-	retryable bool
-}
-
-func (e releaseErr) Error() string {
-	return fmt.Sprintf("dex-release webhook returned status %d: %s", e.status, e.body)
-}
-
-func isRetryable(err error) bool {
-	e, ok := err.(releaseErr)
-	return ok && e.retryable
+	return nil
 }

@@ -20,7 +20,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -28,6 +27,7 @@ import (
 	"commons/logging"
 	"commons/metrics"
 	"commons/mmcapabilities"
+	"commons/pgbind"
 	"commons/tracing"
 	"commons/tradecost"
 	"dexmonitor/internal/appsettings"
@@ -39,6 +39,7 @@ import (
 	"dexmonitor/internal/snapshotlog"
 	"dexmonitor/internal/takerproxy"
 	"dexmonitor/internal/tradingaccounts"
+	"github.com/hashicorp/golang-lru/v2/expirable"
 	"golang.org/x/sync/singleflight"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -102,28 +103,16 @@ WHERE last_seen >= ?
 ORDER BY last_seen DESC
 `
 
-var generalStatsCache struct {
-	sync.Mutex
-	entries map[string]generalStatsCacheEntry
+// Cache sizes are bounded because the keys are filter-parameter combinations.
+const (
+	maxGeneralStatsCacheEntries    = 64
+	maxAnalyticsResultCacheEntries = 128
+)
+
+var generalStatsCache = struct {
+	entries *expirable.LRU[string, generalStatsContext]
 	group   singleflight.Group
-}
-
-type generalStatsCacheEntry struct {
-	ctx    generalStatsContext
-	expiry time.Time
-}
-
-// sweepGeneralStatsCache drops expired entries. Caller must hold the lock. These
-// caches are keyed by filter-parameter combinations, so without eviction the map
-// grows unbounded as users try different filters; logical expiry alone never
-// reclaims the memory.
-func sweepGeneralStatsCache(now time.Time) {
-	for k, entry := range generalStatsCache.entries {
-		if !now.Before(entry.expiry) {
-			delete(generalStatsCache.entries, k)
-		}
-	}
-}
+}{entries: expirable.NewLRU[string, generalStatsContext](maxGeneralStatsCacheEntries, nil, dashboardCacheTTL)}
 
 // lifecycleAggEntryTTL bounds staleness of cached per-offer lifecycle
 // aggregates. Closed-offer lifecycle data is effectively immutable (snapshots
@@ -136,21 +125,15 @@ const lifecycleAggEntryTTL = analyticsResultCacheTTL
 
 // maxLifecycleAggCacheEntries bounds the per-offer cache: closed offers
 // accumulate indefinitely, but only recent ones sit inside the analytics
-// window. Insertion-order eviction drops the oldest-closed first, which are
-// also the first to age out of the window.
+// window. The least recently used ones are dropped first, which are the ones
+// that aged out of the window.
 const maxLifecycleAggCacheEntries = 50000
 
-type lifecycleAggCacheEntry struct {
-	agg       pastLifecycleAggregate
-	fetchedAt time.Time
-}
-
-var lifecycleAggCache struct {
-	sync.Mutex
-	entries map[int64]lifecycleAggCacheEntry
-	// fifo holds entry IDs in first-insert order for eviction.
-	fifo []int64
-}
+// lifecycleAggCache only holds offers with actual lifecycle rows: IDs without
+// rows stay uncached so a later fetch picks up snapshots that arrive after an
+// offer closes, via cheap index seeks rather than serving a stale zero
+// aggregate.
+var lifecycleAggCache = expirable.NewLRU[int64, pastLifecycleAggregate](maxLifecycleAggCacheEntries, nil, lifecycleAggEntryTTL)
 
 // supportedCEXes lists all exchanges available for selection in the UI.
 var supportedCEXes = tradecost.SupportedCEXes()
@@ -425,7 +408,7 @@ func handlePastOffers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rows, err := db.Query(
-		rebind("SELECT * FROM offers WHERE is_live = FALSE AND fiat_currency = ? AND last_seen >= ? ORDER BY last_seen DESC LIMIT ?"),
+		pgbind.Rebind("SELECT * FROM offers WHERE is_live = FALSE AND fiat_currency = ? AND last_seen >= ? ORDER BY last_seen DESC LIMIT ?"),
 		fiatCurrency, cutoff, limit,
 	)
 	if err != nil {
@@ -508,61 +491,18 @@ func fetchOfferLifecycle(ids []int64) map[int64][]LifecyclePoint {
 	return result
 }
 
-// lifecycleAggCacheLookup splits ids into cached aggregates and IDs that must
-// be loaded from the database.
-func lifecycleAggCacheLookup(ids []int64, now time.Time) (cached map[int64]pastLifecycleAggregate, missing []int64) {
-	cached = make(map[int64]pastLifecycleAggregate, len(ids))
-	lifecycleAggCache.Lock()
-	defer lifecycleAggCache.Unlock()
-	for _, id := range ids {
-		if e, ok := lifecycleAggCache.entries[id]; ok && now.Sub(e.fetchedAt) < lifecycleAggEntryTTL {
-			cached[id] = e.agg
-		} else {
-			missing = append(missing, id)
-		}
-	}
-	return cached, missing
-}
-
-// lifecycleAggCacheStore caches freshly loaded aggregates. Only offers with
-// actual lifecycle rows are stored: IDs without rows stay uncached so a later
-// fetch picks up snapshots that arrive after an offer closes, via cheap
-// index seeks rather than serving a stale zero aggregate.
-func lifecycleAggCacheStore(fetched map[int64]pastLifecycleAggregate, now time.Time) {
-	if len(fetched) == 0 {
-		return
-	}
-	lifecycleAggCache.Lock()
-	defer lifecycleAggCache.Unlock()
-	if lifecycleAggCache.entries == nil {
-		lifecycleAggCache.entries = make(map[int64]lifecycleAggCacheEntry, len(fetched))
-	}
-	for id, agg := range fetched {
-		if _, ok := lifecycleAggCache.entries[id]; !ok {
-			lifecycleAggCache.fifo = append(lifecycleAggCache.fifo, id)
-		}
-		lifecycleAggCache.entries[id] = lifecycleAggCacheEntry{agg: agg, fetchedAt: now}
-	}
-	if len(lifecycleAggCache.entries) > maxLifecycleAggCacheEntries {
-		drop := len(lifecycleAggCache.entries) - maxLifecycleAggCacheEntries
-		keep := lifecycleAggCache.fifo
-		for i := 0; i < drop && len(keep) > 0; i++ {
-			delete(lifecycleAggCache.entries, keep[0])
-			keep = keep[1:]
-		}
-		lifecycleAggCache.fifo = keep
-	}
-}
-
 func fetchPastOfferLifecycleAggregates(ids []int64) map[int64]pastLifecycleAggregate {
 	result := make(map[int64]pastLifecycleAggregate, len(ids))
 	if len(ids) == 0 {
 		return result
 	}
-	now := time.Now()
-	cached, missing := lifecycleAggCacheLookup(ids, now)
-	for id, agg := range cached {
-		result[id] = agg
+	var missing []int64
+	for _, id := range ids {
+		if agg, ok := lifecycleAggCache.Get(id); ok {
+			result[id] = agg
+		} else {
+			missing = append(missing, id)
+		}
 	}
 	if len(missing) == 0 {
 		return result
@@ -582,13 +522,10 @@ func fetchPastOfferLifecycleAggregates(ids []int64) map[int64]pastLifecycleAggre
 	if err != nil {
 		return result
 	}
-	fetched := make(map[int64]pastLifecycleAggregate, len(aggregates))
 	for id, agg := range aggregates {
-		converted := pastLifecycleAggregate(agg)
-		fetched[id] = converted
-		result[id] = converted
+		result[id] = pastLifecycleAggregate(agg)
+		lifecycleAggCache.Add(id, result[id])
 	}
-	lifecycleAggCacheStore(fetched, now)
 	return result
 }
 
@@ -703,38 +640,24 @@ func generalStatsCacheKey(r *http.Request) string {
 }
 
 func loadGeneralStatsContext(r *http.Request) (generalStatsContext, error) {
-	key := generalStatsCacheKey(r)
-	now := time.Now()
-	generalStatsCache.Lock()
-	if entry, ok := generalStatsCache.entries[key]; ok && now.Before(entry.expiry) {
-		ctx := entry.ctx
-		generalStatsCache.Unlock()
+	return cachedGeneralStats(generalStatsCacheKey(r), func() (generalStatsContext, error) {
+		return loadGeneralStatsContextUncached(r)
+	})
+}
+
+func cachedGeneralStats(key string, load func() (generalStatsContext, error)) (generalStatsContext, error) {
+	if ctx, ok := generalStatsCache.entries.Get(key); ok {
 		return ctx, nil
 	}
-	generalStatsCache.Unlock()
-
 	val, err, _ := generalStatsCache.group.Do(key, func() (any, error) {
-		now := time.Now()
-		generalStatsCache.Lock()
-		if entry, ok := generalStatsCache.entries[key]; ok && now.Before(entry.expiry) {
-			ctx := entry.ctx
-			generalStatsCache.Unlock()
+		if ctx, ok := generalStatsCache.entries.Get(key); ok {
 			return ctx, nil
 		}
-		generalStatsCache.Unlock()
-
-		ctx, err := loadGeneralStatsContextUncached(r)
-		if err != nil {
-			return generalStatsContext{}, err
+		ctx, err := load()
+		if err == nil {
+			generalStatsCache.entries.Add(key, ctx)
 		}
-		generalStatsCache.Lock()
-		if generalStatsCache.entries == nil {
-			generalStatsCache.entries = make(map[string]generalStatsCacheEntry)
-		}
-		sweepGeneralStatsCache(now)
-		generalStatsCache.entries[key] = generalStatsCacheEntry{ctx: ctx, expiry: now.Add(dashboardCacheTTL)}
-		generalStatsCache.Unlock()
-		return ctx, nil
+		return ctx, err
 	})
 	if err != nil {
 		return generalStatsContext{}, err
@@ -751,7 +674,7 @@ func loadGeneralStatsContextUncached(r *http.Request) (generalStatsContext, erro
 	cutoff := time.Now().Add(-time.Duration(historyHours) * time.Hour)
 	excludedPaymentMethods := queryExcludedPaymentMethods(r)
 
-	rows, err := db.Query(rebind(analyticsOffersQuery), cutoff)
+	rows, err := db.Query(pgbind.Rebind(analyticsOffersQuery), cutoff)
 	if err != nil {
 		return generalStatsContext{}, err
 	}
@@ -2148,7 +2071,7 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 	hours := queryInt(r, "hours", 24)
 	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
 
-	priceRows, err := db.Query(rebind(`
+	priceRows, err := db.Query(pgbind.Rebind(`
 		SELECT exchange, COUNT(*) as snapshot_count,
 		       MIN(btc_price) as min_price, MAX(btc_price) as max_price, AVG(btc_price) as avg_price
 		FROM snapshots
@@ -2179,7 +2102,7 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	countRows, err := db.Query(rebind(`
+	countRows, err := db.Query(pgbind.Rebind(`
 		SELECT exchange, COUNT(*) as offer_count
 		FROM offers
 		WHERE last_seen >= ?
@@ -2277,7 +2200,7 @@ func backfillOHLCFromDB(ctx context.Context, apiCandles []map[string]any, fiatCu
 	}
 
 	rows, err := db.QueryContext(ctx,
-		rebind("SELECT time, open, high, low, close FROM ohlc WHERE fiat_currency = ? AND time >= ? AND time < ? ORDER BY time"),
+		pgbind.Rebind("SELECT time, open, high, low, close FROM ohlc WHERE fiat_currency = ? AND time >= ? AND time < ? ORDER BY time"),
 		fiatCurrency, windowStart, apiOldest,
 	)
 	if err != nil {
@@ -3637,33 +3560,6 @@ func pathID(r *http.Request, name string) (int64, error) {
 }
 
 // --- Helpers ---
-
-// rebind converts SQLite-style ? placeholders to PostgreSQL $1, $2, ... style.
-func rebind(query string) string {
-	var out strings.Builder
-	n := 1
-	inQuote := false
-	for i := 0; i < len(query); i++ {
-		ch := query[i]
-		if ch == '\'' {
-			out.WriteByte(ch)
-			if i+1 < len(query) && query[i+1] == '\'' {
-				out.WriteByte(query[i+1])
-				i++
-				continue
-			}
-			inQuote = !inQuote
-			continue
-		}
-		if ch == '?' && !inQuote {
-			fmt.Fprintf(&out, "$%d", n)
-			n++
-			continue
-		}
-		out.WriteByte(ch)
-	}
-	return out.String()
-}
 
 func parseDBTime(s string) time.Time {
 	for _, layout := range []string{"2006-01-02T15:04:05Z", "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {

@@ -469,7 +469,6 @@ body {
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
-.lightning-workspace__chooser button.is-selected,
 .lightning-workspace__chooser button[aria-selected='true'] {
   background: color-mix(in srgb, var(--liquidity-accent) 12%, var(--app-bg));
   border-color: color-mix(in srgb, var(--liquidity-accent) 65%, var(--app-border));
@@ -621,7 +620,6 @@ body {
   font-weight: 650;
   padding: 0.22rem 0.45rem;
 }
-.liquidity-cex-inventory__tabs button.is-selected,
 .liquidity-cex-inventory__tabs button[aria-selected='true'] {
   background: color-mix(in srgb, var(--liquidity-accent) 16%, var(--app-bg));
   border-color: color-mix(in srgb, var(--liquidity-accent) 65%, var(--app-border));

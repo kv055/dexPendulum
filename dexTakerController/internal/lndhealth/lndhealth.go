@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +21,7 @@ type Client interface {
 	HealthCheck(ctx context.Context) error
 	UnlockIfLocked(ctx context.Context, password string) (bool, error)
 	NodeInfo(ctx context.Context) (*lnd.NodeInfoResponse, error)
-	ListChannels(ctx context.Context) ([]lnd.Channel, error)
+	ListChannels(ctx context.Context) ([]*lnd.Channel, error)
 	ExportChannelBackup(ctx context.Context) error
 	LastExportedChannelBackup() ([]byte, int)
 }
@@ -232,12 +231,7 @@ func (c *Checker) check(ctx context.Context, unlockIfNeeded, checkChain bool) (R
 
 		if balReader, ok := client.(onChainBalanceReader); ok {
 			if bal, err := balReader.OnChainBalance(ctx); err == nil && bal != nil {
-				confirmed, _ := strconv.ParseInt(strings.TrimSpace(bal.ConfirmedBalance), 10, 64)
-				unconfirmed, _ := strconv.ParseInt(strings.TrimSpace(bal.UnconfirmedBalance), 10, 64)
-				total, _ := strconv.ParseInt(strings.TrimSpace(bal.TotalBalance), 10, 64)
-				if confirmed > 0 || unconfirmed > 0 || total > 0 {
-					hasOnChainFunds = true
-				}
+				hasOnChainFunds = bal.ConfirmedBalance > 0 || bal.UnconfirmedBalance > 0 || bal.TotalBalance > 0
 			}
 		}
 

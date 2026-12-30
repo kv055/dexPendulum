@@ -1,4 +1,5 @@
 import { cleanup, render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Header } from './Header';
 import { clearEditionMeta, setPublicEditionMeta } from '../test/edition';
@@ -13,19 +14,15 @@ vi.mock('../hooks/useAuth', () => ({
 
 function renderHeader() {
   render(
-    <Header
-      activeTab="insights"
-      onTabChange={vi.fn()}
-      onOpenSettings={vi.fn()}
-      wssConnected
-      pollError={null}
-    />,
+    <MemoryRouter>
+      <Header onOpenSettings={vi.fn()} wssConnected pollError={null} />
+    </MemoryRouter>,
   );
 }
 
 function tabLabels(): string[] {
   const nav = screen.getByRole('navigation', { name: 'Dashboard sections' });
-  return Array.from(nav.querySelectorAll('button')).map(button => button.textContent ?? '');
+  return Array.from(nav.querySelectorAll('a')).map(link => link.textContent ?? '');
 }
 
 describe('Header editions', () => {

@@ -119,10 +119,6 @@ func loadScrapingConfig() (scrapingcontroller.Config, func()) {
 	stagehandCfg := scrapingbrowser.DefaultStagehandConfig()
 	stagehandCfg.OpenAIKey = envOr("OPENAI_API_KEY", "")
 
-	totpURL := envOr("TOTP_API_URL", "http://totp-api:8080")
-	totpKey := envOr("TOTP_API_KEY", "")
-	totpClient := scrapingauth.NewTOTPClient(totpURL, totpKey)
-
 	cfg := scrapingcontroller.Config{
 		Browser:      browserCfg,
 		Stagehand:    stagehandCfg,
@@ -133,7 +129,6 @@ func loadScrapingConfig() (scrapingcontroller.Config, func()) {
 			DefaultDEX: envOr("PAYMENT_NOTIFICATIONS_DEX", ""),
 			Timeout:    10 * time.Second,
 		}),
-		TOTP: totpClient,
 		PayPal: scrapingmodels.ConnectorConfig{
 			Headless: browserCfg.Headless,
 		},

@@ -357,11 +357,12 @@ func TestPersistedFeeSnapshotCacheCoalescesReads(t *testing.T) {
 	}
 }
 
-// TestPersistedFeeSnapshotCacheReloadsAfterTTL ensures entries expire: with a
-// zero TTL every access reloads, and load errors are never cached.
+// TestPersistedFeeSnapshotCacheReloadsAfterTTL ensures entries expire
+// and load errors are never cached.
 func TestPersistedFeeSnapshotCacheReloadsAfterTTL(t *testing.T) {
 	calls := 0
-	cache := newPersistedFeeSnapshotCache(0)
+	const ttl = 10 * time.Millisecond
+	cache := newPersistedFeeSnapshotCache(ttl)
 	load := func() (PersistedFees, error) {
 		calls++
 		return PersistedFees{}, nil
@@ -370,6 +371,7 @@ func TestPersistedFeeSnapshotCacheReloadsAfterTTL(t *testing.T) {
 		if _, err := cache.get("kraken", load); err != nil {
 			t.Fatalf("get: %v", err)
 		}
+		time.Sleep(2 * ttl)
 	}
 	if calls != 3 {
 		t.Fatalf("loader called %d times for 3 reads past TTL, want 3", calls)

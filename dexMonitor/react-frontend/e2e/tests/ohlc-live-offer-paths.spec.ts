@@ -1,4 +1,4 @@
-import { test, expect, gotoAndWaitForData, waitForChartReady, ohlcPanel, offersPanel, controlPanel, openControlPanel, closeControlPanel, revealChartOffers, jsClick } from '../fixtures/base-fixture';
+import { test, expect, gotoAndWaitForData, waitForChartReady, ohlcPanel, offersPanel, controlPanel, openControlPanel, closeControlPanel, revealChartOffers, jsClick, openMenu } from '../fixtures/base-fixture';
 import { MOCK_LIVE_OFFER_LIFECYCLES, MOCK_OHLC_DATA_4H_WINDOW } from '../fixtures/mock-data';
 import type { Page } from '@playwright/test';
 
@@ -124,8 +124,8 @@ test.describe('OHLC live offer price paths', () => {
     // premium range so negative premiums pass.
     await openControlPanel(page);
     const cp = controlPanel(page);
-    await jsClick(cp.getByTitle(/Raw is the quoted premium/));
-    await page.locator('.absolute button').filter({ hasText: 'Incl. non premium offers' }).click();
+    await openMenu(cp.getByTitle(/Raw is the quoted premium/));
+    await page.getByRole('menuitemradio', { name: 'Incl. non premium offers' }).click();
     await jsClick(cp.getByRole('button', { name: '%', exact: true }));
     await expect(cp.getByRole('slider', { name: 'Premium % minimum' })).toBeVisible();
     await closeControlPanel(page);

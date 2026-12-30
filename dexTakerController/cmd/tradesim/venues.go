@@ -14,6 +14,7 @@ import (
 	"dexTakerController/internal/bitcoin"
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/dexaccount"
+	"dexTakerController/internal/exchangeconnectors/cex"
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
 	"dexTakerController/internal/pretrade"
 	lnd "dexTakerController/internal/wallethub"
@@ -517,5 +518,5 @@ func (*venue) ReleasePreparedFunding(context.Context, lnd.PreparedFunding) {}
 
 // Matches the 0.001 BTC futures lot used by the Binance simulation.
 func (*venue) HedgeSizeWithin(_ context.Context, _, _ string, maxBTC float64) (float64, error) {
-	return math.Floor(maxBTC*1000+1e-8) / 1000, nil
+	return cex.RoundDownToStep(maxBTC, 0.001), nil
 }

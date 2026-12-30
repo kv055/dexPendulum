@@ -7,13 +7,13 @@ import (
 	"testing"
 	"time"
 
-	bisqgrpc "dexunifiedapi/bisq_grpc/go"
+	"commons/bisqpb"
 
 	"google.golang.org/grpc"
 )
 
 func TestMapBisqOfferSellDirectionUsesBuyerDeposit(t *testing.T) {
-	o := &bisqgrpc.OfferInfo{
+	o := &bisqpb.OfferInfo{
 		Id:                     "offer-1",
 		Price:                  "54000.50",
 		Amount:                 50_000_000, // 0.5 BTC in sats
@@ -78,7 +78,7 @@ func TestMapBisqOfferSellDirectionUsesBuyerDeposit(t *testing.T) {
 }
 
 func TestMapBisqOfferBuyDirectionUsesSellerDeposit(t *testing.T) {
-	o := &bisqgrpc.OfferInfo{
+	o := &bisqpb.OfferInfo{
 		Id:                    "offer-2",
 		Price:                 "53000",
 		Amount:                100_000_000, // 1 BTC
@@ -105,7 +105,7 @@ func TestMapBisqOfferBuyDirectionUsesSellerDeposit(t *testing.T) {
 }
 
 func TestMapBisqOfferZeroAmountSkipsDeposit(t *testing.T) {
-	got := mapBisqOffer(&bisqgrpc.OfferInfo{Id: "z", Price: "1", Amount: 0}, "ask", time.Now())
+	got := mapBisqOffer(&bisqpb.OfferInfo{Id: "z", Price: "1", Amount: 0}, "ask", time.Now())
 	if got.SecurityDepositBTC != nil || got.SecurityDepositPct != nil {
 		t.Fatal("deposit fields should be nil for zero-amount offer")
 	}
@@ -115,7 +115,7 @@ func TestMapBisqOfferZeroAmountSkipsDeposit(t *testing.T) {
 }
 
 func TestMapBisqOfferBannedRatingIsZero(t *testing.T) {
-	got := mapBisqOffer(&bisqgrpc.OfferInfo{
+	got := mapBisqOffer(&bisqpb.OfferInfo{
 		Id:                         "banned",
 		Price:                      "53000",
 		Amount:                     100_000_000,
@@ -132,7 +132,7 @@ func TestMapBisqOfferBannedRatingIsZero(t *testing.T) {
 
 func TestMapBisqOfferWitnessRating(t *testing.T) {
 	now := time.Now()
-	o := &bisqgrpc.OfferInfo{
+	o := &bisqpb.OfferInfo{
 		Id:                         "offer-3",
 		Price:                      "53000",
 		Amount:                     100_000_000,
@@ -156,30 +156,30 @@ func TestMapBisqOfferWitnessRating(t *testing.T) {
 // --- Wire-path tests: drive fetchBisq against an in-process gRPC server ---
 
 type fakeOffersServer struct {
-	bisqgrpc.UnimplementedOffersServer
-	offers map[string][]*bisqgrpc.OfferInfo // keyed by direction (upper-case)
+	bisqpb.UnimplementedOffersServer
+	offers map[string][]*bisqpb.OfferInfo // keyed by direction (upper-case)
 	err    error
-	gotReq *bisqgrpc.GetOffersRequest
+	gotReq *bisqpb.GetOffersRequest
 }
 
-func (s *fakeOffersServer) GetOffers(_ context.Context, req *bisqgrpc.GetOffersRequest) (*bisqgrpc.GetOffersReply, error) {
+func (s *fakeOffersServer) GetOffers(_ context.Context, req *bisqpb.GetOffersRequest) (*bisqpb.GetOffersReply, error) {
 	s.gotReq = req
 	if s.err != nil {
 		return nil, s.err
 	}
-	return &bisqgrpc.GetOffersReply{Offers: s.offers[req.Direction]}, nil
+	return &bisqpb.GetOffersReply{Offers: s.offers[req.Direction]}, nil
 }
 
 // startFakeBisqDaemon serves the Offers service on a random localhost port and
 // points the package-level bisqGRPCHost at it for the duration of the test.
-func startFakeBisqDaemon(t *testing.T, impl bisqgrpc.OffersServer) {
+func startFakeBisqDaemon(t *testing.T, impl bisqpb.OffersServer) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	srv := grpc.NewServer()
-	bisqgrpc.RegisterOffersServer(srv, impl)
+	bisqpb.RegisterOffersServer(srv, impl)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 
@@ -195,7 +195,7 @@ func startFakeBisqDaemon(t *testing.T, impl bisqgrpc.OffersServer) {
 }
 
 func TestFetchBisqMapsOffersFromWire(t *testing.T) {
-	startFakeBisqDaemon(t, &fakeOffersServer{offers: map[string][]*bisqgrpc.OfferInfo{
+	startFakeBisqDaemon(t, &fakeOffersServer{offers: map[string][]*bisqpb.OfferInfo{
 		"SELL": {
 			{Id: "w1", Price: "54000", Amount: 50_000_000, BuyerSecurityDeposit: 7_500_000},
 			{Id: "w2", Price: "54100", Amount: 25_000_000, BuyerSecurityDeposit: 3_750_000},
@@ -268,7 +268,7 @@ func TestFetchBisqZeroReferencePriceReturnsNil(t *testing.T) {
 // Prod case (offer 763399): 0.02 BTC worth 878.46 EUR. The BIGINT columns keep
 // the truncated 878; the exact columns carry the cents.
 func TestMapBisqOfferKeepsExactFiatVolume(t *testing.T) {
-	got := mapBisqOffer(&bisqgrpc.OfferInfo{
+	got := mapBisqOffer(&bisqpb.OfferInfo{
 		Id: "exact", Price: "43923", Amount: 2_000_000, MinAmount: 1_000_000,
 		Volume: "878.46", MinVolume: "439.23", PaymentMethodShortName: "SEPA",
 	}, "bid", time.Now())

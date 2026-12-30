@@ -4,7 +4,6 @@ package lsp
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -61,7 +60,7 @@ type Status struct {
 // Inspect matches the configured point and pubkey exactly (ignoring case),
 // then calculates balances from active channels only. LND reserve, commitment
 // fee and pending HTLC amounts are conservatively excluded.
-func Inspect(cfg Config, channels []lnd.Channel) Status {
+func Inspect(cfg Config, channels []*lnd.Channel) Status {
 	s := Status{Enabled: cfg.Enabled, Configured: strings.TrimSpace(cfg.ChannelPoint) != "" && strings.TrimSpace(cfg.RemotePubkey) != "", ChannelPoint: cfg.ChannelPoint, RemotePubkey: cfg.RemotePubkey, ProviderLabel: cfg.ProviderLabel, HeadroomSat: cfg.HeadroomSat, MaxSwapFeeSat: cfg.MaxSwapFeeSat, MaxSwapFeePPM: cfg.MaxSwapFeePPM}
 	if !cfg.Enabled {
 		if !s.Configured {
@@ -101,7 +100,7 @@ func Inspect(cfg Config, channels []lnd.Channel) Status {
 // UsableChannelBalances sums conservative spendable outbound and inbound
 // balances across all active channels, excluding channel reserves, commitment
 // fees, and pending HTLC amounts.
-func UsableChannelBalances(channels []lnd.Channel) (outboundSat, inboundSat int64) {
+func UsableChannelBalances(channels []*lnd.Channel) (outboundSat, inboundSat int64) {
 	for _, ch := range channels {
 		if !ch.Active {
 			continue
@@ -113,33 +112,20 @@ func UsableChannelBalances(channels []lnd.Channel) (outboundSat, inboundSat int6
 	return outboundSat, inboundSat
 }
 
-func usable(ch lnd.Channel, headroom int64) (int64, int64) {
-	local := sat(ch.LocalBalance) - sat(ch.LocalChanReserveSat) - sat(ch.CommitFee) - pending(ch)
-	remote := sat(ch.RemoteBalance) - sat(ch.RemoteChanReserveSat) - pending(ch)
-	if local < 0 {
-		local = 0
-	}
-	if remote < 0 {
-		remote = 0
-	}
+func usable(ch *lnd.Channel, headroom int64) (int64, int64) {
+	local := max(ch.LocalBalance-ch.LocalChanReserveSat-ch.CommitFee-pending(ch), 0)
+	remote := max(ch.RemoteBalance-ch.RemoteChanReserveSat-pending(ch), 0)
 	// Headroom is a node-level safety amount. Applying it once per direction is
 	// conservative without multiplying it by the number of channels.
 	return local, remote
 }
 
-func pending(ch lnd.Channel) int64 {
+func pending(ch *lnd.Channel) int64 {
 	var total int64
-	for _, h := range ch.PendingHTLCs {
-		total += sat(h.Amount)
+	for _, h := range ch.PendingHtlcs {
+		total += h.Amount
 	}
 	return total
-}
-func sat(v string) int64 {
-	n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	if n < 0 {
-		return 0
-	}
-	return n
 }
 func same(a, b string) bool { return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) }
 

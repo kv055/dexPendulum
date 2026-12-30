@@ -77,18 +77,17 @@ func (f fakeWallet) NodeInfo(context.Context) (*lnd.NodeInfoResponse, error) {
 	}, nil
 }
 func (f fakeWallet) OnChainBalance(context.Context) (*lnd.OnChainBalanceResponse, error) {
-	value := strconv.FormatInt(f.confirmedSat, 10)
-	return &lnd.OnChainBalanceResponse{ConfirmedBalance: value, TotalBalance: value}, nil
+	return &lnd.OnChainBalanceResponse{ConfirmedBalance: f.confirmedSat, TotalBalance: f.confirmedSat}, nil
 }
-func (f fakeWallet) ListChannels(context.Context) ([]lnd.Channel, error) {
-	return []lnd.Channel{{
+func (f fakeWallet) ListChannels(context.Context) ([]*lnd.Channel, error) {
+	return []*lnd.Channel{{
 		ChannelPoint: "txid:0",
 		RemotePubkey: "03remote",
 		Active:       true,
-		LocalBalance: strconv.FormatInt(f.localBalanceSat, 10),
+		LocalBalance: f.localBalanceSat,
 	}}, nil
 }
-func (fakeWallet) ListPeers(context.Context) ([]lnd.Peer, error)     { return nil, nil }
+func (fakeWallet) ListPeers(context.Context) ([]*lnd.Peer, error)    { return nil, nil }
 func (fakeWallet) ConnectPeer(context.Context, string, string) error { return nil }
 func (fakeWallet) PayInvoice(context.Context, string, int64) (*lnd.PayInvoiceResponse, error) {
 	return &lnd.PayInvoiceResponse{}, nil

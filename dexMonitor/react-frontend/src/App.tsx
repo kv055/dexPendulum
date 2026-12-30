@@ -1,5 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
-import { useDashboard } from './hooks/useDashboard';
+import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
+import { HashRouter, Navigate, Route, Routes } from 'react-router';
+import { useDashboard, type DashboardRequest } from './hooks/useDashboard';
 import { useLiveOffers } from './hooks/useLiveOffers';
 import { usePaymentMethodGroups } from './hooks/usePaymentMethodGroups';
 import { FiltersProvider } from './context/FiltersContext';
@@ -17,8 +18,8 @@ import { LoadingSpinner } from './components/LoadingSpinner';
 import { ErrorBoundary, LazyView } from './components/ErrorBoundary';
 import { Header } from './components/Header';
 import { ResizableColumns } from './components/ResizableColumns';
-import type { Tab } from './components/Header';
 import { TakerOpportunities } from './components/TakerOpportunities';
+import { visibleTabs, type Tab } from './tabs';
 
 const OHLCChart = lazy(() => import('./components/OHLCChart').then(module => ({ default: module.OHLCChart })));
 const SettingsOverlay = lazy(() => import('./components/SettingsOverlay').then(module => ({ default: module.SettingsOverlay })));
@@ -58,51 +59,28 @@ function TakerControllerView() {
   );
 }
 
-function InsightsView({ pastOrderStats, pastOrderStatsAll, pastOrderStatsNetCapped, pastOrderStatsAllNetCapped, pastOrderStatsNetMin, pastOrderStatsAllNetMin, fastPastProfitableOrders, detailedPastProfitableOrders, analyticsOverviewLoading, analyticsOrdersLoading, analyticsCappedLoading, loadAnalytics, loadCore, refreshForCex, error, lastUpdatedAt, ohlcData, extendOhlc, allowOhlcExtend }: {
-  pastOrderStats: ReturnType<typeof useDashboard>['pastOrderStats'];
-  pastOrderStatsAll: ReturnType<typeof useDashboard>['pastOrderStatsAll'];
-  pastOrderStatsNetCapped: ReturnType<typeof useDashboard>['pastOrderStatsNetCapped'];
-  pastOrderStatsAllNetCapped: ReturnType<typeof useDashboard>['pastOrderStatsAllNetCapped'];
-  pastOrderStatsNetMin: ReturnType<typeof useDashboard>['pastOrderStatsNetMin'];
-  pastOrderStatsAllNetMin: ReturnType<typeof useDashboard>['pastOrderStatsAllNetMin'];
-  fastPastProfitableOrders: ReturnType<typeof useDashboard>['fastPastProfitableOrders'];
-  detailedPastProfitableOrders: ReturnType<typeof useDashboard>['detailedPastProfitableOrders'];
-  analyticsOverviewLoading: boolean;
-  analyticsOrdersLoading: boolean;
-  analyticsCappedLoading: boolean;
-  loadAnalytics: ReturnType<typeof useDashboard>['loadAnalytics'];
-  loadCore: ReturnType<typeof useDashboard>['loadCore'];
-  refreshForCex: (params: MarketRequestParams) => void;
-  error: string | null;
-  lastUpdatedAt: string;
-  ohlcData: ReturnType<typeof useDashboard>['ohlcData'];
-  extendOhlc: (hours: number, cex?: string, intervalMin?: number, fiat?: string) => void;
-  allowOhlcExtend: boolean;
+function InsightsView({ dashboard, onRequest, refreshLiveOffers }: {
+  dashboard: ReturnType<typeof useDashboard>;
+  onRequest: Dispatch<SetStateAction<DashboardRequest>>;
+  refreshLiveOffers: (params: MarketRequestParams) => void;
 }) {
   const { filters } = useFilters();
-  const { params, ready } = useMarketRequestParams();
+  const { params } = useMarketRequestParams();
   const { preferredTimezone } = usePreferences();
   const [pastRange, setPastRange] = useState<AnalyticsPastRange | null>(null);
+  const { analyticsOrdersLoading, analyticsCappedLoading, error, extendOhlc } = dashboard;
 
   const handleCustomRangeChange = useCallback((range: { startDate: string; endDate: string } | null) => {
     setPastRange(range ? { ...range, timezone: preferredTimezone } : null);
   }, [preferredTimezone]);
 
+  // useDashboard loads and polls for this request while the tab stays open.
   useEffect(() => {
-    if (!ready) return;
-    loadAnalytics(params, pastRange);
-  }, [params, pastRange, loadAnalytics, ready]);
+    onRequest({ params, pastRange, active: true });
+    return () => onRequest(current => ({ ...current, active: false }));
+  }, [params, pastRange, onRequest]);
 
-  // Same core-data refresh cycle as the Monitor tab: reload live offers and
-  // the offers/OHLC dataset when the CEX or cost preferences change, and keep
-  // them fresh with a 5-minute poll while the tab stays open.
-  useEffect(() => {
-    if (!ready) return;
-    refreshForCex(params);
-    loadCore(params);
-    const interval = setInterval(() => loadCore(params), 5 * 60 * 1000);
-    return () => clearInterval(interval);
-  }, [params, loadCore, refreshForCex, ready]);
+  useEffect(() => refreshLiveOffers(params), [params, refreshLiveOffers]);
 
   return (
     <div className="lg:flex-1 lg:min-h-0 flex flex-col gap-2 sm:gap-3">
@@ -114,29 +92,25 @@ function InsightsView({ pastOrderStats, pastOrderStatsAll, pastOrderStatsNetCapp
 
       <div className="lg:flex-1 bg-surface border border-border rounded-lg p-3 flex flex-col min-h-40 lg:min-h-0">
         <TakerOpportunities
-          stats={pastOrderStats}
-          statsAll={pastOrderStatsAll}
-          statsNetCapped={pastOrderStatsNetCapped}
-          statsAllNetCapped={pastOrderStatsAllNetCapped}
-          statsNetMin={pastOrderStatsNetMin}
-          statsAllNetMin={pastOrderStatsAllNetMin}
-          fastOrders={fastPastProfitableOrders}
-          detailedOrders={detailedPastProfitableOrders}
-          statsLoading={analyticsOverviewLoading}
+          stats={dashboard.pastOrderStats}
+          statsNetCapped={dashboard.pastOrderStatsNetCapped}
+          statsNetMin={dashboard.pastOrderStatsNetMin}
+          fastOrders={dashboard.fastPastProfitableOrders}
+          detailedOrders={dashboard.detailedPastProfitableOrders}
           ordersLoading={analyticsOrdersLoading}
           cappedLoading={analyticsCappedLoading}
           maxFiatLimit={params.maxFiatLimit}
-          onRefreshLive={() => loadCore(params)}
-          lastUpdatedAt={lastUpdatedAt}
-          customRangeLoading={pastRange != null && (analyticsOverviewLoading || analyticsOrdersLoading || analyticsCappedLoading)}
+          onRefreshLive={() => void dashboard.refreshCore()}
+          lastUpdatedAt={dashboard.lastUpdatedAt}
+          customRangeLoading={pastRange != null && (analyticsOrdersLoading || analyticsCappedLoading)}
           onCustomRangeChange={handleCustomRangeChange}
           chart={(extraOffers, includeLiveOffers) => (
             <LazyView view="market chart" label="Loading market chart">
             <OHLCChart
-              data={ohlcData}
+              data={dashboard.ohlcData}
               loadedHours={Number(filters.hours)}
-              allowExtend={allowOhlcExtend}
-			  onNeedMoreData={(hours, intervalMin) => extendOhlc(hours, filters.cex, intervalMin, filters.fiat)}
+              allowExtend={dashboard.initialLoadComplete}
+              onNeedMoreData={(hours, intervalMin) => void extendOhlc(hours, filters.cex, intervalMin, filters.fiat)}
               extraOffers={extraOffers}
               includeContextOffers={includeLiveOffers}
               fitToOffers
@@ -167,33 +141,12 @@ function TradingView() {
 }
 
 function AppShell() {
-  const {
-    pastOffers,
-    pastOrderStats,
-    pastOrderStatsAll,
-    pastOrderStatsNetCapped,
-    pastOrderStatsAllNetCapped,
-    pastOrderStatsNetMin,
-    pastOrderStatsAllNetMin,
-    fastPastProfitableOrders,
-    detailedPastProfitableOrders,
-    ohlcData,
-    lastUpdatedAt,
-    error,
-    analyticsError,
-    loading,
-    analyticsOverviewLoading,
-    analyticsOrdersLoading,
-    analyticsCappedLoading,
-    loadAnalytics,
-    loadCore,
-    extendOhlc,
-    initialLoadComplete,
-  } = useDashboard();
+  const [request, setRequest] = useState<DashboardRequest>({ params: null, pastRange: null, active: false });
+  const dashboard = useDashboard(request);
+  const { pastOffers, loading, lastUpdatedAt } = dashboard;
   const { liveOffers, wssConnected, pollError, refreshForMarket } = useLiveOffers();
-  const { groups } = usePaymentMethodGroups();
+  const groups = usePaymentMethodGroups();
   const { preferredTimezone, hideZeroTrustScore } = usePreferences();
-  const [activeTab, setActiveTab] = useState<Tab>('insights');
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const allOffers = useMemo(() => {
@@ -205,13 +158,20 @@ function AppShell() {
     });
   }, [liveOffers, pastOffers]);
 
+  const views: Record<Tab, ReactNode> = {
+    insights: <InsightsView dashboard={dashboard} onRequest={setRequest} refreshLiveOffers={refreshForMarket} />,
+    statistics: <LazyView view="statistics" label="Loading statistics"><StatisticsView lastUpdatedAt={lastUpdatedAt} /></LazyView>,
+    resources: <LazyView view="resources" label="Loading resources"><ResourcesView /></LazyView>,
+    trading: <TradingView />,
+    takercontroller: <TakerControllerView />,
+    settings: <LazyView view="settings" label="Loading settings"><AppSettingsPage /></LazyView>,
+  };
+
   return (
     <TimezoneProvider timezone={preferredTimezone}>
       <FiltersProvider offers={allOffers} loading={loading} groups={groups} hideZeroTrustScore={hideZeroTrustScore}>
       <div className="min-h-dvh lg:h-dvh flex flex-col overflow-y-auto lg:overflow-hidden bg-bg text-text gap-1 sm:gap-2">
         <Header
-          activeTab={activeTab}
-          onTabChange={setActiveTab}
           onOpenSettings={() => setSettingsOpen(true)}
           wssConnected={wssConnected}
           pollError={pollError}
@@ -220,57 +180,16 @@ function AppShell() {
         {settingsOpen && (
           <ErrorBoundary viewName="settings">
             <Suspense fallback={null}>
-              <SettingsOverlay
-                open
-                onClose={() => setSettingsOpen(false)}
-              />
+              <SettingsOverlay onClose={() => setSettingsOpen(false)} />
             </Suspense>
           </ErrorBoundary>
         )}
 
-        {activeTab === 'takercontroller' && (
-          <TakerControllerView />
-        )}
-
-        {activeTab === 'insights' && (
-          <InsightsView
-            pastOrderStats={pastOrderStats}
-            pastOrderStatsAll={pastOrderStatsAll}
-            pastOrderStatsNetCapped={pastOrderStatsNetCapped}
-            pastOrderStatsAllNetCapped={pastOrderStatsAllNetCapped}
-            pastOrderStatsNetMin={pastOrderStatsNetMin}
-            pastOrderStatsAllNetMin={pastOrderStatsAllNetMin}
-            fastPastProfitableOrders={fastPastProfitableOrders}
-            detailedPastProfitableOrders={detailedPastProfitableOrders}
-            analyticsOverviewLoading={analyticsOverviewLoading}
-            analyticsOrdersLoading={analyticsOrdersLoading}
-            analyticsCappedLoading={analyticsCappedLoading}
-            loadAnalytics={loadAnalytics}
-            loadCore={loadCore}
-            refreshForCex={refreshForMarket}
-            error={error ?? analyticsError}
-            lastUpdatedAt={lastUpdatedAt}
-            ohlcData={ohlcData}
-            extendOhlc={extendOhlc}
-            allowOhlcExtend={initialLoadComplete}
-          />
-        )}
-
-        {activeTab === 'trading' && (
-          <TradingView />
-        )}
-
-        {activeTab === 'statistics' && (
-          <LazyView view="statistics" label="Loading statistics"><StatisticsView lastUpdatedAt={lastUpdatedAt} /></LazyView>
-        )}
-
-        {activeTab === 'resources' && (
-          <LazyView view="resources" label="Loading resources"><ResourcesView /></LazyView>
-        )}
-
-        {activeTab === 'settings' && (
-          <LazyView view="settings" label="Loading settings"><AppSettingsPage /></LazyView>
-        )}
+        <Routes>
+          {/* The key keeps the error screen of one view from staying on the next. */}
+          {visibleTabs().map(({ id, path }) => <Route key={id} path={path} element={<Fragment key={id}>{views[id]}</Fragment>} />)}
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
       </div>
       </FiltersProvider>
     </TimezoneProvider>
@@ -304,7 +223,9 @@ export default function App() {
     <ErrorBoundary viewName="dashboard">
       <PreferencesProvider>
         <AuthProvider>
-          <AuthGate />
+          <HashRouter>
+            <AuthGate />
+          </HashRouter>
         </AuthProvider>
       </PreferencesProvider>
     </ErrorBoundary>

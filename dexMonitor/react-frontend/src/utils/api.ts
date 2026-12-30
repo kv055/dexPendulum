@@ -39,11 +39,10 @@ import type {
   TransactionalRoutingProfile,
   DexPendingLiquidity,
 } from '../types';
-import { fetchResponse, request } from '../api/client';
-import type { ApiJson } from '../api/openapi';
-import type { DexConnectionReport, HodlHodlInstructionMapping } from '../api/takerControllerContract';
-export { apiFetch, apiPost, apiPostWithHeaders } from '../api/client';
-export type { ApiResponseWithHeaders } from '../api/client';
+import { api, dataOf, fetchResponse, request } from '../api/client';
+import type { components } from '../generated/monitor-api';
+
+type Schemas = components['schemas'];
 
 export function fetchTradingAccounts() {
   return request<TradingAccount[]>('/api/trading/accounts');
@@ -223,36 +222,32 @@ export function updateTransactionalLiquiditySettings(payload: {
   });
 }
 
-export interface PreTradeSettings {
-  require_payment_notifications: boolean;
-}
+export type PreTradeSettings = Schemas['PreTradeSettings'];
 
 export function fetchPreTradeSettings() {
-  return request<PreTradeSettings>('/api/taker-controller/pre-trade-settings');
+  return dataOf(api.GET('/api/taker-controller/pre-trade-settings'));
 }
 
-export function updatePreTradeSettings(payload: PreTradeSettings) {
-  return request<PreTradeSettings>('/api/taker-controller/pre-trade-settings', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
-  });
+export function updatePreTradeSettings(body: PreTradeSettings) {
+  return dataOf(api.PUT('/api/taker-controller/pre-trade-settings', { body }));
 }
 
-export interface ManualFiatConfirmResult {
-  status: 'accepted';
-  transaction_id: number;
-  release_enqueued: boolean;
-  operator: string;
-  confirmed_at: string;
-  message: string;
-  previous_status: string;
+const transactionPath = (id: number) => ({ params: { path: { id } } });
+
+export function confirmFiatReceived(id: number, note?: string) {
+  return dataOf(api.POST('/api/taker-controller/transactions/{id}/confirm-fiat-received', { ...transactionPath(id), body: note ? { note } : {} }));
 }
 
-export function confirmFiatReceived(transactionId: number, note?: string) {
-  return request<ManualFiatConfirmResult>(`/api/taker-controller/transactions/${transactionId}/confirm-fiat-received`, {
-    method: 'POST',
-    body: JSON.stringify(note ? { note } : {}),
-  });
+export function fetchTransactionRecovery(id: number) {
+  return dataOf(api.GET('/api/taker-controller/transactions/{id}/recovery', transactionPath(id)));
+}
+
+export function resolveTransactionReview(id: number, body: Schemas['ResolveReviewRequest']) {
+  return dataOf(api.POST('/api/taker-controller/transactions/{id}/resolve-review', { ...transactionPath(id), body }));
+}
+
+export function recordTransactionSettlement(id: number, body: Schemas['SettlementInput']) {
+  return dataOf(api.POST('/api/taker-controller/transactions/{id}/settlement', { ...transactionPath(id), body }));
 }
 
 export function fetchLNDWalletState() {
@@ -326,12 +321,14 @@ export function payMagmaLSPOrder(id: string, feeLimitSat?: number) {
 }
 export function fetchSubmarineSwaps(){return request<SubmarineSwapRecord[]>('/api/taker-controller/lnd/submarine-swaps?limit=20')}
 
+const accountPath = (accountId: number) => ({ params: { path: { id: String(accountId) } } });
+
 export function fetchCexDepositAddresses(accountId: number) {
-  return request<ApiJson<'getApiTradingAccountsIdCexDepositAddresses'>>(`/api/trading/accounts/${accountId}/cex/deposit-addresses`);
+  return dataOf(api.GET('/api/trading/accounts/{id}/cex/deposit-addresses', accountPath(accountId)));
 }
 
 export function fetchCexWithdrawalAddresses(accountId: number) {
-  return request<ApiJson<'getApiTradingAccountsIdCexWithdrawalAddresses'>>(`/api/trading/accounts/${accountId}/cex/withdrawal-addresses`);
+  return dataOf(api.GET('/api/trading/accounts/{id}/cex/withdrawal-addresses', accountPath(accountId)));
 }
 
 export function fetchCexBalances(accountId: number) {
@@ -342,8 +339,8 @@ export function fetchCexHedgePositions(accountId: number) {
   return request<CexHedgePositionsResponse>(`/api/trading/accounts/${accountId}/cex/hedge-positions`);
 }
 
-export function fetchCexSpotTrades(accountId: number, limit = 50) {
-  return request<ApiJson<'getApiTradingAccountsIdCexSpotTrades'>>(`/api/trading/accounts/${accountId}/cex/spot-trades?limit=${limit}`);
+export function fetchCexSpotTrades(accountId: number) {
+  return dataOf(api.GET('/api/trading/accounts/{id}/cex/spot-trades', accountPath(accountId)));
 }
 
 export function fetchPaymentMethods() {
@@ -434,66 +431,33 @@ export function deleteBisqPaymentAccount(id: string) {
 }
 
 export function fetchBisqPaymentAccountMappings() {
-  return request<{ mappings: Array<{
-    id: number;
-    local_account_id: number;
-    payment_method_name: string;
-    currency: string;
-    bisq_payment_account_id: string;
-  }> }>('/api/taker-controller/bisq/payment-account-mappings');
+  return dataOf(api.GET('/api/taker-controller/bisq/payment-account-mappings'));
 }
 
-export function upsertBisqPaymentAccountMapping(payload: {
-  payment_method_name: string;
-  currency: string;
-  bisq_payment_account_id: string;
-  local_account_id?: number;
-}) {
-  return request('/api/taker-controller/bisq/payment-account-mappings', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
-  });
+export function upsertBisqPaymentAccountMapping(body: Schemas['BisqPaymentAccountMappingRequest']) {
+  return dataOf(api.PUT('/api/taker-controller/bisq/payment-account-mappings', { body }));
 }
 
 // --- Per-payment-method DEX connections (proxied to dexTakerController) ---
 
 export function fetchDexConnections() {
-  return request<DexConnectionReport>('/api/taker-controller/payment-methods/dex-connections');
+  return dataOf(api.GET('/api/taker-controller/payment-methods/dex-connections'));
 }
 
-export function upsertHodlHodlInstructionMapping(payload: {
-  payment_method_name: string;
-  hodlhodl_instruction_id: string;
-}) {
-  return request<HodlHodlInstructionMapping>('/api/taker-controller/hodlhodl/payment-instruction-mappings', {
-    method: 'PUT',
-    body: JSON.stringify(payload),
-  });
+export function upsertHodlHodlInstructionMapping(body: Schemas['HodlHodlInstructionMappingRequest']) {
+  return dataOf(api.PUT('/api/taker-controller/hodlhodl/payment-instruction-mappings', { body }));
 }
 
-export function createHodlHodlInstruction(payload: {
-  payment_method_name: string;
-  hodlhodl_payment_method_id: string;
-  name: string;
-  details: string;
-}) {
-  return request<HodlHodlInstructionMapping>('/api/taker-controller/hodlhodl/payment-instructions', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+export function createHodlHodlInstruction(body: Schemas['HodlHodlInstructionCreateRequest']) {
+  return dataOf(api.POST('/api/taker-controller/hodlhodl/payment-instructions', { body }));
 }
 
 export function fetchBisqFundingDestination() {
-  return request<{ destination: { id: number; address: string; is_active: boolean } | null }>(
-    '/api/taker-controller/bisq/funding-destination',
-  );
+  return dataOf(api.GET('/api/taker-controller/bisq/funding-destination'));
 }
 
 export function setBisqFundingDestination(address: string) {
-  return request('/api/taker-controller/bisq/funding-destination', {
-    method: 'PUT',
-    body: JSON.stringify({ address }),
-  });
+  return dataOf(api.PUT('/api/taker-controller/bisq/funding-destination', { body: { address } }));
 }
 
 // --- Bisq1 daemon wallet management ---

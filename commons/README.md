@@ -8,6 +8,7 @@ It is not a standalone service. It is imported by modules such as `dexMonitor`, 
 
 ```text
 commons/
++-- bisqpb/      # Generated Bisq v1 protobuf/gRPC stubs (make bisqpb-generate)
 +-- bitcoin/     # Fee recommendation, mempool/network fetching, and fee prediction
 +-- hedge/       # Hedge configuration, venue modelling, transfer-time estimates, simulations
 +-- prices/      # Live CEX price manager and exchange price feeds

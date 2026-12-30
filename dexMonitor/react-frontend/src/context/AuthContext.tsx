@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { AuthContext, type AuthStatus } from '../hooks/useAuth';
 import {
   authLogin,
@@ -20,6 +21,13 @@ export function AuthProvider({ children }: Props) {
   const [status, setStatus] = useState<AuthStatus>(() => (publicEdition ? 'public' : 'loading'));
   const [username, setUsername] = useState<string | null>(null);
   const [registrationAvailable, setRegistrationAvailable] = useState(false);
+  const queryClient = useQueryClient();
+
+  // Logout or an expired session: by now the dashboard is unmounted, so nothing
+  // of the previous user is left and in-flight requests are aborted.
+  useEffect(() => {
+    if (status === 'anon') queryClient.clear();
+  }, [status, queryClient]);
 
   // Whether first-run registration is still open — only relevant while anonymous.
   const refreshRegistration = useCallback(async () => {

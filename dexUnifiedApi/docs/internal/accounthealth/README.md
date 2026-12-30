@@ -2,4 +2,4 @@
 
 This folder mirrors `internal/accounthealth` source files and links to generated module notes.
 
-- [account_health.md](account_health.md) - package `accounthealth`, 283 lines
+- [account_health.md](account_health.md) - package `accounthealth`, 201 lines

@@ -4,102 +4,64 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/lightningnetwork/lnd/lnrpc"
+	"google.golang.org/grpc"
 )
 
 func TestFindOnChainSendMatchesExactOutput(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v1/transactions" {
-			http.NotFound(w, r)
-			return
+	client := fakeServer{unary: func(_ context.Context, method string, _ any) (any, error) {
+		if method != "GetTransactions" {
+			return nil, unexpected(t, method)
 		}
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"transactions": []map[string]any{
-				{
-					"tx_hash": "other", "amount": "-500",
-					"dest_addresses": []string{"bc1qother"},
-					"output_details": []map[string]any{{"address": "bc1qother", "amount": "500"}},
-				},
-				{
-					"tx_hash": "deadbeef", "amount": "-1000000",
-					"dest_addresses": []string{"bc1qdeposit"},
-					"output_details": []map[string]any{{"address": "bc1qdeposit", "amount": "1000000"}},
-				},
-			},
-		})
-	}))
-	defer server.Close()
-	client := &Client{host: server.URL, httpClient: server.Client()}
+		return &lnrpc.TransactionDetails{Transactions: []*lnrpc.Transaction{
+			{TxHash: "other", Amount: -500, OutputDetails: []*lnrpc.OutputDetail{{Address: "bc1qother", Amount: 500}}},
+			{TxHash: "deadbeef", Amount: -1_000_000, OutputDetails: []*lnrpc.OutputDetail{{Address: "bc1qdeposit", Amount: 1_000_000}}},
+		}}, nil
+	}}.client(t)
 
-	txid, found, err := client.FindOnChainSend(context.Background(), "bc1qdeposit", 1000000)
+	txid, found, err := client.FindOnChainSend(t.Context(), "bc1qdeposit", 1_000_000)
 	if err != nil || !found || txid != "deadbeef" {
 		t.Fatalf("FindOnChainSend = (%q, %v, %v), want (deadbeef, true, nil)", txid, found, err)
 	}
-	if _, found, err := client.FindOnChainSend(context.Background(), "bc1qdeposit", 999999); err != nil || found {
+	if _, found, err := client.FindOnChainSend(t.Context(), "bc1qdeposit", 999_999); err != nil || found {
 		t.Fatalf("wrong amount matched: found=%v err=%v", found, err)
 	}
-	if _, found, err := client.FindOnChainSend(context.Background(), "bc1qmissing", 1000000); err != nil || found {
+	if _, found, err := client.FindOnChainSend(t.Context(), "bc1qmissing", 1_000_000); err != nil || found {
 		t.Fatalf("missing address matched: found=%v err=%v", found, err)
 	}
-	if _, _, err := client.FindOnChainSend(context.Background(), "", 1000000); err == nil {
+	if _, _, err := client.FindOnChainSend(t.Context(), "", 1_000_000); err == nil {
 		t.Fatal("empty address should fail validation")
 	}
 }
 
 func TestLookupLightningPaymentNormalizesHashEncoding(t *testing.T) {
-	hexAB := strings.Repeat("ab", 32)
-	hexCD := strings.Repeat("cd", 32)
-	rawAB, _ := hex.DecodeString(hexAB)
+	hexAB, hexCD := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
+	fake := routerFake{track: func(hash string, stream grpc.ServerStream) error {
+		switch hash {
+		case hexAB:
+			return holdOpen(stream, hash, lnrpc.Payment_SUCCEEDED)
+		case hexCD:
+			return holdOpen(stream, hash, lnrpc.Payment_FAILED)
+		}
+		return paymentNotFound(hash, stream)
+	}}
+	client := fake.client(t)
 	rawCD, _ := hex.DecodeString(hexCD)
-	b64URLAB := base64.URLEncoding.EncodeToString(rawAB)
-	b64URLCD := base64.URLEncoding.EncodeToString(rawCD)
-
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/v2/router/track/") {
-			t.Errorf("unexpected endpoint %s %s (expected /v2/router/track/)", r.Method, r.URL.Path)
-			http.NotFound(w, r)
-			return
+	for _, tc := range []struct{ name, hash, want string }{
+		{"hex", hexAB, "SUCCEEDED"},
+		{"base64", base64.StdEncoding.EncodeToString(rawCD), "FAILED"},
+		{"url base64", base64.URLEncoding.EncodeToString(rawCD), "FAILED"},
+		{"missing", strings.Repeat("ef", 32), ""},
+	} {
+		status, found, err := client.LookupLightningPayment(t.Context(), tc.hash)
+		if err != nil || status != tc.want || found != (tc.want != "") {
+			t.Errorf("%s lookup = (%q, %v, %v), want %q", tc.name, status, found, err, tc.want)
 		}
-		key := strings.TrimPrefix(r.URL.Path, "/v2/router/track/")
-		switch key {
-		case b64URLAB:
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"result": map[string]any{"payment_hash": hexAB, "status": "SUCCEEDED"},
-			})
-		case b64URLCD:
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"result": map[string]any{"payment_hash": hexCD, "status": "FAILED"},
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 5, "message": "payment not found"})
-		}
-	}))
-	defer server.Close()
-	client := &Client{host: server.URL, httpClient: server.Client()}
-
-	// Hex lookup
-	status, found, err := client.LookupLightningPayment(context.Background(), hexAB)
-	if err != nil || !found || status != "SUCCEEDED" {
-		t.Fatalf("hex lookup = (%q, %v, %v), want (SUCCEEDED, true, nil)", status, found, err)
 	}
-	// Standard base64 input lookup
-	status, found, err = client.LookupLightningPayment(context.Background(), base64.StdEncoding.EncodeToString(rawCD))
-	if err != nil || !found || status != "FAILED" {
-		t.Fatalf("base64 lookup = (%q, %v, %v), want (FAILED, true, nil)", status, found, err)
-	}
-	// Missing payment -> NOT_FOUND mapped to found=false, err=nil
-	if _, found, err := client.LookupLightningPayment(context.Background(), strings.Repeat("ef", 32)); err != nil || found {
-		t.Fatalf("missing hash matched: found=%v err=%v", found, err)
-	}
-	if _, _, err := client.LookupLightningPayment(context.Background(), "not-a-hash"); err == nil {
+	if _, _, err := client.LookupLightningPayment(t.Context(), "not-a-hash"); err == nil {
 		t.Fatal("invalid hash should fail validation")
 	}
 }
@@ -107,47 +69,48 @@ func TestLookupLightningPaymentNormalizesHashEncoding(t *testing.T) {
 func TestRelayNeedsUniqueLabeledExternalOutput(t *testing.T) {
 	const label = "dexrelay-test"
 	for _, tc := range []struct {
-		name, net, output, ref string
-		ours, duplicate, want  bool
+		name                          string
+		net, output                   int64
+		ref                           string
+		ours, conflicted, twice, want bool
 	}{
-		{"correct", "-10500", "10000", label, false, false, true},
-		{"wallet debit includes other outputs and fees", "-10000", "3000", label, false, false, false},
-		{"no output details", "-10000", "", label, false, false, false},
-		{"incoming", "10000", "10000", label, false, false, false},
-		{"change", "-11000", "10000", label, true, false, false},
-		{"unrelated previous payment", "-10500", "10000", "other", false, false, false},
-		{"duplicate", "-10500", "10000", label, false, true, false},
+		{name: "correct", net: -10500, output: 10000, ref: label, want: true},
+		{name: "wallet debit includes other outputs and fees", net: -10000, output: 3000, ref: label},
+		{name: "no output details", net: -10000, ref: label},
+		{name: "incoming", net: 10000, output: 10000, ref: label},
+		{name: "change", net: -11000, output: 10000, ref: label, ours: true},
+		{name: "unrelated previous payment", net: -10500, output: 10000, ref: "other"},
+		{name: "conflicted transaction", net: -10500, output: 10000, ref: label, conflicted: true},
+		{name: "duplicate", net: -10500, output: 10000, ref: label, twice: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodPost {
-					var req SendOnChainRequest
-					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Label != label {
-						t.Errorf("missing label: %+v %v", req, err)
+			client := fakeServer{unary: func(_ context.Context, method string, req any) (any, error) {
+				if r, ok := req.(*lnrpc.SendCoinsRequest); ok {
+					if r.Label != label || r.Addr != "bc1qdeposit" || r.Amount != 10000 || r.SatPerVbyte != 2 || r.SendAll || r.SpendUnconfirmed {
+						t.Errorf("send request = %v", r)
 					}
-					_ = json.NewEncoder(w).Encode(map[string]string{"txid": "new"})
-					return
+					return &lnrpc.SendCoinsResponse{Txid: "new"}, nil
 				}
-				tx := map[string]any{"tx_hash": "new", "amount": tc.net, "label": tc.ref, "dest_addresses": []string{"bc1qdeposit", "bc1qother"}}
-				if tc.output != "" {
-					tx["output_details"] = []map[string]any{{"output_index": "0", "address": "bc1qdeposit", "amount": tc.output, "is_our_address": tc.ours}, {"output_index": "1", "address": "bc1qother", "amount": "6500"}}
+				tx := &lnrpc.Transaction{TxHash: "new", Amount: tc.net, Label: tc.ref}
+				if tc.conflicted {
+					tx.NumConfirmations = -1
 				}
-				txs := []map[string]any{tx}
-				if tc.duplicate {
+				if tc.output != 0 {
+					tx.OutputDetails = []*lnrpc.OutputDetail{{Address: "bc1qdeposit", Amount: tc.output, IsOurAddress: tc.ours}, {OutputIndex: 1, Address: "bc1qother", Amount: 6500}}
+				}
+				txs := []*lnrpc.Transaction{tx}
+				if tc.twice {
 					txs = append(txs, tx)
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"transactions": txs})
-			}))
-			defer server.Close()
-			client := &Client{host: server.URL, httpClient: server.Client()}
-			ctx := context.Background()
+				return &lnrpc.TransactionDetails{Transactions: txs}, nil
+			}}.client(t)
 			if tc.want {
-				if _, err := client.SendOnChainWithLabel(ctx, "bc1qdeposit", 10000, 2, label); err != nil {
-					t.Fatal(err)
+				if id, err := client.SendOnChainWithLabel(t.Context(), "bc1qdeposit", 10000, 2, label); err != nil || id != "new" {
+					t.Fatal(id, err)
 				}
 			}
-			id, found, err := client.FindLabeledSend(ctx, "bc1qdeposit", 10000, label)
-			if found != tc.want || (found && id != "new") || (err != nil) != tc.duplicate {
+			id, found, err := client.FindLabeledSend(t.Context(), "bc1qdeposit", 10000, label)
+			if found != tc.want || (found && id != "new") || (err != nil) != tc.twice {
 				t.Fatalf("id=%q found=%v err=%v", id, found, err)
 			}
 		})

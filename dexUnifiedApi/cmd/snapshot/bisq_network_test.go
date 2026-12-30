@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	bisqgrpc "dexunifiedapi/bisq_grpc/go"
+	"commons/bisqpb"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -13,16 +13,18 @@ import (
 )
 
 type fakeWalletsClient struct {
-	reply *bisqgrpc.GetNetworkStatusReply
+	bisqpb.WalletsClient // the snapshot only calls GetNetworkStatus
+
+	reply *bisqpb.GetNetworkStatusReply
 	err   error
 }
 
-func (f fakeWalletsClient) GetNetworkStatus(context.Context, *bisqgrpc.GetNetworkStatusRequest, ...grpc.CallOption) (*bisqgrpc.GetNetworkStatusReply, error) {
+func (f fakeWalletsClient) GetNetworkStatus(context.Context, *bisqpb.GetNetworkStatusRequest, ...grpc.CallOption) (*bisqpb.GetNetworkStatusReply, error) {
 	return f.reply, f.err
 }
 
 func TestQueryBisqNetworkStatusMapsReply(t *testing.T) {
-	got := queryBisqNetworkStatus(context.Background(), fakeWalletsClient{reply: &bisqgrpc.GetNetworkStatusReply{
+	got := queryBisqNetworkStatus(context.Background(), fakeWalletsClient{reply: &bisqpb.GetNetworkStatusReply{
 		P2PPeers:               9,
 		P2PBootstrapped:        true,
 		P2PLastMessageAgeMs:    4200,

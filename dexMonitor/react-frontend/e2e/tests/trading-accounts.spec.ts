@@ -2,7 +2,7 @@ import type { Page } from '@playwright/test';
 import { test, expect, gotoAndWaitForData } from '../fixtures/base-fixture';
 
 async function openTradingAccounts(page: Page) {
-  await page.getByRole('button', { name: 'Trading Accounts', exact: true }).click();
+  await page.getByRole('link', { name: 'Trading Accounts', exact: true }).click();
   const panel = page.getByTestId('trading-accounts-panel');
   await expect(panel).toBeVisible();
   return panel;
@@ -10,7 +10,7 @@ async function openTradingAccounts(page: Page) {
 
 async function openBisqPaymentAccountCreator(page: Page) {
   const panel = await openTradingAccounts(page);
-  await panel.getByRole('button', { name: /^Trading/ }).click();
+  await panel.getByRole('tab', { name: /^Trading/ }).click();
   const detail = panel.getByTestId('account-detail-pane').filter({ visible: true });
   await expect(detail).toContainText('Bisq');
   await detail.getByTestId('account-detail-tab-methods').click();
@@ -34,7 +34,7 @@ test.describe('TradingAccounts', () => {
     const panel = await openTradingAccounts(page);
     const detailPane = panel.getByTestId('account-detail-pane').filter({ visible: true });
 
-    await panel.getByRole('button', { name: /^Trading/ }).click();
+    await panel.getByRole('tab', { name: /^Trading/ }).click();
     await expect(detailPane).toContainText('Bisq');
     await expect(panel.getByText('0 TOTP', { exact: true })).toHaveCount(0);
     await expect(panel.getByText('0 Passkeys', { exact: true })).toHaveCount(0);
@@ -45,7 +45,7 @@ test.describe('TradingAccounts', () => {
     await expect(detailPane).toContainText('BTC 0.245');
     await expect(panel).toHaveScreenshot('trading-accounts-trading-desktop.png');
 
-    await panel.getByRole('button', { name: /^Communication/ }).click();
+    await panel.getByRole('tab', { name: /^Communication/ }).click();
     await expect(panel.getByRole('heading', { name: 'Telegram bot', exact: true })).toBeVisible();
   });
 

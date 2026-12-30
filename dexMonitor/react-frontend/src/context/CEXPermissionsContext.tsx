@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useMemo, type ReactNode } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CEXPermissionsContext,
   type CEXPermissionExchange,
@@ -6,73 +7,48 @@ import {
 } from '../hooks/useCEXPermissions';
 import { apiFetch } from '../api/client';
 
-interface Props {
-  children: ReactNode;
-}
+const QUERY_KEY = ['cex-permissions'];
+const NO_EXCHANGES: CEXPermissionExchange[] = [];
 
-interface CEXPermissionsResponse {
-  exchanges: CEXPermissionExchange[];
-}
-
-export function CEXPermissionsProvider({ children }: Props) {
-  const [exchanges, setExchanges] = useState<CEXPermissionExchange[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
-  const [revision, setRevision] = useState(0);
-  const [updating, setUpdating] = useState<string | null>(null);
-  const reload = useCallback(() => {
-    setLoading(true);
-    setError(null);
-    setReloadKey(value => value + 1);
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    apiFetch<CEXPermissionsResponse>('/api/cex_permissions')
-      .then(response => {
-        if (cancelled) return;
-        setExchanges(response.exchanges ?? []);
-        setError(null);
-        setRevision(value => value + 1);
-      })
-      .catch(reason => {
-        if (cancelled) return;
-        setError(reason instanceof Error ? reason.message : String(reason));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [reloadKey]);
-
-  const updatePolicy = useCallback(async (exchange: string, policy: CEXPolicy) => {
-    setUpdating(exchange);
-    setError(null);
-    try {
-      const payload: Record<string, unknown> = {
-        spot_enabled: policy.spot_enabled,
-        hedge_enabled: policy.hedge_enabled,
-      };
-      if (policy.hedge_instrument !== undefined) {
-        payload.hedge_instrument = policy.hedge_instrument;
-      }
-      const updated = await apiFetch<CEXPermissionExchange>(`/api/cex_permissions/${encodeURIComponent(exchange)}`, {
+export function CEXPermissionsProvider({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient();
+  const {
+    data: exchanges = NO_EXCHANGES,
+    // Changes with every load and every saved policy, so routes get priced again.
+    dataUpdatedAt: revision,
+    isFetching: loading,
+    error: loadError,
+    refetch,
+  } = useQuery({
+    queryKey: QUERY_KEY,
+    queryFn: async () => (await apiFetch<{ exchanges?: CEXPermissionExchange[] }>('/api/cex_permissions')).exchanges ?? [],
+  });
+  const { mutateAsync, isPending, variables, error: updateError, reset } = useMutation({
+    mutationFn: ({ exchange, policy }: { exchange: string; policy: CEXPolicy }) =>
+      apiFetch<CEXPermissionExchange>(`/api/cex_permissions/${encodeURIComponent(exchange)}`, {
         method: 'PUT',
-        body: JSON.stringify(payload),
-      });
-      setExchanges(current => current.map(item => item.exchange === exchange ? updated : item));
-      setRevision(value => value + 1);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
-      throw reason;
-    } finally {
-      setUpdating(null);
-    }
-  }, []);
+        body: JSON.stringify({
+          spot_enabled: policy.spot_enabled,
+          hedge_enabled: policy.hedge_enabled,
+          hedge_instrument: policy.hedge_instrument,
+        }),
+      }),
+    onSuccess: (updated, { exchange }) => {
+      queryClient.setQueryData<CEXPermissionExchange[]>(QUERY_KEY, current =>
+        current?.map(item => item.exchange === exchange ? updated : item));
+    },
+  });
 
+  const reload = useCallback(() => {
+    reset();
+    void refetch();
+  }, [reset, refetch]);
+  const updatePolicy = useCallback(async (exchange: string, policy: CEXPolicy) => {
+    await mutateAsync({ exchange, policy });
+  }, [mutateAsync]);
+
+  const error = loading || isPending ? null : (updateError ?? loadError)?.message ?? null;
+  const updating = isPending ? variables.exchange : null;
   const value = useMemo(() => ({
     exchanges,
     loading,

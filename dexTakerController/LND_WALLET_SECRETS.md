@@ -6,7 +6,7 @@ For a **new** LND wallet you do not need to configure anything by hand. taker-co
 
 On first startup, when LND reports `NON_EXISTING`, taker-controller calls LND's `GenSeed` API, commits that aezeed with `InitWallet`, and stores the 24-word phrase in `seeds.seed_phrase`. You do not generate or paste the seed yourself.
 
-The supervisor retries transient failures (database or LND still starting) forever. Permanent misconfigurations — missing `LND_HOST` / `LND_TLS_CERT_PATH` / `LND_MACAROON_PATH` or an invalid seed import file — stop the loop and surface through the startup diagnostics until fixed.
+The supervisor retries transient failures (database or LND still starting) forever. Permanent misconfigurations — missing `LND_HOST` / `LND_TLS_CERT_PATH` / `LND_MACAROON_PATH`, an `LND_HOST` that does not name one gRPC endpoint, or an invalid seed import file — stop the loop and surface through the startup diagnostics until fixed.
 
 ## Restore an existing wallet
 
@@ -69,7 +69,7 @@ Mounted `LND_SEED_MNEMONIC_FILE` may still be used once to import aezeed into `s
 
 ## Lightning static channel backups (SCB)
 
-SCB is **not** a file on disk in this stack. LND returns an encrypted backup blob via its REST API; taker-controller saves it in Postgres.
+SCB is **not** a file on disk in this stack. LND returns an encrypted backup blob via its gRPC API; taker-controller saves it in Postgres.
 
 | Step | What happens |
 |------|----------------|

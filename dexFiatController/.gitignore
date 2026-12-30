@@ -30,7 +30,6 @@ go.work.sum
 .env.hash
 
 # Built binaries
-totp-api
 dexFiatController
 
 # Editor/IDE

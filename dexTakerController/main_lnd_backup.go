@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"strings"
 	"time"
@@ -106,11 +107,7 @@ func runLNDChannelBackupSubscription(ctx context.Context, repo lndChannelBackupR
 	if client == nil {
 		return
 	}
-	backoff := 5 * time.Second
-	for {
-		if ctx.Err() != nil {
-			return
-		}
+	_, _ = retryUntilReady(ctx, "warning: LND channel backup subscription ended", 5*time.Second, func() (struct{}, error) {
 		err := client.SubscribeChannelBackups(ctx, func(raw []byte, channelCount int) {
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancel()
@@ -118,24 +115,11 @@ func runLNDChannelBackupSubscription(ctx context.Context, repo lndChannelBackupR
 				log.Printf("warning: event-driven LND channel backup persist failed: %v", saveErr)
 			}
 		})
-		if ctx.Err() != nil {
-			return
+		if err == nil {
+			err = errors.New("stream closed")
 		}
-		log.Printf("warning: LND channel backup subscription ended (%v); reconnecting in %s", err, backoff)
-		timer := time.NewTimer(backoff)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-		if backoff < 30*time.Second {
-			backoff *= 2
-			if backoff > 30*time.Second {
-				backoff = 30 * time.Second
-			}
-		}
-	}
+		return struct{}{}, err
+	})
 }
 
 func runPeriodicLNDChannelBackup(ctx context.Context, interval time.Duration, repo lndChannelBackupRepository, client *lnd.Client, accountID int64) {

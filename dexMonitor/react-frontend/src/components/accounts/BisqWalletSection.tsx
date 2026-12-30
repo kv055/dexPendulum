@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { errorMessage } from '../../api/client';
+import { useAction, useLatest } from '../../shared/queryClient';
 import {
   fetchBisqWalletAddresses,
   fetchBisqWalletBalances,
@@ -51,54 +54,48 @@ function CopyButton({ value, title }: { value: string; title: string }) {
   );
 }
 
-type WalletData = {
+const WALLET_KEY = ['bisq-wallet'];
+
+interface WalletData {
   balances: BisqWalletBalances | null;
   addresses: BisqWalletAddress[];
   transactions: BisqWalletTransaction[];
-};
+  /** Undefined when the funding destination could not be read, so the shown one is kept. */
+  designated?: string | null;
+  error: string | null;
+}
 
-type WalletLoad = { data: WalletData; error: string | null; designated?: string | null };
-
-// fetchWalletData loads the four wallet views. A failed view keeps its empty
-// value, and the first failure becomes the error. designated is undefined when
-// the funding destination could not be read, so the shown one is kept.
-async function fetchWalletData(): Promise<WalletLoad> {
-  const next: WalletData = { balances: null, addresses: [], transactions: [] };
+// Loads the four wallet views. A failed view keeps its empty value, and the
+// first failure becomes the error.
+async function fetchWalletData(): Promise<WalletData> {
   const [balances, addresses, transactions, destination] = await Promise.allSettled([
     fetchBisqWalletBalances(),
     fetchBisqWalletAddresses(),
     fetchBisqWalletTransactions(),
     fetchBisqFundingDestination(),
   ] as const);
-  let firstError: string | null = null;
-  if (balances.status === 'fulfilled') {
-    next.balances = balances.value;
-  } else {
-    firstError = balances.reason instanceof Error ? balances.reason.message : String(balances.reason);
-  }
-  if (addresses.status === 'fulfilled') {
-    next.addresses = addresses.value.addresses;
-  } else if (!firstError) {
-    firstError = addresses.reason instanceof Error ? addresses.reason.message : String(addresses.reason);
-  }
-  if (transactions.status === 'fulfilled') {
-    next.transactions = transactions.value.transactions;
-  } else if (!firstError) {
-    firstError = transactions.reason instanceof Error ? transactions.reason.message : String(transactions.reason);
-  }
+  const failed = [balances, addresses, transactions].find(view => view.status === 'rejected');
   return {
-    data: next,
-    error: firstError,
+    balances: balances.status === 'fulfilled' ? balances.value : null,
+    addresses: addresses.status === 'fulfilled' ? addresses.value.addresses : [],
+    transactions: transactions.status === 'fulfilled' ? transactions.value.transactions : [],
     designated: destination.status === 'fulfilled' ? destination.value.destination?.address ?? null : undefined,
+    error: failed ? errorMessage(failed.reason) : null,
   };
 }
 
+const NO_DATA: WalletData = { balances: null, addresses: [], transactions: [], error: null };
+
 function BisqWalletPanel() {
-  const [data, setData] = useState<WalletData>({ balances: null, addresses: [], transactions: [] });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [designated, setDesignated] = useState<string | null>(null);
-  const [designating, setDesignating] = useState<string | null>(null);
+  const queryClient = useQueryClient();
+  const { data = NO_DATA, isFetching: loading, refetch } = useQuery({ queryKey: WALLET_KEY, queryFn: fetchWalletData });
+  const designated = useLatest(data.designated);
+  const designate = useAction();
+  const error = loading ? null : (designate.error && errorMessage(designate.error)) ?? data.error;
+  const load = () => {
+    designate.reset();
+    void refetch();
+  };
 
   // Withdrawal form state: edit → review → done.
   const [step, setStep] = useState<'edit' | 'review' | 'done'>('edit');
@@ -106,54 +103,26 @@ function BisqWalletPanel() {
   const [amount, setAmount] = useState('');
   const [feeRate, setFeeRate] = useState('');
   const [memo, setMemo] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [withdrawError, setWithdrawError] = useState<string | null>(null);
+  const withdrawal = useAction();
+  const submitting = withdrawal.busy;
+  const withdrawError = withdrawal.error && errorMessage(withdrawal.error);
   const [sentTx, setSentTx] = useState<BisqWalletTransaction | null>(null);
-
-  const apply = useCallback((r: WalletLoad) => {
-    if (r.designated !== undefined) setDesignated(r.designated);
-    setData(r.data);
-    setError(r.error);
-    setLoading(false);
-  }, []);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    apply(await fetchWalletData());
-  }, [apply]);
-
-  // Initial load; loading already starts true, so the effect only sets state
-  // once the requests settle.
-  useEffect(() => {
-    let active = true;
-    void fetchWalletData().then(r => { if (active) apply(r); });
-    return () => { active = false; };
-  }, [apply]);
 
   const amountValid = /^\d*(\.\d{1,8})?$/.test(amount.trim()) && Number(amount) > 0;
   const addressValid = address.trim().length >= 20;
   const canReview = addressValid && amountValid && /^[1-9]\d*$/.test(feeRate.trim());
 
-  const submitWithdrawal = async () => {
-    setSubmitting(true);
-    setWithdrawError(null);
-    try {
-      const response = await withdrawBisqWallet({
-        address: address.trim(),
-        amount_btc: amount.trim(),
-        tx_fee_rate: feeRate.trim(),
-        memo: memo.trim() || undefined,
-      });
-      setSentTx(response.transaction);
-      setStep('done');
-      void load();
-    } catch (err) {
-      setWithdrawError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  const submitWithdrawal = () => withdrawal.run(async () => {
+    const response = await withdrawBisqWallet({
+      address: address.trim(),
+      amount_btc: amount.trim(),
+      tx_fee_rate: feeRate.trim(),
+      memo: memo.trim() || undefined,
+    });
+    setSentTx(response.transaction);
+    setStep('done');
+    void refetch();
+  });
 
   const resetForm = () => {
     setStep('edit');
@@ -161,7 +130,7 @@ function BisqWalletPanel() {
     setAmount('');
     setFeeRate('');
     setMemo('');
-    setWithdrawError(null);
+    withdrawal.reset();
     setSentTx(null);
   };
 
@@ -169,11 +138,11 @@ function BisqWalletPanel() {
     <div className="grid gap-2">
       <div className="flex items-center justify-between">
         <span className="text-[0.65rem] uppercase tracking-wider text-muted">Balances</span>
-        <button type="button" className={buttonCls} onClick={() => void load()} disabled={loading}>
+        <button type="button" className={buttonCls} onClick={load} disabled={loading}>
           Refresh
         </button>
       </div>
-      <SectionState loading={loading} error={error} emptyMessage="No wallet data." hasData={!!(data.balances?.btc || data.balances?.bsq || data.addresses.length)} onRetry={() => void load()} />
+      <SectionState loading={loading} error={error} emptyMessage="No wallet data." hasData={!!(data.balances?.btc || data.balances?.bsq || data.addresses.length)} onRetry={load} />
       {data.balances?.btc ? (
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           {[
@@ -210,16 +179,13 @@ function BisqWalletPanel() {
                 <button
                   type="button"
                   className={buttonCls}
-                  disabled={designating === a.address}
-                  onClick={() => {
-                    setDesignating(a.address);
-                    void setBisqFundingDestination(a.address)
-                      .then(() => setDesignated(a.address))
-                      .catch(err => setError(err instanceof Error ? err.message : String(err)))
-                      .finally(() => setDesignating(null));
-                  }}
+                  disabled={designate.busyKey === a.address}
+                  onClick={() => designate.run(async () => {
+                    await setBisqFundingDestination(a.address);
+                    queryClient.setQueryData<WalletData>(WALLET_KEY, prev => prev && { ...prev, designated: a.address });
+                  }, a.address)}
                 >
-                  {designating === a.address ? 'Saving…' : 'Use for CEX funding'}
+                  {designate.busyKey === a.address ? 'Saving…' : 'Use for CEX funding'}
                 </button>
               )}
               {!a.is_address_unused ? (
@@ -278,7 +244,7 @@ function BisqWalletPanel() {
             <button type="button" className={buttonCls} onClick={resetForm} disabled={submitting}>
               Cancel
             </button>
-            <button type="button" className={dangerButtonCls} onClick={() => void submitWithdrawal()} disabled={submitting}>
+            <button type="button" className={dangerButtonCls} onClick={submitWithdrawal} disabled={submitting}>
               {submitting ? 'Sending…' : 'Send now'}
             </button>
           </div>

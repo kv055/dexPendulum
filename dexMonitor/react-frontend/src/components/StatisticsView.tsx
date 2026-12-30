@@ -118,7 +118,7 @@ function durationBoundsFromPoints(points: OfferLifecyclePremiumPoint[]) {
 }
 
 export function StatisticsView({ lastUpdatedAt = '' }: { lastUpdatedAt?: string }) {
-  const { params, ready } = useMarketRequestParams();
+  const { params } = useMarketRequestParams();
   const {
     filters,
     setFilters,
@@ -127,7 +127,6 @@ export function StatisticsView({ lastUpdatedAt = '' }: { lastUpdatedAt?: string 
     linkedPaymentMethods,
     linkedPaymentMethodOptions,
   } = useFilters();
-  const { data, loading, error, builtAt, load } = useStatistics();
   const [mode, setMode] = useState<StatisticsMode>('shared');
   const [scatterDimension, setScatterDimension] = useState<PremiumScatterDimension>('lifecycle');
   const { timezone } = useTimezone();
@@ -158,46 +157,6 @@ export function StatisticsView({ lastUpdatedAt = '' }: { lastUpdatedAt?: string 
       exchanges: Object.keys(counts).sort((a, b) => a.localeCompare(b, 'de')),
     };
   }, [offers, directionFilter]);
-
-  const pastExchangeFilter = useMemo(
-    () => exchangeFilterFromPoints(data?.past.offer_lifecycle_points ?? [], directionFilter),
-    [data?.past.offer_lifecycle_points, directionFilter],
-  );
-
-  const railExchangeFilter = useMemo(() => {
-    if (mode === 'live') return liveExchangeFilter;
-    if (mode === 'past') return pastExchangeFilter;
-    const counts = { ...liveExchangeFilter.counts };
-    for (const [exchange, count] of Object.entries(pastExchangeFilter.counts)) {
-      counts[exchange] = (counts[exchange] ?? 0) + count;
-    }
-    return {
-      counts,
-      exchanges: Object.keys(counts).sort((a, b) => a.localeCompare(b, 'de')),
-    };
-  }, [mode, liveExchangeFilter, pastExchangeFilter]);
-
-  const durationSourcePoints = useMemo<OfferLifecyclePremiumPoint[]>(() => {
-    if (!data) return [];
-    if (mode === 'live') return data.live.offer_lifecycle_points ?? [];
-    if (mode === 'past') return data.past.offer_lifecycle_points ?? [];
-    return [...(data.live.offer_lifecycle_points ?? []), ...(data.past.offer_lifecycle_points ?? [])];
-  }, [data, mode]);
-
-  const durationBounds = useMemo(() => durationBoundsFromPoints(durationSourcePoints), [durationSourcePoints]);
-  const durationBoundsKey = durationBounds.hasData
-    ? `${durationBounds.min}:${durationBounds.max}`
-    : 'none';
-  const durationRange = useMemo<[number, number] | null>(() => {
-    if (!durationBounds.hasData) return null;
-    if (durationSelection?.key === durationBoundsKey) {
-      const [lo, hi] = durationSelection.range;
-      const clampedLo = Math.max(durationBounds.min, Math.min(lo, durationBounds.max));
-      const clampedHi = Math.max(clampedLo, Math.min(hi, durationBounds.max));
-      return [clampedLo, clampedHi];
-    }
-    return [durationBounds.min, durationBounds.max];
-  }, [durationBounds, durationBoundsKey, durationSelection]);
 
   const customDateMax = dateInputValue(referenceNow);
   const changeTimeframe = useCallback((timeframe: string) => {
@@ -267,14 +226,47 @@ export function StatisticsView({ lastUpdatedAt = '' }: { lastUpdatedAt?: string 
   ]);
   const debouncedOfferFilters = useDebouncedValue(offerFilters, 200);
 
-  useEffect(() => {
-    if (!ready) return;
-    load(statsParams, debouncedOfferFilters);
-  }, [statsParams, debouncedOfferFilters, load, ready]);
+  const { data, loading, error, builtAt, refresh } = useStatistics(statsParams, debouncedOfferFilters);
 
-  const handleRefresh = useCallback(() => {
-    void load(statsParams, { ...offerFilters, refresh: true });
-  }, [load, statsParams, offerFilters]);
+  const pastExchangeFilter = useMemo(
+    () => exchangeFilterFromPoints(data?.past.offer_lifecycle_points ?? [], directionFilter),
+    [data?.past.offer_lifecycle_points, directionFilter],
+  );
+
+  const railExchangeFilter = useMemo(() => {
+    if (mode === 'live') return liveExchangeFilter;
+    if (mode === 'past') return pastExchangeFilter;
+    const counts = { ...liveExchangeFilter.counts };
+    for (const [exchange, count] of Object.entries(pastExchangeFilter.counts)) {
+      counts[exchange] = (counts[exchange] ?? 0) + count;
+    }
+    return {
+      counts,
+      exchanges: Object.keys(counts).sort((a, b) => a.localeCompare(b, 'de')),
+    };
+  }, [mode, liveExchangeFilter, pastExchangeFilter]);
+
+  const durationSourcePoints = useMemo<OfferLifecyclePremiumPoint[]>(() => {
+    if (!data) return [];
+    if (mode === 'live') return data.live.offer_lifecycle_points ?? [];
+    if (mode === 'past') return data.past.offer_lifecycle_points ?? [];
+    return [...(data.live.offer_lifecycle_points ?? []), ...(data.past.offer_lifecycle_points ?? [])];
+  }, [data, mode]);
+
+  const durationBounds = useMemo(() => durationBoundsFromPoints(durationSourcePoints), [durationSourcePoints]);
+  const durationBoundsKey = durationBounds.hasData
+    ? `${durationBounds.min}:${durationBounds.max}`
+    : 'none';
+  const durationRange = useMemo<[number, number] | null>(() => {
+    if (!durationBounds.hasData) return null;
+    if (durationSelection?.key === durationBoundsKey) {
+      const [lo, hi] = durationSelection.range;
+      const clampedLo = Math.max(durationBounds.min, Math.min(lo, durationBounds.max));
+      const clampedHi = Math.max(clampedLo, Math.min(hi, durationBounds.max));
+      return [clampedLo, clampedHi];
+    }
+    return [durationBounds.min, durationBounds.max];
+  }, [durationBounds, durationBoundsKey, durationSelection]);
 
   const changeDirectionFilter = useCallback((value: DirectionFilter) => {
     setFilters({ direction: value === 'both' ? '' : value });
@@ -446,7 +438,7 @@ export function StatisticsView({ lastUpdatedAt = '' }: { lastUpdatedAt?: string 
             onToggleExchange={toggleExchangeFilter}
             onEnableAllExchanges={() => applyDisabledExchanges([])}
             onDisableAllExchanges={() => applyDisabledExchanges([...railExchangeFilter.exchanges])}
-            onRefresh={handleRefresh}
+            onRefresh={() => void refresh(offerFilters)}
             lastUpdatedAt={statsUpdatedAt}
             premium={mode === 'past' ? (
               <PremiumSelect

@@ -79,11 +79,6 @@ services:
       context: .
       dockerfile: dexUnifiedApi/Dockerfile.backup
 
-  # totp-api:
-  #   build:
-  #     context: ./dexFiatController/services/totp-api
-  #     dockerfile: Dockerfile
-
   # Live docs preview: mounts the source tree, so it is dev-only.
   # docs:
   #   logging:

@@ -23,13 +23,8 @@ func lockProbeFiles() fstest.MapFS {
 func openLockProbe(t *testing.T) *dbutil.DB {
 	t.Helper()
 	db := testdb.OpenUninitialized(t)
-	for _, stmt := range []string{
-		`CREATE TABLE lock_probe (id INTEGER)`,
-		`CREATE TABLE lock_probe_migrations (filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
-	} {
-		if _, err := db.Exec(stmt); err != nil {
-			t.Fatalf("prepare lock probe: %v", err)
-		}
+	if _, err := db.Exec(`CREATE TABLE lock_probe (id INTEGER)`); err != nil {
+		t.Fatalf("prepare lock probe: %v", err)
 	}
 	return db
 }
@@ -50,7 +45,7 @@ func holdProbeLock(t *testing.T, db *dbutil.DB) (release func()) {
 
 func probeState(t *testing.T, db *dbutil.DB) (recorded, columns int) {
 	t.Helper()
-	if err := db.QueryRow(`SELECT count(*) FROM lock_probe_migrations`).Scan(&recorded); err != nil {
+	if err := db.QueryRow(`SELECT count(*) FROM migration_migrations WHERE filename LIKE '%lock_probe%'`).Scan(&recorded); err != nil {
 		t.Fatalf("count recorded migrations: %v", err)
 	}
 	if err := db.QueryRow(`SELECT count(*) FROM information_schema.columns WHERE table_name = 'lock_probe' AND column_name = 'extra'`).Scan(&columns); err != nil {
@@ -68,7 +63,7 @@ func TestMigrationLockWaitIsBounded(t *testing.T) {
 
 	const attempts = 3
 	start := time.Now()
-	err := dbutil.ApplyDirWithLockRetry(db, lockProbeFiles(), "migrations", "lock_probe_migrations",
+	err := dbutil.ApplyFilesWithLockRetry(db, lockProbeFiles(),
 		lockProbeTimeout, attempts, 10*time.Millisecond)
 	elapsed := time.Since(start)
 
@@ -95,7 +90,7 @@ func TestMigrationRetriesTransientLock(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- dbutil.ApplyDirWithLockRetry(db, lockProbeFiles(), "migrations", "lock_probe_migrations",
+		done <- dbutil.ApplyFilesWithLockRetry(db, lockProbeFiles(),
 			lockProbeTimeout, 100, 10*time.Millisecond)
 	}()
 	time.Sleep(3 * lockProbeTimeout)

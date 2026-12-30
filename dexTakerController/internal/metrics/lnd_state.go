@@ -8,14 +8,14 @@ import (
 )
 
 // LNDWalletState is a one-hot gauge of the last wallet state LND reported via
-// /v1/state (NON_EXISTING, LOCKED, UNLOCKED, RPC_ACTIVE, SERVER_ACTIVE, ...).
+// its State service (NON_EXISTING, LOCKED, UNLOCKED, RPC_ACTIVE, SERVER_ACTIVE, ...).
 // It is updated on every state poll, including during wallet bootstrap, so a
 // Grafana alert on dex_lnd_wallet_state{state="LOCKED"} == 1 fires even when
 // the wallet client never finished initializing.
 var LNDWalletState = prometheus.NewGaugeVec(
 	prometheus.GaugeOpts{
 		Name: "dex_lnd_wallet_state",
-		Help: "1 for the wallet state LND last reported via /v1/state (one-hot by state label), 0 for previously seen states.",
+		Help: "1 for the wallet state LND last reported (one-hot by state label), 0 for previously seen states.",
 	},
 	[]string{"state"},
 )

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useReducer, useState, useMemo, type ReactNode } from 'react';
+import { useCallback, useReducer, useState, useMemo, type ReactNode } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import type { Filters, Offer, PaymentMethodGroup, TradeMode } from '../types';
 import { FiltersContext, type ChartScope, type LinkedPaymentMethodOption } from '../hooks/useFilters';
 
@@ -9,7 +10,7 @@ interface ChartScopeVisibility {
 import { INITIAL_FILTERS, filtersReducer } from './filtersState';
 import { getRefPrice, hasZeroTrustScore, isOfferLive } from '../utils/offerAccess';
 import { applyOfferFilters, countOffersByPaymentMethod } from '../features/insights/filterOffers';
-import { fetchPaymentMethods } from '../utils/api';
+import { paymentMethodsQuery } from '../shared/queries';
 import { useOptionalCEXPermissions } from '../hooks/useCEXPermissions';
 import { hasEffectiveHedgeVenue } from '../utils/routeAvailability';
 import type { PriceLevel } from '../utils/priceLevels';
@@ -29,8 +30,6 @@ export function FiltersProvider({ offers, loading, groups, hideZeroTrustScore, c
   const [selectedOfferKey, setSelectedOfferKey] = useState<string | null>(null);
   const [hoveredOhlcTime, setHoveredOhlcTime] = useState<number | null>(null);
   const [selectedPriceLevel, setSelectedPriceLevel] = useState<PriceLevel | null>(null);
-  const [linkedPaymentMethods, setLinkedPaymentMethods] = useState<Set<string> | null>(null);
-  const [linkedPaymentMethodOptions, setLinkedPaymentMethodOptions] = useState<LinkedPaymentMethodOption[] | null>(null);
   const [tradeModeChoice, setTradeMode] = useState<TradeMode | null>(null);
   const hedgeVenueAvailable = hasEffectiveHedgeVenue(useOptionalCEXPermissions()?.exchanges ?? []);
   // Without a hedge venue there is no hedgefull route (its net premium is 0),
@@ -39,27 +38,15 @@ export function FiltersProvider({ offers, loading, groups, hideZeroTrustScore, c
     ? tradeModeChoice ?? 'hedgefull_single_collateral'
     : 'hedgeless_double_collateral';
 
-  useEffect(() => {
-    let cancelled = false;
-    void fetchPaymentMethods()
-      .then(({ payment_methods }) => {
-        if (!cancelled) {
-          const linked = payment_methods
-            .filter(method => method.is_linked)
-            .map(method => ({ name: method.name, aliases: method.alias_list, category: method.category }));
-          setLinkedPaymentMethodOptions(linked);
-          setLinkedPaymentMethods(new Set(linked.flatMap(method => [method.name, ...method.aliases])));
-        }
-      })
-      .catch(() => {
-        // Keep all methods visible if the catalog cannot be loaded.
-        if (!cancelled) {
-          setLinkedPaymentMethods(null);
-          setLinkedPaymentMethodOptions(null);
-        }
-      });
-    return () => { cancelled = true; };
-  }, []);
+  // Null while loading and when the catalog cannot be loaded: all methods stay visible.
+  const catalog = useQuery(paymentMethodsQuery).data;
+  const linkedPaymentMethodOptions = useMemo<LinkedPaymentMethodOption[] | null>(() => catalog
+    ?.filter(method => method.is_linked)
+    .map(method => ({ name: method.name, aliases: method.alias_list, category: method.category })) ?? null, [catalog]);
+  const linkedPaymentMethods = useMemo(
+    () => linkedPaymentMethodOptions && new Set(linkedPaymentMethodOptions.flatMap(method => [method.name, ...method.aliases])),
+    [linkedPaymentMethodOptions],
+  );
   // Chart-overlay visibility per scope: a default plus per-offer exceptions.
   // Monitor is visible-by-default (exceptions = unticked offers); Insights is
   // hidden-by-default (exceptions = explicitly ticked offers), so offers

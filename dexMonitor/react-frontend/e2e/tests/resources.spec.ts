@@ -13,7 +13,7 @@ test.describe('Resources (public edition)', () => {
 
   test('shows the About and DEX Ecosystem pages', async ({ page }) => {
     await gotoAndWaitForData(page);
-    await page.getByRole('button', { name: 'Resources', exact: true }).click();
+    await page.getByRole('link', { name: 'Resources', exact: true }).click();
 
     await expect(page.getByText(/public preview deployment of dexPendulum/)).toBeVisible();
     await expect(page.getByRole('link', { name: 'dexPendulum on GitHub' })).toHaveAttribute('href', 'https://github.com/kv055/dexPendulum');

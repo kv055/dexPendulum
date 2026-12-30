@@ -10,7 +10,6 @@ COPY dexUnifiedApi/go.mod dexUnifiedApi/go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     sh -ec 'for attempt in 1 2 3 4 5; do go mod download && exit 0; echo "go mod download attempt $attempt failed, retrying..."; sleep $((attempt * 10)); done; exit 1'
-COPY dexUnifiedApi/bisq_grpc/go/ ./bisq_grpc/go/
 COPY dexUnifiedApi/cmd/snapshot/ ./cmd/snapshot/
 COPY dexUnifiedApi/internal/ ./internal/
 COPY dexUnifiedApi/db/ ./db/

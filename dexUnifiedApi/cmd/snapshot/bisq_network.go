@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"time"
 
-	bisqgrpc "dexunifiedapi/bisq_grpc/go"
+	"commons/bisqpb"
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
@@ -46,13 +46,13 @@ func fetchBisqNetworkStatus(ctx context.Context) *venueNetworkStatus {
 		return nil
 	}
 	defer conn.Close()
-	return queryBisqNetworkStatus(ctx, bisqgrpc.NewWalletsClient(conn))
+	return queryBisqNetworkStatus(ctx, bisqpb.NewWalletsClient(conn))
 }
 
-func queryBisqNetworkStatus(ctx context.Context, client bisqgrpc.WalletsClient) *venueNetworkStatus {
+func queryBisqNetworkStatus(ctx context.Context, client bisqpb.WalletsClient) *venueNetworkStatus {
 	ctx, cancel := context.WithTimeout(ctx, bisqNetworkStatusTimeout)
 	defer cancel()
-	reply, err := client.GetNetworkStatus(ctx, &bisqgrpc.GetNetworkStatusRequest{})
+	reply, err := client.GetNetworkStatus(ctx, &bisqpb.GetNetworkStatusRequest{})
 	if err != nil {
 		if status.Code(err) == codes.Unimplemented {
 			slog.InfoContext(ctx, "bisq network status: daemon predates the GetNetworkStatus patch", "exchange", "bisq")

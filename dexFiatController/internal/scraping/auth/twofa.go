@@ -10,15 +10,16 @@ import (
 )
 
 type Resolver struct {
-	totp    *TOTPClient
+	totp    string
 	passkey *PasskeyManager
 	sms     SMSProvider
 	email   EmailProvider
 }
 
-func NewResolver(totp *TOTPClient, passkey *PasskeyManager, sms SMSProvider, email EmailProvider) *Resolver {
+// NewResolver creates a resolver. An empty totpSecret disables TOTP.
+func NewResolver(totpSecret string, passkey *PasskeyManager, sms SMSProvider, email EmailProvider) *Resolver {
 	return &Resolver{
-		totp:    totp,
+		totp:    totpSecret,
 		passkey: passkey,
 		sms:     sms,
 		email:   email,
@@ -50,7 +51,7 @@ func (r *Resolver) ResolveChallenge(ctx context.Context, service string, pref co
 func (r *Resolver) tryMethod(ctx context.Context, service string, method connector.TwoFAMethod) (string, error) {
 	switch method {
 	case connector.TwoFATOTP:
-		return r.handleTOTP(ctx, service)
+		return TOTPCode(r.totp)
 	case connector.TwoFAPasskey:
 		return r.handlePasskey(ctx, service)
 	case connector.TwoFASMS:
@@ -62,18 +63,6 @@ func (r *Resolver) tryMethod(ctx context.Context, service string, method connect
 	default:
 		return "", fmt.Errorf("unsupported 2FA method: %s", method)
 	}
-}
-
-func (r *Resolver) handleTOTP(ctx context.Context, service string) (string, error) {
-	if r.totp == nil {
-		return "", fmt.Errorf("no TOTP client configured")
-	}
-
-	code, _, err := r.totp.GenerateCode(ctx, service)
-	if err != nil {
-		return "", fmt.Errorf("totp generate: %w", err)
-	}
-	return code, nil
 }
 
 func (r *Resolver) handlePasskey(ctx context.Context, service string) (string, error) {

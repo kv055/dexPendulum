@@ -3,12 +3,14 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"commons/tradecost"
 	"dexmonitor/internal/pastorders"
+	"github.com/hashicorp/golang-lru/v2/expirable"
 )
 
 const analyticsResultCacheTTL = 10 * time.Minute
@@ -21,15 +23,19 @@ const (
 	analyticsSectionTakerOrders     = "taker_orders"
 )
 
-var analyticsResultCache struct {
+// analyticsResultCache's mutex guards inFlight and keeps an entry and its
+// running builds consistent; entries locks itself.
+var analyticsResultCache = struct {
 	sync.Mutex
-	entries  map[string]analyticsResultCacheEntry
+	entries  *expirable.LRU[string, analyticsResultCacheEntry]
 	inFlight map[string][]*analyticsInFlightEntry
+}{
+	entries:  expirable.NewLRU[string, analyticsResultCacheEntry](maxAnalyticsResultCacheEntries, nil, analyticsResultCacheTTL),
+	inFlight: map[string][]*analyticsInFlightEntry{},
 }
 
 type analyticsResultCacheEntry struct {
 	response        dashboardAnalyticsResponse
-	expiry          time.Time
 	builtOverview   bool
 	builtStatsFull  bool
 	builtStats      bool
@@ -507,7 +513,7 @@ func (p dashboardAnalyticsParams) needsStatsFullBuild() bool {
 // needsOrdersFullBuild reports whether the fast, full-volume-only orders
 // section was requested. A completed capped-aware build (builtOrders)
 // already supersedes it, so callers should treat that as satisfying this
-// too — see analyticsSectionsSatisfied.
+// too — see analyticsMissingBuildPlan.
 func (p dashboardAnalyticsParams) needsOrdersFullBuild() bool {
 	return len(p.Sections) == 0 || p.wantsSection(analyticsSectionTakerOrdersFull)
 }
@@ -516,30 +522,9 @@ func (p dashboardAnalyticsParams) needsOrdersBuild() bool {
 	return len(p.Sections) == 0 || p.wantsSection(analyticsSectionTakerOrders)
 }
 
-func analyticsSectionsSatisfied(p dashboardAnalyticsParams, entry analyticsResultCacheEntry) bool {
-	if p.needsOverviewBuild() && !entry.builtOverview {
-		return false
-	}
-	if p.needsStatsFullBuild() && !entry.builtStatsFull && !entry.builtStats {
-		return false
-	}
-	if p.needsStatsBuild() && !entry.builtStats {
-		return false
-	}
-	// builtOrders does NOT satisfy ordersFull: the capped orders build fills
-	// PastProfitableOrders only, never PastProfitableOrdersCompact.
-	if p.needsOrdersFullBuild() && !entry.builtOrdersFull {
-		return false
-	}
-	if p.needsOrdersBuild() && !entry.builtOrders {
-		return false
-	}
-	return true
-}
-
 // planCoversSections reports whether waiting on an in-flight build with this
 // plan would satisfy every section the request needs. Unlike
-// analyticsSectionsSatisfied, an in-flight capped build (stats/orders) only
+// analyticsMissingBuildPlan, an in-flight capped build (stats/orders) only
 // counts toward its fast variant (statsFull/ordersFull) when the request needs
 // the capped section anyway: the capped build can take many seconds (it
 // aggregates order_lifecycle), while a fast section builds in milliseconds, so
@@ -606,6 +591,8 @@ func analyticsMissingBuildPlan(p dashboardAnalyticsParams, entry analyticsResult
 	needStats := p.needsStatsBuild() && !entry.builtStats
 	needStatsFull := p.needsStatsFullBuild() && !entry.builtStatsFull && !entry.builtStats && !needStats
 	needOrders := p.needsOrdersBuild() && !entry.builtOrders
+	// builtOrders does NOT satisfy ordersFull: the capped orders build fills
+	// PastProfitableOrders only, never PastProfitableOrdersCompact.
 	needOrdersFull := p.needsOrdersFullBuild() && !entry.builtOrdersFull
 	return analyticsBuildPlan{
 		overview:   needOverview,
@@ -637,22 +624,10 @@ func buildDashboardAnalyticsResponse(p dashboardAnalyticsParams) (dashboardAnaly
 	timings := analyticsBuildTimings{}
 	cacheKey := p.analyticsResultCacheKey()
 	for {
-		now := time.Now()
 		analyticsResultCache.Lock()
-		entry, cached := analyticsResultCache.entries[cacheKey]
-		if cached && now.Before(entry.expiry) && analyticsSectionsSatisfied(p, entry) {
-			resp := filterDashboardAnalyticsResponse(entry.response, p)
-			analyticsResultCache.Unlock()
-			timings.cacheHit = true
-			return resp, timings, nil
-		}
-
-		merged := dashboardAnalyticsResponse{}
-		current := analyticsResultCacheEntry{}
-		if cached && now.Before(entry.expiry) {
-			merged = entry.response
-			current = entry
-		}
+		// An unknown or expired key yields the zero entry: nothing built yet.
+		current, _ := analyticsResultCache.entries.Get(cacheKey)
+		merged := current.response
 		plan := analyticsMissingBuildPlan(p, current)
 		if plan.isEmpty() {
 			analyticsResultCache.Unlock()
@@ -679,9 +654,6 @@ func buildDashboardAnalyticsResponse(p dashboardAnalyticsParams) (dashboardAnaly
 			continue
 		}
 
-		if analyticsResultCache.inFlight == nil {
-			analyticsResultCache.inFlight = make(map[string][]*analyticsInFlightEntry)
-		}
 		inflight := &analyticsInFlightEntry{plan: plan, done: make(chan struct{})}
 		analyticsResultCache.inFlight[cacheKey] = append(analyticsResultCache.inFlight[cacheKey], inflight)
 		analyticsResultCache.Unlock()
@@ -720,53 +692,25 @@ func buildDashboardAnalyticsResponse(p dashboardAnalyticsParams) (dashboardAnaly
 				bc.applyTakerOrdersSection(&merged)
 				timings.buildOrdersMs = float64(time.Since(start).Microseconds()) / 1000
 			}
+		}
 
-			analyticsResultCache.Lock()
-			if analyticsResultCache.entries == nil {
-				analyticsResultCache.entries = make(map[string]analyticsResultCacheEntry)
-			}
-			for k, e := range analyticsResultCache.entries {
-				if !now.Before(e.expiry) {
-					delete(analyticsResultCache.entries, k)
-				}
-			}
-			final, ok := analyticsResultCache.entries[cacheKey]
-			if !ok || !now.Before(final.expiry) {
-				final = analyticsResultCacheEntry{}
-			}
+		analyticsResultCache.Lock()
+		if err == nil {
+			final, _ := analyticsResultCache.entries.Get(cacheKey)
 			plan.overlayBuiltSections(&final, merged)
-			final.expiry = now.Add(analyticsResultCacheTTL)
-			analyticsResultCache.entries[cacheKey] = final
-			entries := analyticsResultCache.inFlight[cacheKey]
-			for i, candidate := range entries {
-				if candidate == inflight {
-					analyticsResultCache.inFlight[cacheKey] = append(entries[:i], entries[i+1:]...)
-					break
-				}
-			}
-			if len(analyticsResultCache.inFlight[cacheKey]) == 0 {
-				delete(analyticsResultCache.inFlight, cacheKey)
-			}
-			analyticsResultCache.Unlock()
+			analyticsResultCache.entries.Add(cacheKey, final)
 		}
-
-		if inflight.err != nil {
-			analyticsResultCache.Lock()
-			entries := analyticsResultCache.inFlight[cacheKey]
-			for i, candidate := range entries {
-				if candidate == inflight {
-					analyticsResultCache.inFlight[cacheKey] = append(entries[:i], entries[i+1:]...)
-					break
-				}
-			}
-			if len(analyticsResultCache.inFlight[cacheKey]) == 0 {
-				delete(analyticsResultCache.inFlight, cacheKey)
-			}
-			analyticsResultCache.Unlock()
-			close(inflight.done)
-			return dashboardAnalyticsResponse{}, timings, inflight.err
+		running := slices.DeleteFunc(analyticsResultCache.inFlight[cacheKey], func(e *analyticsInFlightEntry) bool { return e == inflight })
+		if len(running) == 0 {
+			delete(analyticsResultCache.inFlight, cacheKey)
+		} else {
+			analyticsResultCache.inFlight[cacheKey] = running
 		}
+		analyticsResultCache.Unlock()
 		close(inflight.done)
+		if err != nil {
+			return dashboardAnalyticsResponse{}, timings, err
+		}
 		return filterDashboardAnalyticsResponse(merged, p), timings, nil
 	}
 }

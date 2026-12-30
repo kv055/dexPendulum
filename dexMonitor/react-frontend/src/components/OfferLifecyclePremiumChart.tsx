@@ -12,6 +12,7 @@ import {
   type ChartOptions,
 } from 'chart.js';
 import { Bubble } from 'react-chartjs-2';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import type { OfferLifecyclePremiumPoint } from '../types';
 import {
   depositBtcValue,
@@ -171,59 +172,31 @@ function ChartDimensionDropdown({
   value: PremiumScatterDimension;
   onChange: (value: PremiumScatterDimension) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const closeOnOutsideClick = (event: MouseEvent) => {
-      if (ref.current && !ref.current.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener('mousedown', closeOnOutsideClick);
-    return () => document.removeEventListener('mousedown', closeOnOutsideClick);
-  }, []);
-
   return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        aria-haspopup="listbox"
-        aria-expanded={open}
+    <DropdownMenu.Root modal={false}>
+      <DropdownMenu.Trigger
         aria-label="Offer scatter chart"
-        onClick={() => setOpen(current => !current)}
         className="flex items-center gap-1.5 text-[0.7rem] uppercase tracking-widest font-semibold text-muted hover:text-text transition-colors"
       >
         {DIMENSIONS[value].title}
         <span className="text-[0.65rem] text-muted">▾</span>
-      </button>
-      {open && (
-        <div
-          role="listbox"
-          aria-label="Offer scatter chart"
-          className="absolute left-0 top-full z-20 mt-1 min-w-72 overflow-hidden rounded-md border border-border bg-surface shadow-lg"
-        >
-          {(Object.keys(DIMENSIONS) as PremiumScatterDimension[]).map(key => {
-            const active = key === value;
-            return (
-              <button
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content align="start" sideOffset={4} className="z-20 min-w-72 overflow-hidden rounded-md border border-border bg-surface shadow-lg">
+          <DropdownMenu.RadioGroup value={value} onValueChange={key => onChange(key as PremiumScatterDimension)}>
+            {(Object.keys(DIMENSIONS) as PremiumScatterDimension[]).map(key => (
+              <DropdownMenu.RadioItem
                 key={key}
-                type="button"
-                role="option"
-                aria-selected={active}
-                className={`flex w-full px-2.5 py-1.5 text-left text-xs transition-colors ${
-                  active ? 'bg-accent/15 text-accent' : 'text-text hover:bg-bg'
-                }`}
-                onClick={() => {
-                  onChange(key);
-                  setOpen(false);
-                }}
+                value={key}
+                className="flex w-full cursor-default select-none px-2.5 py-1.5 text-left text-xs text-text outline-none transition-colors data-highlighted:bg-bg data-[state=checked]:bg-accent/15 data-[state=checked]:text-accent"
               >
                 {DIMENSIONS[key].title}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
+              </DropdownMenu.RadioItem>
+            ))}
+          </DropdownMenu.RadioGroup>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
   );
 }
 

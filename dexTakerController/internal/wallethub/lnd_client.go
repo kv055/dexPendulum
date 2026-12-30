@@ -3,31 +3,39 @@ package lnd
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"math"
 	"net/http"
-	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"dexTakerController/internal/metrics"
+
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
+	"google.golang.org/grpc"
 )
 
-// Client is the LND REST client.
+// Client talks to LND over gRPC.
 type Client struct {
-	host                        string
+	conn     *grpc.ClientConn
+	macaroon *macaroonCredential
+	state    lnrpc.StateClient
+	unlocker lnrpc.WalletUnlockerClient
+	node     lnrpc.LightningClient
+	wallet   walletrpc.WalletKitClient
+	router   routerrpc.RouterClient
+	// chain is the network funding addresses must belong to: always mainnet,
+	// except in the regtest integration test.
+	chain *chaincfg.Params
+
 	coreReadyURL                string
-	macaroon                    string
-	httpClient                  *http.Client
 	walletJustInitialized       bool
 	generatedCipherSeedMnemonic []string
 	backupMu                    sync.RWMutex
@@ -35,26 +43,37 @@ type Client struct {
 	lastExportedChannelCount    int
 }
 
-type stateResponse struct {
-	State string `json:"state"`
+// connect reads the TLS certificate and prepares a client without calling LND.
+func connect(host, tlsCertPath string) (*Client, error) {
+	macaroon := &macaroonCredential{}
+	conn, err := dial(host, tlsCertPath, macaroon)
+	if err != nil {
+		return nil, fmt.Errorf("building LND client: %w", err)
+	}
+	return &Client{
+		conn:     conn,
+		macaroon: macaroon,
+		state:    lnrpc.NewStateClient(conn),
+		unlocker: lnrpc.NewWalletUnlockerClient(conn),
+		node:     lnrpc.NewLightningClient(conn),
+		wallet:   walletrpc.NewWalletKitClient(conn),
+		router:   routerrpc.NewRouterClient(conn),
+		chain:    &chaincfg.MainNetParams,
+	}, nil
 }
 
-type unlockRequest struct {
-	WalletPassword string `json:"wallet_password"` // base64
-}
-
-type initWalletRequest struct {
-	WalletPassword     string   `json:"wallet_password"` // base64
-	StatelessInit      bool     `json:"stateless_init"`
-	CipherSeedMnemonic []string `json:"cipher_seed_mnemonic,omitempty"`
-	AEZEEDPassphrase   string   `json:"aezeed_passphrase,omitempty"` // base64
-	RecoveryWindow     int32    `json:"recovery_window,omitempty"`
+// Close drops the connection. Payments LND already accepted continue.
+func (c *Client) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
 }
 
 // InitConfig contains optional wallet initialization material for LND.
 type InitConfig struct {
 	// CoreReadyURL is the optional RPC proxy readiness endpoint, separate
-	// from LND REST. Standalone setups without the proxy leave it empty.
+	// from LND. Standalone setups without the proxy leave it empty.
 	CoreReadyURL string
 	// CipherSeedMnemonic is the cipher seed mnemonic value for the init config.
 	CipherSeedMnemonic []string
@@ -67,7 +86,7 @@ type InitConfig struct {
 	// ChannelBackupRestoreCount is the channel count recorded alongside ChannelBackupRestore.
 	ChannelBackupRestoreCount int
 	// PersistGeneratedSeed, when set, is called with a newly generated 24-word
-	// aezeed BEFORE /v1/initwallet is invoked so wallet.db is never created
+	// aezeed BEFORE InitWallet is called so wallet.db is never created
 	// without a durable seed backup in Postgres.
 	PersistGeneratedSeed func(ctx context.Context, mnemonic string) error
 }
@@ -76,7 +95,7 @@ type InitConfig struct {
 // handles first-boot wallet creation or unlock, then waits until
 // LND is fully synced and ready.
 //
-// host:          e.g. "https://localhost:8080"
+// host:          LND's gRPC endpoint, see grpcTarget
 // tlsCertPath:   path to LND's tls.cert file
 // macaroonPath:  path to admin.macaroon file
 // password:      plaintext wallet password
@@ -84,26 +103,30 @@ func New(
 	ctx context.Context,
 	host, tlsCertPath, macaroonPath, password string,
 	initCfg InitConfig,
-) (*Client, error) {
-	httpClient, err := buildHTTPClient(tlsCertPath)
+) (_ *Client, err error) {
+	c, err := connect(host, tlsCertPath)
 	if err != nil {
-		return nil, fmt.Errorf("building HTTP client: %w", err)
+		return nil, err
 	}
-
-	c := &Client{host: host, httpClient: httpClient, coreReadyURL: strings.TrimSpace(initCfg.CoreReadyURL)}
+	defer func() {
+		if err != nil {
+			_ = c.Close()
+		}
+	}()
+	c.coreReadyURL = strings.TrimSpace(initCfg.CoreReadyURL)
 
 	// Load macaroon if it exists already (won't exist on very first boot
 	// until after initwallet completes).
 	_ = c.loadMacaroon(macaroonPath)
 
-	// 1. Wait for LND REST to be reachable.
-	fmt.Println("lnd: waiting for REST API...")
+	// 1. Wait for LND to be reachable.
+	fmt.Println("lnd: waiting for gRPC API...")
 	if err := c.waitReachable(ctx); err != nil {
 		return nil, fmt.Errorf("waiting for LND: %w", err)
 	}
 
 	// 2. Handle wallet state.
-	if err := c.handleWalletState(ctx, macaroonPath, password, initCfg); err != nil {
+	if err := c.handleWalletState(ctx, password, initCfg); err != nil {
 		return nil, err
 	}
 
@@ -120,7 +143,7 @@ func New(
 		return nil, fmt.Errorf("loading macaroon after LND RPC readiness: %w", err)
 	}
 
-	if err := c.syncChannelBackupsWithCount(ctx, initCfg.ChannelBackupRestore, initCfg.ChannelBackupRestoreCount); err != nil {
+	if err := c.syncChannelBackups(ctx, initCfg.ChannelBackupRestore, initCfg.ChannelBackupRestoreCount); err != nil {
 		return nil, fmt.Errorf("syncing channel backups: %w", err)
 	}
 
@@ -144,7 +167,7 @@ func (c *Client) GeneratedCipherSeedMnemonic() string {
 	return strings.Join(c.generatedCipherSeedMnemonic, " ")
 }
 
-// LastExportedChannelBackup returns the latest export from syncChannelBackups or ExportChannelBackup.
+// LastExportedChannelBackup returns the latest export from startup, ExportChannelBackup or the subscription.
 func (c *Client) LastExportedChannelBackup() ([]byte, int) {
 	if c == nil {
 		return nil, 0
@@ -161,7 +184,19 @@ func (c *Client) LastExportedChannelBackup() ([]byte, int) {
 
 // ExportChannelBackup refreshes the static channel backup snapshot from LND.
 func (c *Client) ExportChannelBackup(ctx context.Context) error {
-	return c.exportChannelBackup(ctx)
+	snapshot, err := c.node.ExportAllChannelBackups(ctx, &lnrpc.ChanBackupExportRequest{})
+	if err != nil {
+		return err
+	}
+	c.storeChannelBackup(multiBackup(snapshot))
+	return nil
+}
+
+func (c *Client) storeChannelBackup(raw []byte, channelCount int) {
+	c.backupMu.Lock()
+	defer c.backupMu.Unlock()
+	c.lastExportedChannelBackup = raw
+	c.lastExportedChannelCount = channelCount
 }
 
 // UnlockIfLocked restores wallet RPC access after an LND restart. It is safe to
@@ -192,48 +227,7 @@ func (c *Client) UnlockIfLocked(ctx context.Context, password string) (bool, err
 
 // ── static channel backups ──────────────────────────────────────────────────────
 
-// ChannelPoint identifies a channel funding output.
-type ChannelPoint struct {
-	FundingTxidStr string `json:"funding_txid_str"`
-	OutputIndex    uint32 `json:"output_index"`
-}
-
-// ChannelBackup is a single encrypted static channel backup.
-type ChannelBackup struct {
-	ChanPoint  ChannelPoint `json:"chan_point"`
-	ChanBackup string       `json:"chan_backup"`
-}
-
-// ChannelBackups is a list of single-channel backups.
-type ChannelBackups struct {
-	ChanBackups []ChannelBackup `json:"chan_backups"`
-}
-
-// MultiChanBackup is the multi-channel encrypted backup blob.
-type MultiChanBackup struct {
-	ChanPoints      []ChannelPoint `json:"chan_points"`
-	MultiChanBackup string         `json:"multi_chan_backup"`
-}
-
-// ChanBackupSnapshot is the export-all-channel-backups response.
-type ChanBackupSnapshot struct {
-	SingleChanBackups *ChannelBackups  `json:"single_chan_backups"`
-	MultiChanBackup   *MultiChanBackup `json:"multi_chan_backup"`
-}
-
-type restoreChanBackupRequest struct {
-	MultiChanBackup string `json:"multi_chan_backup"`
-}
-
-type restoreChanBackupResponse struct {
-	NumRestored uint32 `json:"num_restored"`
-}
-
-func (c *Client) syncChannelBackups(ctx context.Context, restoreFrom []byte) error {
-	return c.syncChannelBackupsWithCount(ctx, restoreFrom, 0)
-}
-
-func (c *Client) syncChannelBackupsWithCount(ctx context.Context, restoreFrom []byte, restoreCount int) error {
+func (c *Client) syncChannelBackups(ctx context.Context, restoreFrom []byte, restoreCount int) error {
 	restore := func() error {
 		// RestoreChannelBackups requires the chain backend and channel subsystem
 		// to be active (SERVER_ACTIVE), not merely WalletUnlocker/RPC_ACTIVE.
@@ -255,9 +249,9 @@ func (c *Client) syncChannelBackupsWithCount(ctx context.Context, restoreFrom []
 		if err := restore(); err != nil {
 			return err
 		}
-		return c.exportChannelBackup(ctx)
+		return c.ExportChannelBackup(ctx)
 	}
-	if err := c.exportChannelBackup(ctx); err != nil {
+	if err := c.ExportChannelBackup(ctx); err != nil {
 		return err
 	}
 	// If LND crashed between initwallet and RestoreChannelBackups, the wallet
@@ -269,30 +263,14 @@ func (c *Client) syncChannelBackupsWithCount(ctx context.Context, restoreFrom []
 			if err := restore(); err != nil {
 				return err
 			}
-			return c.exportChannelBackup(ctx)
+			return c.ExportChannelBackup(ctx)
 		}
 	}
 	return nil
 }
 
-func (c *Client) exportChannelBackup(ctx context.Context) error {
-	snapshot, err := c.ExportAllChannelBackups(ctx)
-	if err != nil {
-		return err
-	}
-	raw, channelCount, err := multiBackupBytes(snapshot)
-	if err != nil {
-		return err
-	}
-	c.backupMu.Lock()
-	c.lastExportedChannelBackup = raw
-	c.lastExportedChannelCount = channelCount
-	c.backupMu.Unlock()
-	return nil
-}
-
 // VerifyChannelBackups asks LND to cryptographically validate a stored
-// multi-channel SCB against the active wallet's channels (POST /v1/channels/backup/verify).
+// multi-channel SCB against the active wallet's channels.
 func (c *Client) VerifyChannelBackups(ctx context.Context, multiChanBackup []byte) error {
 	if c == nil {
 		return fmt.Errorf("LND client is not configured")
@@ -300,81 +278,43 @@ func (c *Client) VerifyChannelBackups(ctx context.Context, multiChanBackup []byt
 	if len(multiChanBackup) == 0 {
 		return fmt.Errorf("multi-channel backup is empty")
 	}
-	req := ChanBackupSnapshot{
-		MultiChanBackup: &MultiChanBackup{
-			MultiChanBackup: base64.StdEncoding.EncodeToString(multiChanBackup),
-		},
-	}
-	return c.post(ctx, "/v1/channels/backup/verify", req, nil)
+	_, err := c.node.VerifyChanBackup(ctx, &lnrpc.ChanBackupSnapshot{
+		MultiChanBackup: &lnrpc.MultiChanBackup{MultiChanBackup: multiChanBackup},
+	})
+	return err
 }
 
-// SubscribeChannelBackups opens a streaming GET /v1/channels/backup/subscribe
-// connection and invokes onBackup whenever LND emits a new static channel
-// backup (channel open, close, or funding update). It returns when ctx is
-// cancelled or the stream ends/errors.
+// SubscribeChannelBackups invokes onBackup whenever LND emits a new static
+// channel backup (channel open, close, or funding update). It returns when ctx
+// is cancelled or the stream ends.
 func (c *Client) SubscribeChannelBackups(ctx context.Context, onBackup func(raw []byte, channelCount int)) error {
-	if c == nil || c.httpClient == nil {
+	if c == nil || c.conn == nil {
 		return fmt.Errorf("LND client is not configured")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.host, "/")+"/v1/channels/backup/subscribe", nil)
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	const method = "lnrpc.Lightning/SubscribeChannelBackups"
+	stream, err := c.node.SubscribeChannelBackups(streamCtx, &lnrpc.ChannelBackupSubscription{})
 	if err != nil {
-		return err
+		return callError(method, err)
 	}
-	if c.macaroon != "" {
-		req.Header.Set("Grpc-Metadata-macaroon", c.macaroon)
-	}
-	streamClient := &http.Client{Transport: c.httpClient.Transport}
-	resp, err := streamClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return newLNDAPIError(http.MethodGet, "/v1/channels/backup/subscribe", resp.StatusCode, body)
-	}
-	dec := json.NewDecoder(resp.Body)
 	for {
-		var frame struct {
-			Result *ChanBackupSnapshot `json:"result"`
-			Error  json.RawMessage     `json:"error"`
-		}
-		if err := dec.Decode(&frame); err != nil {
+		snapshot, err := stream.Recv()
+		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("read channel backup stream: %w", err)
+			return streamError(method, err)
 		}
-		if len(frame.Error) > 0 && string(frame.Error) != "null" {
-			return newLNDAPIError(http.MethodGet, "/v1/channels/backup/subscribe", resp.StatusCode, frame.Error)
-		}
-		if frame.Result == nil {
-			continue
-		}
-		raw, count, err := multiBackupBytes(frame.Result)
-		if err != nil {
-			return err
-		}
+		raw, count := multiBackup(snapshot)
 		if len(raw) == 0 {
 			continue
 		}
-		c.backupMu.Lock()
-		c.lastExportedChannelBackup = append([]byte(nil), raw...)
-		c.lastExportedChannelCount = count
-		c.backupMu.Unlock()
+		c.storeChannelBackup(raw, count)
 		if onBackup != nil {
-			onBackup(append([]byte(nil), raw...), count)
+			onBackup(bytes.Clone(raw), count)
 		}
 	}
-}
-
-// ExportAllChannelBackups returns static channel backups for all known channels.
-func (c *Client) ExportAllChannelBackups(ctx context.Context) (*ChanBackupSnapshot, error) {
-	var resp ChanBackupSnapshot
-	if err := c.get(ctx, "/v1/channels/backup", &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
 }
 
 // RestoreChannelBackups restores channel funds from a multi-channel backup blob.
@@ -382,48 +322,32 @@ func (c *Client) RestoreChannelBackups(ctx context.Context, multiChanBackup []by
 	if len(multiChanBackup) == 0 {
 		return 0, fmt.Errorf("multi-channel backup is empty")
 	}
-	req := restoreChanBackupRequest{
-		MultiChanBackup: base64.StdEncoding.EncodeToString(multiChanBackup),
-	}
-	var resp restoreChanBackupResponse
-	if err := c.post(ctx, "/v1/channels/backup/restore", req, &resp); err != nil {
+	resp, err := c.node.RestoreChannelBackups(ctx, &lnrpc.RestoreChanBackupRequest{
+		Backup: &lnrpc.RestoreChanBackupRequest_MultiChanBackup{MultiChanBackup: multiChanBackup},
+	})
+	if err != nil {
 		return 0, err
 	}
 	return resp.NumRestored, nil
 }
 
-// MultiBackupBytes decodes the multi-channel backup payload from an export snapshot.
-func MultiBackupBytes(snapshot *ChanBackupSnapshot) ([]byte, int, error) {
-	return multiBackupBytes(snapshot)
-}
-
-func multiBackupBytes(snapshot *ChanBackupSnapshot) ([]byte, int, error) {
-	if snapshot == nil || snapshot.MultiChanBackup == nil {
-		return nil, 0, nil
+// multiBackup returns the encrypted multi-channel blob and its channel count.
+func multiBackup(snapshot *lnrpc.ChanBackupSnapshot) ([]byte, int) {
+	raw := snapshot.GetMultiChanBackup().GetMultiChanBackup()
+	count := len(snapshot.GetMultiChanBackup().GetChanPoints())
+	if count == 0 && len(raw) > 0 {
+		count = len(snapshot.GetSingleChanBackups().GetChanBackups())
 	}
-	encoded := snapshot.MultiChanBackup.MultiChanBackup
-	if encoded == "" {
-		return nil, len(snapshot.MultiChanBackup.ChanPoints), nil
-	}
-	raw, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		return nil, 0, fmt.Errorf("decode multi_chan_backup: %w", err)
-	}
-	channelCount := len(snapshot.MultiChanBackup.ChanPoints)
-	if channelCount == 0 && snapshot.SingleChanBackups != nil {
-		channelCount = len(snapshot.SingleChanBackups.ChanBackups)
-	}
-	return raw, channelCount, nil
+	return raw, count
 }
 
 // ── startup ───────────────────────────────────────────────────────────────────
 
 func (c *Client) handleWalletState(
 	ctx context.Context,
-	macaroonPath, password string,
+	password string,
 	initCfg InitConfig,
 ) error {
-	_ = macaroonPath
 	for {
 		state, err := c.getState(ctx)
 		if err != nil {
@@ -498,18 +422,13 @@ func (cfg InitConfig) Validate() error {
 	return nil
 }
 
-type genSeedResponse struct {
-	CipherSeedMnemonic []string `json:"cipher_seed_mnemonic"`
-}
-
 func (c *Client) genSeed(ctx context.Context, aezeedPassphrase string) ([]string, error) {
-	path := "/v1/genseed"
+	req := &lnrpc.GenSeedRequest{}
 	if strings.TrimSpace(aezeedPassphrase) != "" {
-		encoded := base64.StdEncoding.EncodeToString([]byte(aezeedPassphrase))
-		path += "?aezeed_passphrase=" + url.QueryEscape(encoded)
+		req.AezeedPassphrase = []byte(aezeedPassphrase)
 	}
-	var resp genSeedResponse
-	if err := c.get(ctx, path, &resp); err != nil {
+	resp, err := c.unlocker.GenSeed(ctx, req)
+	if err != nil {
 		return nil, err
 	}
 	if len(resp.CipherSeedMnemonic) != 24 {
@@ -519,20 +438,14 @@ func (c *Client) genSeed(ctx context.Context, aezeedPassphrase string) ([]string
 }
 
 func (c *Client) initWallet(ctx context.Context, password string, cfg InitConfig) error {
-	req := initWalletRequest{
-		WalletPassword: base64.StdEncoding.EncodeToString([]byte(password)),
-		StatelessInit:  false,
-	}
+	req := &lnrpc.InitWalletRequest{WalletPassword: []byte(password)}
 	if len(cfg.CipherSeedMnemonic) > 0 {
-		req.CipherSeedMnemonic = append([]string(nil), cfg.CipherSeedMnemonic...)
-		if cfg.AEZEEDPassphrase != "" {
-			req.AEZEEDPassphrase = base64.StdEncoding.EncodeToString([]byte(cfg.AEZEEDPassphrase))
-		}
-		if cfg.RecoveryWindow > 0 {
-			req.RecoveryWindow = cfg.RecoveryWindow
-		}
+		req.CipherSeedMnemonic = cfg.CipherSeedMnemonic
+		req.AezeedPassphrase = []byte(cfg.AEZEEDPassphrase)
+		req.RecoveryWindow = max(cfg.RecoveryWindow, 0)
 	}
-	return c.post(ctx, "/v1/initwallet", req, nil)
+	_, err := c.unlocker.InitWallet(ctx, req)
+	return err
 }
 
 func (c *Client) waitReachable(ctx context.Context) error {
@@ -574,7 +487,7 @@ func (c *Client) waitState(ctx context.Context, targets ...string) error {
 
 // Startup readiness tuning. Package vars so tests can shrink them.
 var (
-	// readyPollInterval is how often waitReadyReunlocking polls /v1/state.
+	// readyPollInterval is how often waitReadyReunlocking polls the wallet state.
 	readyPollInterval = 3 * time.Second
 	// reunlockBaseBackoff / reunlockMaxBackoff bound the delay between
 	// consecutive re-unlock attempts (doubling).
@@ -583,6 +496,9 @@ var (
 	// reunlockMaxPerWindow caps re-unlock attempts within reunlockWindow.
 	reunlockMaxPerWindow = 3
 	reunlockWindow       = time.Minute
+	// newWalletGrace is how long LND may still report NON_EXISTING after
+	// InitWallet: it answers that call shortly before it changes state.
+	newWalletGrace = 30 * time.Second
 	// readyWaitLogEvery throttles the "still waiting" log line while the
 	// state does not change.
 	readyWaitLogEvery = time.Minute
@@ -598,13 +514,16 @@ var ErrLNDWalletMissing = errors.New("LND reports no wallet (NON_EXISTING)")
 // backoff and at most reunlockMaxPerWindow attempts per reunlockWindow. A
 // rejected password is returned immediately (retrying cannot fix it), and
 // NON_EXISTING returns ErrLNDWalletMissing so the caller re-runs bootstrap
-// instead of waiting forever. The password is never logged.
+// instead of waiting forever. Only a wallet created moments ago gets
+// newWalletGrace first: a re-run would generate a second seed or forget that
+// channel backups still have to be restored. The password is never logged.
 func (c *Client) waitReadyReunlocking(ctx context.Context, password string) error {
 	var attempts []time.Time
 	backoff := reunlockBaseBackoff
 	// The caller may have just unlocked; give LND one backoff before the first
 	// re-unlock so a slow LOCKED→UNLOCKED transition is not mistaken for a restart.
 	nextUnlockAt := time.Now().Add(reunlockBaseBackoff)
+	started := time.Now()
 	lastState := ""
 	var lastLog time.Time
 
@@ -617,7 +536,9 @@ func (c *Client) waitReadyReunlocking(ctx context.Context, password string) erro
 		case "RPC_ACTIVE", "SERVER_ACTIVE":
 			return nil
 		case "NON_EXISTING":
-			return ErrLNDWalletMissing
+			if !c.walletJustInitialized || time.Since(started) >= newWalletGrace {
+				return ErrLNDWalletMissing
+			}
 		case "LOCKED":
 			now := time.Now()
 			attempts = pruneBefore(attempts, now.Add(-reunlockWindow))
@@ -673,23 +594,24 @@ func isInvalidPasswordError(err error) bool {
 }
 
 func (c *Client) getState(ctx context.Context) (string, error) {
-	var resp stateResponse
-	if err := c.get(ctx, "/v1/state", &resp); err != nil {
+	resp, err := c.state.GetState(ctx, &lnrpc.GetStateRequest{})
+	if err != nil {
 		return "", err
 	}
-	metrics.SetLNDWalletState(resp.State)
-	return resp.State, nil
+	state := resp.State.String()
+	metrics.SetLNDWalletState(state)
+	return state, nil
 }
 
 // ProbeState reports LND's wallet state (NON_EXISTING, LOCKED, RPC_ACTIVE, …) without
-// needing a macaroon or an initialized client. The /v1/state endpoint is served by the
-// WalletUnlocker and is available before any wallet exists, so this works on first boot.
+// needing a macaroon or an initialized client. LND's State service answers
+// before any wallet exists, so this works on first boot.
 func ProbeState(ctx context.Context, host, tlsCertPath string) (string, error) {
-	httpClient, err := buildHTTPClient(tlsCertPath)
+	c, err := connect(host, tlsCertPath)
 	if err != nil {
-		return "", fmt.Errorf("building HTTP client: %w", err)
+		return "", err
 	}
-	c := &Client{host: host, httpClient: httpClient}
+	defer c.Close()
 	return c.getState(ctx)
 }
 
@@ -728,10 +650,8 @@ func (c *Client) unlockWallet(ctx context.Context, password string) error {
 	if err := c.checkCoreReady(ctx); err != nil {
 		return err
 	}
-	req := unlockRequest{
-		WalletPassword: base64.StdEncoding.EncodeToString([]byte(password)),
-	}
-	return c.post(ctx, "/v1/unlockwallet", req, nil)
+	_, err := c.unlocker.UnlockWallet(ctx, &lnrpc.UnlockWalletRequest{WalletPassword: []byte(password)})
+	return err
 }
 
 func (c *Client) loadMacaroon(path string) error {
@@ -739,7 +659,7 @@ func (c *Client) loadMacaroon(path string) error {
 	if err != nil {
 		return err
 	}
-	c.macaroon = hex.EncodeToString(data)
+	c.macaroon.hex = hex.EncodeToString(data)
 	return nil
 }
 
@@ -762,79 +682,19 @@ func (c *Client) waitMacaroon(ctx context.Context, path string) error {
 
 // ── on-chain ──────────────────────────────────────────────────────────────────
 
-// NewAddressResponse represents a new address response.
-type NewAddressResponse struct {
-	// Address is the wallet or peer address used by the new address response.
-	Address string `json:"address"`
-}
-
-// OnChainBalanceResponse contains LND wallet balance totals.
-type OnChainBalanceResponse struct {
-	// TotalBalance is the total balance value for the on chain balance response.
-	TotalBalance string `json:"total_balance"`
-	// ConfirmedBalance is the confirmed balance value for the on chain balance response.
-	ConfirmedBalance string `json:"confirmed_balance"`
-	// UnconfirmedBalance is the unconfirmed balance value for the on chain balance response.
-	UnconfirmedBalance string `json:"unconfirmed_balance"`
-	// LockedBalance is the satoshi balance locked in leased UTXOs.
-	LockedBalance string `json:"locked_balance"`
-	// ReservedBalanceAnchorChan is the satoshi reserve LND holds for anchor channel sweeps.
-	ReservedBalanceAnchorChan string `json:"reserved_balance_anchor_chan"`
-}
+// OnChainBalanceResponse contains LND wallet balance totals in satoshis.
+type OnChainBalanceResponse = lnrpc.WalletBalanceResponse
 
 // SpendableConfirmedSat returns confirmed on-chain satoshis minus LND's
 // anchor-channel reserve and locked UTXOs (floored at 0).
-func (b *OnChainBalanceResponse) SpendableConfirmedSat() (int64, error) {
-	if b == nil {
-		return 0, nil
-	}
-	parseOpt := func(raw string) (int64, error) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			return 0, nil
-		}
-		return strconv.ParseInt(raw, 10, 64)
-	}
-	confirmed, err := parseOpt(b.ConfirmedBalance)
-	if err != nil {
-		return 0, err
-	}
-	locked, err := parseOpt(b.LockedBalance)
-	if err != nil {
-		return 0, err
-	}
-	anchorReserved, err := parseOpt(b.ReservedBalanceAnchorChan)
-	if err != nil {
-		return 0, err
-	}
-	spendable := confirmed - locked - anchorReserved
-	if spendable < 0 {
-		return 0, nil
-	}
-	return spendable, nil
-}
-
-// SendOnChainRequest represents a send on chain request.
-type SendOnChainRequest struct {
-	Label string `json:"label,omitempty"`
-	// Addr is the wallet or peer address used by the send on chain request.
-	Addr string `json:"addr"`
-	// Amount is the amount value for the send on chain request.
-	Amount int64 `json:"amount"`
-	// SatPerVbyte is the sat per vbyte value for the send on chain request.
-	SatPerVbyte int64 `json:"sat_per_vbyte"`
-}
-
-// SendOnChainResponse represents a send on chain response.
-type SendOnChainResponse struct {
-	// Txid is the txid value for the send on chain response.
-	Txid string `json:"txid"`
+func SpendableConfirmedSat(b *OnChainBalanceResponse) int64 {
+	return max(b.GetConfirmedBalance()-b.GetLockedBalance()-b.GetReservedBalanceAnchorChan(), 0)
 }
 
 // NewAddress generates a new on-chain bech32 address.
 func (c *Client) NewAddress(ctx context.Context) (string, error) {
-	var resp NewAddressResponse
-	if err := c.get(ctx, "/v1/newaddress?type=0", &resp); err != nil {
+	resp, err := c.node.NewAddress(ctx, &lnrpc.NewAddressRequest{Type: lnrpc.AddressType_WITNESS_PUBKEY_HASH})
+	if err != nil {
 		return "", err
 	}
 	return resp.Address, nil
@@ -842,27 +702,7 @@ func (c *Client) NewAddress(ctx context.Context) (string, error) {
 
 // OnChainBalance returns the on-chain wallet balance.
 func (c *Client) OnChainBalance(ctx context.Context) (*OnChainBalanceResponse, error) {
-	var resp OnChainBalanceResponse
-	if err := c.get(ctx, "/v1/balance/blockchain", &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
-}
-
-// Utxo is a single unspent output owned by the LND wallet.
-type Utxo struct {
-	// Address is the on-chain address paying to this output.
-	Address string `json:"address"`
-	// AmountSat is the output value in satoshis (LND REST encodes int64 as a string).
-	AmountSat string `json:"amount_sat"`
-	// Confirmations is the confirmation depth (LND REST encodes int64 as a string).
-	Confirmations string `json:"confirmations"`
-}
-
-// ListUtxosResponse is the LND /v1/utxos response.
-type ListUtxosResponse struct {
-	// Utxos is the list of unspent outputs.
-	Utxos []Utxo `json:"utxos"`
+	return c.node.WalletBalance(ctx, &lnrpc.WalletBalanceRequest{})
 }
 
 // ConfirmedBalanceForAddress returns the confirmed satoshi balance held by a single
@@ -873,21 +713,16 @@ func (c *Client) ConfirmedBalanceForAddress(ctx context.Context, address string)
 	if address == "" {
 		return 0, errors.New("address is required")
 	}
-	var resp ListUtxosResponse
 	// min_confs=1 → confirmed only; max_confs caps the range (LND requires it set).
-	if err := c.get(ctx, "/v1/utxos?min_confs=1&max_confs=2147483647", &resp); err != nil {
+	resp, err := c.node.ListUnspent(ctx, &lnrpc.ListUnspentRequest{MinConfs: 1, MaxConfs: math.MaxInt32})
+	if err != nil {
 		return 0, err
 	}
 	var total int64
 	for _, u := range resp.Utxos {
-		if !strings.EqualFold(strings.TrimSpace(u.Address), address) {
-			continue
+		if strings.EqualFold(u.Address, address) {
+			total += u.AmountSat
 		}
-		sat, err := strconv.ParseInt(strings.TrimSpace(u.AmountSat), 10, 64)
-		if err != nil {
-			continue
-		}
-		total += sat
 	}
 	return total, nil
 }
@@ -914,14 +749,17 @@ func (c *Client) SendOnChain(
 
 // SendOnChainWithLabel records a caller-supplied reference in LND wallet history.
 func (c *Client) SendOnChainWithLabel(ctx context.Context, toAddress string, amountSat, satPerVbyte int64, label string) (string, error) {
-	req := SendOnChainRequest{
-		Label:       label,
+	// Converting a negative rate to LND's unsigned field would make it huge.
+	if satPerVbyte < 0 {
+		return "", fmt.Errorf("negative on-chain fee rate: %d", satPerVbyte)
+	}
+	resp, err := c.node.SendCoins(ctx, &lnrpc.SendCoinsRequest{
 		Addr:        toAddress,
 		Amount:      amountSat,
-		SatPerVbyte: satPerVbyte,
-	}
-	var resp SendOnChainResponse
-	if err := c.post(ctx, "/v1/transactions", req, &resp); err != nil {
+		SatPerVbyte: uint64(satPerVbyte),
+		Label:       label,
+	})
+	if err != nil {
 		return "", err
 	}
 	return resp.Txid, nil
@@ -929,45 +767,14 @@ func (c *Client) SendOnChainWithLabel(ctx context.Context, toAddress string, amo
 
 // ── lightning ─────────────────────────────────────────────────────────────────
 
-// CreateInvoiceRequest represents a create invoice request.
-type CreateInvoiceRequest struct {
-	// ValueMsat is the amount in millisatoshis.
-	ValueMsat int64 `json:"value_msat"`
-	// Memo carries a human-readable message for the create invoice request.
-	Memo string `json:"memo"`
-	// Expiry is the expiry value for the create invoice request.
-	Expiry int64 `json:"expiry"`
-	// Private asks LND to embed route hints for unannounced channels, so a
-	// payer can reach a node whose inbound liquidity sits in a private channel.
-	Private bool `json:"private,omitempty"`
-}
-
-// CreateInvoiceResponse represents a create invoice response.
-type CreateInvoiceResponse struct {
-	// PaymentRequest is the payment request value for the create invoice response.
-	PaymentRequest string `json:"payment_request"`
-	// RHash is the rhash value for the create invoice response.
-	RHash string `json:"r_hash"`
-}
-
-// PayInvoiceRequest represents a pay invoice request.
-type PayInvoiceRequest struct {
-	PaymentRequest string       `json:"payment_request"`
-	FeeLimit       *PayFeeLimit `json:"fee_limit,omitempty"`
-}
-
-// PayFeeLimit is LND SendPaymentSync's fee_limit object.
-type PayFeeLimit struct {
-	Fixed string `json:"fixed,omitempty"`
-}
-
-// PayInvoiceResponse represents a pay invoice response.
-type PayInvoiceResponse struct {
-	// PaymentError is the payment error value for the pay invoice response.
-	PaymentError string `json:"payment_error"`
-	// PaymentPreimage is the payment preimage value for the pay invoice response.
-	PaymentPreimage string `json:"payment_preimage"`
-}
+type (
+	// CreateInvoiceResponse carries the BOLT11 invoice and its raw payment hash.
+	CreateInvoiceResponse = lnrpc.AddInvoiceResponse
+	// PayInvoiceResponse is a completed payment.
+	PayInvoiceResponse = lnrpc.SendResponse
+	// ChannelBalanceResponse sums the balances of all channels.
+	ChannelBalanceResponse = lnrpc.ChannelBalanceResponse
+)
 
 // DecodedInvoice is LND's decoded BOLT11 payment request.
 type DecodedInvoice struct {
@@ -979,22 +786,6 @@ type DecodedInvoice struct {
 	Expiry       string `json:"expiry"`
 }
 
-// ChannelBalanceResponse represents a channel balance response.
-type ChannelBalanceResponse struct {
-	// LocalBalance is the local balance value for the channel balance response.
-	LocalBalance BalanceAmount `json:"local_balance"`
-	// RemoteBalance is the remote balance value for the channel balance response.
-	RemoteBalance BalanceAmount `json:"remote_balance"`
-}
-
-// BalanceAmount represents a balance amount.
-type BalanceAmount struct {
-	// Sat records the relevant time for the balance amount.
-	Sat string `json:"sat"`
-	// Msat is the amount in millisatoshis.
-	Msat string `json:"msat"`
-}
-
 // CreateInvoice creates a Lightning invoice to receive a payment.
 func (c *Client) CreateInvoice(
 	ctx context.Context,
@@ -1002,19 +793,7 @@ func (c *Client) CreateInvoice(
 	memo string,
 	expirySeconds int64,
 ) (*CreateInvoiceResponse, error) {
-	if expirySeconds == 0 {
-		expirySeconds = 3600
-	}
-	req := CreateInvoiceRequest{
-		ValueMsat: amountMsat,
-		Memo:      memo,
-		Expiry:    expirySeconds,
-	}
-	var resp CreateInvoiceResponse
-	if err := c.post(ctx, "/v1/invoices", req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return c.addInvoice(ctx, &lnrpc.Invoice{ValueMsat: amountMsat, Memo: memo, Expiry: expirySeconds})
 }
 
 // CreateRoutableInvoice is CreateInvoice with route hints for private
@@ -1026,20 +805,14 @@ func (c *Client) CreateRoutableInvoice(
 	memo string,
 	expirySeconds int64,
 ) (*CreateInvoiceResponse, error) {
-	if expirySeconds == 0 {
-		expirySeconds = 3600
+	return c.addInvoice(ctx, &lnrpc.Invoice{ValueMsat: amountMsat, Memo: memo, Expiry: expirySeconds, Private: true})
+}
+
+func (c *Client) addInvoice(ctx context.Context, invoice *lnrpc.Invoice) (*CreateInvoiceResponse, error) {
+	if invoice.Expiry == 0 {
+		invoice.Expiry = 3600
 	}
-	req := CreateInvoiceRequest{
-		ValueMsat: amountMsat,
-		Memo:      memo,
-		Expiry:    expirySeconds,
-		Private:   true,
-	}
-	var resp CreateInvoiceResponse
-	if err := c.post(ctx, "/v1/invoices", req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return c.node.AddInvoice(ctx, invoice)
 }
 
 // EstimateFeeRate returns LND's on-chain fee estimate for confirmation within
@@ -1048,17 +821,14 @@ func (c *Client) EstimateFeeRate(ctx context.Context, confTarget int) (int64, er
 	if confTarget < 1 {
 		confTarget = 2
 	}
-	var resp struct {
-		SatPerKw string `json:"sat_per_kw"`
-	}
-	if err := c.get(ctx, fmt.Sprintf("/v2/wallet/estimatefee/%d", confTarget), &resp); err != nil {
+	resp, err := c.wallet.EstimateFee(ctx, &walletrpc.EstimateFeeRequest{ConfTarget: int32(min(confTarget, math.MaxInt32))})
+	if err != nil {
 		return 0, err
 	}
-	perKw, err := strconv.ParseInt(strings.TrimSpace(resp.SatPerKw), 10, 64)
-	if err != nil || perKw <= 0 {
-		return 0, fmt.Errorf("LND returned an invalid fee estimate %q", resp.SatPerKw)
+	if resp.SatPerKw <= 0 {
+		return 0, fmt.Errorf("LND returned an invalid fee estimate %d", resp.SatPerKw)
 	}
-	return satPerKwToSatPerVByte(perKw), nil
+	return satPerKwToSatPerVByte(resp.SatPerKw), nil
 }
 
 // satPerKwToSatPerVByte converts weight-unit fee rates to whole sat/vB,
@@ -1067,7 +837,9 @@ func satPerKwToSatPerVByte(perKw int64) int64 {
 	return (perKw*4 + 999) / 1000
 }
 
-// PayInvoice pays a BOLT11 Lightning invoice.
+// PayInvoice pays a BOLT11 Lightning invoice and waits for the result. Only
+// "payment failed" and *LNDAPIError errors are LND's own verdict. After any
+// other error the payment may still be in flight, see callError.
 func (c *Client) PayInvoice(
 	ctx context.Context,
 	paymentRequest string,
@@ -1076,18 +848,17 @@ func (c *Client) PayInvoice(
 	if feeLimitSat < 0 {
 		return nil, fmt.Errorf("negative routing fee limit: %d", feeLimitSat)
 	}
-	req := PayInvoiceRequest{
+	resp, err := c.node.SendPaymentSync(ctx, &lnrpc.SendRequest{
 		PaymentRequest: paymentRequest,
-		FeeLimit:       &PayFeeLimit{Fixed: strconv.FormatInt(feeLimitSat, 10)},
-	}
-	var resp PayInvoiceResponse
-	if err := c.post(ctx, "/v1/channels/transactions", req, &resp); err != nil {
+		FeeLimit:       &lnrpc.FeeLimit{Limit: &lnrpc.FeeLimit_Fixed{Fixed: feeLimitSat}},
+	})
+	if err != nil {
 		return nil, err
 	}
 	if resp.PaymentError != "" {
 		return nil, fmt.Errorf("payment failed: %s", resp.PaymentError)
 	}
-	return &resp, nil
+	return resp, nil
 }
 
 // DecodeInvoice decodes and cryptographically verifies a Bitcoin mainnet
@@ -1098,165 +869,5 @@ func (c *Client) DecodeInvoice(_ context.Context, paymentRequest string) (*Decod
 
 // ChannelBalance returns the Lightning channel balance.
 func (c *Client) ChannelBalance(ctx context.Context) (*ChannelBalanceResponse, error) {
-	var resp ChannelBalanceResponse
-	if err := c.get(ctx, "/v1/balance/channels", &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
-}
-
-// ── HTTP internals ────────────────────────────────────────────────────────────
-
-func (c *Client) get(ctx context.Context, path string, out any) error {
-	return c.getWithLimit(ctx, path, 1<<20, out)
-}
-
-func (c *Client) getWithLimit(ctx context.Context, path string, maxBytes int64, out any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.host+path, nil)
-	if err != nil {
-		return err
-	}
-	return c.doWithLimit(req, maxBytes, out)
-}
-
-func (c *Client) post(ctx context.Context, path string, body, out any) error {
-	b, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(
-		ctx, http.MethodPost, c.host+path, bytes.NewReader(b),
-	)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	return c.do(req, out)
-}
-
-func (c *Client) delete(ctx context.Context, path string, out any) error {
-	req, err := http.NewRequestWithContext(
-		ctx, http.MethodDelete, c.host+path, nil,
-	)
-	if err != nil {
-		return err
-	}
-	return c.do(req, out)
-}
-
-func (c *Client) do(req *http.Request, out any) error {
-	return c.doWithLimit(req, 1<<20, out)
-}
-
-func (c *Client) doWithLimit(req *http.Request, maxBytes int64, out any) error {
-	if c.macaroon != "" {
-		req.Header.Set("Grpc-Metadata-macaroon", c.macaroon)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if maxBytes <= 0 {
-		maxBytes = 1 << 20
-	}
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
-	if err != nil {
-		return fmt.Errorf("reading response body: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return newLNDAPIError(req.Method, req.URL.Path, resp.StatusCode, rawBody)
-	}
-
-	if out != nil {
-		if err := json.Unmarshal(rawBody, out); err != nil {
-			return fmt.Errorf("decoding response: %w", err)
-		}
-	}
-
-	return nil
-}
-
-// LNDAPIError is a failed LND REST call. It renders as a readable sentence
-// (with a remediation hint for well-known failures) instead of dumping the
-// raw JSON error body; the original LND message is kept in Detail and shown
-// in brackets when it differs from the friendly message.
-type LNDAPIError struct {
-	Method     string
-	Path       string
-	StatusCode int
-	Code       int
-	Message    string // human-friendly description
-	Detail     string // verbatim message from LND
-}
-
-func (e *LNDAPIError) Error() string {
-	var b strings.Builder
-	b.WriteString("LND request failed (")
-	b.WriteString(e.Method)
-	b.WriteString(" ")
-	b.WriteString(e.Path)
-	if e.StatusCode != 0 {
-		fmt.Fprintf(&b, ", HTTP %d", e.StatusCode)
-	}
-	b.WriteString(")")
-	if e.Message != "" {
-		b.WriteString(": ")
-		b.WriteString(e.Message)
-	}
-	if e.Detail != "" && e.Detail != e.Message {
-		fmt.Fprintf(&b, " [LND said: %s]", e.Detail)
-	}
-	return b.String()
-}
-
-// newLNDAPIError parses an LND REST error body ("code"/"message") and maps
-// known failure modes to actionable operator guidance.
-func newLNDAPIError(method, path string, status int, rawBody []byte) error {
-	apiErr := &LNDAPIError{Method: method, Path: path, StatusCode: status}
-	var body struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal(rawBody, &body); err == nil {
-		apiErr.Code = body.Code
-		apiErr.Detail = strings.TrimSpace(body.Message)
-	} else if trimmed := strings.TrimSpace(string(rawBody)); trimmed != "" {
-		apiErr.Detail = trimmed
-	}
-
-	switch {
-	case apiErr.Detail == "":
-		apiErr.Message = fmt.Sprintf("LND returned HTTP %d with no details", status)
-	case strings.Contains(apiErr.Detail, "wallet locked"):
-		apiErr.Message = "the LND wallet is locked; unlock it to enable RPC access — check that the wallet password is configured so LND can auto-unlock after a restart"
-	case strings.Contains(strings.ToLower(apiErr.Detail), "permission") ||
-		strings.Contains(strings.ToLower(apiErr.Detail), "macaroon"):
-		apiErr.Message = "the macaroon was rejected; verify the configured macaroon grants the required permission"
-	default:
-		apiErr.Message = apiErr.Detail
-	}
-	return apiErr
-}
-
-func buildHTTPClient(tlsCertPath string) (*http.Client, error) {
-	certData, err := os.ReadFile(tlsCertPath)
-	if err != nil {
-		return nil, fmt.Errorf("reading TLS cert: %w", err)
-	}
-
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(certData) {
-		return nil, errors.New("failed to parse LND TLS cert")
-	}
-
-	return &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: pool},
-		},
-	}, nil
+	return c.node.ChannelBalance(ctx, &lnrpc.ChannelBalanceRequest{})
 }

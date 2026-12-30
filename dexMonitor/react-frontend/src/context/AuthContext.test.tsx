@@ -1,8 +1,9 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render } from '../test/render';
 import { AuthProvider } from './AuthContext';
 import { useAuth } from '../hooks/useAuth';
-import { authMe, authRegistrationAvailable } from '../api/auth';
+import { authLogout, authMe, authRegistrationAvailable } from '../api/auth';
 import { clearEditionMeta, setPublicEditionMeta } from '../test/edition';
 
 vi.mock('../api/auth', () => ({
@@ -16,14 +17,17 @@ vi.mock('../api/auth', () => ({
 const mockedMe = vi.mocked(authMe);
 
 function Status() {
-  const { status } = useAuth();
-  return <div data-testid="status">{status}</div>;
+  const { status, logout } = useAuth();
+  return <button data-testid="status" onClick={() => void logout().catch(() => {})}>{status}</button>;
 }
 
 async function renderAuthed() {
   mockedMe.mockResolvedValueOnce({ username: 'alice' });
-  render(<AuthProvider><Status /></AuthProvider>);
+  const { queryClient } = render(<AuthProvider><Status /></AuthProvider>);
   await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('authed'));
+  queryClient.setQueryDefaults(['trading-accounts'], { gcTime: Infinity });
+  queryClient.setQueryData(['trading-accounts'], [{ id: 1 }]);
+  return queryClient;
 }
 
 describe('AuthProvider auth:unauthorized handling', () => {
@@ -37,7 +41,7 @@ describe('AuthProvider auth:unauthorized handling', () => {
   });
 
   it('stays signed in when a stray 401 arrives but the session is still valid', async () => {
-    await renderAuthed();
+    const queryClient = await renderAuthed();
     mockedMe.mockResolvedValue({ username: 'alice' });
 
     await act(async () => {
@@ -47,10 +51,11 @@ describe('AuthProvider auth:unauthorized handling', () => {
 
     await waitFor(() => expect(mockedMe).toHaveBeenCalledTimes(2));
     expect(screen.getByTestId('status').textContent).toBe('authed');
+    expect(queryClient.getQueryData(['trading-accounts'])).toBeTruthy();
   });
 
-  it('drops to the login page when the session is really gone', async () => {
-    await renderAuthed();
+  it('drops to the login page and forgets cached data when the session is really gone', async () => {
+    const queryClient = await renderAuthed();
     mockedMe.mockRejectedValue(new Error('unauthorized'));
 
     await act(async () => {
@@ -58,6 +63,16 @@ describe('AuthProvider auth:unauthorized handling', () => {
     });
 
     await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('anon'));
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
+  });
+
+  it('forgets cached data on logout, even when the logout request fails', async () => {
+    const queryClient = await renderAuthed();
+    vi.mocked(authLogout).mockRejectedValueOnce(new Error('offline'));
+    act(() => screen.getByTestId('status').click());
+
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('anon'));
+    expect(queryClient.getQueryCache().getAll()).toHaveLength(0);
   });
 });
 

@@ -8,10 +8,10 @@ import (
 
 func TestInspectRequiresExactSelectedActiveChannelButCountsOtherChannels(t *testing.T) {
 	cfg := Config{Enabled: true, ChannelPoint: "funding:1", RemotePubkey: "03lsp", HeadroomSat: 100}
-	channels := []lnd.Channel{
-		{ChannelPoint: "funding:1", RemotePubkey: "03lsp", Active: true, LocalBalance: "1000", RemoteBalance: "900", LocalChanReserveSat: "100", CommitFee: "20", PendingHTLCs: []lnd.PendingHTLC{{Amount: "30"}}},
-		{ChannelPoint: "other:0", RemotePubkey: "03other", Active: true, LocalBalance: "500", RemoteBalance: "700"},
-		{ChannelPoint: "inactive:0", RemotePubkey: "03inactive", Active: false, LocalBalance: "999999", RemoteBalance: "999999"},
+	channels := []*lnd.Channel{
+		{ChannelPoint: "funding:1", RemotePubkey: "03lsp", Active: true, LocalBalance: 1000, RemoteBalance: 900, LocalChanReserveSat: 100, CommitFee: 20, PendingHtlcs: []*lnd.PendingHTLC{{Amount: 30}}},
+		{ChannelPoint: "other:0", RemotePubkey: "03other", Active: true, LocalBalance: 500, RemoteBalance: 700},
+		{ChannelPoint: "inactive:0", RemotePubkey: "03inactive", Active: false, LocalBalance: 999999, RemoteBalance: 999999},
 	}
 	s := Inspect(cfg, channels)
 	if !s.LSPHealthy {
@@ -40,38 +40,38 @@ func TestInspectUnconfiguredDoesNotReportDisabled(t *testing.T) {
 
 func TestInspectRejectsSamePeerReplacementOrInactiveChannel(t *testing.T) {
 	cfg := Config{Enabled: true, ChannelPoint: "expected:0", RemotePubkey: "03lsp"}
-	for _, ch := range []lnd.Channel{{ChannelPoint: "replacement:0", RemotePubkey: "03lsp", Active: true}, {ChannelPoint: "expected:0", RemotePubkey: "03lsp", Active: false}} {
-		if got := Inspect(cfg, []lnd.Channel{ch}); got.LSPHealthy {
+	for _, ch := range []*lnd.Channel{{ChannelPoint: "replacement:0", RemotePubkey: "03lsp", Active: true}, {ChannelPoint: "expected:0", RemotePubkey: "03lsp", Active: false}} {
+		if got := Inspect(cfg, []*lnd.Channel{ch}); got.LSPHealthy {
 			t.Fatalf("unexpected healthy LSP status: %#v", got)
 		}
 	}
 }
 
 func TestUsableChannelBalancesExcludesReservesCommitFeeHTLCsAndInactive(t *testing.T) {
-	channels := []lnd.Channel{
+	channels := []*lnd.Channel{
 		{
 			Active:               true,
-			LocalBalance:         "100000",
-			LocalChanReserveSat:  "10000",
-			CommitFee:            "2500",
-			RemoteBalance:        "80000",
-			RemoteChanReserveSat: "8000",
-			PendingHTLCs:         []lnd.PendingHTLC{{Amount: "5000"}, {Amount: "2500"}},
+			LocalBalance:         100000,
+			LocalChanReserveSat:  10000,
+			CommitFee:            2500,
+			RemoteBalance:        80000,
+			RemoteChanReserveSat: 8000,
+			PendingHtlcs:         []*lnd.PendingHTLC{{Amount: 5000}, {Amount: 2500}},
 		},
 		{
 			// Reserve + commit fee exceed local balance; must clamp to 0 instead of subtracting from other channels.
 			Active:               true,
-			LocalBalance:         "5000",
-			LocalChanReserveSat:  "10000",
-			CommitFee:            "1000",
-			RemoteBalance:        "50000",
-			RemoteChanReserveSat: "5000",
+			LocalBalance:         5000,
+			LocalChanReserveSat:  10000,
+			CommitFee:            1000,
+			RemoteBalance:        50000,
+			RemoteChanReserveSat: 5000,
 		},
 		{
 			// Inactive channel must be ignored completely.
 			Active:        false,
-			LocalBalance:  "500000",
-			RemoteBalance: "500000",
+			LocalBalance:  500000,
+			RemoteBalance: 500000,
 		},
 	}
 	outbound, inbound := UsableChannelBalances(channels)

@@ -1,4 +1,4 @@
-import { test, expect, gotoAndWaitForData, controlPanel, openControlPanel, jsClick, jsFill } from '../fixtures/base-fixture';
+import { test, expect, gotoAndWaitForData, controlPanel, openControlPanel, openMenu, jsClick, jsFill } from '../fixtures/base-fixture';
 import { MOCK_LIVE_OFFERS } from '../fixtures/mock-data';
 
 async function selectMenuOption(
@@ -6,7 +6,7 @@ async function selectMenuOption(
   trigger: import('@playwright/test').Locator,
   option: string,
 ) {
-  await jsClick(trigger);
+  await openMenu(trigger);
   await page.getByRole('menuitemradio', { name: option, exact: true }).click();
 }
 
@@ -140,7 +140,7 @@ test.describe('ControlPanel (Insights filter sidebar)', () => {
   test('fiat dropdown rows show live raw-premium offer counts', async ({ page }) => {
     const cp = controlPanel(page);
     const fiat = cp.getByTitle('Show live and past offers quoted in this currency');
-    await jsClick(fiat);
+    await openMenu(fiat);
     await expect(page.getByRole('menuitemradio', { name: 'EUR', exact: true })).toBeVisible();
     await expect(page.getByTestId('fiat-raw-premium-count-EUR')).toHaveText('10');
     await expect(page.getByTestId('fiat-raw-premium-count-USD')).toHaveText('4');
@@ -184,9 +184,9 @@ test.describe('ControlPanel (Insights filter sidebar)', () => {
     const cp = controlPanel(page);
     const payments = cp.getByTitle('Show all methods, linked methods, or selected linked methods');
     await selectMenuOption(page, payments, 'Linked methods');
-    const revolut = cp.getByRole('checkbox', { name: 'Revolut', exact: true });
+    const revolut = page.getByRole('menuitemcheckbox', { name: 'Revolut', exact: true });
     await expect(revolut).toBeVisible();
-    await revolut.check();
+    await revolut.click();
     await expect(revolut).toBeChecked();
     await expect(payments).toContainText('1 linked method');
   });

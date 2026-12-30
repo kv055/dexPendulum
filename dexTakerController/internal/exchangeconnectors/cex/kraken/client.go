@@ -13,6 +13,7 @@ import (
 	"time"
 
 	sharedkraken "commons/cexclient/kraken"
+	"dexTakerController/internal/exchangeconnectors/cex"
 	spot "github.com/krakenfx/api-go/v2/pkg/spot"
 )
 
@@ -527,9 +528,8 @@ func NormalizeOrderQty(qty float64, f PairFilter) (float64, error) {
 	if decimals <= 0 || decimals > 8 {
 		decimals = 8
 	}
-	scale := math.Pow10(decimals)
-	normalized := math.Ceil((qty-1e-12)*scale) / scale
-	if f.OrderMin > 0 && normalized+1e-12 < f.OrderMin {
+	normalized := cex.RoundUpToStep(qty, math.Pow10(-decimals))
+	if f.OrderMin > 0 && normalized < f.OrderMin {
 		return 0, fmt.Errorf("kraken: quantity %.8f BTC is below %s ordermin %.8f", normalized, f.Pair, f.OrderMin)
 	}
 	return normalized, nil
@@ -545,8 +545,7 @@ func NormalizeLimitPrice(maxPrice float64, f PairFilter) (float64, error) {
 	if decimals < 0 || decimals > 8 {
 		decimals = 1
 	}
-	scale := math.Pow10(decimals)
-	price := math.Floor((maxPrice+1e-12)*scale) / scale
+	price := cex.RoundDownToStep(maxPrice, math.Pow10(-decimals))
 	if !(price > 0) {
 		return 0, fmt.Errorf("kraken: normalized limit price must be positive")
 	}

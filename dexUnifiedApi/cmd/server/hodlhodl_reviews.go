@@ -11,7 +11,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -164,60 +163,12 @@ func hodlHodlReviewSignals(st hodlHodlReviewStats, now time.Time) map[string]any
 	return patch
 }
 
-// hodlHodlReviewCache is a per-trader in-memory cache; the server is
-// long-running, so it survives between snapshot pushes.
-type hodlHodlReviewCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	entries map[string]hodlHodlReviewEntry
-}
-
-type hodlHodlReviewEntry struct {
-	stats     hodlHodlReviewStats
-	fetchedAt time.Time
-}
-
-func newHodlHodlReviewCache(ttl time.Duration) *hodlHodlReviewCache {
-	return &hodlHodlReviewCache{ttl: ttl, entries: make(map[string]hodlHodlReviewEntry)}
-}
-
-var hodlHodlReviews = newHodlHodlReviewCache(hodlHodlReviewTTL)
-
-func (c *hodlHodlReviewCache) peekFresh(login string, now time.Time) (hodlHodlReviewStats, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[login]
-	if !ok || now.Sub(e.fetchedAt) >= c.ttl {
-		return hodlHodlReviewStats{}, false
-	}
-	return e.stats, true
-}
-
-// Resolve returns a trader's review stats, from cache when fresh, otherwise
-// fetched; a failed fetch falls back to any stale entry.
-func (c *hodlHodlReviewCache) Resolve(ctx context.Context, login string) (hodlHodlReviewStats, bool) {
-	now := time.Now()
-	if st, ok := c.peekFresh(login, now); ok {
-		return st, true
-	}
-	fctx, cancel := context.WithTimeout(ctx, hodlHodlReviewFetchTimeout)
-	st, err := fetchHodlHodlReviewStats(fctx, login)
-	cancel()
-	if err != nil {
-		c.mu.Lock()
-		e, ok := c.entries[login]
-		c.mu.Unlock()
-		if ok {
-			return e.stats, true
-		}
-		fmt.Printf("[HodlHodlReviews] fetch failed for %s: %v\n", login, err)
-		return hodlHodlReviewStats{}, false
-	}
-	c.mu.Lock()
-	c.entries[login] = hodlHodlReviewEntry{stats: st, fetchedAt: now}
-	c.mu.Unlock()
-	return st, true
-}
+var hodlHodlReviews = newMakerCache("HodlHodlReviews", hodlHodlReviewTTL, hodlHodlUncachedFetchCap,
+	func(ctx context.Context, login string) (hodlHodlReviewStats, error) {
+		ctx, cancel := context.WithTimeout(ctx, hodlHodlReviewFetchTimeout)
+		defer cancel()
+		return fetchHodlHodlReviewStats(ctx, login)
+	})
 
 // resolveAndApplyHodlHodlReviews looks up review history for live Hodl Hodl
 // offers, merges it into their seller_rating_signals on the live hub and in
@@ -235,24 +186,7 @@ func resolveAndApplyHodlHodlReviews(ctx context.Context, offers []LiveOffer, out
 	}
 
 	now := time.Now()
-	statsByLogin := make(map[string]hodlHodlReviewStats)
-	ordered := make([]string, 0, len(targets))
-	for _, login := range targets {
-		ordered = append(ordered, login)
-		if st, ok := hodlHodlReviews.peekFresh(login, now); ok {
-			statsByLogin[login] = st
-		}
-	}
-	toFetch := pickUncachedFetchQueue(ordered, func(login string) bool {
-		_, ok := statsByLogin[login]
-		return ok
-	}, hodlHodlUncachedFetchCap)
-	for _, login := range toFetch {
-		if st, ok := hodlHodlReviews.Resolve(ctx, login); ok {
-			statsByLogin[login] = st
-		}
-	}
-
+	statsByLogin := hodlHodlReviews.resolve(ctx, targets)
 	patches := make(map[int64]map[string]any, len(targets))
 	for offerID, login := range targets {
 		if st, ok := statsByLogin[login]; ok {

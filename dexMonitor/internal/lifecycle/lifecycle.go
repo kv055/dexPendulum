@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"commons/pgbind"
 	"commons/tradecost"
 )
 
@@ -104,7 +105,7 @@ func (r Repository) LoadByOfferIDs(ctx context.Context, ids []int64) (map[int64]
 		return result, nil
 	}
 	placeholders, args := placeholders(ids)
-	rows, err := r.DB.QueryContext(ctx, rebind(fmt.Sprintf(
+	rows, err := r.DB.QueryContext(ctx, pgbind.Rebind(fmt.Sprintf(
 		`SELECT offer_db_id, snapshot_time, price, net_premium_pct FROM order_lifecycle WHERE offer_db_id IN (%s) ORDER BY offer_db_id, snapshot_time`,
 		strings.Join(placeholders, ","),
 	)), args...)
@@ -152,7 +153,7 @@ func (r Repository) LoadPastAggregates(ctx context.Context, ids []int64) (map[in
 		return result, nil
 	}
 	ph, args := placeholders(ids)
-	rows, err := r.DB.QueryContext(ctx, rebind(fmt.Sprintf(
+	rows, err := r.DB.QueryContext(ctx, pgbind.Rebind(fmt.Sprintf(
 		`SELECT offer_db_id,
 		        COUNT(*) AS cnt,
 		        AVG(price) AS avg_price,
@@ -241,7 +242,7 @@ func (r Repository) PersistSnapshot(ctx context.Context, offers []Record) error 
 	if len(offers) == 0 || r.DB == nil {
 		return nil
 	}
-	insStmt, err := r.DB.PrepareContext(ctx, rebind(`
+	insStmt, err := r.DB.PrepareContext(ctx, pgbind.Rebind(`
 		INSERT INTO order_lifecycle
 			(offer_db_id, price, ref_price, premium_pct,
 			 trade_cost_pct, trade_cost_btc, net_premium_pct, net_premium_btc, btc_amount)
@@ -252,7 +253,7 @@ func (r Repository) PersistSnapshot(ctx context.Context, offers []Record) error 
 	}
 	defer insStmt.Close()
 
-	updStmt, err := r.DB.PrepareContext(ctx, rebind(`
+	updStmt, err := r.DB.PrepareContext(ctx, pgbind.Rebind(`
 		UPDATE offers SET
 			best_route_cex = ?,
 			routing_profile = ?,
@@ -368,32 +369,6 @@ func placeholders(ids []int64) ([]string, []any) {
 		args[i] = id
 	}
 	return placeholders, args
-}
-
-func rebind(query string) string {
-	var out strings.Builder
-	n := 1
-	inQuote := false
-	for i := 0; i < len(query); i++ {
-		ch := query[i]
-		if ch == '\'' {
-			out.WriteByte(ch)
-			if i+1 < len(query) && query[i+1] == '\'' {
-				out.WriteByte(query[i+1])
-				i++
-				continue
-			}
-			inQuote = !inQuote
-			continue
-		}
-		if ch == '?' && !inQuote {
-			out.WriteString(fmt.Sprintf("$%d", n))
-			n++
-			continue
-		}
-		out.WriteByte(ch)
-	}
-	return out.String()
 }
 
 func nullIfEmpty(s string) any {

@@ -13,11 +13,11 @@ The client connects to `BISQ_GRPC_HOST` with the configured API password. It is
 used by pre-trade checks, direct Bisq wallet funding, offer taking, payment-detail
 resolution, payout release, wallet-management APIs, and periodic health checks.
 
-Instead of generated stubs, the connector maintains a minimal dynamic protobuf
-descriptor in `buildFileDescriptor`. Field names, wire numbers, types, message
-names, and RPC paths must exactly match the daemon schema. A field omitted from
-this descriptor is silently unavailable to normalization even when the daemon
-sends it.
+Requests and replies use the generated stubs in `commons/bisqpb`, which all
+services share. Its `bisq.proto` holds only the part of the daemon schema we use,
+including the fields and RPCs added by `dexUnifiedApi/bisq-patches`. A field
+missing there is silently unavailable to normalization even when the daemon sends
+it: add it with the upstream number and type, then run `make bisqpb-generate`.
 
 ## Function Map
 
@@ -109,16 +109,6 @@ Funding address/balance, wallet balance, transaction, send, lock/unlock,
 password, and unencrypted-wallet policy methods expose the subset of Bisq
 wallet management needed by direct funding and controller APIs. Money-moving
 methods return daemon errors unchanged with operation context.
-
-### `buildFileDescriptor`
-
-```go
-func buildFileDescriptor() *descriptorpb.FileDescriptorProto
-```
-
-Declares the minimal messages and services used by this connector. Descriptor
-tests construct dynamic messages to catch duplicate numbers, invalid types, or
-missing fields before runtime.
 
 ## Failure Behavior
 

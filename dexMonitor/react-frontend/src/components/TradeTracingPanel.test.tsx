@@ -1,5 +1,6 @@
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { render } from '../test/render';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../api/execution', () => ({
@@ -226,6 +227,7 @@ describe('TradeTracingPanel execution route snapshot', () => {
       missing_sats: 1_160_000,
     });
     vi.mocked(acceptBisqExecution).mockResolvedValue({
+      trade_mode: 'hedgefull_single_collateral',
       accepted: true,
       transaction_id: 42,
       stage: 'accepted',
@@ -305,7 +307,7 @@ describe('TradeTracingPanel execution route snapshot', () => {
     const user = userEvent.setup();
     const pending = { quote_id: 'accepted-quote', idempotency_key: 'same-request' };
     window.localStorage.setItem('bisq-acceptance:offer-1', JSON.stringify(pending));
-    vi.mocked(acceptBisqExecution).mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce({ accepted: true, transaction_id: 42, stage: 'funding_initiated' });
+    vi.mocked(acceptBisqExecution).mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce({ accepted: true, transaction_id: 42, stage: 'funding_initiated', trade_mode: 'hedgefull_single_collateral' });
     vi.mocked(fetchMMTransaction).mockResolvedValue({ id: 42, status: 'CexTradeflowStarted' });
     const first = renderPanel(offer());
     await user.click(screen.getByRole('button', { name: 'Recover saved request' }));
@@ -318,6 +320,21 @@ describe('TradeTracingPanel execution route snapshot', () => {
     expect(acceptBisqExecution).toHaveBeenNthCalledWith(2, pending);
     expect(quoteBisqExecution).not.toHaveBeenCalled();
     expect(await screen.findByText(/Closing this page does not cancel/)).toBeTruthy();
+  });
+});
+
+describe('TradeTracingPanel trade confirmation', () => {
+  it.each(['Cancel', 'Escape'])('starts no trade after %s', async way => {
+    vi.mocked(cexPreTradeCheck).mockResolvedValue({ ok: true, checks: [{ name: 'capital', label: 'Capital', passed: true, message: 'ok' }] });
+    vi.mocked(cexTradeflow).mockClear();
+    const user = userEvent.setup();
+    renderPanel(offer(snapshotRoute, { exchange: 'HodlHodl' }));
+    await user.click(screen.getByRole('button', { name: 'Start trade' }));
+    expect(await screen.findByRole('dialog', { name: /^Confirm/ })).toBeTruthy();
+    if (way === 'Escape') await user.keyboard('{Escape}');
+    else await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(cexTradeflow).not.toHaveBeenCalled();
   });
 });
 
@@ -336,7 +353,7 @@ describe('TradeTracingPanel trade errors', () => {
     expect(await screen.findByText('Opening the hedge on kraken_futures failed after the spot buy filled.')).toBeTruthy();
     expect(screen.getByText('Technical details')).toBeTruthy();
     expect(screen.getByText(/insufficientAvailableFunds/)).toBeTruthy();
-    await user.click(screen.getByRole('button', { name: /^Spot/ }));
+    await user.click(screen.getByRole('tab', { name: /^Spot/ }));
     expect(screen.getByText('The spot buy went through. The hedge failed afterwards; see its tab.')).toBeTruthy();
   });
 
@@ -360,7 +377,7 @@ describe('TradeTracingPanel trade errors', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
     await user.click(screen.getByRole('button', { name: 'Confirm buy' }));
     expect(await screen.findByText(/The trade may still have started/)).toBeTruthy();
-    await user.click(screen.getByRole('button', { name: 'Preview' }));
+    await user.click(screen.getByRole('tab', { name: 'Preview' }));
     await user.click(screen.getByRole('button', { name: 'Start trade' }));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm buy' })).toHaveProperty('disabled', false));
     await user.click(screen.getByRole('button', { name: 'Confirm buy' }));

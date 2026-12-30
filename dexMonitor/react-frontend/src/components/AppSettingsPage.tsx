@@ -1,4 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import * as Tooltip from '@radix-ui/react-tooltip';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { errorMessage } from '../api/client';
+import { useAction } from '../shared/queryClient';
 import {
   fetchAppSettings,
   revealAppSetting,
@@ -10,6 +14,7 @@ import { appSettingDescriptions } from '../utils/appSettingDescriptions';
 import { CollapsibleSection } from './accounts/AccountDetailPrimitives';
 
 const MASKED = '***';
+const SETTINGS_KEY = ['app-settings'];
 
 const inputCls =
   'w-full rounded-md border border-border bg-bg px-3 py-2 text-sm text-text placeholder:text-muted focus:outline-none focus:ring-1 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50';
@@ -50,114 +55,55 @@ function parseOwner(owner: string | undefined): string[] {
   return owner.split('/').map((part) => part.trim().toLowerCase()).filter(Boolean);
 }
 
-// InfoIcon shows a field's description in a small popover: on hover when using
-// a mouse, on tap on touch devices. One tooltip is open at a time (the parent
-// tracks the open key); a second tap or an outside pointerdown closes it.
-// The tooltip is position: fixed so it never gets clipped by the section's
-// overflow-hidden; placement is applied imperatively to avoid re-render loops.
-function InfoIcon({
-  label,
-  text,
-  open,
-  onOpen,
-  onClose,
-}: {
-  label: string;
-  text: string;
-  open: boolean;
-  onOpen: () => void;
-  onClose: () => void;
-}) {
-  const btnRef = useRef<HTMLButtonElement>(null);
-  const tipRef = useRef<HTMLDivElement>(null);
-  // Tracks whether the tooltip is open because the mouse is over the icon;
-  // a click then must not toggle it closed (it stays until the mouse leaves).
-  const hoveredRef = useRef(false);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    const place = () => {
-      const btn = btnRef.current;
-      const tip = tipRef.current;
-      if (!btn || !tip) return;
-      const rect = btn.getBoundingClientRect();
-      const width = tip.offsetWidth;
-      const height = tip.offsetHeight;
-      const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
-      // Zero gap to the icon so hovering into the tip does not close it.
-      const below = rect.bottom + height + 8 <= window.innerHeight;
-      const top = below ? rect.bottom : Math.max(8, rect.top - height);
-      tip.style.left = `${left}px`;
-      tip.style.top = `${top}px`;
-      tip.style.visibility = 'visible';
-    };
-    place();
-    const onDocPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (target && (btnRef.current?.contains(target) || tipRef.current?.contains(target))) return;
-      onClose();
-    };
-    document.addEventListener('pointerdown', onDocPointerDown, true);
-    window.addEventListener('resize', place);
-    return () => {
-      document.removeEventListener('pointerdown', onDocPointerDown, true);
-      window.removeEventListener('resize', place);
-    };
-  }, [open, onClose]);
-
+/**
+ * Shows a field's description on hover and keyboard focus. Radix leaves touch
+ * out, so a tap opens it here and a second tap closes it.
+ */
+function InfoIcon({ label, text }: { label: string; text: string }) {
+  const [open, setOpen] = useState(false);
+  const closingTap = useRef(false);
   return (
-    <span
-      className="relative inline-flex"
-      onPointerEnter={(event) => {
-        if (event.pointerType === 'mouse') {
-          hoveredRef.current = true;
-          onOpen();
-        }
-      }}
-      onPointerLeave={(event) => {
-        if (event.pointerType === 'mouse') {
-          hoveredRef.current = false;
-          onClose();
-        }
-      }}
-    >
-      <button
-        ref={btnRef}
-        type="button"
-        aria-label={`Info about ${label}`}
-        aria-expanded={open}
-        onClick={() => (open && !hoveredRef.current ? onClose() : onOpen())}
-        className="shrink-0 text-muted transition hover:text-text"
-      >
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="h-3.5 w-3.5"
-          aria-hidden="true"
+    <Tooltip.Provider delayDuration={0}>
+      <Tooltip.Root open={open} onOpenChange={setOpen}>
+        <Tooltip.Trigger
+          aria-label={`Info about ${label}`}
+          className="shrink-0 text-muted transition hover:text-text"
+          onPointerDown={event => { closingTap.current = open && event.pointerType === 'touch'; }}
+          onClick={event => {
+            event.preventDefault();
+            setOpen(!closingTap.current);
+            closingTap.current = false;
+          }}
         >
-          <circle cx="12" cy="12" r="10" />
-          <path d="M12 16v-4" />
-          <path d="M12 8h.01" />
-        </svg>
-      </button>
-      {open ? (
-        <div
-          ref={tipRef}
-          role="tooltip"
-          style={{ visibility: 'hidden' }}
-          className="fixed z-50 w-72 max-w-[calc(100vw-1rem)] rounded-md border border-border bg-surface p-2 text-xs leading-snug text-text shadow-lg"
-        >
-          {text}
-        </div>
-      ) : null}
-    </span>
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="h-3.5 w-3.5"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="10" />
+            <path d="M12 16v-4" />
+            <path d="M12 8h.01" />
+          </svg>
+        </Tooltip.Trigger>
+        <Tooltip.Portal>
+          <Tooltip.Content
+            side="bottom"
+            align="start"
+            collisionPadding={8}
+            className="z-50 w-72 max-w-[calc(100vw-1rem)] rounded-md border border-border bg-surface p-2 text-xs leading-snug text-text shadow-lg"
+          >
+            {text}
+          </Tooltip.Content>
+        </Tooltip.Portal>
+      </Tooltip.Root>
+    </Tooltip.Provider>
   );
 }
-
 
 function FieldInput({
   field,
@@ -244,59 +190,30 @@ function FieldInput({
 }
 
 export function AppSettingsPage() {
-  const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const queryClient = useQueryClient();
+  const { data: settings, isFetching: loading, error, refetch } = useQuery({
+    queryKey: SETTINGS_KEY,
+    queryFn: () => fetchAppSettings(),
+  });
   const [edits, setEdits] = useState<Record<string, string>>({});
-  const [revealing, setRevealing] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  // Secrets shown on request. The cached settings only hold their mask.
+  const [revealed, setRevealed] = useState<Record<string, string>>({});
+  const revealAction = useAction();
+  const saveAction = useAction();
+  const saving = saveAction.busy;
+  const saveError = saving ? null : saveAction.error ?? revealAction.error;
   const [restart, setRestart] = useState<string[]>([]);
   const [fileSynced, setFileSynced] = useState(true);
   const [closedSections, setClosedSections] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState('');
   const [serviceFilter, setServiceFilter] = useState('all');
   // Key of the setting whose info tooltip is currently shown (hover or tap).
-  const [infoKey, setInfoKey] = useState<string | null>(null);
 
   const toggleSection = useCallback((id: string) => {
     setClosedSections((prev) => ({ ...prev, [id]: !(prev[id] ?? false) }));
   }, []);
 
-  const applySettings = useCallback((data: AppSettings) => {
-    setSettings(data);
-    setEdits({});
-    setRestart([]);
-    setFileSynced(true);
-  }, []);
-  const loadFailed = useCallback((err: unknown) => {
-    setError(err instanceof Error ? err.message : 'Failed to load settings');
-  }, []);
-
-  // Manual reload: show the loading view again, then fetch.
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      applySettings(await fetchAppSettings());
-    } catch (err) {
-      loadFailed(err);
-    } finally {
-      setLoading(false);
-    }
-  }, [applySettings, loadFailed]);
-
-  // Initial load. The initial state already shows the loading view, so the
-  // effect only sets state once the request settles.
-  useEffect(() => {
-    let active = true;
-    fetchAppSettings()
-      .then(data => { if (active) applySettings(data); }, err => { if (active) loadFailed(err); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, [applySettings, loadFailed]);
-
-  const baseValues = useMemo(() => settings?.values ?? {}, [settings]);
+  const baseValues = useMemo(() => ({ ...settings?.values, ...revealed }), [settings, revealed]);
 
   const allFields = useMemo(
     () => settings?.schema.sections.flatMap((section) => section.fields) ?? [],
@@ -358,46 +275,23 @@ export function AppSettingsPage() {
     [fileReadonly, fileKeySet],
   );
 
-  const handleReveal = useCallback(
-    async (field: AppSettingField) => {
-      setRevealing(field.key);
-      try {
-        const revealed = await revealAppSetting(field.key);
-        setSettings((prev) =>
-          prev ? { ...prev, values: { ...prev.values, [field.key]: revealed.value } } : prev,
-        );
-        setEdits((prev) => {
-          const next = { ...prev };
-          delete next[field.key];
-          return next;
-        });
-      } catch (err) {
-        setSaveError(err instanceof Error ? err.message : `Failed to reveal ${field.key}`);
-      } finally {
-        setRevealing(null);
-      }
-    },
-    [],
-  );
+  const handleReveal = (field: AppSettingField) => revealAction.run(async () => {
+    const { value } = await revealAppSetting(field.key);
+    setRevealed((prev) => ({ ...prev, [field.key]: value }));
+    setEdits((prev) => Object.fromEntries(Object.entries(prev).filter(([key]) => key !== field.key)));
+  }, field.key);
 
-  const handleSave = useCallback(async () => {
-    if (!settings || dirtyKeys.length === 0) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      const payload: Record<string, string> = {};
-      for (const key of dirtyKeys) payload[key] = edits[key] ?? '';
-      const result = await updateAppSettings(payload);
-      setSettings((prev) => (prev ? { ...prev, values: result.values } : prev));
+  const handleSave = () => {
+    revealAction.reset();
+    saveAction.run(async () => {
+      const result = await updateAppSettings(Object.fromEntries(dirtyKeys.map((key) => [key, edits[key]])));
+      queryClient.setQueryData<AppSettings>(SETTINGS_KEY, (prev) => prev && { ...prev, values: result.values });
+      setRevealed({});
       setEdits({});
       setRestart(result.restart);
       setFileSynced(result.fileSynced);
-    } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Failed to save settings');
-    } finally {
-      setSaving(false);
-    }
-  }, [settings, dirtyKeys, edits]);
+    });
+  };
 
   if (loading) {
     return <div className="p-4 text-sm text-muted">Loading settings…</div>;
@@ -405,8 +299,8 @@ export function AppSettingsPage() {
   if (error || !settings) {
     return (
       <div className="p-4 text-sm">
-        <p className="text-red">Failed to load settings: {error ?? 'unknown error'}</p>
-        <button type="button" className="mt-2 rounded-md border border-border px-3 py-1.5 text-sm" onClick={() => void load()}>
+        <p className="text-red">Failed to load settings: {errorMessage(error)}</p>
+        <button type="button" className="mt-2 rounded-md border border-border px-3 py-1.5 text-sm" onClick={() => void refetch()}>
           Retry
         </button>
       </div>
@@ -429,7 +323,7 @@ export function AppSettingsPage() {
           className={primaryButtonCls}
           disabled={saving || dirtyKeys.length === 0}
           title={`Save ${dirtyKeys.length} change(s)`}
-          onClick={() => void handleSave()}
+          onClick={handleSave}
         >
           {saving ? 'Saving…' : dirtyKeys.length > 0 ? `Save (${dirtyKeys.length})` : 'Save'}
         </button>
@@ -452,7 +346,7 @@ export function AppSettingsPage() {
 
       {saveError ? (
         <div className="rounded-md border border-red/40 bg-red/10 px-3 py-2 text-xs text-text">
-          {saveError}
+          {errorMessage(saveError)}
         </div>
       ) : null}
 
@@ -521,13 +415,7 @@ export function AppSettingsPage() {
                         {field.required ? <span className="text-red"> *</span> : null}
                       </label>
                       {infoText ? (
-                        <InfoIcon
-                          label={field.label}
-                          text={infoText}
-                          open={infoKey === field.key}
-                          onOpen={() => setInfoKey(field.key)}
-                          onClose={() => setInfoKey((prev) => (prev === field.key ? null : prev))}
-                        />
+                        <InfoIcon label={field.label} text={infoText} />
                       ) : null}
                       {dirty ? <span className="text-[0.65rem] font-normal text-peach">● modified</span> : null}
                     </div>
@@ -543,8 +431,8 @@ export function AppSettingsPage() {
                       field={field}
                       value={current}
                       disabled={saving || isFieldLocked(field.key)}
-                      revealing={revealing === field.key}
-                      onReveal={() => void handleReveal(field)}
+                      revealing={revealAction.busyKey === field.key}
+                      onReveal={() => handleReveal(field)}
                       onChange={(value) =>
                         setEdits((prev) => ({ ...prev, [field.key]: value }))
                       }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"dexTakerController/internal/db"
@@ -104,12 +103,11 @@ func (s *Server) handleLSPChannelCandidates(w http.ResponseWriter, r *http.Reque
 	}
 	candidates := make([]lspChannelCandidate, 0, len(channels))
 	for _, ch := range channels {
-		capacity, _ := strconv.ParseInt(strings.TrimSpace(ch.Capacity), 10, 64)
 		alias := ""
 		if node, nodeErr := client.GraphNode(r.Context(), ch.RemotePubkey); nodeErr == nil && node != nil {
-			alias = node.Node.Alias
+			alias = node.GetNode().GetAlias()
 		}
-		candidates = append(candidates, lspChannelCandidate{ChannelPoint: ch.ChannelPoint, RemotePubkey: ch.RemotePubkey, RemoteAlias: alias, Active: ch.Active, CapacitySat: capacity})
+		candidates = append(candidates, lspChannelCandidate{ChannelPoint: ch.ChannelPoint, RemotePubkey: ch.RemotePubkey, RemoteAlias: alias, Active: ch.Active, CapacitySat: ch.Capacity})
 	}
 	writeJSON(w, http.StatusOK, candidates)
 }

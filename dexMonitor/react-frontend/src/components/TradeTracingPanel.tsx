@@ -1,11 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import * as Tabs from '@radix-ui/react-tabs';
+import { useQuery } from '@tanstack/react-query';
 import type { Offer, CexSpotBuyResult, CexHedgeOpenResult, CexTradeflowResult, HedgePositionUpdate, PreTradeCheckReport, PreTradeCheckResult, TradeMode, WithdrawalTrackResult } from '../types';
 import { ExchangeTag } from './ExchangeTag';
 import { ErrorText } from './ErrorText';
 import { toShownError, type ShownError } from '../utils/shownError';
+import { debounced, useAction, useLatest } from '../shared/queryClient';
 import { stripTrailingZeros } from '../utils/numberFormat';
 import { premiumClass } from '../utils/formatters';
-import { acceptBisqExecution, cexTradeflow, cexPreTradeCheck, fetchMMTransaction, createExecutionQuote, quoteBisqExecution, type BisqAcceptance, type ExecutionQuote } from '../api/execution';
+import { acceptBisqExecution, cexTradeflow, cexPreTradeCheck, fetchMMTransaction, createExecutionQuote, quoteBisqExecution, type BisqAcceptance } from '../api/execution';
+import type { MMTransactionStatus, ResolvedRoute } from '../api/takerControllerContract';
 import { useFilters } from '../hooks/useFilters';
 import { useHedgeStream } from '../hooks/useHedgeStream';
 import { useWithdrawalTrack } from '../hooks/useWithdrawalTrack';
@@ -66,9 +71,20 @@ interface ChecksState {
 type BisqQuoteState = {
   phase: 'idle' | 'loading' | 'done' | 'error';
   quote?: Awaited<ReturnType<typeof quoteBisqExecution>>;
-  inputIdentity?: string;
   error?: ShownError;
 };
+
+const TRANSACTION_POLL_MS = 5_000;
+
+/** Follows a submitted trade until it is finished. A failed read is tried again; it has no side effects. */
+function useTransactionPoll(id: number | undefined, isFinished: (tx: MMTransactionStatus) => boolean) {
+  return useQuery({
+    queryKey: ['trade-progress', id],
+    queryFn: () => fetchMMTransaction(id!),
+    enabled: Boolean(id),
+    refetchInterval: ({ state }) => (state.data && isFinished(state.data) ? false : TRANSACTION_POLL_MS),
+  }).data;
+}
 
 // The legs of a CEX trade, in execution order, and the tab that shows each.
 const TRADE_LEGS = ['spot', 'hedge', 'withdrawal'] as const;
@@ -102,6 +118,10 @@ function readSavedBisq(storageKey: string): { storageKey: string; request: BisqA
   } catch {
     return { storageKey, request: null };
   }
+}
+
+function isExpired(expiresAt: string): boolean {
+  return Date.parse(expiresAt) <= Date.now();
 }
 
 function fmtBtc(n: number): string {
@@ -418,7 +438,8 @@ export function TradeTracingPanel({
   const isHedgeless = (resolvedRoute?.trade_mode ?? tradeMode) === 'hedgeless_double_collateral';
   const isBisq = offer.exchange?.toLowerCase() === 'bisq';
   const requiresQuote = !isBisq && offer.exchange.toLowerCase() !== 'bisq2';
-  const [quote, setQuote] = useState<ExecutionQuote | null>(null);
+  // Keeps this panel's quotes and checks apart from those of another panel.
+  const panelID = useId();
   const [quoteAttempt, setQuoteAttempt] = useState(0);
   const [chosenMethod, setChosenMethod] = useState('');
 
@@ -434,7 +455,6 @@ export function TradeTracingPanel({
   const directionLabel = isRobosats
     ? (isAsk ? 'Buy BTC on RoboSats' : 'Sell BTC on RoboSats')
     : (isAsk ? 'Sell on DEX' : 'Buy on DEX');
-  const isLightningRoute = (quote?.resolved_route ?? resolvedRoute)?.settlement === 'onchain_swap';
   const routeCex = bd?.route_cex ?? '';
   // This immutable snapshot is the Unified API's execution decision. Display
   // breakdowns (including manual what-if route choices) are deliberately not
@@ -468,20 +488,15 @@ export function TradeTracingPanel({
   const [hedgeSubmit, setHedgeSubmit] = useState<HedgeState>({ phase: 'idle' });
   const [walletSubmit, setWalletSubmit] = useState<WalletState>({ phase: 'idle' });
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [checks, setChecks] = useState<ChecksState>({ phase: 'idle' });
-  const [quoteError, setQuoteError] = useState<ShownError | null>(null);
-  const checksSeq = useRef(0);
-  const [checkedQuoteID, setCheckedQuoteID] = useState<string | null>(null);
+  // Counts the openings of the confirmation, so each one runs its own checks.
+  const [confirmRun, setConfirmRun] = useState(0);
   const [quoteNow, setQuoteNow] = useState(() => Date.now());
-  const [admitted, setAdmitted] = useState<{ id: number; status: string; reason?: string } | null>(null);
-  const submitting = useRef(false);
+  const [admittedID, setAdmittedID] = useState<number>();
+  const trade = useAction();
   // One idempotency key per trade intent (offer + route + quote). A retry of
   // the same confirmation replays the owning trade server-side instead of
   // trading twice; a new intent (or a finished trade) mints a fresh key.
   const tradeIntentRef = useRef<{ intent: string; key: string } | null>(null);
-  // The last Bisq quote response, tagged with the request it answers; the
-  // effective bisqQuote is derived from it once quotePayload is known.
-  const [bisqQuoteResult, setBisqQuoteResult] = useState<(BisqQuoteState & { key: string }) | null>(null);
   const recoveryKey = `bisq-acceptance:${offer.offer_id ?? ''}`;
   // The saved Bisq acceptance for this offer, tagged with the storage key it
   // was read for. When the offer (and so the key) changes, it is re-read during
@@ -489,40 +504,20 @@ export function TradeTracingPanel({
   const [savedBisq, setSavedBisq] = useState(() => readSavedBisq(recoveryKey));
   if (savedBisq.storageKey !== recoveryKey) setSavedBisq(readSavedBisq(recoveryKey));
   const pendingBisq = savedBisq.storageKey === recoveryKey ? savedBisq.request : null;
-  const submittingBisq = useRef(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => setQuoteNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
-  useEffect(() => {
-    if (!admitted?.id) return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      try {
-        const tx = await fetchMMTransaction(admitted.id);
-        if (cancelled) return;
-        const progress = tx.robosats as { phase?: string; chat_sent?: boolean; last_error?: string; chat_error?: string } | undefined;
-        setAdmitted({ id: admitted.id, status: `${tx.status}${progress?.phase ? ` · ${progress.phase}` : ''}${progress?.chat_sent ? ' · chat sent' : ''}`, reason: String(tx.status_reason ?? progress?.last_error ?? progress?.chat_error ?? '') });
-        if (tx.transaction_complete === true) return;
-      } catch { /* Retry reads; never resubmit the trade on a polling failure. */ }
-      if (!cancelled) timer = setTimeout(poll, 5000);
-    };
-    void poll();
-    return () => { cancelled = true; if (timer) clearTimeout(timer); };
-  }, [admitted?.id]);
-  const [expectedLndAddress, setExpectedLndAddress] = useState<string | null>(null);
+  const admittedTx = useTransactionPoll(admittedID, tx => tx.transaction_complete === true);
+  const admittedProgress = admittedTx?.robosats as { phase?: string; chat_sent?: boolean; last_error?: string; chat_error?: string } | undefined;
+  const admittedStatus = admittedTx
+    ? `${admittedTx.status}${admittedProgress?.phase ? ` · ${admittedProgress.phase}` : ''}${admittedProgress?.chat_sent ? ' · chat sent' : ''}`
+    : 'Admitted — awaiting execution';
+  const admittedReason = String(admittedTx?.status_reason ?? admittedProgress?.last_error ?? admittedProgress?.chat_error ?? '');
   const [activeTab, setActiveTab] = useState<Tab>('preview');
   const routeIdentity = JSON.stringify(resolvedRoute ?? null);
-  const previousRouteIdentity = useRef(routeIdentity);
-
-  useEffect(() => {
-    if (previousRouteIdentity.current === routeIdentity) return;
-    previousRouteIdentity.current = routeIdentity;
-    setChecks({ phase: 'idle' });
-  }, [routeIdentity]);
 
   // Only stream the live hedge position while the Hedge tab is open, so merely
   // previewing an offer doesn't spin up the upstream exchange feeds. Prefer the
@@ -541,44 +536,16 @@ export function TradeTracingPanel({
     walletSubmit.result?.client_request_id ?? null,
   );
 
-  const receivingAddress =
-    walletSubmit.result?.wallet_address
-    ?? expectedLndAddress
-    ?? checks.report?.lnd_withdraw_address
-    ?? null;
-
   // Accepted Bisq trades and hedgeless pool restoration continue after HTTP 202.
-  // Poll the persisted transaction; a transient read error is safe to retry.
-  useEffect(() => {
-    const transactionId = walletSubmit.transactionId;
-    if (!transactionId || walletSubmit.phase !== 'done') return;
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      try {
-        const tx = await fetchMMTransaction(transactionId);
-        if (cancelled || !tx) return;
-        setWalletSubmit(previous => ({
-          ...previous,
-          txStatus: tx.status,
-          poolRefill: previous.poolRefill
-            ? { ...previous.poolRefill, target_btc: tx.btc_pool_target_btc ?? previous.poolRefill.target_btc, status: tx.btc_pool_refill_status ?? previous.poolRefill.status }
-            : undefined,
-        }));
-        const review = /NeedsReview$/.test(tx.status);
-        const poolDone = tx.btc_pool_refill_status === 'restored' || tx.btc_pool_refill_status === 'needs_review';
-        if (review || (isHedgeless ? poolDone : tx.status === 'DexPositionTaken')) return;
-      } catch {
-        // Retry transient transaction fetch failures; the endpoint has no side effects.
-      }
-      if (!cancelled) timer = setTimeout(poll, 5000);
-    };
-    void poll();
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [isHedgeless, walletSubmit.phase, walletSubmit.transactionId]);
+  const acceptedTx = useTransactionPoll(walletSubmit.phase === 'done' ? walletSubmit.transactionId : undefined, tx => (
+    /NeedsReview$/.test(tx.status)
+    || (isHedgeless ? tx.btc_pool_refill_status === 'restored' || tx.btc_pool_refill_status === 'needs_review' : tx.status === 'DexPositionTaken')
+  ));
+  const walletTxStatus = acceptedTx?.status ?? walletSubmit.txStatus;
+  const poolRefill = walletSubmit.poolRefill && {
+    target_btc: acceptedTx?.btc_pool_target_btc ?? walletSubmit.poolRefill.target_btc,
+    status: acceptedTx?.btc_pool_refill_status ?? walletSubmit.poolRefill.status,
+  };
 
   // Canonical BTC amount derived from the current input + unit.
   const amountBtc = useMemo(() => {
@@ -643,9 +610,76 @@ export function TradeTracingPanel({
     && resolvedRoute.required_capital > 0
     && (isHedgeless || !!resolvedRoute.hedge_venue)
     && hasResolvedExecutionRoute
-    && amountBtc > 0 && !admitted
+    && amountBtc > 0 && !admittedID
     && (!isBisq || !pendingBisq)
     && submit.phase !== 'submitting';
+
+  // The quote for the current input. Its key holds every input, so a changed
+  // input drops the old quote together with the checks that were bound to it,
+  // and the request leaves only once the input has settled.
+  const quoteInputKey = `${offer.id}|${offer.offer_id ?? ''}|${offer.venue_coordinator_id ?? ''}|${offer.exchange}|${unit}|${draft}|${resolvedPaymentMethod}|${routeIdentity}|${quoteAttempt}`;
+  const draftAmount = Number(draft.replace(',', '.'));
+  const wantsQuote = requiresQuote && !!resolvedPaymentMethod && Number.isFinite(draftAmount) && draftAmount > 0 && hasResolvedExecutionRoute;
+  const quoteQuery = useQuery({
+    queryKey: [panelID, 'execution-quote', quoteInputKey],
+    queryFn: debounced(300, async () => {
+      const next = await createExecutionQuote({
+        offer_db_id: offer.id,
+        offer_id: offer.offer_id ?? undefined,
+        exchange: offer.exchange,
+        venue_coordinator_id: offer.venue_coordinator_id,
+        amount: draft.replace(',', '.'),
+        unit,
+        payment_method: resolvedPaymentMethod || undefined,
+      });
+      const requested = unit === 'btc' ? next.btc_amount : next.fiat_amount;
+      if (next.executable && (!next.resolved_route || !next.quote_id || next.payment_method !== resolvedPaymentMethod
+        || next.resolved_route.trade_mode !== resolvedRoute?.trade_mode
+        || next.resolved_route.btc_amount !== next.btc_amount || next.resolved_route.fiat_amount !== next.fiat_amount
+        || requested !== draftAmount || !(next.resolved_route.net_premium_percent > 0))) {
+        throw new Error('The quote does not match your input or has no positive net premium. Check the amount and request a fresh quote.');
+      }
+      return next;
+    }),
+    enabled: wantsQuote,
+  });
+  const quote = quoteQuery.data ?? null;
+  const quoteLoading = quoteQuery.isFetching;
+  const quoteError: ShownError | null = quoteQuery.error
+    ? toShownError(quoteQuery.error)
+    : quote && !quote.executable ? { message: quote.blocked_reason || 'This amount has no executable route. Try another amount or offer.' } : null;
+  const quoteFresh = !!quote?.quote_id && Date.parse(quote.expires_at) > quoteNow && quote.executable
+    && !!quote.resolved_route && quote.resolved_route.net_premium_percent > 0
+    && quote.resolved_route.trade_mode === resolvedRoute?.trade_mode
+    && quote.btc_amount === quote.resolved_route.btc_amount
+    && quote.fiat_amount === quote.resolved_route.fiat_amount
+    && quote.payment_method === resolvedPaymentMethod;
+  const isLightningRoute = (quote?.resolved_route ?? resolvedRoute)?.settlement === 'onchain_swap';
+
+  // Opening the confirmation starts the (read-only) pre-trade checks. The key
+  // holds the quote, because a check only authorizes the quote that it checked.
+  const checksQuery = useQuery({
+    queryKey: [panelID, 'pre-trade-check', confirmOpen && confirmRun, quoteInputKey, quote?.quote_id],
+    queryFn: async () => {
+      const route = quote?.resolved_route ?? resolvedRoute;
+      if (!route?.settlement) throw new Error(routeUnavailableMessage);
+      return cexPreTradeCheck({
+        quote_id: quote?.quote_id,
+        payment_method: resolvedPaymentMethod || undefined,
+        payment_methods: offer.payment_methods ?? undefined,
+        dex: offer.exchange,
+        resolved_route: route,
+      });
+    },
+    enabled: confirmOpen && hasResolvedExecutionRoute && (!requiresQuote || quoteFresh),
+  });
+  const checks: ChecksState = checksQuery.isFetching ? { phase: 'running' }
+    : checksQuery.error ? { phase: 'error', error: toShownError(checksQuery.error) }
+      : checksQuery.data ? { phase: 'done', report: checksQuery.data } : { phase: 'idle' };
+  // Stays known after the confirmation closed.
+  const expectedLndAddress = useLatest(checksQuery.data?.lnd_withdraw_address || undefined);
+  const receivingAddress = walletSubmit.result?.wallet_address ?? expectedLndAddress ?? null;
+
   const quotePaymentMethod = checks.phase === 'done' && checks.report?.ok
     ? resolvedPaymentMethod || checks.report.resolved_payment_method || '' : '';
   const quotePayload = confirmOpen && isBisq && resolvedRoute && quotePaymentMethod ? JSON.stringify({
@@ -655,189 +689,33 @@ export function TradeTracingPanel({
     resolved_route: resolvedRoute,
     selected_offer: { offer_id: offer.offer_id, exchange: offer.exchange, metadata: offer.metadata },
   }) : '';
-  // The live Bisq quote: idle without a payload, loading until the response for
-  // this exact payload and input arrives, then that response (done or error).
-  const bisqQuoteKey = quotePayload ? `${quotePayload}|${bisqInputIdentity}` : '';
-  const bisqQuote: BisqQuoteState = !quotePayload
-    ? { phase: 'idle' }
-    : bisqQuoteResult?.key === bisqQuoteKey ? bisqQuoteResult : { phase: 'loading' };
+  // The live Bisq quote for exactly this payload and input.
+  const bisqQuery = useQuery({
+    queryKey: [panelID, 'bisq-quote', quotePayload, bisqInputIdentity],
+    queryFn: debounced(350, () => quoteBisqExecution(JSON.parse(quotePayload))),
+    enabled: !!quotePayload,
+  });
+  const bisqQuote: BisqQuoteState = bisqQuery.isFetching ? { phase: 'loading' }
+    : bisqQuery.error ? { phase: 'error', error: toShownError(bisqQuery.error) }
+      : !bisqQuery.data ? { phase: 'idle' }
+        : Date.parse(bisqQuery.data.expires_at) > quoteNow ? { phase: 'done', quote: bisqQuery.data }
+          : { phase: 'error', error: { message: 'This Bisq quote expired (quotes last 60 seconds). Close and reopen the confirmation for a fresh quote.' } };
   const checksPassed = checks.phase === 'done'
     && !!checks.report?.ok
     && (!isHedgeless || !!checks.report.checks.some(c => c.name === 'liquidity_pool' && c.passed))
     && (!isLightningRoute || !!checks.report.checks.some(c => (c.name === 'lightning_liquidity' || c.name === 'lsp_channel') && c.passed))
-    && (!isBisq || (bisqQuote.phase === 'done' && bisqQuote.inputIdentity === bisqInputIdentity && !!bisqQuote.quote && Date.parse(bisqQuote.quote.expires_at) > quoteNow));
-  const quoteFresh = !!quote?.quote_id && Date.parse(quote.expires_at) > quoteNow && quote.executable
-    && !!quote.resolved_route && quote.resolved_route.net_premium_percent > 0
-    && quote.resolved_route.trade_mode === resolvedRoute?.trade_mode
-    && quote.btc_amount === quote.resolved_route.btc_amount
-    && quote.fiat_amount === quote.resolved_route.fiat_amount
-    && quote.payment_method === resolvedPaymentMethod;
-  const canConfirm = checksPassed && !admitted && (!requiresQuote || (
-    checkedQuoteID === quote?.quote_id && quoteFresh && !quoteError
-  ));
+    && (!isBisq || bisqQuote.phase === 'done');
+  const canConfirm = checksPassed && !admittedID && (!requiresQuote || (quoteFresh && !quoteError));
   const confirmBtc = quote?.btc_amount ?? clampedBtc;
   const confirmFiat = quote?.fiat_amount ?? estFiat;
 
-  const quoteInputKey = `${offer.id}|${offer.offer_id ?? ''}|${offer.venue_coordinator_id ?? ''}|${offer.exchange}|${unit}|${draft}|${resolvedPaymentMethod}|${routeIdentity}|${quoteAttempt}`;
-
-  // The input whose quote request last settled (see quoteLoading below).
-  const [quoteSettledKey, setQuoteSettledKey] = useState<string | null>(null);
-  // A new quote input drops the previous quote and check results, during render.
-  const [quoteResetKey, setQuoteResetKey] = useState(quoteInputKey);
-  if (quoteResetKey !== quoteInputKey) {
-    setQuoteResetKey(quoteInputKey);
-    setQuote(null);
-    setQuoteError(null);
-    setQuoteSettledKey(null);
-    setChecks({ phase: 'idle' });
-    setCheckedQuoteID(null);
-  }
-  // ...and invalidates any pre-trade check still in flight for the old input.
-  // A ref cannot change during render, so this part stays an effect.
-  useEffect(() => {
-    ++checksSeq.current;
-  }, [quoteInputKey]);
-
-  // The quote is loading while a quote is wanted for the current input and its
-  // response has not arrived; quoteSettledKey is the input of the last response.
-  const draftAmount = Number(draft.replace(',', '.'));
-  const wantsQuote = requiresQuote && !!resolvedPaymentMethod && Number.isFinite(draftAmount) && draftAmount > 0 && hasResolvedExecutionRoute;
-  const quoteLoading = wantsQuote && quoteSettledKey !== quoteInputKey;
-
-  useEffect(() => {
-    if (!wantsQuote) return;
-    let cancelled = false;
-    const key = quoteInputKey;
-    const timer = window.setTimeout(() => {
-      void createExecutionQuote({
-        offer_db_id: offer.id,
-        offer_id: offer.offer_id ?? undefined,
-        exchange: offer.exchange,
-        venue_coordinator_id: offer.venue_coordinator_id,
-        amount: draft.replace(',', '.'),
-        unit,
-        payment_method: resolvedPaymentMethod || undefined,
-      }).then(next => {
-        if (cancelled) return;
-        const requested = unit === 'btc' ? next.btc_amount : next.fiat_amount;
-        if (next.executable && (!next.resolved_route || !next.quote_id || next.payment_method !== resolvedPaymentMethod
-          || next.resolved_route.trade_mode !== resolvedRoute?.trade_mode
-          || next.resolved_route.btc_amount !== next.btc_amount || next.resolved_route.fiat_amount !== next.fiat_amount
-          || requested !== draftAmount || !(next.resolved_route.net_premium_percent > 0))) {
-          throw new Error('The quote does not match your input or has no positive net premium. Check the amount and request a fresh quote.');
-        }
-        setQuote(next);
-        setQuoteError(next.executable ? null : { message: next.blocked_reason || 'This amount has no executable route. Try another amount or offer.' });
-        setQuoteSettledKey(key);
-      }).catch(err => {
-        if (cancelled) return;
-        setQuote(null);
-        setQuoteError(toShownError(err));
-        setQuoteSettledKey(key);
-      });
-    }, 300);
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [wantsQuote, quoteInputKey, offer.id, offer.offer_id, offer.venue_coordinator_id, offer.exchange, unit, draft, draftAmount, resolvedPaymentMethod, resolvedRoute?.trade_mode]);
-
-  // Opening the confirm dialog immediately kicks off the (read-only) pre-trade checks
-  // so their results are shown in the same card before the operator confirms.
   function openConfirm() {
     if (!hasResolvedExecutionRoute) return;
+    setConfirmRun(run => run + 1);
     setConfirmOpen(true);
   }
 
-  function closeConfirm() {
-    ++checksSeq.current;
-    setConfirmOpen(false);
-    setChecks({ phase: 'idle' });
-  }
-
-  useEffect(() => {
-    if (!confirmOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeConfirm();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmOpen]);
-
-  async function runPreTradeChecks() {
-    const seq = ++checksSeq.current;
-    const checkedID = quote?.quote_id ?? null;
-    setCheckedQuoteID(null);
-    const route = quote?.resolved_route ?? resolvedRoute;
-    if (!route?.settlement) {
-      setChecks({ phase: 'error', error: { message: routeUnavailableMessage } });
-      return;
-    }
-    setChecks({ phase: 'running' });
-    try {
-      const report = await cexPreTradeCheck({
-        quote_id: quote?.quote_id,
-        payment_method: resolvedPaymentMethod || undefined,
-        payment_methods: offer.payment_methods ?? undefined,
-        dex: offer.exchange,
-        resolved_route: route,
-      });
-      if (checksSeq.current !== seq) return;
-      setCheckedQuoteID(checkedID);
-      setChecks({ phase: 'done', report });
-      if (report.lnd_withdraw_address) {
-        setExpectedLndAddress(report.lnd_withdraw_address);
-      }
-    } catch (err) {
-      if (checksSeq.current !== seq) return;
-      setChecks({ phase: 'error', error: toShownError(err) });
-    }
-  }
-
-  // Re-run when confirm opens or the effective execution quote / route changes.
-  // A pre-trade check only authorizes the specific quote that it checked.
-  useEffect(() => {
-    if (!confirmOpen || !hasResolvedExecutionRoute || (requiresQuote && !quoteFresh)) return;
-    // Started from a zero-delay timer, so the checks' state changes (running,
-    // then the result) come from a callback and not from the effect body.
-    const pendingChecks = checksSeq;
-    const timer = window.setTimeout(() => { void runPreTradeChecks(); }, 0);
-    return () => { window.clearTimeout(timer); ++pendingChecks.current; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    confirmOpen,
-    requiresQuote,
-    isHedgeless,
-    isLightningRoute,
-    resolvedPaymentMethod,
-    offer.exchange,
-    hasResolvedExecutionRoute,
-    routeIdentity,
-    quote?.quote_id,
-    quoteFresh,
-  ]);
-
-  useEffect(() => {
-    if (!quotePayload) return;
-    let cancelled = false;
-    const key = bisqQuoteKey;
-    const inputIdentity = bisqInputIdentity;
-    const timer = setTimeout(() => { void quoteBisqExecution(JSON.parse(quotePayload)).then(quote => {
-      if (!cancelled) setBisqQuoteResult({ key, phase: 'done', quote, inputIdentity });
-    }).catch(err => {
-      if (!cancelled) setBisqQuoteResult({ key, phase: 'error', error: toShownError(err) });
-    }); }, 350);
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [quotePayload, bisqInputIdentity, bisqQuoteKey]);
-
-  useEffect(() => {
-    if (!bisqQuoteResult || bisqQuoteResult.phase !== 'done' || !bisqQuoteResult.quote) return;
-    const { key } = bisqQuoteResult;
-    const delay = Date.parse(bisqQuoteResult.quote.expires_at) - Date.now();
-    const timer = setTimeout(() => setBisqQuoteResult({ key, phase: 'error', error: { message: 'This Bisq quote expired (quotes last 60 seconds). Close and reopen the confirmation for a fresh quote.' } }), Math.min(Math.max(0, delay), 2_147_483_647));
-    return () => clearTimeout(timer);
-  }, [bisqQuoteResult]);
-
-  async function submitBisqAcceptance(pending: BisqAcceptance) {
-    if (submittingBisq.current) return;
-    submittingBisq.current = true;
+  const submitBisqAcceptance = (pending: BisqAcceptance) => trade.run(async () => {
     setConfirmOpen(false);
     setSubmit({ phase: 'submitting' });
     try {
@@ -863,23 +741,24 @@ export function TradeTracingPanel({
         window.localStorage.removeItem(recoveryKey);
         setSavedBisq({ storageKey: recoveryKey, request: null });
       }
-    } finally { submittingBisq.current = false; }
-  }
+    }
+  }, 'bisq');
 
-  async function runTrade() {
+  function runTrade() {
     if (isBisq) {
       if (!resolvedRoute?.settlement || (!isHedgeless && !resolvedRoute.hedge_venue)) return;
-      if (!canConfirm || !bisqQuote.quote?.quote_id || pendingBisq || Date.parse(bisqQuote.quote.expires_at) <= Date.now()) return;
-      await submitBisqAcceptance({ quote_id: bisqQuote.quote.quote_id, idempotency_key: crypto.randomUUID() });
+      if (!canConfirm || !bisqQuote.quote?.quote_id || pendingBisq || isExpired(bisqQuote.quote.expires_at)) return;
+      submitBisqAcceptance({ quote_id: bisqQuote.quote.quote_id, idempotency_key: crypto.randomUUID() });
       return;
     }
     const route = requiresQuote ? quote?.resolved_route : resolvedRoute;
-    if (!canConfirm || submitting.current || !route?.settlement || (!isHedgeless && !route.hedge_venue)) return;
-    if (requiresQuote && (!quote || Date.parse(quote.expires_at) <= Date.now())) return;
-    submitting.current = true;
+    if (!canConfirm || !route?.settlement || (!isHedgeless && !route.hedge_venue)) return;
+    if (requiresQuote && (!quote || isExpired(quote.expires_at))) return;
+    trade.run(() => submitTrade(route));
+  }
 
+  async function submitTrade(route: ResolvedRoute) {
     setConfirmOpen(false);
-    setChecks({ phase: 'idle' });
     setSubmit({ phase: 'submitting' });
     setHedgeSubmit({ phase: 'submitting' });
     setWalletSubmit({ phase: 'submitting' });
@@ -946,7 +825,7 @@ export function TradeTracingPanel({
       // a same-confirmation retry.
       tradeIntentRef.current = null;
       if ('status_url' in result) {
-        setAdmitted({ id: result.transaction_id, status: 'Admitted — awaiting execution' });
+        setAdmittedID(result.transaction_id);
         setSubmit({ phase: 'idle' });
         setHedgeSubmit({ phase: 'idle' });
         setWalletSubmit({ phase: 'idle' });
@@ -964,13 +843,14 @@ export function TradeTracingPanel({
         setActiveTab('wallet');
         return;
       }
-      setSubmit({ phase: 'done', result: result.spot_buy });
-      setHedgeSubmit({ phase: 'done', result: result.hedge, funding: result.dex_funding });
+      const legs = result as CexTradeflowResult;
+      setSubmit({ phase: 'done', result: legs.spot_buy });
+      setHedgeSubmit({ phase: 'done', result: legs.hedge, funding: legs.dex_funding });
       setWalletSubmit({
         phase: 'done',
-        result: result.withdrawal,
-        transactionId: result.transaction_id,
-        poolRefill: result.pool_refill,
+        result: legs.withdrawal,
+        transactionId: legs.transaction_id,
+        poolRefill: legs.pool_refill,
       });
       setActiveTab('spot');
     } catch (err) {
@@ -998,23 +878,21 @@ export function TradeTracingPanel({
       const wallet = stateFor('withdrawal');
       setWalletSubmit(wallet.phase === 'done' ? { phase: 'error', error: { message: wallet.note } } : wallet);
       setActiveTab(LEG_TAB[failedLeg]);
-    } finally {
-      submitting.current = false;
     }
   }
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      {admitted && <div role="status" className="p-2 mb-2 text-xs border border-border rounded">
-        Transaction #{admitted.id}: {admitted.status}
-        {admitted.reason && <p>{admitted.reason}</p>}
+      {admittedID != null && <div role="status" className="p-2 mb-2 text-xs border border-border rounded">
+        Transaction #{admittedID}: {admittedStatus}
+        {admittedReason && <p>{admittedReason}</p>}
         <p>Admission is not a fill or funding confirmation. Do not submit a second trade while this job is active.</p>
       </div>}
       {isBisq && submit.phase === 'error' && !pendingBisq && submit.error && <div role="alert" className="text-xs"><ErrorText error={submit.error} /></div>}
       {isBisq && pendingBisq && !walletSubmit.transactionId && (
         <div role="status" className="rounded-md border border-border p-2 text-xs">
           A Bisq acceptance request is saved. Recover its result before starting another trade.
-          <button type="button" disabled={submit.phase === 'submitting'} onClick={() => void submitBisqAcceptance(pendingBisq)} className="ml-2 underline">Recover saved request</button>
+          <button type="button" disabled={submit.phase === 'submitting'} onClick={() => submitBisqAcceptance(pendingBisq)} className="ml-2 underline">Recover saved request</button>
           {submit.phase === 'error' && submit.error && <ErrorText error={submit.error} className="mt-1" />}
         </div>
       )}
@@ -1026,20 +904,18 @@ export function TradeTracingPanel({
       </div>
 
       {/* Single tabbed card filling all remaining space */}
-      <div className="flex-1 min-h-0 bg-bg border border-border rounded-md flex flex-col">
-        {/* Tab bar */}
-        <div className="flex items-center gap-0 border-b border-border shrink-0">
+      <Tabs.Root value={activeTab} onValueChange={tab => setActiveTab(tab as Tab)} className="flex-1 min-h-0 bg-bg border border-border rounded-md flex flex-col">
+        <Tabs.List aria-label="Trade steps" className="flex items-center gap-0 border-b border-border shrink-0">
           {([
             { id: 'preview' as Tab, label: 'Preview', dot: 'idle' as const },
             { id: 'spot'    as Tab, label: isHedgeless ? 'Refill' : 'Spot', dot: submit.phase },
             { id: 'hedge'   as Tab, label: isHedgeless ? 'DEX funding' : 'Hedge', dot: hedgeSubmit.phase },
             { id: 'wallet'  as Tab, label: isHedgeless ? 'Pool' : 'Wallet', dot: walletSubmit.phase },
           ] satisfies { id: Tab; label: string; dot: string }[]).map(({ id, label, dot }) => (
-            <button
+            <Tabs.Trigger
               key={id}
-              type="button"
-              onClick={() => setActiveTab(id)}
-              className={`relative flex items-center gap-1.5 px-3 py-2 text-[0.65rem] font-semibold tracking-wide transition-colors border-b-2 -mb-px ${activeTab === id ? 'border-accent text-accent' : 'border-transparent text-muted hover:text-text'}`}
+              value={id}
+              className="relative flex items-center gap-1.5 px-3 py-2 text-[0.65rem] font-semibold tracking-wide transition-colors border-b-2 -mb-px data-[state=active]:border-accent data-[state=active]:text-accent data-[state=inactive]:border-transparent data-[state=inactive]:text-muted data-[state=inactive]:hover:text-text"
             >
               {label}
               {dot === 'submitting' && (
@@ -1051,14 +927,13 @@ export function TradeTracingPanel({
               {dot === 'error' && (
                 <span className="w-1.5 h-1.5 rounded-full bg-red" />
               )}
-            </button>
+            </Tabs.Trigger>
           ))}
-        </div>
+        </Tabs.List>
 
-        {/* Tab content */}
         <div className="flex-1 min-h-0 overflow-y-auto p-2.5 text-[0.72rem]">
           {activeTab === 'preview' && (
-            <div className="flex flex-col gap-2">
+            <Tabs.Content value="preview" className="flex flex-col gap-2">
               {/* Facts grid */}
               <div className="grid grid-cols-3 gap-x-3 gap-y-1.5">
                 <HeaderFact label="Direction">{directionLabel}</HeaderFact>
@@ -1145,10 +1020,10 @@ export function TradeTracingPanel({
 
               {bd && <CapitalRequiredSection capital={tradeCapital} />}
               <AbortCostSection abortCost={abortCost} refPrice={refPrice} />
-            </div>
+            </Tabs.Content>
           )}
           {activeTab === 'spot' && (
-            <>
+            <Tabs.Content value="spot">
               {submit.phase === 'idle' && <span className="text-muted">Submit a trade to begin.</span>}
               {submit.phase === 'submitting' && <span className="text-accent">{isHedgeless ? `Funding DEX, then buying replacement BTC on ${cexLabel}…` : `Placing market buy on ${cexLabel}…`}</span>}
               {submit.phase === 'error' && submit.error && <ErrorText error={submit.error} />}
@@ -1176,10 +1051,10 @@ export function TradeTracingPanel({
                   )}
                 </div>
               )}
-            </>
+            </Tabs.Content>
           )}
           {activeTab === 'hedge' && (
-            <>
+            <Tabs.Content value="hedge">
               {isHedgeless && hedgeSubmit.phase === 'idle' && <span className="text-muted">Awaiting LND-funded DEX execution.</span>}
               {isHedgeless && hedgeSubmit.phase === 'submitting' && <span className="text-accent">Taking and funding the offer from the LND pool…</span>}
               {isHedgeless && hedgeSubmit.phase === 'done' && hedgeSubmit.funding && (
@@ -1219,10 +1094,10 @@ export function TradeTracingPanel({
                 </>
               )}
               {isHedgeless && hedgeSubmit.phase === 'error' && hedgeSubmit.error && <ErrorText error={hedgeSubmit.error} />}
-            </>
+            </Tabs.Content>
           )}
           {activeTab === 'wallet' && (
-            <>
+            <Tabs.Content value="wallet">
               {walletSubmit.phase === 'idle' && submit.phase === 'idle' && !receivingAddress && (
                 <span className="text-muted">Submit a trade to begin.</span>
               )}
@@ -1245,7 +1120,7 @@ export function TradeTracingPanel({
                 <div className="flex flex-col gap-1.5 text-text">
                   <div className="flex justify-between gap-2">
                     <span className="text-muted">Status</span>
-                    <span className="text-green font-medium">{cexStatusLabel(walletSubmit.txStatus ?? 'accepted')}</span>
+                    <span className="text-green font-medium">{cexStatusLabel(walletTxStatus ?? 'accepted')}</span>
                   </div>
                   {walletSubmit.transactionId != null && walletSubmit.transactionId > 0 && (
                     <div className="flex justify-between gap-2">
@@ -1275,7 +1150,7 @@ export function TradeTracingPanel({
                   {walletSubmit.transactionId != null && walletSubmit.transactionId > 0 && (
                     <div className="flex justify-between gap-2">
                       <span className="text-muted">{isHedgeless ? 'Pool target' : 'DEX relay'}</span>
-                      <span className="text-muted text-[0.68rem]">{isHedgeless && walletSubmit.poolRefill ? `${fmtBtc(walletSubmit.poolRefill.target_btc)} BTC · ${cexStatusLabel(walletSubmit.poolRefill.status)}` : 'Pending ≥1 conf, then auto-relay'}</span>
+                      <span className="text-muted text-[0.68rem]">{isHedgeless && poolRefill ? `${fmtBtc(poolRefill.target_btc)} BTC · ${cexStatusLabel(poolRefill.status)}` : 'Pending ≥1 conf, then auto-relay'}</span>
                     </div>
                   )}
                   {receivingAddress && (
@@ -1286,148 +1161,131 @@ export function TradeTracingPanel({
               {walletTrackActive && (
                 <LiveWithdrawalStatus track={withdrawalTrack} loading={withdrawalTrackLoading} error={withdrawalTrackError} />
               )}
-            </>
+            </Tabs.Content>
           )}
         </div>
-      </div>
+      </Tabs.Root>
 
       {/* Confirmation dialog */}
-      {confirmOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4"
-          role="button"
-          tabIndex={0}
-          aria-label="Close confirmation dialog"
-          onClick={event => {
-            if (event.target === event.currentTarget) closeConfirm();
-          }}
-          onKeyDown={event => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              closeConfirm();
-            }
-          }}
-        >
-          <div
-            className="bg-surface border border-border sm:rounded-xl rounded-t-xl p-3 sm:p-4 w-full max-w-2xl max-h-[100dvh] sm:max-h-[min(100dvh-2rem,52rem)] flex flex-col gap-2.5 sm:gap-3 shadow-xl shadow-black/40"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="trade-confirm-title"
-          >
-            <div className="shrink-0 flex flex-col gap-1.5">
-              <h3 id="trade-confirm-title" className="text-[0.85rem] font-semibold text-text tracking-tight">
-                {isRobosats && !isAsk
-                  ? (isHedgeless ? 'Confirm RoboSats sale' : 'Confirm BTC sale on RoboSats')
-                  : (isHedgeless ? 'Confirm hedgeless trade' : 'Confirm market buy')}
-              </h3>
-              <p className="text-[0.72rem] text-muted leading-relaxed">
-                {isRobosats && !isAsk
-                  ? (isHedgeless
-                    ? <>This sells BTC on RoboSats from LND immediately. A replacement market <span className="text-green font-medium">BUY</span> and withdrawal will follow automatically.</>
-                    : <>This sells BTC on RoboSats after a real market <span className="text-green font-medium">BUY</span> and withdrawal. Funds will be spent immediately.</>)
-                  : (isHedgeless
-                    ? <>This takes the DEX offer and spends BTC from LND immediately. A replacement market <span className="text-green font-medium">BUY</span> and withdrawal will follow automatically.</>
-                    : <>This places a real market <span className="text-green font-medium">BUY</span> order. Funds will be spent immediately.</>)}
-              </p>
-            </div>
-
-            <div className="shrink-0 rounded-lg border border-border bg-bg px-3 py-2 grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-1.5 text-[0.74rem]">
-              <div className="flex flex-col gap-0.5 min-w-0">
-                <span className="text-[0.58rem] uppercase tracking-wide text-muted">CEX</span>
-                <span className="text-text font-medium truncate">{quote?.resolved_route?.provider ?? cexLabel}</span>
+      <Dialog.Root open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4">
+            <Dialog.Content className="bg-surface border border-border sm:rounded-xl rounded-t-xl p-3 sm:p-4 w-full max-w-2xl max-h-[100dvh] sm:max-h-[min(100dvh-2rem,52rem)] flex flex-col gap-2.5 sm:gap-3 shadow-xl shadow-black/40">
+              <div className="shrink-0 flex flex-col gap-1.5">
+                <Dialog.Title className="text-[0.85rem] font-semibold text-text tracking-tight">
+                  {isRobosats && !isAsk
+                    ? (isHedgeless ? 'Confirm RoboSats sale' : 'Confirm BTC sale on RoboSats')
+                    : (isHedgeless ? 'Confirm hedgeless trade' : 'Confirm market buy')}
+                </Dialog.Title>
+                <Dialog.Description className="text-[0.72rem] text-muted leading-relaxed">
+                  {isRobosats && !isAsk
+                    ? (isHedgeless
+                      ? <>This sells BTC on RoboSats from LND immediately. A replacement market <span className="text-green font-medium">BUY</span> and withdrawal will follow automatically.</>
+                      : <>This sells BTC on RoboSats after a real market <span className="text-green font-medium">BUY</span> and withdrawal. Funds will be spent immediately.</>)
+                    : (isHedgeless
+                      ? <>This takes the DEX offer and spends BTC from LND immediately. A replacement market <span className="text-green font-medium">BUY</span> and withdrawal will follow automatically.</>
+                      : <>This places a real market <span className="text-green font-medium">BUY</span> order. Funds will be spent immediately.</>)}
+                </Dialog.Description>
               </div>
-              <div className="flex flex-col gap-0.5 min-w-0">
-                <span className="text-[0.58rem] uppercase tracking-wide text-muted">Amount</span>
-                <span className="text-text mono-nums truncate">{fmtBtc(isBisq && bisqQuote.quote ? bisqQuote.quote.trade_amount_sats / 100_000_000 : confirmBtc)} BTC</span>
-              </div>
-              <div className="flex flex-col gap-0.5 min-w-0">
-                <span className="text-[0.58rem] uppercase tracking-wide text-muted">{isBisq ? 'Bisq fiat' : requiresQuote ? 'Fiat proceeds' : 'Est. cost'}</span>
-                <span className="text-text mono-nums truncate">{isBisq && bisqQuote.quote ? fmtFiat(bisqQuote.quote.fiat_amount, fiatCurrency) : confirmFiat != null ? fmtFiat(confirmFiat, fiatCurrency) : '—'}</span>
-              </div>
-              <div className="flex flex-col gap-0.5 min-w-0">
-                <span className="text-[0.58rem] uppercase tracking-wide text-muted">Payment</span>
-                <span className="text-text font-medium truncate">{resolvedPaymentMethod || (checks.phase === 'done' ? checks.report?.resolved_payment_method : undefined) || '—'}</span>
-              </div>
-            </div>
 
-            {isBisq && bisqQuote.phase === 'loading' && (
-              <p className="shrink-0 text-[0.68rem] text-muted">Requesting the live Bisq funding quote…</p>
-            )}
-            {isBisq && bisqQuote.phase === 'error' && (
-              <div className="shrink-0 rounded-lg border border-red/35 bg-red/10 px-3 py-2 text-[0.7rem] leading-snug">{bisqQuote.error && <ErrorText error={bisqQuote.error} />}</div>
-            )}
-            {isBisq && bisqQuote.quote && (
-              <div className="shrink-0 rounded-lg border border-border bg-bg px-3 py-2 grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-1.5 text-[0.7rem]">
-                <div className="flex flex-col gap-0.5"><span className="text-[0.58rem] uppercase tracking-wide text-muted">Deposit</span><span className="mono-nums">{fmtBtc(bisqQuote.quote.security_deposit_sats / 100_000_000)} BTC</span></div>
-                <div className="flex flex-col gap-0.5"><span className="text-[0.58rem] uppercase tracking-wide text-muted">Bisq fees</span><span className="mono-nums">{fmtBtc((bisqQuote.quote.taker_fee_sats + bisqQuote.quote.mining_fee_sats) / 100_000_000)} BTC</span></div>
-                <div className="flex flex-col gap-0.5"><span className="text-[0.58rem] uppercase tracking-wide text-muted">Wallet debit</span><span className="mono-nums">{fmtBtc(bisqQuote.quote.total_to_pay_sats / 100_000_000)} BTC</span></div>
-                <div className="flex flex-col gap-0.5 min-w-0"><span className="text-[0.58rem] uppercase tracking-wide text-muted">Funding address</span><span className="mono-nums truncate" title={bisqQuote.quote.funding_address}>{bisqQuote.quote.funding_address}</span></div>
-                <div>Maximum CEX spend: {fmtFiat(bisqQuote.quote.limits.max_cex_fiat_spend ?? 0, fiatCurrency)}</div>
-                <div>Maximum wallet debit: {fmtBtc((bisqQuote.quote.limits.max_wallet_debit_sats ?? 0) / 100_000_000)} BTC</div>
-                <div>Minimum fiat proceeds: {fmtFiat(bisqQuote.quote.limits.min_fiat_proceeds ?? 0, fiatCurrency)}</div>
-                <div>Quote expires: {new Date(bisqQuote.quote.expires_at).toLocaleTimeString()}</div>
+              <div className="shrink-0 rounded-lg border border-border bg-bg px-3 py-2 grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-1.5 text-[0.74rem]">
+                <div className="flex flex-col gap-0.5 min-w-0">
+                  <span className="text-[0.58rem] uppercase tracking-wide text-muted">CEX</span>
+                  <span className="text-text font-medium truncate">{quote?.resolved_route?.provider ?? cexLabel}</span>
+                </div>
+                <div className="flex flex-col gap-0.5 min-w-0">
+                  <span className="text-[0.58rem] uppercase tracking-wide text-muted">Amount</span>
+                  <span className="text-text mono-nums truncate">{fmtBtc(isBisq && bisqQuote.quote ? bisqQuote.quote.trade_amount_sats / 100_000_000 : confirmBtc)} BTC</span>
+                </div>
+                <div className="flex flex-col gap-0.5 min-w-0">
+                  <span className="text-[0.58rem] uppercase tracking-wide text-muted">{isBisq ? 'Bisq fiat' : requiresQuote ? 'Fiat proceeds' : 'Est. cost'}</span>
+                  <span className="text-text mono-nums truncate">{isBisq && bisqQuote.quote ? fmtFiat(bisqQuote.quote.fiat_amount, fiatCurrency) : confirmFiat != null ? fmtFiat(confirmFiat, fiatCurrency) : '—'}</span>
+                </div>
+                <div className="flex flex-col gap-0.5 min-w-0">
+                  <span className="text-[0.58rem] uppercase tracking-wide text-muted">Payment</span>
+                  <span className="text-text font-medium truncate">{resolvedPaymentMethod || (checks.phase === 'done' ? checks.report?.resolved_payment_method : undefined) || '—'}</span>
+                </div>
               </div>
-            )}
 
-            {requiresQuote && (offer.payment_methods?.length ?? 0) > 1 && !offer.payment_methods?.includes(filters.payment ?? '') && (
-              <label className="shrink-0 text-xs text-muted">
-                Payment method
-                <select className="ml-2 bg-bg text-text border border-border rounded px-2 py-1" value={resolvedPaymentMethod} onChange={event => setChosenMethod(event.target.value)}>
-                  <option value="">Choose a method</option>
-                  {offer.payment_methods?.map(method => <option key={method} value={method}>{method}</option>)}
-                </select>
-              </label>
-            )}
-            {!requiresQuote && !resolvedPaymentMethod && (offer.payment_methods?.length ?? 0) > 1 && (
-              <p className="shrink-0 text-[0.68rem] text-muted">
-                This offer accepts multiple payment methods — the highest-priority linked method from the Payments tab is used automatically.
-              </p>
-            )}
-            {quote && (
-              <p className="shrink-0 text-[0.68rem] text-muted">
-                {quote.resolved_route && <>Net premium {quote.resolved_route.net_premium_percent.toFixed(2)}% · Capital {fmtFiat(quote.resolved_route.required_capital, quote.resolved_route.fiat_currency)} · </>}
-                Spending caps: bond {quote.max_bond_sat.toLocaleString('de-DE')} sat · escrow {quote.max_escrow_sat.toLocaleString('de-DE')} sat.
-                {quoteLoading ? ' Refreshing quote…' : quoteFresh ? '' : ' Quote expired.'}
-              </p>
-            )}
-            {wantsQuote && !quoteLoading && !quoteFresh && (
-              <button type="button" className="text-xs text-accent" onClick={() => setQuoteAttempt(n => n + 1)}>Refresh quote</button>
-            )}
-            {quoteError && (
-              <ErrorText error={quoteError} className="shrink-0 text-[0.68rem]" />
-            )}
+              {isBisq && bisqQuote.phase === 'loading' && (
+                <p className="shrink-0 text-[0.68rem] text-muted">Requesting the live Bisq funding quote…</p>
+              )}
+              {isBisq && bisqQuote.phase === 'error' && (
+                <div className="shrink-0 rounded-lg border border-red/35 bg-red/10 px-3 py-2 text-[0.7rem] leading-snug">{bisqQuote.error && <ErrorText error={bisqQuote.error} />}</div>
+              )}
+              {isBisq && bisqQuote.quote && (
+                <div className="shrink-0 rounded-lg border border-border bg-bg px-3 py-2 grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-1.5 text-[0.7rem]">
+                  <div className="flex flex-col gap-0.5"><span className="text-[0.58rem] uppercase tracking-wide text-muted">Deposit</span><span className="mono-nums">{fmtBtc(bisqQuote.quote.security_deposit_sats / 100_000_000)} BTC</span></div>
+                  <div className="flex flex-col gap-0.5"><span className="text-[0.58rem] uppercase tracking-wide text-muted">Bisq fees</span><span className="mono-nums">{fmtBtc((bisqQuote.quote.taker_fee_sats + bisqQuote.quote.mining_fee_sats) / 100_000_000)} BTC</span></div>
+                  <div className="flex flex-col gap-0.5"><span className="text-[0.58rem] uppercase tracking-wide text-muted">Wallet debit</span><span className="mono-nums">{fmtBtc(bisqQuote.quote.total_to_pay_sats / 100_000_000)} BTC</span></div>
+                  <div className="flex flex-col gap-0.5 min-w-0"><span className="text-[0.58rem] uppercase tracking-wide text-muted">Funding address</span><span className="mono-nums truncate" title={bisqQuote.quote.funding_address}>{bisqQuote.quote.funding_address}</span></div>
+                  <div>Maximum CEX spend: {fmtFiat(bisqQuote.quote.limits.max_cex_fiat_spend ?? 0, fiatCurrency)}</div>
+                  <div>Maximum wallet debit: {fmtBtc((bisqQuote.quote.limits.max_wallet_debit_sats ?? 0) / 100_000_000)} BTC</div>
+                  <div>Minimum fiat proceeds: {fmtFiat(bisqQuote.quote.limits.min_fiat_proceeds ?? 0, fiatCurrency)}</div>
+                  <div>Quote expires: {new Date(bisqQuote.quote.expires_at).toLocaleTimeString()}</div>
+                </div>
+              )}
 
-            <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
-              <PreTradeChecksPanel
-                phase={checks.phase}
-                report={checks.report}
-                error={checks.error}
-                isHedgeless={isHedgeless}
-                isLightningRoute={isLightningRoute}
-              />
-            </div>
+              {requiresQuote && (offer.payment_methods?.length ?? 0) > 1 && !offer.payment_methods?.includes(filters.payment ?? '') && (
+                <label className="shrink-0 text-xs text-muted">
+                  Payment method
+                  <select className="ml-2 bg-bg text-text border border-border rounded px-2 py-1" value={resolvedPaymentMethod} onChange={event => setChosenMethod(event.target.value)}>
+                    <option value="">Choose a method</option>
+                    {offer.payment_methods?.map(method => <option key={method} value={method}>{method}</option>)}
+                  </select>
+                </label>
+              )}
+              {!requiresQuote && !resolvedPaymentMethod && (offer.payment_methods?.length ?? 0) > 1 && (
+                <p className="shrink-0 text-[0.68rem] text-muted">
+                  This offer accepts multiple payment methods — the highest-priority linked method from the Payments tab is used automatically.
+                </p>
+              )}
+              {quote && (
+                <p className="shrink-0 text-[0.68rem] text-muted">
+                  {quote.resolved_route && <>Net premium {quote.resolved_route.net_premium_percent.toFixed(2)}% · Capital {fmtFiat(quote.resolved_route.required_capital, quote.resolved_route.fiat_currency)} · </>}
+                  Spending caps: bond {quote.max_bond_sat.toLocaleString('de-DE')} sat · escrow {quote.max_escrow_sat.toLocaleString('de-DE')} sat.
+                  {quoteLoading ? ' Refreshing quote…' : quoteFresh ? '' : ' Quote expired.'}
+                </p>
+              )}
+              {wantsQuote && !quoteLoading && !quoteFresh && (
+                <button type="button" className="text-xs text-accent" onClick={() => setQuoteAttempt(n => n + 1)}>Refresh quote</button>
+              )}
+              {quoteError && (
+                <ErrorText error={quoteError} className="shrink-0 text-[0.68rem]" />
+              )}
 
-            {checks.phase === 'done' && checks.report && !checks.report.ok && (
-              <div className="shrink-0 rounded-lg border border-red/35 bg-red/10 px-3 py-2 text-[0.7rem] text-red leading-snug">
-                Resolve the failed check(s) above before trading.
+              <div className="min-h-0 flex-1 overflow-hidden flex flex-col">
+                <PreTradeChecksPanel
+                  phase={checks.phase}
+                  report={checks.report}
+                  error={checks.error}
+                  isHedgeless={isHedgeless}
+                  isLightningRoute={isLightningRoute}
+                />
               </div>
-            )}
 
-            <div className="shrink-0 flex items-center justify-end gap-2 pt-0.5 border-t border-border/60 sm:border-0">
-              <button type="button" onClick={closeConfirm} className="text-[0.72rem] px-3 py-1.5 rounded-md border border-border text-muted hover:border-muted/60 hover:text-text transition-colors">Cancel</button>
-              <button
-                type="button"
-                onClick={runTrade}
-                disabled={!canConfirm}
-                title={canConfirm ? undefined : (requiresQuote && !quoteFresh ? 'A current execution quote is required' : isBisq && bisqQuote.phase !== 'done' ? 'Waiting for the live Bisq quote' : 'All pre-trade checks must pass first')}
-                className={`text-[0.72rem] px-3 py-1.5 rounded-md border font-semibold transition-colors ${canConfirm ? 'border-green/50 bg-green/15 text-green hover:bg-green/25' : 'border-border bg-surface text-muted cursor-not-allowed'}`}
-              >
-                {checks.phase === 'running' || (requiresQuote && quoteLoading) ? 'Checking…' : isBisq && bisqQuote.phase === 'loading' ? 'Quoting…' : (isRobosats && !isAsk) ? (isHedgeless ? 'Sell and refill' : 'Sell BTC on RoboSats') : (isHedgeless ? 'Take and refill' : 'Confirm buy')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+              {checks.phase === 'done' && checks.report && !checks.report.ok && (
+                <div className="shrink-0 rounded-lg border border-red/35 bg-red/10 px-3 py-2 text-[0.7rem] text-red leading-snug">
+                  Resolve the failed check(s) above before trading.
+                </div>
+              )}
+
+              <div className="shrink-0 flex items-center justify-end gap-2 pt-0.5 border-t border-border/60 sm:border-0">
+                <Dialog.Close className="text-[0.72rem] px-3 py-1.5 rounded-md border border-border text-muted hover:border-muted/60 hover:text-text transition-colors">Cancel</Dialog.Close>
+                <button
+                  type="button"
+                  onClick={runTrade}
+                  disabled={!canConfirm}
+                  title={canConfirm ? undefined : (requiresQuote && !quoteFresh ? 'A current execution quote is required' : isBisq && bisqQuote.phase !== 'done' ? 'Waiting for the live Bisq quote' : 'All pre-trade checks must pass first')}
+                  className={`text-[0.72rem] px-3 py-1.5 rounded-md border font-semibold transition-colors ${canConfirm ? 'border-green/50 bg-green/15 text-green hover:bg-green/25' : 'border-border bg-surface text-muted cursor-not-allowed'}`}
+                >
+                  {checks.phase === 'running' || (requiresQuote && quoteLoading) ? 'Checking…' : isBisq && bisqQuote.phase === 'loading' ? 'Quoting…' : (isRobosats && !isAsk) ? (isHedgeless ? 'Sell and refill' : 'Sell BTC on RoboSats') : (isHedgeless ? 'Take and refill' : 'Confirm buy')}
+                </button>
+              </div>
+            </Dialog.Content>
+          </Dialog.Overlay>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 }

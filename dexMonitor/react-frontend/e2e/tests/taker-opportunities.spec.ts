@@ -5,7 +5,7 @@ import type { LiveOfferAnalysis } from '../../src/types';
 test.describe('Taker opportunities', () => {
   test('collapses the Insights filters into a side rail and restores them', async ({ page }) => {
     await gotoAndWaitForData(page, 'all');
-    await page.getByRole('button', { name: 'dex Monitor' }).click();
+    await page.getByRole('link', { name: 'dex Monitor' }).click();
 
     const filters = page.getByRole('complementary', { name: 'Insights filters' });
     await expect(filters).toBeVisible();
@@ -25,7 +25,7 @@ test.describe('Taker opportunities', () => {
 
   test('collapses the orderbook depth chart into a right side rail and restores it', async ({ page }) => {
     await gotoAndWaitForData(page, 'all');
-    await page.getByRole('button', { name: 'dex Monitor' }).click();
+    await page.getByRole('link', { name: 'dex Monitor' }).click();
 
     const depthCanvas = depthPanel(page).locator('canvas');
     await expect(depthCanvas).toBeVisible();
@@ -44,7 +44,7 @@ test.describe('Taker opportunities', () => {
 
   test('selecting a live offer swaps the depth chart for the Trade Tracing panel', async ({ page }) => {
     await gotoAndWaitForData(page, 'all');
-    await page.getByRole('button', { name: 'dex Monitor' }).click();
+    await page.getByRole('link', { name: 'dex Monitor' }).click();
 
     const depthCanvas = depthPanel(page).locator('canvas');
     const tracingHeading = page.locator('h3').filter({ hasText: 'Trade Tracing' });
@@ -64,7 +64,7 @@ test.describe('Taker opportunities', () => {
 
   test('trade tracing fills the space freed by a collapsed OHLC chart', async ({ page }) => {
     await gotoAndWaitForData(page, 'all');
-    await page.getByRole('button', { name: 'dex Monitor' }).click();
+    await page.getByRole('link', { name: 'dex Monitor' }).click();
 
     await page.getByRole('button', { name: 'Hide premium chart' }).click();
     await expect(page.getByRole('button', { name: 'Show premium chart' })).toBeVisible();
@@ -133,7 +133,7 @@ test.describe('Taker opportunities', () => {
     page.on('pageerror', error => pageErrors.push(error));
 
     await gotoAndWaitForData(page, 'all');
-    await page.getByRole('button', { name: 'dex Monitor' }).click();
+    await page.getByRole('link', { name: 'dex Monitor' }).click();
     await page.getByRole('button', { name: /Bisq v1 Bid/ }).click();
 
     const detail = page.getByTestId('live-offer-detail');

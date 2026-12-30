@@ -1,5 +1,6 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { render } from '../test/render';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CEXPermissionsContext, type CEXPermissionExchange, type CEXPermissionsContextValue } from '../hooks/useCEXPermissions';
 
@@ -121,7 +122,7 @@ describe('TradingAccountsPanel futures hedge instrument control', () => {
     const user = userEvent.setup();
     renderPanel(makeBinanceExchange(''));
 
-    await user.click(await screen.findByRole('button', { name: /Trading/ }));
+    await user.click(await screen.findByRole('tab', { name: /Trading/ }));
     await user.click(await screen.findByTestId('account-summary-card-42'));
 
     const select = (await screen.findAllByLabelText('Binance futures hedge instrument'))[0] as HTMLSelectElement;

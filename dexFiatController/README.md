@@ -35,13 +35,11 @@ FiatController (internal/controller)
   |
   +-- Auth providers
         +-- PasskeyManager
-        +-- TOTPClient
+        +-- TOTP codes (pquerna/otp)
         +-- SMSProvider
         +-- EmailProvider
         +-- 2FA Resolver
 
-services/totp-api
-  Standalone HTTP service that returns TOTP codes to authenticated callers.
 ```
 
 ## Directory Layout
@@ -60,7 +58,6 @@ dexFiatController/
 +-- internal/paymentevents/         # Source-neutral matching, channel gate, and release
 +-- internal/pushpush/              # Push HTTP transport and Telegram presentation
 +-- internal/secrets/               # Shared Postgres secret/account store
-+-- services/totp-api/              # TOTP microservice
 +-- Dockerfile
 ```
 
@@ -84,7 +81,7 @@ The controller calls `LoginAll` and then repeatedly polls configured connectors 
 The 2FA resolver can attempt methods in a configured order:
 
 - passkey through Chrome DevTools Protocol WebAuthn virtual authenticators
-- TOTP through the local `totp-api` service
+- TOTP codes generated in-process from the stored secret
 - SMS through Twilio
 - email through IMAP
 
@@ -255,21 +252,6 @@ age. Every accepted ping is retained in the shared Postgres
 `/data/phone-heartbeat.json`, so restarting the Fiat Controller does not clear an
 offline condition.
 
-## TOTP API
-
-The TOTP helper service lives in `services/totp-api`.
-
-Endpoints:
-
-- `GET /health`
-- `POST /register`
-- `GET /code` or `POST /code`
-- `GET /list`
-
-All non-health endpoints are protected by `API_KEY` when it is configured.
-
-In the root Compose stack this service runs as `totp-api` on port `8080` inside the Docker network.
-
 ## Environment
 
 Copy the example file:
@@ -286,8 +268,6 @@ Important variables:
 | `HEADLESS` | `true` | Run Chromium in headless mode |
 | `CHROME_PATH` | `/usr/bin/chromium-browser` | Chromium binary path |
 | `OPENAI_API_KEY` | unset | Enables optional AI selector healing |
-| `TOTP_API_URL` | `http://totp-api:8080` | TOTP helper URL |
-| `TOTP_API_KEY` | unset | TOTP helper API key |
 | `SMS_PROVIDER` | unset | Use `twilio` to enable SMS |
 | `SMS_ACCOUNT_SID` | unset | Twilio account SID |
 | `SMS_AUTH_TOKEN` | unset | Twilio auth token |
@@ -316,13 +296,6 @@ PayPal, Wise, and Revolut email/password/phone records are loaded from Postgres.
 Run the controller:
 
 ```bash
-go run .
-```
-
-Run the TOTP helper:
-
-```bash
-cd services/totp-api
 go run .
 ```
 

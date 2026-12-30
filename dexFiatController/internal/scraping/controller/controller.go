@@ -26,7 +26,6 @@ type Config struct {
 	Stagehand    browser.StagehandConfig
 	PollInterval time.Duration
 	Notifier     *notifications.Client
-	TOTP         *auth.TOTPClient
 	Passkey      *auth.PasskeyManager
 	SMS          auth.SMSProvider
 	Email        auth.EmailProvider
@@ -61,7 +60,7 @@ func New(cfg Config) (*FiatController, error) {
 
 func (fc *FiatController) initConnectors() error {
 	if fc.cfg.PayPal.Email != "" {
-		c, err := paypal.New(fc.cfg.PayPal, fc.browser, fc.cfg.Stagehand, fc.cfg.TOTP, fc.cfg.Passkey)
+		c, err := paypal.New(fc.cfg.PayPal, fc.browser, fc.cfg.Stagehand, fc.cfg.Passkey)
 		if err != nil {
 			return fmt.Errorf("controller: init paypal: %w", err)
 		}
@@ -70,7 +69,7 @@ func (fc *FiatController) initConnectors() error {
 	}
 
 	if fc.cfg.Wise.Email != "" {
-		c, err := wise.New(fc.cfg.Wise, fc.browser, fc.cfg.Stagehand, fc.cfg.TOTP, fc.cfg.Passkey, fc.cfg.SMS)
+		c, err := wise.New(fc.cfg.Wise, fc.browser, fc.cfg.Stagehand, fc.cfg.Passkey, fc.cfg.SMS)
 		if err != nil {
 			return fmt.Errorf("controller: init wise: %w", err)
 		}

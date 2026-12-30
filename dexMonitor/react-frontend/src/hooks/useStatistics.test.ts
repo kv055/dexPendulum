@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, renderHook } from '@testing-library/react';
+import { act } from '@testing-library/react';
+import { renderHook } from '../test/render';
 import { useStatistics } from './useStatistics';
 import type { MarketRequestParams } from '../shared/marketParams';
 
@@ -23,14 +24,9 @@ describe('useStatistics', () => {
       }));
     vi.stubGlobal('fetch', fetchMock);
 
-    const { result } = renderHook(() => useStatistics());
-    let done: Promise<void> | undefined;
-    act(() => {
-      done = result.current.load(testParams('EUR'));
-    });
+    const { result } = renderHook(() => useStatistics(testParams('EUR'), {}));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_000);
-      await done;
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -43,18 +39,33 @@ describe('useStatistics', () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response('', { status: 429 }));
     vi.stubGlobal('fetch', fetchMock);
 
-    const { result } = renderHook(() => useStatistics());
-    let done: Promise<void> | undefined;
-    act(() => {
-      done = result.current.load(testParams('USD'));
-    });
+    const { result } = renderHook(() => useStatistics(testParams('USD'), {}));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30_000);
-      await done;
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(result.current.error).toMatch(/Failed to load statistics/);
     expect(result.current.loading).toBe(false);
+  });
+
+  it('asks the server to rebuild on refresh and keeps the shown data meanwhile', async () => {
+    const answers = ['first', 'rebuilt'];
+    const fetchMock = vi.fn<typeof fetch>(() => Promise.resolve(
+      new Response(JSON.stringify({ marker: answers.shift() }), { status: 200 }),
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result } = renderHook(() => useStatistics(testParams('EUR'), {}));
+    await vi.waitFor(() => expect(result.current.data).toMatchObject({ marker: 'first' }));
+    expect(String(fetchMock.mock.calls[0][1]?.body)).not.toContain('refresh');
+
+    await act(async () => {
+      const refreshed = result.current.refresh({});
+      expect(result.current.data).toMatchObject({ marker: 'first' });
+      await refreshed;
+    });
+    await vi.waitFor(() => expect(result.current.data).toMatchObject({ marker: 'rebuilt' }));
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ refresh: true });
   });
 });

@@ -2,7 +2,6 @@ import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { WithdrawalTrackResult } from '../types';
 import { cexWithdrawalTrack } from '../api/execution';
-import { useAppQueryClient } from '../shared/queryClient';
 
 const POLL_INTERVAL_MS = 5_000;
 
@@ -30,29 +29,16 @@ export function useWithdrawalTrack(
   loading: boolean;
   error: string | null;
 } {
-  const queryClient = useAppQueryClient();
   const enabled = Boolean(active && provider && withdrawalId);
+  const { data, isFetching, error } = useQuery({
+    queryKey: ['withdrawal-track', provider ?? '', withdrawalId ?? '', clientRequestId ?? ''],
+    queryFn: () => cexWithdrawalTrack(provider!, withdrawalId!, clientRequestId ?? undefined),
+    enabled,
+    refetchInterval: q => (q.state.data && isTrackingComplete(q.state.data) ? false : POLL_INTERVAL_MS),
+    refetchIntervalInBackground: false,
+  });
 
-  const query = useQuery<WithdrawalTrackResult, Error>(
-    {
-      queryKey: ['withdrawal-track', provider ?? '', withdrawalId ?? '', clientRequestId ?? ''],
-      queryFn: () => cexWithdrawalTrack(provider!, withdrawalId!, clientRequestId ?? undefined),
-      enabled,
-      refetchInterval: q => (q.state.data && isTrackingComplete(q.state.data) ? false : POLL_INTERVAL_MS),
-      retry: false,
-      refetchOnWindowFocus: false,
-    },
-    queryClient,
-  );
-
-  return useMemo(() => {
-    if (!enabled) {
-      return { track: null, loading: false, error: null };
-    }
-    return {
-      track: query.data ?? null,
-      loading: query.isFetching,
-      error: query.error ? query.error.message : null,
-    };
-  }, [enabled, query.data, query.isFetching, query.error]);
+  return useMemo(() => (enabled
+    ? { track: data ?? null, loading: isFetching, error: error?.message ?? null }
+    : { track: null, loading: false, error: null }), [enabled, data, isFetching, error]);
 }

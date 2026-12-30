@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import type { DexConnectionMethod, DexVenueConnection } from '../../api/takerControllerContract';
+import { errorMessage } from '../../api/client';
+import { useAction } from '../../shared/queryClient';
 import {
   createHodlHodlInstruction,
   updatePaymentMethodChatTemplate,
@@ -96,26 +98,8 @@ function VenueRow({
   );
 }
 
-function useAction(onChanged: PanelProps['onChanged']) {
-  const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const run = async (key: string, action: () => Promise<unknown>) => {
-    setBusy(key);
-    setError(null);
-    try {
-      await action();
-      await onChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Saving failed');
-    } finally {
-      setBusy(null);
-    }
-  };
-  return { busy, error, run };
-}
-
 function BisqEditor({ method, venue, onChanged }: { method: DexConnectionMethod; venue: DexVenueConnection; onChanged: PanelProps['onChanged'] }) {
-  const { busy, error, run } = useAction(onChanged);
+  const { busy, busyKey, error, run } = useAction();
   const links = venue.bisq?.links ?? [];
   const candidates = venue.bisq?.candidates ?? [];
   return (
@@ -145,32 +129,31 @@ function BisqEditor({ method, venue, onChanged }: { method: DexConnectionMethod;
                 <button
                   type="button"
                   className={primaryButtonCls}
-                  disabled={busy !== null || !currency}
+                  disabled={busy || !currency}
                   onClick={() =>
-                    void run(candidate.id, () =>
+                    run(() =>
                       upsertBisqPaymentAccountMapping({
                         payment_method_name: method.name,
                         currency,
                         bisq_payment_account_id: candidate.id,
                         local_account_id: method.account_id,
-                      }),
-                    )
+                      }).then(onChanged), candidate.id)
                   }
                 >
-                  {busy === candidate.id ? 'Linking…' : `Use for ${currency} trades`}
+                  {busyKey === candidate.id ? 'Linking…' : `Use for ${currency} trades`}
                 </button>
               )}
             </div>
           );
         })
       )}
-      {error ? <p className="text-red">{error}</p> : null}
+      {error ? <p className="text-red">{errorMessage(error)}</p> : null}
     </div>
   );
 }
 
 function ChatEditor({ method, venue, onChanged }: { method: DexConnectionMethod; venue: DexVenueConnection; onChanged: PanelProps['onChanged'] }) {
-  const { busy, error, run } = useAction(onChanged);
+  const { busy, error, run } = useAction();
   const [draft, setDraft] = useState(venue.chat?.template ?? '');
   const unchanged = draft.trim() === (venue.chat?.template ?? '').trim();
   return (
@@ -189,21 +172,20 @@ function ChatEditor({ method, venue, onChanged }: { method: DexConnectionMethod;
         <button
           type="button"
           className={primaryButtonCls}
-          disabled={busy !== null || unchanged || draft.trim() === ''}
+          disabled={busy || unchanged || draft.trim() === ''}
           onClick={() =>
-            void run('save', () =>
+            run(() =>
               updatePaymentMethodChatTemplate(method.payment_method_id, venue.dex, {
                 template: draft,
                 is_active: true,
                 trade_direction: 'bid',
-              }),
-            )
+              }).then(onChanged), 'save')
           }
         >
           {busy ? 'Saving…' : 'Save message'}
         </button>
       </div>
-      {error ? <p className="text-red">{error}</p> : null}
+      {error ? <p className="text-red">{errorMessage(error)}</p> : null}
     </div>
   );
 }
@@ -219,7 +201,7 @@ function HodlHodlEditor({
   venueError?: string;
   onChanged: PanelProps['onChanged'];
 }) {
-  const { busy, error, run } = useAction(onChanged);
+  const { busy, busyKey, error, run } = useAction();
   const candidates = (venue.hodlhodl?.candidates ?? []).filter(candidate => candidate.matches);
   const options = venue.hodlhodl?.method_options ?? [];
   const linkedID = venue.hodlhodl?.link?.instruction_id ?? '';
@@ -251,14 +233,13 @@ function HodlHodlEditor({
           <button
             type="button"
             className={primaryButtonCls}
-            disabled={busy !== null || !selected || selected === linkedID}
+            disabled={busy || !selected || selected === linkedID}
             onClick={() =>
-              void run('save', () =>
-                upsertHodlHodlInstructionMapping({ payment_method_name: method.name, hodlhodl_instruction_id: selected }),
-              )
+              run(() =>
+                upsertHodlHodlInstructionMapping({ payment_method_name: method.name, hodlhodl_instruction_id: selected }).then(onChanged), 'save')
             }
           >
-            {busy === 'save' ? 'Saving…' : 'Use this instruction'}
+            {busyKey === 'save' ? 'Saving…' : 'Use this instruction'}
           </button>
         </div>
       ) : (
@@ -312,19 +293,18 @@ function HodlHodlEditor({
             <button
               type="button"
               className={primaryButtonCls}
-              disabled={busy !== null || !optionID || !name.trim() || !details.trim()}
+              disabled={busy || !optionID || !name.trim() || !details.trim()}
               onClick={() =>
-                void run('create', () =>
+                run(() =>
                   createHodlHodlInstruction({
                     payment_method_name: method.name,
                     hodlhodl_payment_method_id: optionID,
                     name: name.trim(),
                     details: details.trim(),
-                  }),
-                )
+                  }).then(onChanged), 'create')
               }
             >
-              {busy === 'create' ? 'Creating…' : 'Create on HodlHodl and use it'}
+              {busyKey === 'create' ? 'Creating…' : 'Create on HodlHodl and use it'}
             </button>
           </div>
         </div>
@@ -335,7 +315,7 @@ function HodlHodlEditor({
           </button>
         </div>
       )}
-      {error ? <p className="text-red">{error}</p> : null}
+      {error ? <p className="text-red">{errorMessage(error)}</p> : null}
     </div>
   );
 }

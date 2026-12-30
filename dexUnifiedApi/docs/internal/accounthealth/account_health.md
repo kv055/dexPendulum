@@ -1,7 +1,7 @@
 # `internal/accounthealth/account_health.go`
 
 Source package: `accounthealth`  
-Source lines: `283`
+Source lines: `201`
 
 ## Package Purpose
 
@@ -9,7 +9,7 @@ This file contributes to the `accounthealth` package.
 
 ## File Role
 
-This file defines 8 type(s), implements 16 function or method entry point(s), declares 2 package value(s).
+This file defines 8 type(s), implements 11 function or method entry point(s), declares 1 package value(s).
 
 ## Runtime Behavior
 
@@ -159,28 +159,9 @@ Check checks value.
 
 Signature: `func (f CheckFunc) Check(ctx context.Context) error`
 
-### `newBisqAccountMessage`
-
-This function is part of the `accounthealth` package implementation.
-
-Signature: `func newBisqAccountMessage(name protoreflect.Name) *dynamicpb.Message`
-
-### `strptr`
-
-This function is part of the `accounthealth` package implementation.
-
-Signature: `func strptr(v string) *string`
-
-### `int32ptr`
-
-This function is part of the `accounthealth` package implementation.
-
-Signature: `func int32ptr(v int32) *int32`
-
 ## Constants and Variables
 
 - `BisqAccountProvider`: BisqAccountProvider is the bisq account provider value.
-- `bisqAccountFileDesc`: No inline declaration comment is present.
 
 ## Key Dependencies
 
@@ -190,11 +171,8 @@ Signature: `func int32ptr(v int32) *int32`
 - `fmt`
 - `log`
 - `time`
+- `commons/bisqpb`
 - `dexunifiedapi/db`
 - `google.golang.org/grpc`
 - `google.golang.org/grpc/credentials/insecure`
-- `google.golang.org/protobuf/reflect/protodesc`
-- `google.golang.org/protobuf/reflect/protoreflect`
-- `google.golang.org/protobuf/types/descriptorpb`
-- `google.golang.org/protobuf/types/dynamicpb`
 

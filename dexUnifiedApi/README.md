@@ -41,7 +41,6 @@ dexUnifiedApi/
 +-- cmd/pgbackup/        # Postgres backup sidecar binary
 +-- db/                  # Schema bootstrap and split schema files
 +-- internal/            # Config, lifecycle, account health, payment notifications
-+-- bisq_grpc/           # Bisq gRPC protobuf files
 +-- bisqseed/            # Bisq account seed extraction/startup helpers
 +-- Dockerfile*          # API, snapshot, Bisq, Tor, and backup images
 +-- api-collection/      # REST client examples

@@ -32,7 +32,7 @@ func TestProxyExplainsASlowTakerController(t *testing.T) {
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { time.Sleep(200 * time.Millisecond) }))
 	defer slow.Close()
 	rec := httptest.NewRecorder()
-	p := &Proxy{BaseURL: slow.URL, Client: &http.Client{Timeout: 50 * time.Millisecond}}
+	p := &Proxy{BaseURL: slow.URL, Timeout: 50 * time.Millisecond}
 	p.ForwardJSON(rec, httptest.NewRequest(http.MethodGet, "/api/taker-controller/x", nil), "/api/x")
 	body := proxyBody(t, rec)
 	if rec.Code != http.StatusGatewayTimeout || body.Code != apierror.CodeTimeout || !strings.Contains(body.Error, "didn't answer within 50ms") {

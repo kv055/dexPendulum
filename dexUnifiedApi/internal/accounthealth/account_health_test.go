@@ -3,8 +3,17 @@ package accounthealth
 import (
 	"context"
 	"errors"
+	"net"
+	"slices"
 	"testing"
 	"time"
+
+	"commons/bisqpb"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type fakeBisqPaymentAccountChecker struct {
@@ -85,5 +94,35 @@ func TestParseAccountHealthInterval(t *testing.T) {
 		if got := ParseInterval(tc.raw); got != tc.want {
 			t.Fatalf("ParseInterval(%q) = %s, want %s", tc.raw, got, tc.want)
 		}
+	}
+}
+
+type fakePaymentAccounts struct {
+	bisqpb.UnimplementedPaymentAccountsServer
+}
+
+func (fakePaymentAccounts) GetPaymentAccounts(ctx context.Context, _ *bisqpb.GetPaymentAccountsRequest) (*bisqpb.GetPaymentAccountsReply, error) {
+	if md, _ := metadata.FromIncomingContext(ctx); !slices.Equal(md.Get("password"), []string{"api-pw"}) {
+		return nil, status.Error(codes.Unauthenticated, "wrong password")
+	}
+	return &bisqpb.GetPaymentAccountsReply{PaymentAccounts: []*bisqpb.PaymentAccount{{Id: "a"}, {}}}, nil
+}
+
+func TestBisqGRPCAccountCheckerCountsAccounts(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	bisqpb.RegisterPaymentAccountsServer(srv, fakePaymentAccounts{})
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	count, err := NewBisqGRPCAccountChecker(lis.Addr().String(), "api-pw", time.Second).PaymentAccountCount(context.Background())
+	if err != nil || count != 2 {
+		t.Fatalf("count = %d, err = %v, want 2 accounts", count, err)
+	}
+	if _, err := NewBisqGRPCAccountChecker(lis.Addr().String(), "wrong", time.Second).PaymentAccountCount(context.Background()); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("err = %v, want Unauthenticated", err)
 	}
 }

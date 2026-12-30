@@ -104,44 +104,6 @@ export function InfoRow({ label, children }: { label: string; children: ReactNod
   );
 }
 
-export type DetailTab = {
-  id: string;
-  label: string;
-  content: ReactNode;
-};
-
-export function DetailTabsBar({
-  tabs,
-  activeId,
-  onSelect,
-}: {
-  tabs: DetailTab[];
-  activeId: string;
-  onSelect: (id: string) => void;
-}) {
-  return (
-    <div className="flex shrink-0 gap-0.5 overflow-x-auto rounded-lg border border-border bg-bg p-0.5">
-      {tabs.map(tab => {
-        const active = tab.id === activeId;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            data-testid={`account-detail-tab-${tab.id}`}
-            aria-current={active ? 'page' : undefined}
-            className={`min-w-0 shrink-0 rounded-md px-2.5 py-1 text-[0.7rem] font-medium transition ${
-              active ? 'bg-accent/10 text-accent shadow-sm' : 'text-muted hover:bg-surface hover:text-text'
-            }`}
-            onClick={() => onSelect(tab.id)}
-          >
-            {tab.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 const sectionStateActionCls =
   'rounded-md border border-border bg-bg px-2 py-0.5 text-[0.68rem] font-medium text-muted transition hover:bg-surface hover:text-text disabled:cursor-not-allowed disabled:opacity-50';
 

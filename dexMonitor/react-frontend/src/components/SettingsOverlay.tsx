@@ -1,14 +1,10 @@
 import { useEffect, useState } from 'react';
-import { createPortal } from 'react-dom';
+import * as Dialog from '@radix-ui/react-dialog';
 import { usePreferences } from '../hooks/usePreferences';
 import { useFilters } from '../hooks/useFilters';
 import { useCEXPermissions } from '../hooks/useCEXPermissions';
 import { isPublicEdition } from '../edition';
 import { fiatSymbol } from '../utils/currency';
-interface Props {
-  open: boolean;
-  onClose: () => void;
-}
 
 function getOffsetMinutes(timezone: string): number {
   const formatter = new Intl.DateTimeFormat('en-US', {
@@ -164,10 +160,7 @@ function getAllTimezonesSorted(): { value: string; label: string; offsetMinutes:
 const allTimezones = getAllTimezonesSorted();
 
 
-export function SettingsOverlay({
-  open,
-  onClose,
-}: Props) {
+export function SettingsOverlay({ onClose }: { onClose: () => void }) {
   const {
     preferredTimezone,
     setPreferredTimezone,
@@ -196,271 +189,240 @@ export function SettingsOverlay({
       return next;
     });
 
-  useEffect(() => {
-    if (!open) return;
-    reloadCEXPermissions();
-  }, [open, reloadCEXPermissions]);
+  useEffect(() => reloadCEXPermissions(), [reloadCEXPermissions]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
-  if (!open) return null;
-
-  return createPortal(
-    <div className="fixed inset-0 z-40 flex items-end sm:items-start justify-center sm:justify-end sm:p-4">
-      <div
-        className="absolute inset-0 bg-black/50 backdrop-blur-[2px] cursor-default"
-        role="button"
-        tabIndex={0}
-        onClick={onClose}
-        onKeyDown={event => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault();
-            onClose();
-          }
-        }}
-        aria-label="Close settings"
-      />
-
-      <aside className="relative z-10 w-full sm:max-w-md lg:max-w-[50vw] rounded-t-xl sm:rounded-xl border border-border bg-surface/95 shadow-2xl shadow-black/30 flex flex-col max-h-[90dvh] animate-[settings-slide_220ms_ease-out]">
-        {/* Fixed header */}
-        <div className="px-3 py-2 border-b border-border flex items-center justify-between shrink-0">
-          <div>
-            <p className="text-[0.6rem] uppercase tracking-wide text-muted">Interface Preferences</p>
-            <h2 className="text-xs font-semibold text-text">Settings</h2>
-          </div>
-          <button
-            type="button"
-            className="px-2 py-0.5 text-xs border border-border rounded-md text-muted hover:text-text hover:border-muted"
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </div>
-
-        {/* Scrollable body */}
-        <div className="overflow-y-auto flex-1 p-3 flex flex-col gap-2.5">
-          <section className="rounded-lg border border-border bg-bg/50 p-2.5">
-            <div className="mb-1.5 lg:flex lg:items-baseline lg:gap-3">
-              <div className="shrink-0">
-                <h3 className="text-xs font-medium">Preferred Timezone</h3>
+  return (
+    <Dialog.Root open onOpenChange={onClose}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-40 flex items-end sm:items-start justify-center sm:justify-end sm:p-4 bg-black/50 backdrop-blur-[2px]">
+          <Dialog.Content aria-describedby={undefined} className="w-full sm:max-w-md lg:max-w-[50vw] rounded-t-xl sm:rounded-xl border border-border bg-surface/95 shadow-2xl shadow-black/30 flex flex-col max-h-[90dvh] animate-[settings-slide_220ms_ease-out]">
+            {/* Fixed header */}
+            <div className="px-3 py-2 border-b border-border flex items-center justify-between shrink-0">
+              <div>
+                <p className="text-[0.6rem] uppercase tracking-wide text-muted">Interface Preferences</p>
+                <Dialog.Title className="text-xs font-semibold text-text">Settings</Dialog.Title>
               </div>
-              <p className="mt-0.5 lg:mt-0 lg:ml-auto lg:text-right text-[0.65rem] text-muted leading-tight">This controls how timestamps are displayed across dashboard panels.</p>
-            </div>
-            <select
-              value={preferredTimezone}
-              onChange={event => setPreferredTimezone(event.target.value)}
-              className="w-full rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-text outline-none focus:border-accent"
-            >
-              {allTimezones.map(tz => (
-                <option key={tz.value} value={tz.value}>
-                  {tz.label}
-                </option>
-              ))}
-            </select>
-          </section>
-
-          <section className="rounded-lg border border-border bg-bg/50 p-2.5">
-            <div className="flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <h3 className="text-xs font-medium">Seller Trust Score</h3>
-                <p className="mt-0.5 text-[0.65rem] text-muted leading-tight">
-                  Hide banned and confirmed-low makers (score 0 from account signing or peer feedback). Unrated, unstaked, and RoboSats bond-only offers stay visible.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setHideZeroTrustScore(!hideZeroTrustScore)}
-                className={`shrink-0 text-[0.65rem] px-2 py-0.5 rounded-md border font-medium transition-colors ${
-                  hideZeroTrustScore
-                    ? 'border-accent/60 text-accent bg-accent/10'
-                    : 'border-border text-muted hover:border-muted'
-                }`}
-              >
-                {hideZeroTrustScore
-                  ? `Hiding ${zeroTrustHiddenCount}`
-                  : zeroTrustHiddenCount > 0
-                    ? `Show all (${zeroTrustHiddenCount} high-risk)`
-                    : 'Show all'}
-              </button>
-            </div>
-          </section>
-
-          {/* The exchange switches write the shared routing policy, so the
-              public monitor (no login, many viewers) leaves them out. */}
-          {!publicEdition && (
-          <section className="rounded-lg border border-border bg-bg/50 p-2.5">
-            <div className="mb-2 lg:flex lg:items-baseline lg:gap-3">
-              <div className="shrink-0">
-                <h3 className="text-xs font-medium">CEX Exchanges</h3>
-              </div>
-              <p className="mt-0.5 lg:mt-0 lg:ml-auto lg:text-right text-[0.65rem] text-muted leading-tight">Spot and hedge venues can be enabled independently. Permission-locked controls stay disabled.</p>
+              <Dialog.Close className="px-2 py-0.5 text-xs border border-border rounded-md text-muted hover:text-text hover:border-muted">Close</Dialog.Close>
             </div>
 
-            {cexPermissionsLoading ? (
-              <p className="text-[0.65rem] text-muted">Loading exchanges…</p>
-            ) : cexPermissionsError ? (
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-[0.65rem] text-red">Could not load exchange permissions: {cexPermissionsError}</p>
-                <button type="button" onClick={reloadCEXPermissions} className="text-[0.6rem] px-1.5 py-0.5 rounded border border-border text-muted hover:text-text">
-                  Retry
-                </button>
-              </div>
-            ) : exchanges.some(cex => cex.cost_supported) ? (
-              <div className="flex flex-col gap-1">
-                {exchanges.filter(cex => cex.cost_supported).map(cex => {
-                  const spotEnabled = cex.policy.spot_enabled;
-                  const hedgeEnabled = cex.policy.hedge_enabled;
-                  const spotLocked = !cex.spot.supported || !cex.spot.available;
-                  const hedgeLocked = !cex.hedge.supported || !cex.hedge.available;
-                  const spotDisabled = !cex.spot.effective_enabled;
-                  const hedgeDisabled = !cex.hedge.effective_enabled;
-                  const allDisabled = spotDisabled && hedgeDisabled;
-                  const policyAllDisabled = !spotEnabled && !hedgeEnabled;
-                  const someDisabled = spotDisabled || hedgeDisabled;
-                  const feeSnapshot = cex.fee_snapshot;
-                  const missingSpotFees = !!feeSnapshot && cex.spot.effective_enabled && !feeSnapshot.spot_available;
-                  const missingHedgeFees = !!feeSnapshot && cex.hedge.effective_enabled && !feeSnapshot.hedge_available;
-                  const missingFeeData = missingSpotFees || missingHedgeFees;
-                  const collapsed = !expandedCEXes.has(cex.exchange);
-                  const reason = (kind: 'spot' | 'hedge') => {
-                    const availability = cex[kind];
-                    return availability.blockers.map(blocker => blocker.message).join(' ') || 'Capability unavailable.';
-                  };
-                  const savePolicy = (spot: boolean, hedge: boolean) => {
-                    void updatePolicy(cex.exchange, { spot_enabled: spot, hedge_enabled: hedge });
-                  };
-                  const toggleWholeCEX = () => {
-                    const enable = !spotEnabled && !hedgeEnabled;
-                    savePolicy(
-                      cex.spot.supported ? enable : spotEnabled,
-                      cex.hedge.supported ? enable : hedgeEnabled,
-                    );
-                  };
-                  return (
-                    <div key={cex.exchange} className="rounded-md border border-border overflow-hidden">
-                      <div className={`flex items-center gap-1.5 px-2.5 py-1.5 ${allDisabled ? 'bg-bg/80' : 'bg-bg/30'}`}>
-                        <button
-                          type="button"
-                          onClick={() => toggleCEXCollapse(cex.exchange)}
-                          className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
-                          aria-expanded={!collapsed}
-                        >
-                          <span className={`text-[0.55rem] text-muted transition-transform duration-150 ${collapsed ? '' : 'rotate-90'}`}>▶</span>
-                          <span className={`text-[0.7rem] font-semibold ${allDisabled ? 'text-muted line-through' : 'text-text'}`}>{cex.provider}</span>
-                          <span className="text-[0.55rem] text-muted">{cex.active_key_count} active key{cex.active_key_count === 1 ? '' : 's'}</span>
-                          {someDisabled && !allDisabled && <span className="text-[0.5rem] uppercase tracking-wide text-accent border border-accent/40 rounded px-0.5 py-px">partial</span>}
-                          {feeSnapshot?.stale && <span className="text-[0.5rem] uppercase tracking-wide text-amber-600 border border-amber-500/40 rounded px-0.5 py-px">stale fees</span>}
-                          {missingFeeData && <span className="text-[0.5rem] uppercase tracking-wide text-red border border-red/40 rounded px-0.5 py-px">fees missing</span>}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={toggleWholeCEX}
-                          disabled={cexPolicyUpdating === cex.exchange || (!cex.spot.supported && !cex.hedge.supported)}
-                          className={`shrink-0 text-[0.65rem] px-2 py-0.5 rounded-md border font-medium transition-colors ${
-                            !cex.spot.supported && !cex.hedge.supported
-                              ? 'cursor-not-allowed border-border text-muted opacity-45'
-                              : policyAllDisabled
-                                ? 'border-green/50 text-green hover:bg-green/10'
-                                : 'border-red/50 text-red hover:bg-red/10'
-                          }`}
-                        >
-                          {!cex.spot.supported && !cex.hedge.supported ? 'Unsupported' : !spotEnabled && !hedgeEnabled ? 'Enable CEX' : 'Disable CEX'}
-                        </button>
-                      </div>
-
-                      {!collapsed && (
-                      <div className="divide-y divide-border/50">
-                        {([
-                          ['Spot', spotEnabled, spotLocked, () => savePolicy(!spotEnabled, hedgeEnabled), reason('spot')],
-                          ['Hedge (Futures)', hedgeEnabled, hedgeLocked, () => savePolicy(spotEnabled, !hedgeEnabled), reason('hedge')],
-                        ] as const).map(([label, enabled, locked, toggle, lockedReason]) => (
-                          <div key={label} className="px-2.5 py-1 pl-4">
-                            <div className="flex items-center justify-between gap-1">
-                              <span className={`text-[0.6rem] font-medium ${locked ? 'opacity-45' : ''}`}>{label}</span>
-                              <button
-                                type="button"
-                                disabled={locked || cexPolicyUpdating === cex.exchange}
-                                onClick={toggle}
-                                className={`text-[0.55rem] px-1.5 py-0.5 rounded border font-medium ${locked ? 'opacity-45 ' : ''}${
-                                  locked
-                                    ? 'cursor-not-allowed border-border text-muted'
-                                    : !enabled
-                                      ? 'border-green/40 text-green hover:bg-green/10'
-                                      : 'border-accent/40 text-accent hover:bg-accent/10'
-                                }`}
-                              >
-                                {locked ? 'Locked' : enabled ? 'Enabled' : 'Enable'}
-                              </button>
-                            </div>
-                            {locked && <p className="mt-1 text-[0.55rem] leading-tight text-muted">{lockedReason}</p>}
-                          </div>
-                        ))}
-                        {feeSnapshot && (feeSnapshot.stale || feeSnapshot.last_error || missingFeeData) && (
-                          <div className="px-2.5 py-1.5 pl-4 text-[0.55rem] leading-tight text-amber-600">
-                            {missingFeeData
-                              ? `Missing verified ${[missingSpotFees ? 'spot' : '', missingHedgeFees ? 'futures' : ''].filter(Boolean).join(' and ')} fee data.`
-                              : feeSnapshot.stale
-                              ? `Using last verified fees${feeSnapshot.fetched_at ? ` from ${new Date(feeSnapshot.fetched_at).toLocaleString()}` : ''}.`
-                              : 'The latest fee refresh reported a warning.'}
-                            {feeSnapshot.last_error ? ` ${feeSnapshot.last_error}` : ''}
-                          </div>
-                        )}
-                      </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : (
-              <p className="text-[0.65rem] text-muted">No cost-supported exchanges are configured.</p>
-            )}
-          </section>
-          )}
-
-          <section className="rounded-lg border border-border bg-bg/50 p-2.5">
-            <div className="mb-1.5 lg:flex lg:items-baseline lg:gap-3">
-              <div className="shrink-0">
-                <h3 className="text-xs font-medium">Max Position Size (Fiat)</h3>
-              </div>
-              <p className="mt-0.5 lg:mt-0 lg:ml-auto lg:text-right text-[0.65rem] text-muted leading-tight">
-                Cap profit calculations to this {filters.fiat} amount. Larger orders will show both the full-size and the capped result.
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-			  <span className="text-xs text-muted">{fiatSymbol(filters.fiat)}</span>
-              <input
-                type="number"
-                min={0}
-                step={50}
-                placeholder="No limit"
-                value={maxFiatLimit ?? ''}
-                onChange={e => {
-                  const v = e.target.value;
-                  setMaxFiatLimit(v === '' ? null : Math.max(0, Number(v)));
-                }}
-                className="flex-1 rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-text outline-none focus:border-accent mono-nums"
-              />
-              {maxFiatLimit != null && (
-                <button
-                  type="button"
-                  onClick={() => setMaxFiatLimit(null)}
-                  className="text-[0.65rem] px-2 py-0.5 rounded-md border border-border text-muted hover:border-red/50 hover:text-red transition-colors"
+            {/* Scrollable body */}
+            <div className="overflow-y-auto flex-1 p-3 flex flex-col gap-2.5">
+              <section className="rounded-lg border border-border bg-bg/50 p-2.5">
+                <div className="mb-1.5 lg:flex lg:items-baseline lg:gap-3">
+                  <div className="shrink-0">
+                    <h3 className="text-xs font-medium">Preferred Timezone</h3>
+                  </div>
+                  <p className="mt-0.5 lg:mt-0 lg:ml-auto lg:text-right text-[0.65rem] text-muted leading-tight">This controls how timestamps are displayed across dashboard panels.</p>
+                </div>
+                <select
+                  value={preferredTimezone}
+                  onChange={event => setPreferredTimezone(event.target.value)}
+                  className="w-full rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-text outline-none focus:border-accent"
                 >
-                  Clear
-                </button>
+                  {allTimezones.map(tz => (
+                    <option key={tz.value} value={tz.value}>
+                      {tz.label}
+                    </option>
+                  ))}
+                </select>
+              </section>
+
+              <section className="rounded-lg border border-border bg-bg/50 p-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-medium">Seller Trust Score</h3>
+                    <p className="mt-0.5 text-[0.65rem] text-muted leading-tight">
+                      Hide banned and confirmed-low makers (score 0 from account signing or peer feedback). Unrated, unstaked, and RoboSats bond-only offers stay visible.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setHideZeroTrustScore(!hideZeroTrustScore)}
+                    className={`shrink-0 text-[0.65rem] px-2 py-0.5 rounded-md border font-medium transition-colors ${
+                      hideZeroTrustScore
+                        ? 'border-accent/60 text-accent bg-accent/10'
+                        : 'border-border text-muted hover:border-muted'
+                    }`}
+                  >
+                    {hideZeroTrustScore
+                      ? `Hiding ${zeroTrustHiddenCount}`
+                      : zeroTrustHiddenCount > 0
+                        ? `Show all (${zeroTrustHiddenCount} high-risk)`
+                        : 'Show all'}
+                  </button>
+                </div>
+              </section>
+
+              {/* The exchange switches write the shared routing policy, so the
+                  public monitor (no login, many viewers) leaves them out. */}
+              {!publicEdition && (
+              <section className="rounded-lg border border-border bg-bg/50 p-2.5">
+                <div className="mb-2 lg:flex lg:items-baseline lg:gap-3">
+                  <div className="shrink-0">
+                    <h3 className="text-xs font-medium">CEX Exchanges</h3>
+                  </div>
+                  <p className="mt-0.5 lg:mt-0 lg:ml-auto lg:text-right text-[0.65rem] text-muted leading-tight">Spot and hedge venues can be enabled independently. Permission-locked controls stay disabled.</p>
+                </div>
+
+                {cexPermissionsLoading ? (
+                  <p className="text-[0.65rem] text-muted">Loading exchanges…</p>
+                ) : cexPermissionsError ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[0.65rem] text-red">Could not load exchange permissions: {cexPermissionsError}</p>
+                    <button type="button" onClick={reloadCEXPermissions} className="text-[0.6rem] px-1.5 py-0.5 rounded border border-border text-muted hover:text-text">
+                      Retry
+                    </button>
+                  </div>
+                ) : exchanges.some(cex => cex.cost_supported) ? (
+                  <div className="flex flex-col gap-1">
+                    {exchanges.filter(cex => cex.cost_supported).map(cex => {
+                      const spotEnabled = cex.policy.spot_enabled;
+                      const hedgeEnabled = cex.policy.hedge_enabled;
+                      const spotLocked = !cex.spot.supported || !cex.spot.available;
+                      const hedgeLocked = !cex.hedge.supported || !cex.hedge.available;
+                      const spotDisabled = !cex.spot.effective_enabled;
+                      const hedgeDisabled = !cex.hedge.effective_enabled;
+                      const allDisabled = spotDisabled && hedgeDisabled;
+                      const policyAllDisabled = !spotEnabled && !hedgeEnabled;
+                      const someDisabled = spotDisabled || hedgeDisabled;
+                      const feeSnapshot = cex.fee_snapshot;
+                      const missingSpotFees = !!feeSnapshot && cex.spot.effective_enabled && !feeSnapshot.spot_available;
+                      const missingHedgeFees = !!feeSnapshot && cex.hedge.effective_enabled && !feeSnapshot.hedge_available;
+                      const missingFeeData = missingSpotFees || missingHedgeFees;
+                      const collapsed = !expandedCEXes.has(cex.exchange);
+                      const reason = (kind: 'spot' | 'hedge') => {
+                        const availability = cex[kind];
+                        return availability.blockers.map(blocker => blocker.message).join(' ') || 'Capability unavailable.';
+                      };
+                      const savePolicy = (spot: boolean, hedge: boolean) => {
+                        void updatePolicy(cex.exchange, { spot_enabled: spot, hedge_enabled: hedge });
+                      };
+                      const toggleWholeCEX = () => {
+                        const enable = !spotEnabled && !hedgeEnabled;
+                        savePolicy(
+                          cex.spot.supported ? enable : spotEnabled,
+                          cex.hedge.supported ? enable : hedgeEnabled,
+                        );
+                      };
+                      return (
+                        <div key={cex.exchange} className="rounded-md border border-border overflow-hidden">
+                          <div className={`flex items-center gap-1.5 px-2.5 py-1.5 ${allDisabled ? 'bg-bg/80' : 'bg-bg/30'}`}>
+                            <button
+                              type="button"
+                              onClick={() => toggleCEXCollapse(cex.exchange)}
+                              className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
+                              aria-expanded={!collapsed}
+                            >
+                              <span className={`text-[0.55rem] text-muted transition-transform duration-150 ${collapsed ? '' : 'rotate-90'}`}>▶</span>
+                              <span className={`text-[0.7rem] font-semibold ${allDisabled ? 'text-muted line-through' : 'text-text'}`}>{cex.provider}</span>
+                              <span className="text-[0.55rem] text-muted">{cex.active_key_count} active key{cex.active_key_count === 1 ? '' : 's'}</span>
+                              {someDisabled && !allDisabled && <span className="text-[0.5rem] uppercase tracking-wide text-accent border border-accent/40 rounded px-0.5 py-px">partial</span>}
+                              {feeSnapshot?.stale && <span className="text-[0.5rem] uppercase tracking-wide text-amber-600 border border-amber-500/40 rounded px-0.5 py-px">stale fees</span>}
+                              {missingFeeData && <span className="text-[0.5rem] uppercase tracking-wide text-red border border-red/40 rounded px-0.5 py-px">fees missing</span>}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={toggleWholeCEX}
+                              disabled={cexPolicyUpdating === cex.exchange || (!cex.spot.supported && !cex.hedge.supported)}
+                              className={`shrink-0 text-[0.65rem] px-2 py-0.5 rounded-md border font-medium transition-colors ${
+                                !cex.spot.supported && !cex.hedge.supported
+                                  ? 'cursor-not-allowed border-border text-muted opacity-45'
+                                  : policyAllDisabled
+                                    ? 'border-green/50 text-green hover:bg-green/10'
+                                    : 'border-red/50 text-red hover:bg-red/10'
+                              }`}
+                            >
+                              {!cex.spot.supported && !cex.hedge.supported ? 'Unsupported' : !spotEnabled && !hedgeEnabled ? 'Enable CEX' : 'Disable CEX'}
+                            </button>
+                          </div>
+
+                          {!collapsed && (
+                          <div className="divide-y divide-border/50">
+                            {([
+                              ['Spot', spotEnabled, spotLocked, () => savePolicy(!spotEnabled, hedgeEnabled), reason('spot')],
+                              ['Hedge (Futures)', hedgeEnabled, hedgeLocked, () => savePolicy(spotEnabled, !hedgeEnabled), reason('hedge')],
+                            ] as const).map(([label, enabled, locked, toggle, lockedReason]) => (
+                              <div key={label} className="px-2.5 py-1 pl-4">
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className={`text-[0.6rem] font-medium ${locked ? 'opacity-45' : ''}`}>{label}</span>
+                                  <button
+                                    type="button"
+                                    disabled={locked || cexPolicyUpdating === cex.exchange}
+                                    onClick={toggle}
+                                    className={`text-[0.55rem] px-1.5 py-0.5 rounded border font-medium ${locked ? 'opacity-45 ' : ''}${
+                                      locked
+                                        ? 'cursor-not-allowed border-border text-muted'
+                                        : !enabled
+                                          ? 'border-green/40 text-green hover:bg-green/10'
+                                          : 'border-accent/40 text-accent hover:bg-accent/10'
+                                    }`}
+                                  >
+                                    {locked ? 'Locked' : enabled ? 'Enabled' : 'Enable'}
+                                  </button>
+                                </div>
+                                {locked && <p className="mt-1 text-[0.55rem] leading-tight text-muted">{lockedReason}</p>}
+                              </div>
+                            ))}
+                            {feeSnapshot && (feeSnapshot.stale || feeSnapshot.last_error || missingFeeData) && (
+                              <div className="px-2.5 py-1.5 pl-4 text-[0.55rem] leading-tight text-amber-600">
+                                {missingFeeData
+                                  ? `Missing verified ${[missingSpotFees ? 'spot' : '', missingHedgeFees ? 'futures' : ''].filter(Boolean).join(' and ')} fee data.`
+                                  : feeSnapshot.stale
+                                  ? `Using last verified fees${feeSnapshot.fetched_at ? ` from ${new Date(feeSnapshot.fetched_at).toLocaleString()}` : ''}.`
+                                  : 'The latest fee refresh reported a warning.'}
+                                {feeSnapshot.last_error ? ` ${feeSnapshot.last_error}` : ''}
+                              </div>
+                            )}
+                          </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[0.65rem] text-muted">No cost-supported exchanges are configured.</p>
+                )}
+              </section>
               )}
+
+              <section className="rounded-lg border border-border bg-bg/50 p-2.5">
+                <div className="mb-1.5 lg:flex lg:items-baseline lg:gap-3">
+                  <div className="shrink-0">
+                    <h3 className="text-xs font-medium">Max Position Size (Fiat)</h3>
+                  </div>
+                  <p className="mt-0.5 lg:mt-0 lg:ml-auto lg:text-right text-[0.65rem] text-muted leading-tight">
+                    Cap profit calculations to this {filters.fiat} amount. Larger orders will show both the full-size and the capped result.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+    			  <span className="text-xs text-muted">{fiatSymbol(filters.fiat)}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={50}
+                    placeholder="No limit"
+                    value={maxFiatLimit ?? ''}
+                    onChange={e => {
+                      const v = e.target.value;
+                      setMaxFiatLimit(v === '' ? null : Math.max(0, Number(v)));
+                    }}
+                    className="flex-1 rounded-md border border-border bg-surface px-2 py-1.5 text-xs text-text outline-none focus:border-accent mono-nums"
+                  />
+                  {maxFiatLimit != null && (
+                    <button
+                      type="button"
+                      onClick={() => setMaxFiatLimit(null)}
+                      className="text-[0.65rem] px-2 py-0.5 rounded-md border border-border text-muted hover:border-red/50 hover:text-red transition-colors"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </section>
             </div>
-          </section>
-        </div>
-      </aside>
-    </div>,
-    document.body
+          </Dialog.Content>
+        </Dialog.Overlay>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

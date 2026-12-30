@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +15,9 @@ import (
 	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestPreparedFundingChecksCapBeforeSignAndSeparatesPublish(t *testing.T) {
@@ -27,49 +28,60 @@ func TestPreparedFundingChecksCapBeforeSignAndSeparatesPublish(t *testing.T) {
 	tx.AddTxOut(wire.NewTxOut(10000, script))
 	p, _ := psbt.NewFromUnsignedTx(tx)
 	p.Inputs[0].WitnessUtxo = wire.NewTxOut(10500, script)
-	encoded, _ := p.B64Encode()
-	var raw bytes.Buffer
-	if err := tx.Serialize(&raw); err != nil {
+	var funded, raw bytes.Buffer
+	if err := errors.Join(p.Serialize(&funded), tx.Serialize(&raw)); err != nil {
 		t.Fatal(err)
 	}
-	for _, cap := range []uint64{499, 500} {
-		t.Run(strconv.FormatUint(cap, 10), func(t *testing.T) {
+	lease := &FundingLease{Id: bytes.Repeat([]byte{7}, 32), Outpoint: &lnrpc.OutPoint{TxidStr: "in", OutputIndex: 3}}
+	for name, tc := range map[string]struct {
+		cap     uint64
+		expires time.Duration
+		signed  []byte
+		sign    int
+	}{
+		"success":               {500, time.Hour, raw.Bytes(), 1},
+		"fee over cap":          {499, time.Hour, raw.Bytes(), 0},
+		"lease ends too early":  {500, time.Second, raw.Bytes(), 0},
+		"signer changed the tx": {500, time.Hour, changedTx(t, tx), 1},
+		"trailing signed data":  {500, time.Hour, append(bytes.Clone(raw.Bytes()), 0), 1},
+	} {
+		t.Run(name, func(t *testing.T) {
 			signed, published, released := 0, 0, 0
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/v2/wallet/psbt/fund":
-					var body map[string]any
-					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-						t.Error(err)
+			lease.Expiration = uint64(time.Now().Add(tc.expires).Unix())
+			c := fakeServer{unary: func(_ context.Context, method string, req any) (any, error) {
+				switch r := req.(type) {
+				case *walletrpc.FundPsbtRequest:
+					if r.MinConfs != 1 || r.SpendUnconfirmed || r.GetSatPerVbyte() != 2 || r.GetRaw().GetOutputs()[a.EncodeAddress()] != 10000 || len(r.GetRaw().GetOutputs()) != 1 {
+						t.Errorf("fund request = %v", r)
 					}
-					if body["min_confs"] != float64(1) || body["spend_unconfirmed"] != false {
-						t.Error("unconfirmed input spending allowed")
-					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"funded_psbt": encoded, "change_output_index": -1, "locked_utxos": []map[string]string{{"id": "lock", "expiration": strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)}}})
-				case "/v2/wallet/psbt/finalize":
+					return &walletrpc.FundPsbtResponse{FundedPsbt: funded.Bytes(), ChangeOutputIndex: -1, LockedUtxos: []*walletrpc.UtxoLease{lease}}, nil
+				case *walletrpc.FinalizePsbtRequest:
 					signed++
-					_ = json.NewEncoder(w).Encode(map[string]string{"raw_final_tx": base64.StdEncoding.EncodeToString(raw.Bytes())})
-				case "/v2/wallet/utxos/release":
-					released++
-					fmt.Fprint(w, `{}`)
-				case "/v2/wallet/tx":
-					if r.Method == http.MethodPost {
-						published++
-						fmt.Fprint(w, `{}`)
-					} else {
-						_ = json.NewEncoder(w).Encode(map[string]string{"tx_hash": tx.TxHash().String()})
+					if !bytes.Equal(r.FundedPsbt, funded.Bytes()) {
+						t.Error("signed something else than the checked PSBT")
 					}
-				default:
-					t.Error(r.URL.Path)
-					http.NotFound(w, r)
+					return &walletrpc.FinalizePsbtResponse{RawFinalTx: tc.signed}, nil
+				case *walletrpc.ReleaseOutputRequest:
+					released++
+					if !bytes.Equal(r.Id, lease.Id) || !proto.Equal(r.Outpoint, lease.Outpoint) {
+						t.Errorf("released a foreign lease: %v", r)
+					}
+					return &walletrpc.ReleaseOutputResponse{}, nil
+				case *walletrpc.Transaction:
+					published++
+					if !bytes.Equal(r.TxHex, raw.Bytes()) || r.Label != "bisq-funding" {
+						t.Errorf("publish request = %v", r)
+					}
+					return &walletrpc.PublishResponse{}, nil
+				case *walletrpc.GetTransactionRequest:
+					return &lnrpc.Transaction{TxHash: r.Txid}, nil
 				}
-			}))
-			defer srv.Close()
-			c := &Client{host: srv.URL, httpClient: srv.Client()}
+				return nil, unexpected(t, method)
+			}}.client(t)
 			deadline := time.Now().Add(time.Minute)
-			prepared, err := c.PrepareFunding(context.Background(), a.EncodeAddress(), 10000, cap, 2, deadline)
-			if cap == 499 {
-				if err == nil || signed != 0 || published != 0 || released != 1 {
+			prepared, err := c.PrepareFunding(t.Context(), a.EncodeAddress(), 10000, tc.cap, 2, deadline)
+			if name != "success" {
+				if err == nil || signed != tc.sign || published != 0 || released != 1 {
 					t.Fatalf("err=%v signed=%d published=%d released=%d", err, signed, published, released)
 				}
 				return
@@ -77,22 +89,50 @@ func TestPreparedFundingChecksCapBeforeSignAndSeparatesPublish(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if signed != 1 || published != 0 || prepared.FeeSats != 500 {
+			if signed != 1 || published != 0 || released != 0 || prepared.FeeSats != 500 || prepared.TxID != tx.TxHash().String() {
 				t.Fatalf("not separate preparation: %+v", prepared)
 			}
-			if err := c.PublishPreparedFunding(context.Background(), *prepared, time.Now().Add(-time.Second)); err == nil {
+			if err := c.PublishPreparedFunding(t.Context(), *prepared, time.Now().Add(-time.Second)); err == nil {
 				t.Fatal("expired publish accepted")
 			}
-			if err := c.PublishPreparedFunding(context.Background(), *prepared, deadline); err != nil {
+			if err := c.PublishPreparedFunding(t.Context(), *prepared, deadline); err != nil {
 				t.Fatal(err)
 			}
-			if ok, err := c.PreparedFundingPublished(context.Background(), *prepared); err != nil || !ok {
+			if ok, err := c.PreparedFundingPublished(t.Context(), *prepared); err != nil || !ok {
 				t.Fatalf("recovery: %v %v", ok, err)
 			}
 			if published != 1 {
 				t.Fatalf("reconciliation repeated broadcast %d", published)
 			}
 		})
+	}
+}
+
+func changedTx(t *testing.T, tx *wire.MsgTx) []byte {
+	changed := tx.Copy()
+	changed.TxOut[0].Value--
+	var raw bytes.Buffer
+	if err := changed.Serialize(&raw); err != nil {
+		t.Fatal(err)
+	}
+	return raw.Bytes()
+}
+
+func TestPublishErrorIsReported(t *testing.T) {
+	tx := wire.NewMsgTx(2)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
+	tx.AddTxOut(wire.NewTxOut(1, nil))
+	var raw bytes.Buffer
+	if err := tx.Serialize(&raw); err != nil {
+		t.Fatal(err)
+	}
+	c := fakeServer{unary: func(context.Context, string, any) (any, error) {
+		return &walletrpc.PublishResponse{PublishError: "output already spent"}, nil
+	}}.client(t)
+	p := PreparedFunding{TxID: tx.TxHash().String(), RawTx: base64.StdEncoding.EncodeToString(raw.Bytes())}
+	err := c.PublishPreparedFundingWithLabel(t.Context(), p, "", time.Now().Add(time.Minute))
+	if err == nil || !strings.Contains(err.Error(), "output already spent") {
+		t.Fatalf("publish error = %v", err)
 	}
 }
 

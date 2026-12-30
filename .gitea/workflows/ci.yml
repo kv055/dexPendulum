@@ -549,7 +549,6 @@ jobs:
           - service: taker-controller
             context: .
             dockerfile: dexTakerController/Dockerfile
-          # totp-api disabled (see docker-compose.yml / services/totp-api/Dockerfile)
           - service: fiat-controller
             context: .
             dockerfile: dexFiatController/Dockerfile

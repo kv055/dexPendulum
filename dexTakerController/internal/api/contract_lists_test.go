@@ -9,7 +9,7 @@ import (
 )
 
 func TestOpenAPILSPCandidatesResponse(t *testing.T) {
-	for _, channels := range [][]lnd.Channel{nil, {{ChannelPoint: "fixture:0", RemotePubkey: "fixture-peer", Capacity: "100000", Active: true}}} {
+	for _, channels := range [][]*lnd.Channel{nil, {{ChannelPoint: "fixture:0", RemotePubkey: "fixture-peer", Capacity: 100000, Active: true}}} {
 		s := (&Server{}).WithLNDWallet(&fakeLNDWalletClient{channels: channels})
 		mux := http.NewServeMux()
 		s.registerRoutes(mux)

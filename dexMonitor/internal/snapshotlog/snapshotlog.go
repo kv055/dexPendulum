@@ -4,9 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
-	"strings"
 	"time"
+
+	"commons/pgbind"
 )
 
 // Entry is a stored snapshot-log row returned to the monitor UI.
@@ -34,7 +34,7 @@ func NewRepository(db *sql.DB) Repository {
 
 // List returns recent records, capped by the requested limit.
 func (r Repository) List(ctx context.Context, limit int, compact bool) ([]Entry, error) {
-	rows, err := r.DB.QueryContext(ctx, rebind("SELECT id, timestamp, exchanges, offers_count FROM snapshot_log ORDER BY timestamp DESC LIMIT ?"), limit)
+	rows, err := r.DB.QueryContext(ctx, pgbind.Rebind("SELECT id, timestamp, exchanges, offers_count FROM snapshot_log ORDER BY timestamp DESC LIMIT ?"), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +61,7 @@ func (r Repository) List(ctx context.Context, limit int, compact bool) ([]Entry,
 func (r Repository) Detail(ctx context.Context, id int64) (Entry, error) {
 	var entry Entry
 	var exchangesJSON []byte
-	if err := r.DB.QueryRowContext(ctx, rebind("SELECT timestamp, exchanges, offers_count FROM snapshot_log WHERE id = ?"), id).Scan(&entry.Timestamp, &exchangesJSON, &entry.OffersCount); err != nil {
+	if err := r.DB.QueryRowContext(ctx, pgbind.Rebind("SELECT timestamp, exchanges, offers_count FROM snapshot_log WHERE id = ?"), id).Scan(&entry.Timestamp, &exchangesJSON, &entry.OffersCount); err != nil {
 		return Entry{}, err
 	}
 	entry.ID = int(id)
@@ -97,30 +97,4 @@ func CompactExchanges(exchanges map[string]any) map[string]any {
 		out[name] = entry
 	}
 	return out
-}
-
-func rebind(query string) string {
-	var out strings.Builder
-	n := 1
-	inQuote := false
-	for i := 0; i < len(query); i++ {
-		ch := query[i]
-		if ch == '\'' {
-			out.WriteByte(ch)
-			if i+1 < len(query) && query[i+1] == '\'' {
-				out.WriteByte(query[i+1])
-				i++
-				continue
-			}
-			inQuote = !inQuote
-			continue
-		}
-		if ch == '?' && !inQuote {
-			out.WriteString(fmt.Sprintf("$%d", n))
-			n++
-			continue
-		}
-		out.WriteByte(ch)
-	}
-	return out.String()
 }

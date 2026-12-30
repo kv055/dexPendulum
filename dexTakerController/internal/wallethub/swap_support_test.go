@@ -2,72 +2,65 @@ package lnd
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
 	"testing"
+
+	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 )
 
+func invoiceClient(t *testing.T, check func(*lnrpc.Invoice)) *Client {
+	return fakeServer{unary: func(_ context.Context, method string, req any) (any, error) {
+		invoice, ok := req.(*lnrpc.Invoice)
+		if !ok {
+			return nil, unexpected(t, method)
+		}
+		check(invoice)
+		return &lnrpc.AddInvoiceResponse{PaymentRequest: "lnbc1", RHash: []byte{1, 2}}, nil
+	}}.client(t)
+}
+
 func TestCreateRoutableInvoiceRequestsRouteHints(t *testing.T) {
-	c := &Client{host: "https://lnd.test", httpClient: &http.Client{Transport: paymentRoundTripper(func(r *http.Request) (*http.Response, error) {
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/invoices" {
-			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+	c := invoiceClient(t, func(req *lnrpc.Invoice) {
+		if !req.Private || req.ValueMsat != 50_000_000 || req.Expiry != 3600 || req.Memo != "swap" {
+			t.Errorf("invoice request = %v; want private route hints", req)
 		}
-		var req map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Fatal(err)
-		}
-		if req["private"] != true || req["value_msat"] != float64(50_000_000) || req["expiry"] != float64(3600) {
-			t.Fatalf("invoice request = %v; want private route hints", req)
-		}
-		return paymentResponse(200, `{"payment_request":"lnbc1","r_hash":"AAAA"}`), nil
-	})}}
-	resp, err := c.CreateRoutableInvoice(context.Background(), 50_000_000, "swap", 0)
-	if err != nil || resp.PaymentRequest != "lnbc1" {
+	})
+	resp, err := c.CreateRoutableInvoice(t.Context(), 50_000_000, "swap", 0)
+	if err != nil || resp.PaymentRequest != "lnbc1" || string(resp.RHash) != "\x01\x02" {
 		t.Fatalf("resp=%+v err=%v", resp, err)
 	}
 }
 
 func TestCreateInvoiceStaysPublicByDefault(t *testing.T) {
-	c := &Client{host: "https://lnd.test", httpClient: &http.Client{Transport: paymentRoundTripper(func(r *http.Request) (*http.Response, error) {
-		var req map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if _, present := req["private"]; present {
-			t.Fatalf("plain invoices must not change behaviour: %v", req)
+	c := invoiceClient(t, func(req *lnrpc.Invoice) {
+		if req.Private || req.Expiry != 60 {
+			t.Errorf("plain invoices must not change behaviour: %v", req)
 		}
-		return paymentResponse(200, `{"payment_request":"lnbc1","r_hash":"AAAA"}`), nil
-	})}}
-	if _, err := c.CreateInvoice(context.Background(), 1000, "x", 60); err != nil {
+	})
+	if _, err := c.CreateInvoice(t.Context(), 1000, "x", 60); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestEstimateFeeRateConvertsAndRoundsUp(t *testing.T) {
 	for _, tc := range []struct {
-		body string
-		want int64
-		bad  bool
+		perKw, want int64
 	}{
-		{`{"sat_per_kw":"253"}`, 2, false},   // LND relay floor 1.012 sat/vB -> 2
-		{`{"sat_per_kw":"2500"}`, 10, false}, // exact
-		{`{"sat_per_kw":"2501"}`, 11, false}, // rounds up
-		{`{"sat_per_kw":"0"}`, 0, true},
-		{`{"sat_per_kw":"abc"}`, 0, true},
+		{253, 2},   // LND relay floor 1.012 sat/vB -> 2
+		{2500, 10}, // exact
+		{2501, 11}, // rounds up
+		{0, 0},     // invalid
+		{-1, 0},    // invalid
 	} {
-		c := &Client{host: "https://lnd.test", httpClient: &http.Client{Transport: paymentRoundTripper(func(r *http.Request) (*http.Response, error) {
-			if r.Method != http.MethodGet || r.URL.Path != "/v2/wallet/estimatefee/2" {
-				t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		c := fakeServer{unary: func(_ context.Context, method string, req any) (any, error) {
+			if r, ok := req.(*walletrpc.EstimateFeeRequest); !ok || r.ConfTarget != 2 {
+				return nil, unexpected(t, method)
 			}
-			return paymentResponse(200, tc.body), nil
-		})}}
-		got, err := c.EstimateFeeRate(context.Background(), 2)
-		if tc.bad {
-			if err == nil {
-				t.Fatalf("%s: expected error", tc.body)
-			}
-			continue
-		}
-		if err != nil || got != tc.want {
-			t.Fatalf("%s: got %d err %v; want %d", tc.body, got, err, tc.want)
+			return &walletrpc.EstimateFeeResponse{SatPerKw: tc.perKw}, nil
+		}}.client(t)
+		got, err := c.EstimateFeeRate(t.Context(), 2)
+		if got != tc.want || (err != nil) != (tc.want == 0) {
+			t.Fatalf("%d sat/kw: got %d err %v; want %d", tc.perKw, got, err, tc.want)
 		}
 	}
 }

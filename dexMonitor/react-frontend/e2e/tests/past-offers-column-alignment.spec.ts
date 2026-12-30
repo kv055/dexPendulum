@@ -1,4 +1,4 @@
-import { test, expect, gotoAndWaitForData, jsClick } from '../fixtures/base-fixture';
+import { test, expect, gotoAndWaitForData, openMenu, jsClick } from '../fixtures/base-fixture';
 import { MOCK_PAST_ORDER_STATS } from '../fixtures/mock-data';
 
 test('past-offer headers align with their left-aligned values', async ({ page }) => {
@@ -179,7 +179,7 @@ test('Net Min uses the precomputed minimum-volume scenario', async ({ page }) =>
 
   await gotoAndWaitForData(page, 'all');
   await jsClick(page.getByRole('button', { name: 'Past Offers', exact: true }));
-  await jsClick(page.getByTitle(/Raw is the quoted premium/));
+  await openMenu(page.getByTitle(/Raw is the quoted premium/));
   await page.getByRole('menuitemradio', { name: 'Net Min', exact: true }).click();
 
   const row = page.getByTestId('past-offers-row').first();
