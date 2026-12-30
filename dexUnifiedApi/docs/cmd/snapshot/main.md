@@ -78,8 +78,10 @@ is shared: after an incomplete download the next market of that direction
 downloads again. Each page that fails with a transport error, a failed body
 read or an HTTP 5xx is retried once after `peachRetryDelay` (3 s), logged as
 `peach page retry`; Cloudflare's 503/521 answers on prod lasted about a
-second. Each download logs one `peach book download` event (`direction`,
-`pages`, `offers`, `complete`, `duration_ms`).
+second. A bid or ask book that carries offers but none with the expected fields
+fails the download (`peach book unreadable`) instead of confirming an empty
+book, so a Peach format change does not close every live offer. Each download logs one `peach book download` event
+(`direction`, `pages`, `offers`, `complete`, `duration_ms`).
 
 ### `saveSnapshotPersisted`
 

@@ -4,6 +4,7 @@ import (
 	"commons/apierror"
 	"commons/fiat"
 	"commons/logging"
+	"commons/offerprice"
 	"commons/paymentmethods"
 	"commons/robosats"
 	"commons/tracing"
@@ -2547,6 +2548,8 @@ func fetchAndStoreKrakenOHLC(sdb *dbutil.DB, currency string) {
 
 // settleClosedOffers computes avg_ref_price for offers that just closed and do
 // not have a settled historical reference price yet.
+// Legacy unpriced Peach bids are left out (offerprice.IsPlaceholder): their
+// averages stay empty on purpose, so they would be settled again and again.
 func settleClosedOffers(sdb *dbutil.DB) {
 	rows, err := sdb.Query(`
 		SELECT id, fiat_currency,
@@ -2554,7 +2557,9 @@ func settleClosedOffers(sdb *dbutil.DB) {
 		       to_char(last_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 		FROM offers
 		WHERE is_live = FALSE AND avg_ref_price IS NULL
-	`)
+		  AND NOT (exchange = 'peachbitcoin' AND direction = 'bid'
+		           AND NOT starts_with(COALESCE(offer_id, ''), ?))
+	`, offerprice.PeachBidPrefix)
 	if err != nil {
 		fmt.Printf("[Settle] query error: %v\n", err)
 		return
