@@ -106,6 +106,8 @@ func simulateBinanceWithBlock(t *testing.T, ask float64, tick string, dropRespon
 			fmt.Fprintf(w, `{"symbols":[{"symbol":"BTCEUR","status":"TRADING","filters":[{"filterType":"LOT_SIZE","minQty":"0.00001","maxQty":"100","stepSize":"0.00001"},{"filterType":"PRICE_FILTER","tickSize":"%s"},{"filterType":"NOTIONAL","minNotional":"5"}]}]}`, tick)
 		case "/sapi/v1/capital/config/getall":
 			fmt.Fprint(w, `[{"coin":"BTC","withdrawAllEnable":true,"networkList":[{"network":"BTC","withdrawEnable":true,"busy":false,"withdrawMin":"0.0001","withdrawMax":"10","withdrawIntegerMultiple":"0.00000001","withdrawFee":"0.00001"}]}]`)
+		case "/sapi/v1/localentity/questionnaire-requirements":
+			fmt.Fprint(w, `{"questionnaireCountryCode":"NIL"}`)
 		case "/api/v3/ticker/bookTicker":
 			fmt.Fprintf(w, `{"symbol":"BTCEUR","askPrice":"%.2f","askQty":"2","bidPrice":"49000","bidQty":"1"}`, ask)
 		case "/api/v3/order", "/api/v3/myTrades":

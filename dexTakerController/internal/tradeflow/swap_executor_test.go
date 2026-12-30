@@ -9,6 +9,7 @@ import (
 	"dexTakerController/internal/lsp"
 	"dexTakerController/internal/pretrade"
 	"dexTakerController/internal/swap"
+	lnd "dexTakerController/internal/wallethub"
 )
 
 type fakeSwapReservationStore struct {
@@ -16,6 +17,25 @@ type fakeSwapReservationStore struct {
 	reservedReqSat int64
 	reservedAvail  int64
 	releasedIDs    []string
+}
+
+func TestSwapExecutorPrepareOutboundBlocksUncoveredReserve(t *testing.T) {
+	status := lsp.Inspect(lsp.Config{Enabled: true, ChannelPoint: "lsp:0", RemotePubkey: "peer", HeadroomSat: 100}, []lnd.Channel{{
+		Active: true, ChannelPoint: "lsp:0", RemotePubkey: "peer",
+		LocalBalance: "5000", RemoteBalance: "1000000", LocalChanReserveSat: "10000", CommitFee: "2500",
+	}})
+	exec := SwapExecutor{
+		Status: pretrade.LSPStatusSourceFunc(func(context.Context) (lsp.Status, error) { return status, nil }),
+		Balance: pretrade.BTCBalanceSourceFunc(func(context.Context) (float64, error) {
+			t.Fatal("started swap execution with uncovered channel reserves")
+			return 0, nil
+		}),
+		Coordinator: &swap.Coordinator{},
+	}
+	err := exec.PrepareOutbound(context.Background(), "relay-trade-12", 12, 100000, 100)
+	if err == nil || !strings.Contains(err.Error(), "7600") {
+		t.Fatalf("expected 7600 sats of uncovered reserve and headroom, got %v", err)
+	}
 }
 
 func (s *fakeSwapReservationStore) Reserve(_ context.Context, id string, _ uint, reqOut, _, _, availOut, _, _ int64, _ time.Time) error {

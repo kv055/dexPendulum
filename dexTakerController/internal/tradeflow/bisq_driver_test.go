@@ -370,7 +370,7 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 			CostInputs: db.RouteCostInputs{ReferencePrice: 50000}, TotalCostBTC: 0.0004, NetPremiumPercent: 6,
 			ConfigVersion: 1, SnapshotRevision: 1, ResolvedAt: time.Now().UTC().Format(time.RFC3339),
 			TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral, TargetDirection: "bid", MarketSide: "bid",
-			Provider: "binance", Settlement: "onchain_direct", FiatCurrency: "EUR", FiatAmount: 550,
+			Provider: "binance", Settlement: "onchain_hub", NeedsHub: true, FiatCurrency: "EUR", FiatAmount: 550,
 			BTCAmount: 0.01, RequiredCapital: 700, RequiredBTCLiquidity: 0.0116, SecurityDepositBTC: 0.0015,
 		},
 		BisqPlan: plan,
@@ -650,4 +650,23 @@ func TestBisqTakeRejectsUnsafeDaemonRepliesAndRecovery(t *testing.T) {
 type fakeLegacyWallet struct {
 	fakeLabeledWallet
 	PrepareFunding struct{}
+}
+
+func TestHedgelessBisqCountsFundingCapOnce(t *testing.T) {
+	order := Order{
+		Dex: "bisq", TradeMode: "hedgeless_double_collateral", BTCAmount: .01,
+		RequiredBTCLiquidity: .0116, SecurityDepositBTC: .0015,
+		ResolvedRoute: &db.ResolvedRoute{Settlement: "onchain_hub", NeedsHub: true,
+			CostInputs: db.RouteCostInputs{MinerFeeBTC: .00017}},
+		BisqPlan: &db.BisqExecutionPlan{TotalToPaySats: 1160000, SecurityDepositSats: 150000, MiningFeeSats: 2000, MaxFundingFeeSats: 7500},
+	}
+	exposure, err := tradeExposure(order)
+	if err != nil || !sameBTC(exposure, .011675) {
+		t.Fatalf("wallet debit including funding cap = %.8f, err %v", exposure, err)
+	}
+	gross, err := new(TradeFlow).normalizedSpot(t.Context(), order, nil)
+	// Replace the debit minus the deposit, plus the deposit return fee.
+	if err != nil || !sameBTC(gross, .01025) {
+		t.Fatalf("replacement buy = %.8f, err %v", gross, err)
+	}
 }

@@ -374,12 +374,12 @@ func (c *BidChecker) checkLSPAndLiquidity(ctx context.Context, side string, p Pa
 		return nil
 	}
 	shortfall := required - status.UsableOutboundSat
+	if err := status.CheckSwapLiquidity(shortfall); err != nil {
+		report.BlockingReason = err.Error()
+		return err
+	}
 	report.SwapRequired = true
 	report.SwapShortfallSat = shortfall
-	if status.LSPInboundSat < shortfall {
-		report.BlockingReason = fmt.Sprintf("insufficient registered LSP inbound liquidity for submarine swap: available %d sats, required %d sats", status.LSPInboundSat, shortfall)
-		return errors.New(report.BlockingReason)
-	}
 	c.walletMu.RLock()
 	quotes := c.swapQuotes
 	c.walletMu.RUnlock()

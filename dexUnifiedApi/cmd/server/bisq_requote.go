@@ -116,8 +116,8 @@ func (h *LiveHub) requoteBisq(req bisqroute.Request, now time.Time) (*resolvedRo
 	switch {
 	case route == nil:
 		return nil, requoteFailed("no exchange can carry this trade right now (check the exchange permissions under Trading Accounts)")
-	case route.Settlement != "onchain_direct":
-		return nil, requoteFailed("the cheapest route now settles via %s instead of a direct on-chain transfer", route.Settlement)
+	case !bisqroute.MatchesSettlement(req.TradeMode, route.Settlement):
+		return nil, requoteFailed("the settlement route %s does not match %s Bisq funding", route.Settlement, tradeModeLabel(req.TradeMode))
 	case !strings.EqualFold(route.Provider, req.Provider):
 		return nil, requoteFailed("%s is now the cheapest exchange for this trade instead of %s", route.Provider, req.Provider)
 	}

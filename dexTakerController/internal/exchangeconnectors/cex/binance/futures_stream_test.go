@@ -1,6 +1,18 @@
 package binance
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"dexTakerController/internal/exchangeconnectors/cex"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+)
 
 func TestApplyAccountUpdateLong(t *testing.T) {
 	data := map[string]any{
@@ -109,5 +121,129 @@ func TestApplyAccountUpdateMultiRowMalformedAndOpposing(t *testing.T) {
 		map[string]any{"s": "BTCUSDT", "pa": "-0.001"},
 	}}}, &snap) {
 		t.Fatal("opposing Hedge-Mode rows should be rejected")
+	}
+}
+
+func TestStreamSessionSplitsPrivateAndMarketFeeds(t *testing.T) {
+	const secretKey = "lk-secret-token"
+	sendPrivate := make(chan map[string]any, 4)
+	sendMarket := make(chan map[string]any, 4)
+	privateHit := make(chan struct{}, 1)
+	marketHit := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/fapi/v1/listenKey":
+			if r.Method != http.MethodPost {
+				t.Errorf("unexpected listenKey method %s", r.Method)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"listenKey": secretKey})
+		case "/fapi/v3/positionRisk":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"symbol":           "BTCUSDT",
+				"positionAmt":      "-0.2",
+				"entryPrice":       "60000",
+				"markPrice":        "60000",
+				"unRealizedProfit": "0",
+				"isolatedWallet":   "1200",
+			}})
+		case "/private/ws":
+			if r.URL.Query().Get("listenKey") != secretKey || r.URL.Query().Get("events") != "ACCOUNT_UPDATE" {
+				t.Errorf("unexpected private query: %s", r.URL.RawQuery)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			select {
+			case privateHit <- struct{}{}:
+			default:
+			}
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case msg := <-sendPrivate:
+					if err := wsjson.Write(r.Context(), conn, msg); err != nil {
+						return
+					}
+				}
+			}
+		case "/market/ws/btcusdt@markPrice@1s":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			select {
+			case marketHit <- struct{}{}:
+			default:
+			}
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case msg := <-sendMarket:
+					if err := wsjson.Write(r.Context(), conn, msg); err != nil {
+						return
+					}
+				}
+			}
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.RequestURI())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewFuturesClientWithBaseURL(srv.URL, "api-key", "api-secret")
+	client.options.WebsocketStreamsURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	out := make(chan cex.HedgePositionUpdate, 8)
+	done := make(chan error, 1)
+	go func() { done <- client.streamSession(ctx, out) }()
+
+	// 1. Initial REST position snapshot emitted after both WS endpoints connect.
+	initUpdate := <-out
+	if initUpdate.Side != "short" || initUpdate.SizeBTC != 0.2 || initUpdate.EntryPrice != 60000 || initUpdate.Margin != 1200 {
+		t.Fatalf("initial update = %+v", initUpdate)
+	}
+	<-privateHit
+	<-marketHit
+
+	// 2. Mark price update on /market/ws recalculates unrealized PnL for the short.
+	sendMarket <- map[string]any{"e": "markPriceUpdate", "s": "BTCUSDT", "p": "59000", "r": "0.0002"}
+	priceUpdate := <-out
+	if priceUpdate.MarkPrice != 59000 || priceUpdate.FundingRate != 0.0002 || priceUpdate.UnrealizedPnL != 200 {
+		t.Fatalf("mark update = %+v", priceUpdate)
+	}
+
+	// 3. Position update on /private/ws updates size/margin.
+	sendPrivate <- map[string]any{
+		"e": "ACCOUNT_UPDATE",
+		"a": map[string]any{"P": []any{
+			map[string]any{"s": "BTCUSDT", "pa": "-0.3", "ep": "59500", "up": "150", "iw": "1800"},
+		}},
+	}
+	posUpdate := <-out
+	if posUpdate.Side != "short" || posUpdate.SizeBTC != 0.3 || posUpdate.EntryPrice != 59500 || posUpdate.Margin != 1800 {
+		t.Fatalf("position update = %+v", posUpdate)
+	}
+
+	// 4. listenKeyExpired ends the session without leaking the listenKey.
+	sendPrivate <- map[string]any{"e": "listenKeyExpired"}
+	err := <-done
+	if err == nil || !strings.Contains(err.Error(), "expired") || strings.Contains(err.Error(), secretKey) {
+		t.Fatalf("session error = %v", err)
 	}
 }

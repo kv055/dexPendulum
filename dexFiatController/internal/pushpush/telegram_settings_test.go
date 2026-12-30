@@ -12,6 +12,17 @@ import (
 	"commons/telegram"
 )
 
+func TestTelegramClientCanBeConfiguredAfterStartup(t *testing.T) {
+	tg := NewTelegramClient("", "", nil)
+	if tg.Enabled() {
+		t.Fatal("empty credentials must leave escalation disabled")
+	}
+	tg.SetClient(telegram.NewClient("tok", "123", nil))
+	if !tg.Enabled() || tg.client().ChatID() != "123" {
+		t.Fatal("first configuration did not enable the original client")
+	}
+}
+
 func TestTelegramClientSetClientSwapsInner(t *testing.T) {
 	tg := NewTelegramClient("tok", "123", &http.Client{Timeout: time.Second})
 	if tg == nil {
@@ -93,8 +104,8 @@ ON CONFLICT (id) DO UPDATE SET bot_token=$1, chat_id='111', pushpush_webhook_url
 		t.Fatalf("seed version = %d, want 1", v)
 	}
 
-	// Bump the row version and confirm the poller swaps the client.
-	tg := NewTelegramClient("old", "000", nil)
+	// Start disabled so the original client cannot satisfy the assertion.
+	tg := NewTelegramClient("", "", nil)
 	if _, err := store.DB().ExecContext(ctx, `
 UPDATE telegram_settings SET bot_token='tok-new', chat_id='222', config_version=config_version+1 WHERE id=1
 `); err != nil {
@@ -105,18 +116,11 @@ UPDATE telegram_settings SET bot_token='tok-new', chat_id='222', config_version=
 	defer cancel()
 	go runTelegramSettingsPoller(pollCtx, store.DB(), tg, &http.Client{Timeout: time.Second}, v)
 
-	deadline := time.Now().Add(3 * telegram.PollInterval)
-	for time.Now().Before(deadline) {
-		if inner := tg.client(); inner != nil && inner.Enabled() {
-			// The poller only swaps when version changes; verify the swap happened
-			// by checking we no longer hold the original disabled-for-old-token
-			// state. We can't read the token back, so just confirm a swap occurred.
-			break
+	for tg.client().ChatID() != "222" {
+		select {
+		case <-pollCtx.Done():
+			t.Fatal("poller did not load the newly configured chat")
+		case <-time.After(50 * time.Millisecond):
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	// Final assertion: the poller must have set a non-nil, enabled client.
-	if inner := tg.client(); inner == nil || !inner.Enabled() {
-		t.Fatalf("expected poller to swap in an enabled client, got %v", inner)
 	}
 }

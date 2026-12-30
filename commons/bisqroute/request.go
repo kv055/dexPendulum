@@ -14,3 +14,10 @@ type Request struct {
 	VolumeAsLong        int64  `json:"volume_as_long"`
 	FundingFeeCapSats   uint64 `json:"funding_fee_cap_sats"`
 }
+
+// MatchesSettlement binds a Bisq v1 quote to its funding path. Hedgeless
+// trades spend the LND pool first and replenish it from the exchange.
+func MatchesSettlement(mode, settlement string) bool {
+	return mode == "hedgefull_single_collateral" && settlement == "onchain_direct" ||
+		mode == "hedgeless_double_collateral" && settlement == "onchain_hub"
+}

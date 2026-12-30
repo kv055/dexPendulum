@@ -2,6 +2,7 @@
 package binance
 
 import (
+	"net/url"
 	"strings"
 	"time"
 
@@ -84,18 +85,17 @@ func NewFutures(apiKey, apiSecret string, opts Options) *futures.BinanceDerivati
 	)
 }
 
-// NewFuturesCombinedStreams creates the official SDK transport for Binance's
-// legacy combined-stream endpoint. The generated futures facade splits market
-// and user-data streams across separate paths, while this connector needs both
-// streams on one connection.
-func NewFuturesCombinedStreams(opts Options) (*common.WebsocketStreams, error) {
+// FuturesStreamURLs builds the two single-stream endpoints. The SDK's
+// combined-stream helper sends ?streams= for both, but the private endpoint
+// requires listenKey and events. Never log the private URL.
+func FuturesStreamURLs(opts Options, symbol, listenKey string) (market, private string) {
 	baseURL := strings.TrimRight(opts.WebsocketStreamsURL, "/")
 	if baseURL == "" {
 		baseURL = common.DerivativesTradingUsdsFuturesWebsocketStreamsProdUrl
 	}
-	return common.NewWebsocketStreams(common.NewConfigurationWebsocketStreams(
-		common.WithWsStreamsBasePath(baseURL + "/stream"),
-	))
+	market = baseURL + "/market/ws/" + url.PathEscape(strings.ToLower(symbol)) + "@markPrice@1s"
+	private = baseURL + "/private/ws?listenKey=" + url.QueryEscape(listenKey) + "&events=ACCOUNT_UPDATE"
+	return market, private
 }
 
 func timeout(opts Options) time.Duration {

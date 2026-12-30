@@ -442,7 +442,7 @@ func (d *ProductionBisqStepDriver) hedgelessPreTradeStep(order Order, plan *db.B
 		preParams := pretrade.Params{
 			Provider:                 order.Provider,
 			FiatCurrency:             order.FiatCurrency,
-			RequiredCapital:          order.RequiredCapital,
+			RequiredCapital:          bisqCapitalNeeded(order),
 			RequiredBTCLiquidity:     required,
 			PaymentMethod:            order.PaymentMethod,
 			PaymentMethods:           order.PaymentMethods,
@@ -579,7 +579,7 @@ func (d *ProductionBisqStepDriver) hedgefullPreTradeStep(order Order, plan *db.B
 		preParams := pretrade.Params{
 			Provider:                 order.Provider,
 			FiatCurrency:             order.FiatCurrency,
-			RequiredCapital:          order.RequiredCapital,
+			RequiredCapital:          bisqCapitalNeeded(order),
 			RequiredBTCLiquidity:     order.RequiredBTCLiquidity,
 			PaymentMethod:            order.PaymentMethod,
 			PaymentMethods:           order.PaymentMethods,

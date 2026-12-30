@@ -414,7 +414,7 @@ func (s *Service) HedgePositions(ctx context.Context, rawProvider string) (*Hedg
 	if err != nil {
 		return nil, err
 	}
-	transactions, err := s.repo.GetTransactionsByCEX(provider)
+	transactions, err := s.repo.GetTransactionsByCEX(strings.ToLower(provider))
 	if err != nil {
 		return nil, err
 	}
@@ -488,6 +488,9 @@ func (s *Service) CheckSpotSize(amount float64) error {
 }
 
 const defaultSpotMaxSlippagePct = 1.5
+
+// SpotMaxSlippagePct is how far above the quoted price a spot buy may go.
+func SpotMaxSlippagePct(provider string) float64 { return spotMaxSlippagePct(provider) }
 
 func spotMaxSlippagePct(provider string) float64 {
 	var keys []string

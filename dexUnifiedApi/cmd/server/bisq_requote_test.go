@@ -4,6 +4,7 @@ import (
 	"commons/apierror"
 	"commons/bisqroute"
 	"commons/tradecost"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,22 @@ func TestBisqRequoteUsesServerPolicyAndExactSize(t *testing.T) {
 	if route.BTCAmount != 0.01 || route.HedgeNotional != 0.01 || route.RequiredBTCLiquidity != 0.0116 || route.SecurityDepositBTC != 0.0015 || route.ConfigVersion != 7 || route.CEXWithdrawalFeeBTC == 0 {
 		t.Fatalf("route=%+v", route)
 	}
+	t.Run("hedgeless funds via the hub", func(t *testing.T) {
+		settings := h.transactionalRoutingSettings()
+		defer h.setTransactionalRoutingSettings(settings)
+		settings.TradeMode = tradecost.TradeModeHedgelessDoubleCollateral
+		h.setTransactionalRoutingSettings(settings)
+		q := req
+		q.TradeMode, q.FundingFeeCapSats, q.VolumeAsLong = settings.TradeMode, 7500, 5_500_000
+		got, err := h.requoteBisq(q, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Settlement != "onchain_hub" || !got.NeedsHub || got.NeedsLightning || got.HedgeNotional != 0 ||
+			math.Round(got.RequiredBTCLiquidity*1e8) != 1167500 || math.Round(got.CostInputs.MinerFeeBTC*1e8) != 17000 {
+			t.Fatalf("hedgeless route = %+v", got)
+		}
+	})
 	// Each refusal says what changed, since the Taker Controller shows it to the operator.
 	for name, tc := range map[string]struct {
 		change func(*bisqroute.Request)

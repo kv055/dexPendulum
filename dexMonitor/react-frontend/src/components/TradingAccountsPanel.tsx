@@ -2361,6 +2361,11 @@ export function TradingAccountsPanel() {
       }
       const next = withInfrastructureAccounts(accountsResult.value);
       setAccounts(next);
+      setRevealedAccountSecretsByAccount({});
+      setRevealedCredentialsByAccount({});
+      setVisibleAccountSecretsByAccount({});
+      setVisibleCredentialFieldsByAccount({});
+      setVisibleChatTemplateVariables({});
       if (catalogResult.status === 'fulfilled') {
         applyPaymentCatalogRows(catalogResult.value.payment_methods);
       }
@@ -2628,6 +2633,11 @@ export function TradingAccountsPanel() {
     try {
       setError(null);
       await fn();
+      setRevealedAccountSecretsByAccount({});
+      setRevealedCredentialsByAccount({});
+      setVisibleAccountSecretsByAccount({});
+      setVisibleCredentialFieldsByAccount({});
+      setVisibleChatTemplateVariables({});
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Trading accounts request failed');

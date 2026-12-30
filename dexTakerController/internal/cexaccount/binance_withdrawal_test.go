@@ -13,6 +13,10 @@ import (
 )
 
 func binanceWithdrawalService(t *testing.T, enabled bool, network map[string]any) *Service {
+	return binanceWithdrawalServiceWithQuestionnaire(t, enabled, network, "NIL")
+}
+
+func binanceWithdrawalServiceWithQuestionnaire(t *testing.T, enabled bool, network map[string]any, questionnaireCountryCode string) *Service {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -35,6 +39,11 @@ func binanceWithdrawalService(t *testing.T, enabled bool, network map[string]any
 					network,
 				},
 			}})
+		case "/sapi/v1/localentity/questionnaire-requirements":
+			if r.Header.Get("X-MBX-APIKEY") != "withdraw-key" || r.URL.Query().Get("signature") == "" {
+				t.Error("did not use signed withdrawal credentials for questionnaire check")
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"questionnaireCountryCode": questionnaireCountryCode})
 		default:
 			t.Errorf("unexpected exchange call: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)
@@ -127,6 +136,27 @@ func TestBinanceSuspensionBlocksSpotAndRefillOrders(t *testing.T) {
 	for _, buy := range []func(context.Context, float64, PreTradeParams) (*SpotOrderResult, error){svc.MarketBuyBTC, svc.MarketBuyBTCForRefill} {
 		if _, err := buy(ctx, 0.001, p); err == nil || !strings.Contains(err.Error(), "disabled") {
 			t.Fatalf("expected suspension to stop order before submission, got %v", err)
+		}
+	}
+}
+
+func TestBinanceTravelRuleQuestionnaireBlocksBeforeBuying(t *testing.T) {
+	t.Setenv("MAX_TRADE_BTC", "0.01")
+	t.Setenv("MAX_MARKET_BUY_BTC", "0.01")
+	svc := binanceWithdrawalServiceWithQuestionnaire(t, true, btcNetwork(), "FR")
+	if err := svc.CheckBinanceWithdrawal(t.Context(), 0.001, 0, 0.00001); err == nil || !strings.Contains(err.Error(), "questionnaire") || !strings.Contains(err.Error(), "FR") {
+		t.Fatalf("expected Travel Rule questionnaire block, got %v", err)
+	}
+	binding, err := svc.BindSpot(t.Context(), "binance", .00001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := WithSpotBinding(t.Context(), binding)
+	p := PreTradeParams{Provider: "binance", FiatCurrency: "EUR", RequiredCapital: 100, SpotClientOrderID: "trade-tr-1"}
+	p.SpotBudget.MaxNetworkFeeBTC = 0.00001
+	for _, buy := range []func(context.Context, float64, PreTradeParams) (*SpotOrderResult, error){svc.MarketBuyBTC, svc.MarketBuyBTCForRefill} {
+		if _, err := buy(ctx, 0.001, p); err == nil || !strings.Contains(err.Error(), "questionnaire") {
+			t.Fatalf("expected questionnaire requirement to stop order before submission, got %v", err)
 		}
 	}
 }

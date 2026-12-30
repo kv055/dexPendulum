@@ -163,3 +163,52 @@ func TestAdmittedProfitFloorLimitsSpotSpend(t *testing.T) {
 		t.Fatalf("profit floor not reserved: %+v %+v %v", b, tighter, err)
 	}
 }
+
+// With no limit set by the user, a Bisq trade must survive a normal price
+// rise after the quote, but never spend past the slippage or profit limits.
+func TestDefaultBisqSpendLeavesRoomForPriceMoves(t *testing.T) {
+	t.Setenv("SPOT_MAX_SLIPPAGE_PCT", "")
+	t.Setenv("BINANCE_SPOT_MAX_SLIPPAGE_PCT", "")
+	for _, tc := range []struct {
+		name             string
+		premium, fiat    float64
+		minProfit        int64
+		wantLow, wantTop float64 // allowed price range
+	}{
+		{"slippage binds", 6, 550, 0, 50700, 50800},
+		{"small profit binds", 1, 509, 0, 50300, 50440},
+		{"minimum profit kept", 6, 550, 2900, 50000, 50100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := simulationOrder(t)
+			o.Dex, o.TradeMode = "bisq", pretrade.TradeModeHedgelessDoubleCollateral
+			o.CEXWithdrawalFeeBTC, o.MinProfitMinor = .00001, tc.minProfit
+			o.BisqPlan = sampleBisqPlan()
+			r := o.ResolvedRoute
+			r.NetPremiumPercent, r.FiatAmount, o.BisqPlan.MinFiatProceeds = tc.premium, tc.fiat, tc.fiat
+			ref := r.CostInputs.ReferencePrice
+			gross := bisqQuotedSpotBTC(o)
+			r.RequiredCapital = gross * ref
+			o.RequiredCapital = r.RequiredCapital
+
+			o.BisqPlan.MaxCexFiatSpend = r.RequiredCapital
+			if b, err := spotBudget(o, gross); err != nil || b.MaxPrice >= ref {
+				t.Fatalf("quoted capital alone should leave no room: %+v %v", b, err)
+			}
+			o.BisqPlan.MaxCexFiatSpend = DefaultBisqCexSpend(r)
+			b, err := spotBudget(o, gross)
+			if err != nil || b.MaxPrice < tc.wantLow || b.MaxPrice > tc.wantTop {
+				t.Fatalf("max price %.2f, want %.0f-%.0f (%v)", b.MaxPrice, tc.wantLow, tc.wantTop, err)
+			}
+			// The balance checked before the trade covers the dearest buy.
+			if need := bisqCapitalNeeded(o); need+1e-9 < b.MaxDebitFiat || need > r.RequiredCapital*1.02 {
+				t.Fatalf("balance check %.2f does not match the largest buy %.2f", need, b.MaxDebitFiat)
+			}
+			// A generous limit must not demand that much idle balance.
+			o.BisqPlan.MaxCexFiatSpend = 1e6
+			if need := bisqCapitalNeeded(o); need > r.RequiredCapital*1.02 {
+				t.Fatalf("demanded %.2f for a %.2f trade", need, r.RequiredCapital)
+			}
+		})
+	}
+}

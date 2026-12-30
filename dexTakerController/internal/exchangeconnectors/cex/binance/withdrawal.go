@@ -58,10 +58,22 @@ func (c *Client) CheckBTCWithdrawal(ctx context.Context, amountSat uint64, budge
 			if lowest < minimum || amountSat > maximum || amountSat%step != 0 || (step > 1 && lowest != amountSat) || lowest <= fee {
 				return fmt.Errorf("binance: BTC withdrawal range %d–%d sats violates network limits (min %d, max %d, step %d, fee %d sats)", lowest, amountSat, minimum, maximum, step, fee)
 			}
-			return nil
+			return c.checkWithdrawalQuestionnaire(ctx)
 		}
 	}
 	return fmt.Errorf("binance: BTC network withdrawal rules unavailable")
+}
+
+func (c *Client) checkWithdrawalQuestionnaire(ctx context.Context) error {
+	resp, err := c.wallet.RestApi.TravelRuleAPI.CheckQuestionnaireRequirements(ctx).Execute()
+	if err != nil {
+		return sharedbinance.WrapError("BTC withdrawal Travel Rule requirements", false, err)
+	}
+	code := strings.TrimSpace(resp.Data.GetQuestionnaireCountryCode())
+	if code == "" || strings.EqualFold(code, "NIL") {
+		return nil
+	}
+	return fmt.Errorf("binance: account requires Travel Rule withdrawal questionnaire (%s), which automated withdrawals do not support", code)
 }
 
 // Parse exact decimal limits without rounding a fractional satoshi or losing

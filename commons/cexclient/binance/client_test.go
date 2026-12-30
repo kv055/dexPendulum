@@ -12,12 +12,17 @@ func TestConfigurationDisablesRetries(t *testing.T) {
 	}
 }
 
-func TestFuturesCombinedStreamsUsesConfiguredBaseURL(t *testing.T) {
-	streams, err := NewFuturesCombinedStreams(Options{WebsocketStreamsURL: "wss://testnet.example/"})
-	if err != nil {
-		t.Fatalf("NewFuturesCombinedStreams: %v", err)
-	}
-	if got, want := streams.Cfg.BasePath, "wss://testnet.example/stream"; got != want {
-		t.Fatalf("BasePath = %q, want %q", got, want)
+func TestFuturesStreamURLs(t *testing.T) {
+	for _, tt := range []struct{ override, base string }{
+		{"", "wss://fstream.binance.com"},
+		{"wss://testnet.example/", "wss://testnet.example"},
+	} {
+		market, private := FuturesStreamURLs(Options{WebsocketStreamsURL: tt.override}, "BTCUSDC", "key+/=")
+		if market != tt.base+"/market/ws/btcusdc@markPrice@1s" {
+			t.Errorf("unexpected market endpoint %s", market)
+		}
+		if private != tt.base+"/private/ws?listenKey=key%2B%2F%3D&events=ACCOUNT_UPDATE" {
+			t.Errorf("unexpected private endpoint %s", private)
+		}
 	}
 }
