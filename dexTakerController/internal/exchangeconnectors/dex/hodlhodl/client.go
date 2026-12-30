@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"dexTakerController/internal/releaseerr"
 )
 
 const defaultBaseURL = "https://hodlhodl.com"
@@ -368,7 +370,7 @@ func (c *Client) GetReleaseTransaction(ctx context.Context, contractID string) (
 func (c *Client) SubmitReleaseTransaction(ctx context.Context, contractID, signedHex string) (*Contract, error) {
 	_, sigKey := c.resolvedCredentials(ctx)
 	if strings.TrimSpace(sigKey) == "" {
-		return nil, fmt.Errorf("hodlhodl: signature key not configured (WithSignatureKey); cannot release")
+		return nil, releaseerr.MarkNotSent(fmt.Errorf("hodlhodl: signature key not configured (WithSignatureKey); cannot release"))
 	}
 	nonce, mac := c.signRequest(ctx, sigKey)
 	body := map[string]any{

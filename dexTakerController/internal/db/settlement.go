@@ -67,7 +67,9 @@ func (in SettlementInput) calculate(tx *Transaction, operator string) (Settlemen
 // The normal CEX purchase and each hedgeless replacement store the same
 // spot receipt under different envelopes. FilledFiat excludes commission.
 type settlementPurchase struct {
-	Spot *struct {
+	// NothingBought marks a refill attempt that provably spent nothing.
+	NothingBought string `json:"nothing_bought"`
+	Spot          *struct {
 		Execution *struct {
 			Filled json.Number `json:"filled_fiat"`
 			Fees   []struct {
@@ -78,7 +80,14 @@ type settlementPurchase struct {
 	} `json:"spot"`
 }
 
+// recordedSpotDebit adds up the recorded purchases. In a trade that an operator
+// closed by hand, purchases without a confirmed fill are left to the statement.
 func recordedSpotDebit(tx *Transaction) (int64, error) {
+	meta, err := ParseDexOfferCreation(tx.DexOfferCreation)
+	if err != nil {
+		return 0, errors.New("cannot verify stored trade metadata")
+	}
+	manual := meta.closedByOperator()
 	var primary settlementPurchase
 	var refill struct {
 		Attempts []settlementPurchase `json:"attempts"`
@@ -89,10 +98,15 @@ func recordedSpotDebit(tx *Transaction) (int64, error) {
 	if len(tx.BTCPoolRefillDetails) > 0 && json.Unmarshal(tx.BTCPoolRefillDetails, &refill) != nil {
 		return 0, errors.New("cannot verify stored refill receipts")
 	}
-	if tx.TradeMode == "hedgeless_double_collateral" && tx.Status == StatusDexPositionReleased && len(refill.Attempts) == 0 {
+	var purchases []settlementPurchase
+	for _, attempt := range refill.Attempts {
+		if attempt.NothingBought == "" {
+			purchases = append(purchases, attempt)
+		}
+	}
+	if !manual && tx.TradeMode == "hedgeless_double_collateral" && tx.Status == StatusDexPositionReleased && len(purchases) == 0 {
 		return 0, errors.New("released hedgeless sale lacks refill evidence")
 	}
-	purchases := refill.Attempts
 	if primary.Spot != nil {
 		purchases = append(purchases, primary)
 	}
@@ -100,11 +114,17 @@ func recordedSpotDebit(tx *Transaction) (int64, error) {
 	total := new(big.Rat)
 	for _, purchase := range purchases {
 		if purchase.Spot == nil || purchase.Spot.Execution == nil {
+			if manual {
+				continue
+			}
 			return 0, errors.New("missing spot execution receipt")
 		}
 		exec := purchase.Spot.Execution
 		fill, ok := new(big.Rat).SetString(exec.Filled.String())
 		if !ok || fill.Sign() <= 0 {
+			if manual {
+				continue
+			}
 			return 0, errors.New("invalid recorded spot cost")
 		}
 		total.Add(total, fill)

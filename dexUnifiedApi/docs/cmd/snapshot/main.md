@@ -64,16 +64,24 @@ seconds. An HTTP error or an undecodable body is not retried. A coordinator
 whose last attempt failed makes the market incomplete. The Venue connectivity
 dashboard splits RoboSats reliability per coordinator from these events.
 
-Peach's search endpoint has no currency filter, so every Peach market needs
-the whole buy or sell book. `peachBookCache` (`peach_books.go`) downloads
+Peach's search endpoints have no currency filter, so every Peach market needs
+the whole buy or sell book. Asks are fetched via `POST /v1/offer/search`
+(`{"type":"ask"}`), while bids use the v069-backed public
+`GET /v1/offer/search/buy` endpoint with explicit `minPremium`/`maxPremium`
+bounds so only genuinely priced buy offers are ingested (their numeric IDs are
+stored with the `bid:` prefix from `commons/offerprice` to avoid colliding
+with legacy Peach offer IDs on `(exchange, fiat_currency, offer_id)`).
+`peachBookCache` (`peach_books.go`) downloads
 each direction's book once per run and serves every currency from it; markets
 that need the same book while it downloads wait for it. Only a complete book
 is shared: after an incomplete download the next market of that direction
 downloads again. Each page that fails with a transport error, a failed body
 read or an HTTP 5xx is retried once after `peachRetryDelay` (3 s), logged as
 `peach page retry`; Cloudflare's 503/521 answers on prod lasted about a
-second. Each download logs one `peach book download` event (`direction`,
-`pages`, `offers`, `complete`, `duration_ms`).
+second. A bid or ask book that carries offers but none with the expected fields
+fails the download (`peach book unreadable`) instead of confirming an empty
+book, so a Peach format change does not close every live offer. Each download logs one `peach book download` event
+(`direction`, `pages`, `offers`, `complete`, `duration_ms`).
 
 ### `saveSnapshotPersisted`
 

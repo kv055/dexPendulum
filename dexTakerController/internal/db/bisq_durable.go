@@ -239,6 +239,14 @@ func (r *TransactionRepository) BeginBisqAction(ctx context.Context, l BisqLease
 			if err := tx.Raw("SELECT ?::timestamptz > clock_timestamp()", run.DeadlineAt).Scan(&allowed).Error; err != nil {
 				return err
 			}
+			if !allowed && action.Kind == "open_hedge" {
+				// Protects BTC that was already bought, so it may start late.
+				var bought int64
+				if err := tx.Model(&BisqAction{}).Where("transaction_id=? AND kind='spot_buy' AND state='confirmed'", l.TransactionID).Count(&bought).Error; err != nil {
+					return err
+				}
+				allowed = bought == 1
+			}
 		}
 		if !allowed {
 			return ErrBisqExpired
@@ -292,9 +300,9 @@ func (r *TransactionRepository) ParkBisqRun(ctx context.Context, l BisqLease, re
 	return r.parkBisq(ctx, l, reason, false)
 }
 
-// AbortUnsubmittedBisqSpot is called only by the original Perform invocation,
-// never by recovery or on an ambiguous exchange response.
-func (r *TransactionRepository) AbortUnsubmittedBisqSpot(ctx context.Context, l BisqLease, reason string) error {
+// AbortUnspentBisqSpot retires a run whose spot buy provably bought nothing. It
+// is never called on an ambiguous exchange response.
+func (r *TransactionRepository) AbortUnspentBisqSpot(ctx context.Context, l BisqLease, reason string) error {
 	return r.parkBisq(ctx, l, reason, true)
 }
 

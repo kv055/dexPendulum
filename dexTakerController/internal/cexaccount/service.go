@@ -808,6 +808,12 @@ func spotLimitPrice(provider, pair string, qty, ask float64, p PreTradeParams, n
 	return limit, nil
 }
 
+// SpotOrderMissing reports that the exchange answered a QuerySpotOrder and has no
+// such order. A recent order can still appear later.
+func SpotOrderMissing(err error) bool {
+	return errors.Is(err, binance.ErrSpotOrderNotFound) || errors.Is(err, kraken.ErrSpotOrderNotFound) || errors.Is(err, coinbase.ErrSpotOrderNotFound)
+}
+
 type spotSubmissionGuardKey struct{}
 
 // WithSpotSubmissionGuard applies to this first buy only. It runs after the
@@ -816,8 +822,40 @@ func WithSpotSubmissionGuard(ctx context.Context, check func(context.Context) er
 	return context.WithValue(ctx, spotSubmissionGuardKey{}, check)
 }
 
-// ErrSpotNotSubmitted is positive proof of rejection before any order request.
-var ErrSpotNotSubmitted = errors.New("spot order not submitted")
+var (
+	// ErrNothingBought is positive proof that a buy spent nothing. A timeout or
+	// an unclear receipt never carries it.
+	ErrNothingBought = errors.New("no BTC was bought")
+	// ErrSpotNotSubmitted is positive proof of rejection before any order request.
+	ErrSpotNotSubmitted = fmt.Errorf("spot order not submitted, %w", ErrNothingBought)
+	// ErrSpotNotFilled is the exchange's proof that it closed the order empty.
+	// Orders are price-limited, so this is a normal outcome in a moving market.
+	ErrSpotNotFilled = fmt.Errorf("spot order closed without a fill, %w", ErrNothingBought)
+)
+
+// Unfilled returns ErrSpotNotFilled if the exchange proves that the order is
+// closed and bought nothing. It returns nil for a fill and for any receipt that
+// leaves the outcome open.
+func (r *SpotOrderResult) Unfilled() error {
+	if r == nil || strings.TrimSpace(r.OrderID) == "" || r.Execution == nil || r.Execution.PollIncomplete {
+		return nil
+	}
+	exec := r.Execution
+	if exec.FilledBTC != 0 || exec.FilledFiat != 0 || exec.AverageRate != 0 {
+		return nil
+	}
+	for _, fee := range exec.Fees {
+		if fee.Amount != 0 {
+			return nil
+		}
+	}
+	switch status := normalizeOrderStatus(exec.OrderStatus); status {
+	case "canceled", "expired":
+		return fmt.Errorf("%w: %s order %s is %s", ErrSpotNotFilled, r.Provider, r.OrderID, status)
+	default:
+		return nil
+	}
+}
 
 func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTradeParams, preview bool) (receipt *SpotOrderResult, err error) {
 	// Only this layer knows whether an order call could have reached the venue.

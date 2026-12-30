@@ -478,7 +478,7 @@ func TestRefillNeverWithdrawsRequestedAmountForUnknownFill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := tf.startRefill(context.Background(), id, order, pretrade.Params{}, "bc1qtest", 0.01, 1); err == nil {
+	if _, _, err := tf.startRefill(context.Background(), id, order, pretrade.Params{}, "bc1qtest", 0.01); err == nil {
 		t.Fatal("unconfirmed refill accepted")
 	}
 	row := store.only(t)
@@ -506,7 +506,7 @@ func TestManualRefillCannotSubstituteUnrelatedBalanceForReceipts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := tf.startRefill(t.Context(), id, order, pretrade.Params{}, "bc1qlnd", order.BTCAmount, 1); err != nil {
+	if _, _, err := tf.startRefill(t.Context(), id, order, pretrade.Params{}, "bc1qlnd", order.BTCAmount); err != nil {
 		t.Fatal(err)
 	}
 	row := store.rows[id]

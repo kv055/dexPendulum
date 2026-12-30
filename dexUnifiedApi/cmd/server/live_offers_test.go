@@ -1079,8 +1079,8 @@ func TestInternalLiveOffersAcceptsRefreshTrigger(t *testing.T) {
 	})
 	testDB := testdb.Open(t)
 	if _, err := testDB.Exec(`
-		INSERT INTO offers (id, exchange, fiat_currency, direction, price, is_live, maker_id)
-		VALUES (11, 'peachbitcoin', 'EUR', 'bid', 61000, TRUE, 'peach-maker-1')
+		INSERT INTO offers (id, exchange, fiat_currency, direction, price, is_live, maker_id, offer_id)
+		VALUES (11, 'peachbitcoin', 'EUR', 'bid', 61000, TRUE, 'peach-maker-1', 'bid:11')
 	`); err != nil {
 		t.Fatalf("insert offer: %v", err)
 	}

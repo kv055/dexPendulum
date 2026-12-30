@@ -30,6 +30,9 @@ const (
 	// have happened but cannot be proven from persisted receipts. In particular,
 	// spot_buy_pending is an intent marker written before the non-idempotent market
 	// order; the worker must never convert an ambiguous response into a second buy.
+	// It looks the order up instead. Only proof that nothing was bought returns
+	// the refill to pending, where the worker tries again until refillRetryWindow
+	// ends.
 	refillPending             = "pending"
 	refillSpotBuyPending      = "spot_buy_pending"
 	refillSpotBought          = "spot_bought"
@@ -43,6 +46,7 @@ const (
 	bisqFundingPollInterval   = 3 * time.Second
 	bisqFundingPollTimeout    = 10 * time.Minute
 	refillRecoveryGrace       = 3 * time.Minute
+	refillRetryWindow         = time.Hour
 	defaultRoutingFeeLimitSat = int64(100)
 )
 
@@ -94,6 +98,12 @@ type refillAttempt struct {
 	Withdrawal   *WithdrawalResult           `json:"withdrawal,omitempty"`
 	CreatedAt    time.Time                   `json:"created_at"`
 	SpotBoughtAt time.Time                   `json:"spot_bought_at,omitzero"`
+	// NothingBought is why this attempt provably spent nothing. Another purchase
+	// is only allowed once every earlier attempt has it.
+	NothingBought string `json:"nothing_bought,omitempty"`
+	// NotSubmitted means no order left this service, so the attempt can be
+	// repeated under the same client order ID.
+	NotSubmitted bool `json:"not_submitted,omitempty"`
 }
 
 type refillDetails struct {
@@ -101,6 +111,9 @@ type refillDetails struct {
 	// whichever address the CEX account happens to whitelist later.
 	LNDAddress string          `json:"lnd_address"`
 	Attempts   []refillAttempt `json:"attempts"`
+	// RetryUntil ends the automatic retries of a purchase that bought nothing.
+	RetryUntil time.Time `json:"retry_until,omitzero"`
+	LastError  string    `json:"last_error,omitempty"`
 	// SecurityDepositReturn is written by the fiat-received release worker and
 	// consumed here when deciding whether the original pool target can be
 	// restored without buying the DEX collateral a second time.
@@ -329,18 +342,14 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 			amount, refillErr = tf.onchainRefill(execCtx, order, dexaccount.BTCToSats(funding.AmountBTC), funding.FeeSat)
 		}
 		if refillErr == nil {
-			spot, withdrawal, refillErr = tf.startRefill(execCtx, txID, order, preTrade, report.LNDWithdrawAddress, amount, 1)
+			spot, withdrawal, refillErr = tf.startRefill(execCtx, txID, order, preTrade, report.LNDWithdrawAddress, amount)
+		} else {
+			refillErr = tf.deferRefill(txID, order, nil, refillErr)
 		}
 		if refillErr != nil {
-			refillStatus = refillNeedsReview
-			slog.Error("tradeflow: hedgeless pool refill failed after LND funding; keeping DEX trade active and parking refill for review",
-				"transaction_id", txID, "provider", order.Provider, "err", refillErr)
-			if markErr := markHedgelessNeedsReview(tf.store, txID, false); markErr != nil {
-				slog.Error("tradeflow: failed to park refill status after refill error", "transaction_id", txID, "err", markErr)
-			}
-			tf.notifyNeedsReview(txID, order.Provider, "refill:"+refillNeedsReview,
-				"Hedgeless BTC pool refill failed after DEX funding",
-				fmt.Sprintf("DEX funding succeeded (%s), but replacement spot/withdrawal on %s failed: %v", funding.Method, order.Provider, refillErr))
+			refillStatus = tf.refillStatus(txID)
+			slog.Error("tradeflow: hedgeless pool refill did not finish after LND funding; keeping DEX trade active",
+				"transaction_id", txID, "provider", order.Provider, "refill_status", refillStatus, "err", refillErr)
 		}
 		return nil
 	}
@@ -743,66 +752,81 @@ func waitForBisqFunding(ctx context.Context, resolver directBalanceResolver, exc
 	}
 }
 
-func (tf *TradeFlow) startRefill(ctx context.Context, txID uint, order Order, preTrade pretrade.Params, lndAddress string, amountBTC float64, attempt int) (*cexaccount.SpotOrderResult, *WithdrawalResult, error) {
+// startRefill buys the replacement BTC and withdraws it to the pool. It saves
+// how far it got, so the refill worker continues from there after any error.
+func (tf *TradeFlow) startRefill(ctx context.Context, txID uint, order Order, preTrade pretrade.Params, lndAddress string, amountBTC float64) (*cexaccount.SpotOrderResult, *WithdrawalResult, error) {
 	hc := tf.svc.(hedgelessCEX)
 	budget, err := spotBudget(order, amountBTC)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, err)
+		// The budget depends only on the approved order, so a retry cannot help.
+		return nil, nil, tf.deferRefill(txID, order, nil, fmt.Errorf("%w: %w", errRefillReview, err))
 	}
 	preTrade.SpotBudget = budget
-	entry := refillAttempt{Attempt: attempt, RequestedBTC: amountBTC, CreatedAt: time.Now().UTC()}
 	// Persist intent before the market order. Market buys have no portable
-	// idempotency guarantee, so a timeout in this state is routed to manual review
-	// rather than retried and potentially doubled.
-	if err := appendRefillAttempt(tf.store, txID, lndAddress, entry, refillSpotBuyPending); err != nil {
+	// idempotency guarantee, so after a timeout in this state the worker looks the
+	// order up and never sends it again.
+	entry, err := beginRefillAttempt(tf.store, txID, lndAddress, amountBTC)
+	if err != nil {
 		return nil, nil, err
 	}
 	if strings.TrimSpace(preTrade.SpotClientOrderID) == "" && txID > 0 {
-		preTrade.SpotClientOrderID = refillSpotClientOrderID(txID, attempt)
+		preTrade.SpotClientOrderID = refillSpotClientOrderID(txID, entry.Attempt)
 	}
 	if preTrade.QuotedReferencePrice <= 0 {
 		preTrade.QuotedReferencePrice = quotedReferencePrice(order)
 	}
 
 	spot, err := hc.MarketBuyBTCForRefill(ctx, amountBTC, preTrade)
+	if err == nil {
+		err = spot.Unfilled()
+	}
+	if errors.Is(err, cexaccount.ErrNothingBought) {
+		return nil, nil, tf.deferRefill(txID, order, spot, err)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
+	withdrawal, err := tf.withdrawRefill(ctx, txID, order, lndAddress, entry, spot)
+	return spot, withdrawal, err
+}
+
+// withdrawRefill records the fill of a replacement purchase and sends it to the
+// pool. The attempt must not have reached spot_bought before: that state is
+// saved ahead of the withdrawal request, so without it none was sent.
+func (tf *TradeFlow) withdrawRefill(ctx context.Context, txID uint, order Order, lndAddress string, entry refillAttempt, spot *cexaccount.SpotOrderResult) (*WithdrawalResult, error) {
 	entry.Spot = spot
-	if !spotMatchesOrder(spot, amountBTC) {
+	if !spotMatchesOrder(spot, entry.RequestedBTC) {
 		if err := replaceLastRefillAttempt(tf.store, txID, lndAddress, entry, refillNeedsReview); err != nil {
-			return spot, nil, err
+			return nil, err
 		}
-		tf.notifyNeedsReview(txID, order.Provider, "refill:"+refillNeedsReview, "Hedgeless pool refill spot buy unconfirmed", fmt.Sprintf("refill buy on %s has no confirmed final fill matching %.8f BTC", order.Provider, amountBTC))
-		return spot, nil, fmt.Errorf("refill buy has no confirmed final fill; reconcile with CEX")
+		tf.notifyNeedsReview(txID, order.Provider, "refill:"+refillNeedsReview, "Hedgeless pool refill spot buy unconfirmed", fmt.Sprintf("refill buy on %s has no confirmed final fill matching %.8f BTC", order.Provider, entry.RequestedBTC))
+		return nil, fmt.Errorf("%w: refill buy has no confirmed final fill; reconcile with CEX", errRefillReview)
 	}
 	withdrawAmountBTC, err := spotWithdrawal(spot, order)
 	if err != nil {
 		if saveErr := replaceLastRefillAttempt(tf.store, txID, lndAddress, entry, refillNeedsReview); saveErr != nil {
-			return spot, nil, saveErr
+			return nil, saveErr
 		}
 		tf.notifyNeedsReview(txID, order.Provider, "refill:"+refillNeedsReview, "Hedgeless pool refill withdrawal check failed", err.Error())
-		return spot, nil, err
+		return nil, fmt.Errorf("%w: %w", errRefillReview, err)
 	}
+	entry.SpotBoughtAt = time.Now().UTC()
 	if err := replaceLastRefillAttempt(tf.store, txID, lndAddress, entry, refillSpotBought); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	// The stable per-attempt id lets recovery distinguish a lost withdrawal
 	// response from a withdrawal that was never submitted.
-	clientID := fmt.Sprintf("pool-refill-%d-%d", txID, attempt)
+	clientID := fmt.Sprintf("pool-refill-%d-%d", txID, entry.Attempt)
 	wd, err := tf.svc.WithdrawSpotToLND(ctx, order.Provider, withdrawAmountBTC, lndAddress, clientID)
 	if err != nil {
-		return spot, nil, err
+		return nil, err
 	}
 	if wd == nil || strings.TrimSpace(wd.WithdrawalID) == "" {
-		return spot, nil, fmt.Errorf("missing refill withdrawal receipt")
+		return nil, fmt.Errorf("missing refill withdrawal receipt")
 	}
 	withdrawal := &WithdrawalResult{Provider: order.Provider, WithdrawalID: wd.WithdrawalID, ClientRequestID: wd.ClientRequestID, WalletAddress: wd.WalletAddress, AmountBTC: withdrawAmountBTC, CexStatus: "submitted"}
 	entry.Withdrawal = withdrawal
-	if err := replaceLastRefillAttempt(tf.store, txID, lndAddress, entry, refillWithdrawalInitiated); err != nil {
-		return spot, withdrawal, err
-	}
-	return spot, withdrawal, nil
+	return withdrawal, replaceLastRefillAttempt(tf.store, txID, lndAddress, entry, refillWithdrawalInitiated)
 }
 
 func createHedgelessRow(store transactionStore, order Order, poolTarget float64, lndAddress string) (uint, error) {
@@ -973,28 +997,118 @@ func decodeRefillDetails(raw json.RawMessage) refillDetails {
 	return details
 }
 
-func appendRefillAttempt(store transactionStore, id uint, address string, attempt refillAttempt, status string) error {
+// loadRefill reads the refill record for an update. Unlike decodeRefillDetails
+// it fails on a damaged record, which an update would otherwise erase.
+func loadRefill(store transactionStore, id uint) (*db.Transaction, refillDetails, error) {
+	var details refillDetails
 	tx, err := store.GetTransaction(id)
 	if err != nil {
-		return err
+		return nil, details, err
 	}
-	var details refillDetails
 	if len(tx.BTCPoolRefillDetails) > 0 {
-		if err := json.Unmarshal(tx.BTCPoolRefillDetails, &details); err != nil {
-			return err
+		err = json.Unmarshal(tx.BTCPoolRefillDetails, &details)
+	}
+	return tx, details, err
+}
+
+// beginRefillAttempt saves the intent to buy. It allows another purchase only
+// while every earlier attempt is proven to have bought nothing.
+func beginRefillAttempt(store transactionStore, id uint, address string, amountBTC float64) (refillAttempt, error) {
+	attempt := refillAttempt{Attempt: 1, RequestedBTC: amountBTC, CreatedAt: time.Now().UTC()}
+	tx, details, err := loadRefill(store, id)
+	if err != nil {
+		return attempt, err
+	}
+	if tx.BTCPoolRefillStatus != refillPending || !positiveFinite(amountBTC) || !boughtNothing(details.Attempts) {
+		return attempt, fmt.Errorf("no authorization for another replacement buy")
+	}
+	if n := len(details.Attempts); n > 0 {
+		last := details.Attempts[n-1]
+		if !sameBTC(last.RequestedBTC, amountBTC) {
+			return attempt, fmt.Errorf("replacement buy of %.8f BTC differs from the original %.8f BTC", amountBTC, last.RequestedBTC)
+		}
+		attempt.Attempt = last.Attempt
+		if last.NotSubmitted {
+			details.Attempts = details.Attempts[:n-1]
+		} else {
+			attempt.Attempt++
 		}
 	}
-	if tx.BTCPoolRefillStatus != refillPending || len(details.Attempts) != 0 || attempt.Attempt != 1 || attempt.RequestedBTC <= 0 {
-		return fmt.Errorf("no authorization for another replacement buy")
-	}
 	details.LNDAddress = address
-	details.Attempts = []refillAttempt{attempt}
-	tx.BTCPoolRefillDetails, err = json.Marshal(details)
+	details.Attempts = append(details.Attempts, attempt)
+	if tx.BTCPoolRefillDetails, err = json.Marshal(details); err != nil {
+		return attempt, err
+	}
+	tx.BTCPoolRefillStatus = refillSpotBuyPending
+	return attempt, store.UpdateTransaction(tx)
+}
+
+// boughtNothing reports whether all attempts provably spent nothing.
+func boughtNothing(attempts []refillAttempt) bool {
+	for _, attempt := range attempts {
+		if attempt.NothingBought == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// deferRefill records that no BTC was bought and why. The refill worker tries
+// again until the retry window ends; then the refill is parked. A cause marked
+// errRefillReview cannot change, so it is parked at once. spot is the receipt of
+// an order that the exchange closed empty. The returned error is errRefillPending
+// or errRefillReview, or a storage error if nothing was recorded.
+func (tf *TradeFlow) deferRefill(txID uint, order Order, spot *cexaccount.SpotOrderResult, cause error) error {
+	tx, details, err := loadRefill(tf.store, txID)
 	if err != nil {
-		return err
+		return errors.Join(cause, err)
+	}
+	n := len(details.Attempts)
+	switch {
+	case tx.BTCPoolRefillStatus == refillSpotBuyPending && n > 0 && errors.Is(cause, cexaccount.ErrNothingBought):
+		last := &details.Attempts[n-1]
+		last.Spot, last.NothingBought = spot, cause.Error()
+		last.NotSubmitted = errors.Is(cause, cexaccount.ErrSpotNotSubmitted)
+	case tx.BTCPoolRefillStatus != refillPending:
+		return fmt.Errorf("refill is %s, not waiting for a purchase: %w", tx.BTCPoolRefillStatus, cause)
+	}
+	now := time.Now().UTC()
+	first := details.RetryUntil.IsZero()
+	if first {
+		details.RetryUntil = now.Add(refillRetryWindow)
+	}
+	details.LastError = cause.Error()
+	state, status := errRefillPending, refillPending
+	if errors.Is(cause, errRefillReview) || now.After(details.RetryUntil) {
+		state, status = errRefillReview, refillNeedsReview
+	}
+	if tx.BTCPoolRefillDetails, err = json.Marshal(details); err != nil {
+		return errors.Join(cause, err)
 	}
 	tx.BTCPoolRefillStatus = status
-	return store.UpdateTransaction(tx)
+	if err := tf.store.UpdateTransaction(tx); err != nil {
+		return errors.Join(cause, err)
+	}
+	switch {
+	case status == refillNeedsReview:
+		tf.notifyNeedsReview(txID, order.Provider, "refill:"+refillNeedsReview, "Hedgeless BTC pool refill bought nothing",
+			fmt.Sprintf("Retry the refill in the Transactions panel, or buy the BTC yourself and close the trade there. Reason: %v", cause))
+	case first:
+		tf.notifyNeedsReview(txID, order.Provider, "refill:retrying", "Hedgeless BTC pool refill delayed",
+			fmt.Sprintf("No BTC was bought on %s. The refill worker keeps trying until %s UTC. Don't buy it yourself before then. Reason: %v",
+				order.Provider, details.RetryUntil.Format("15:04"), cause))
+	}
+	return fmt.Errorf("%w: %w", state, cause)
+}
+
+// refillStatus reads the saved state after an error. An unreadable row reports
+// review, because the caller cannot promise anything else.
+func (tf *TradeFlow) refillStatus(txID uint) string {
+	tx, err := tf.store.GetTransaction(txID)
+	if err != nil {
+		return refillNeedsReview
+	}
+	return tx.BTCPoolRefillStatus
 }
 
 func replaceLastRefillAttempt(store transactionStore, id uint, address string, attempt refillAttempt, status string) error {
@@ -1130,12 +1244,14 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 		// (e.g. Binance) before parking; never issue a second market buy.
 		if len(details.Attempts) > 0 {
 			last := details.Attempts[len(details.Attempts)-1]
-			if querier, ok := tf.svc.(spotOrderQuerier); ok {
-				if queried, qerr := querier.QuerySpotOrder(ctx, rc.order.Provider, rc.order.FiatCurrency, "", refillSpotClientOrderID(tx.ID, last.Attempt)); qerr == nil && spotMatchesOrder(queried, last.RequestedBTC) {
-					if _, werr := spotWithdrawal(queried, rc.order); werr == nil {
-						last.Spot = queried
-						return replaceLastRefillAttempt(tf.store, tx.ID, details.LNDAddress, last, refillSpotBought)
-					}
+			queried, qerr := tf.lookupRefillOrder(ctx, tx.ID, rc.order, last)
+			if qerr == nil {
+				if empty := queried.Unfilled(); empty != nil {
+					return refillRecorded(tf.deferRefill(tx.ID, rc.order, queried, empty))
+				}
+				if terminalSpotFill(queried, last.RequestedBTC) {
+					_, err := tf.withdrawRefill(ctx, tx.ID, rc.order, details.LNDAddress, last, queried)
+					return refillRecorded(err)
 				}
 			}
 		}
@@ -1155,10 +1271,32 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 		if tx.Status != db.StatusDexPositionTaken && tx.Status != db.StatusDexFiatHasArrived && tx.Status != db.StatusDexPositionReleased {
 			return nil
 		}
+		buy := func(amountBTC float64) error {
+			_, _, err := tf.startRefill(ctx, tx.ID, rc.order, pretrade.Params{
+				Provider: rc.order.Provider, FiatCurrency: rc.order.FiatCurrency, RequiredCapital: rc.order.RequiredCapital,
+				TradeMode: rc.order.TradeMode, Dex: rc.order.Dex, PaymentMethod: rc.order.PaymentMethod,
+				QuotedReferencePrice: quotedReferencePrice(rc.order),
+			}, details.LNDAddress, amountBTC)
+			return refillRecorded(err)
+		}
+		if n := len(details.Attempts); n > 0 {
+			// The first attempt already verified the trade and fixed the amount.
+			if !boughtNothing(details.Attempts) || strings.TrimSpace(details.LNDAddress) == "" {
+				return parkRefillReview("refill pending without clean initial relay state")
+			}
+			if !details.RetryUntil.IsZero() && time.Now().After(details.RetryUntil) {
+				return refillRecorded(tf.deferRefill(tx.ID, rc.order, nil, errors.New(details.LastError)))
+			}
+			amountBTC := details.Attempts[n-1].RequestedBTC
+			if err := tf.checkSpotSize(ctx, rc.order, amountBTC); err != nil {
+				return refillRecorded(tf.deferRefill(tx.ID, rc.order, nil, err))
+			}
+			return buy(amountBTC)
+		}
 		if tx.Dex == db.DexBisq || strings.EqualFold(rc.order.Dex, "bisq") {
 			return parkRefillReview("only the Bisq executor can verify the active trade before a replacement buy")
 		}
-		if len(details.Attempts) != 0 || !db.HasRelayCompleted(tx.CexToDexWithdrawalTxDetails) {
+		if !db.HasRelayCompleted(tx.CexToDexWithdrawalTxDetails) {
 			return parkRefillReview("refill pending without clean initial relay state")
 		}
 		deficit := math.Max(rc.order.BTCAmount, rc.order.RequiredBTCLiquidity-securityDepositBTC)
@@ -1201,10 +1339,10 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 			deficit, err = tf.normalizedPurchase(ctx, rc.order, deficit)
 		}
 		if err != nil {
-			return parkRefillReview(fmt.Sprintf("normalize refill spot size: %v", err))
+			return refillRecorded(tf.deferRefill(tx.ID, rc.order, nil, fmt.Errorf("normalize refill spot size: %w", err)))
 		}
 		if err = tf.checkSpotSize(ctx, rc.order, deficit); err != nil {
-			return parkRefillReview(err.Error())
+			return refillRecorded(tf.deferRefill(tx.ID, rc.order, nil, err))
 		}
 		if details.LNDAddress == "" {
 			details.LNDAddress = rc.lndAddr
@@ -1212,15 +1350,7 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 		if deficit <= 0 || strings.TrimSpace(details.LNDAddress) == "" {
 			return parkRefillReview("refill deficit or LND refill address is missing")
 		}
-		_, _, err = tf.startRefill(ctx, tx.ID, rc.order, pretrade.Params{
-			Provider: rc.order.Provider, FiatCurrency: rc.order.FiatCurrency, RequiredCapital: rc.order.RequiredCapital,
-			TradeMode: rc.order.TradeMode, Dex: rc.order.Dex, PaymentMethod: rc.order.PaymentMethod,
-			QuotedReferencePrice: quotedReferencePrice(rc.order),
-		}, details.LNDAddress, deficit, 1)
-		if errors.Is(err, cexaccount.ErrSpotNotSubmitted) {
-			return parkRefillReview(err.Error())
-		}
-		return err
+		return buy(deficit)
 	}
 	if len(details.Attempts) == 0 {
 		return parkRefillReview("refill state has no recorded attempts")
@@ -1279,17 +1409,45 @@ var (
 	errRefillReview  = errors.New("pool refill requires review")
 )
 
+// refillRecorded drops errors whose state is already saved and alerted.
+func refillRecorded(err error) error {
+	if errors.Is(err, errRefillPending) || errors.Is(err, errRefillReview) {
+		return nil
+	}
+	return err
+}
+
+// lookupRefillOrder reads one purchase attempt from the exchange. It fails if
+// the answer is not about this trade's own order.
+func (tf *TradeFlow) lookupRefillOrder(ctx context.Context, txID uint, order Order, attempt refillAttempt) (*cexaccount.SpotOrderResult, error) {
+	querier, ok := tf.svc.(spotOrderQuerier)
+	if !ok {
+		return nil, fmt.Errorf("%s orders cannot be looked up", order.Provider)
+	}
+	clientID := refillSpotClientOrderID(txID, attempt.Attempt)
+	spot, err := querier.QuerySpotOrder(ctx, order.Provider, order.FiatCurrency, "", clientID)
+	if err != nil {
+		return nil, err
+	}
+	if spot == nil || !strings.EqualFold(spot.Provider, order.Provider) || (spot.ClientOrderID != "" && spot.ClientOrderID != clientID) ||
+		(spot.RequestedBTC != 0 && !sameBTC(spot.RequestedBTC, attempt.RequestedBTC)) {
+		return nil, fmt.Errorf("%s returned a different order for %s", order.Provider, clientID)
+	}
+	return spot, nil
+}
+
 // Both operator reconciliation and automated recovery must prove the same
 // purchase, withdrawal and collateral return. Neither may place a new order.
 func (tf *TradeFlow) verifyAndRestorePool(ctx context.Context, tx *db.Transaction, rc *recoveryContext, hc hedgelessCEX) error {
 	var details refillDetails
-	if json.Unmarshal(tx.BTCPoolRefillDetails, &details) != nil || len(details.Attempts) != 1 ||
+	if json.Unmarshal(tx.BTCPoolRefillDetails, &details) != nil || len(details.Attempts) == 0 ||
+		!boughtNothing(details.Attempts[:len(details.Attempts)-1]) ||
 		rc.lndAddr == "" || details.LNDAddress != rc.lndAddr || !positiveFinite(tx.BTCPoolTargetBTC) {
 		return fmt.Errorf("%w: missing or inconsistent refill evidence", errRefillReview)
 	}
-	attempt := details.Attempts[0]
+	attempt := details.Attempts[len(details.Attempts)-1]
 	wd := attempt.Withdrawal
-	if attempt.Attempt != 1 || !spotMatchesOrder(attempt.Spot, attempt.RequestedBTC) ||
+	if attempt.Attempt < 1 || attempt.NothingBought != "" || !spotMatchesOrder(attempt.Spot, attempt.RequestedBTC) ||
 		!strings.EqualFold(attempt.Spot.Provider, rc.order.Provider) || wd == nil || wd.WithdrawalID == "" ||
 		!strings.EqualFold(wd.Provider, rc.order.Provider) || (wd.WalletAddress != "" && wd.WalletAddress != rc.lndAddr) {
 		return fmt.Errorf("%w: unverified spot or withdrawal receipt", errRefillReview)
@@ -1483,14 +1641,14 @@ func (tf *TradeFlow) onchainRefill(ctx context.Context, o Order, paid, fee int64
 	deposit := dexaccount.BTCToSats(o.SecurityDepositBTC)
 	if fee <= 0 || fee > o.ResolvedRoute.HubFundingFeeSats() || paid <= deposit ||
 		paid > dexaccount.BTCToSats(o.RequiredBTCLiquidity) || paid-deposit > dexaccount.BTCToSats(o.BTCAmount) {
-		return 0, errors.New("on-chain receipt outside accepted amount or miner fee budget")
+		return 0, fmt.Errorf("%w: on-chain receipt outside accepted amount or miner fee budget", errRefillReview)
 	}
 	amount, err := tf.normalizedPurchase(ctx, o, dexaccount.SatsToBTC(paid-deposit+fee))
 	if err != nil {
 		return 0, err
 	}
 	if o.PlannedSpot == nil || !(amount <= o.PlannedSpot.QuantityBTC+0.5e-8) {
-		return 0, errors.New("on-chain refill exceeds approved purchase")
+		return 0, fmt.Errorf("%w: on-chain refill exceeds approved purchase", errRefillReview)
 	}
 	return amount, tf.checkSpotSize(ctx, o, amount)
 }

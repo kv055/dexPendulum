@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"dexTakerController/internal/releaseerr"
 )
 
 type lostResponseWallet struct {
@@ -127,8 +129,15 @@ func TestRoboSatsReleaseUsesPinnedSessionAndNativeID(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, posts := StatusFiatSent, 0
-	locked := true
+	locked, down := true, ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == down {
+			if down == http.MethodPost {
+				posts++
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		if r.Method == http.MethodGet {
 			fmt.Fprintf(w, `{"id":42,"type":0,"is_seller":true,"is_taker":true,"escrow_locked":%t,"status":%d}`, locked, status)
 			return
@@ -161,22 +170,31 @@ func TestRoboSatsReleaseUsesPinnedSessionAndNativeID(t *testing.T) {
 		return NewClient(Config{BaseURL: endpoint, AuthToken: token}), nil
 	}
 	for _, ref := range []string{"temple:42", "lake:43", "42"} {
-		if _, err := c.ConfirmBoundFiat(ctx, 11, ref); err == nil || calls != 0 {
+		if _, err := c.ConfirmBoundFiat(ctx, 11, ref); !errors.Is(err, releaseerr.Refused) || calls != 0 {
 			t.Fatalf("unbound release %s", ref)
 		}
 	}
 	for _, status = range []int{StatusCancelled, StatusSendingFiat, StatusExpired, StatusSuccessfulTrade} {
-		if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); err == nil || errors.Is(err, ErrAwaitingBuyerFiatSent) != (status == StatusSendingFiat) || posts != 0 {
+		if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); !errors.Is(err, releaseerr.NotSent) || errors.Is(err, ErrAwaitingBuyerFiatSent) != (status == StatusSendingFiat) || errors.Is(err, releaseerr.Refused) == (status == StatusSendingFiat) || posts != 0 {
 			t.Fatalf("unsafe release status=%d err=%v posts=%d", status, err, posts)
 		}
 	}
 	status, locked = StatusFiatSent, false
-	if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); err == nil || posts != 0 {
+	if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); !errors.Is(err, releaseerr.Refused) || posts != 0 {
 		t.Fatal("unlocked escrow allowed release")
 	}
 	locked = true
 	if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); err != nil || posts != 1 {
 		t.Fatalf("pinned release: %v calls=%d", err, calls)
+	}
+	// Only a failure of the confirmation itself is ambiguous.
+	down = http.MethodGet
+	if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); !errors.Is(err, releaseerr.NotSent) || errors.Is(err, releaseerr.Refused) || posts != 1 {
+		t.Fatalf("unreadable order: err=%v posts=%d, want NotSent without a refusal", err, posts)
+	}
+	down = http.MethodPost
+	if _, err := c.ConfirmBoundFiat(ctx, 11, "lake:42"); err == nil || errors.Is(err, releaseerr.NotSent) || posts != 2 {
+		t.Fatalf("failed confirmation: err=%v posts=%d, want an unmarked error", err, posts)
 	}
 }
 

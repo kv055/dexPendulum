@@ -326,7 +326,11 @@ func (tf *TradeFlow) buyHedgedSpot(ctx context.Context, order Order, amount floa
 	if err := guard(ctx); err != nil {
 		return nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, err)
 	}
-	return tf.svc.MarketBuyBTC(cexaccount.WithSpotSubmissionGuard(ctx, guard), amount, p)
+	spot, err := tf.svc.MarketBuyBTC(cexaccount.WithSpotSubmissionGuard(ctx, guard), amount, p)
+	if err == nil {
+		err = spot.Unfilled()
+	}
+	return spot, err
 }
 
 func (tf *TradeFlow) checkHedgeInstrument(ctx context.Context, venue, instrument string, size float64, account *db.HedgeAccountIdentity) error {
@@ -434,6 +438,16 @@ func (tf *TradeFlow) notifyNeedsReview(txID uint, venue, status, reason, detail 
 	defer cancel()
 	if err := tf.anomaly.NotifyAnomaly(alertCtx, venue, fmt.Sprint(txID), reason, detail); err != nil {
 		slog.Warn("tradeflow: anomaly alert failed", "transaction_id", txID, "status", status, "err", err)
+	}
+}
+
+// rearmAlerts lets a trade raise the given alerts again after an operator
+// restarted the step they were about.
+func (tf *TradeFlow) rearmAlerts(txID uint, statuses ...string) {
+	tf.alertMu.Lock()
+	defer tf.alertMu.Unlock()
+	for _, status := range statuses {
+		delete(tf.alerted, fmt.Sprintf("%d:%s", txID, status))
 	}
 }
 
@@ -1000,11 +1014,8 @@ func (tf *TradeFlow) runBid(ctx context.Context, order Order) (*Result, error) {
 	metrics.OrderDuration.WithLabelValues(order.Provider, "spot").Observe(time.Since(spotStart).Seconds())
 	metrics.OrdersPlaced.WithLabelValues(order.Provider, "spot", metrics.Result(err)).Inc()
 	if err != nil {
-		if persist && order.TransactionID == 0 && errors.Is(err, cexaccount.ErrSpotNotSubmitted) {
-			if saveErr := mutateRow(tf.store, txID, func(t *db.Transaction) {
-				t.SetStatus(db.StatusCexTradeflowNeedsReview, err.Error())
-				t.TransactionComplete = true
-			}); saveErr != nil {
+		if persist && order.TransactionID == 0 && errors.Is(err, cexaccount.ErrNothingBought) {
+			if saveErr := retireUnspentRow(tf.store, txID, err); saveErr != nil {
 				return nil, errors.Join(err, saveErr)
 			}
 		}

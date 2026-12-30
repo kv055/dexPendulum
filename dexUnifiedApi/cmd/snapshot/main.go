@@ -4,6 +4,7 @@ import (
 	"commons/apierror"
 	"commons/fiat"
 	"commons/logging"
+	"commons/offerprice"
 	"commons/paymentmethods"
 	"commons/robosats"
 	"commons/tracing"
@@ -880,64 +881,31 @@ func normalizeAllPeachMethods(raw []string) []string {
 	return out
 }
 
-// mapPeachOffer converts one Peach API offer into our internal offer schema.
-// Peach uses fixed-size orders: amount is either a single satoshi value (sell) or
-// [min, max] with min == max (buy). For sells, prices.EUR is the total fiat volume
-// of the trade, not EUR/BTC.
-func mapPeachOffer(o peachOffer, direction string, btcPrice int) (offer, bool) {
-	return mapPeachOfferCurrency(o, direction, "EUR", btcPrice)
-}
-
-func mapPeachOfferCurrency(o peachOffer, direction, currency string, btcPrice int) (offer, bool) {
+// Peach quotes the total fiat amount for a fixed number of sats on both sides.
+// Never synthesize a quote from the reference feed.
+func mapPeachOfferCurrency(o peachOffer, direction, currency string) (offer, bool) {
+	if direction == "bid" && (o.Premium == nil || o.ID == "") {
+		return offer{}, false
+	}
 	methods, hasCurrency := o.MeansOfPayment[currency]
 	if !hasCurrency || len(methods) == 0 {
 		return offer{}, false
 	}
 
-	var btcMin, btcMax float64
-	var arr []int64
-	if err := json.Unmarshal(o.Amount, &arr); err == nil && len(arr) >= 1 {
-		btcMin = round8(float64(arr[0]) / 1e8)
-		if len(arr) >= 2 {
-			btcMax = round8(float64(arr[1]) / 1e8)
-		} else {
-			btcMax = btcMin
-		}
-	} else {
-		var single int64
-		if err := json.Unmarshal(o.Amount, &single); err != nil {
-			return offer{}, false
-		}
-		btcMin = round8(float64(single) / 1e8)
-		btcMax = btcMin
-	}
-	if btcMax <= 0 {
+	var sats int64
+	if err := json.Unmarshal(o.Amount, &sats); err != nil || sats <= 0 {
 		return offer{}, false
 	}
-
-	var fiatMin, fiatMax int
-	var fiatExact, price float64
-
-	switch direction {
-	case "ask":
-		currencyFiat, ok := o.Prices[currency]
-		if !ok || currencyFiat <= 0 {
-			return offer{}, false
-		}
-		fiatMin = int(math.Round(currencyFiat))
-		fiatMax = fiatMin
-		fiatExact = round2(currencyFiat)
-		price = currencyFiat / btcMax
-	default: // buy
-		if btcPrice <= 0 {
-			return offer{}, false
-		}
-		price = float64(btcPrice)
-		fiat := int(math.Round(btcMax * price))
-		fiatMin = fiat
-		fiatMax = fiat
-		fiatExact = round2(btcMax * price)
+	btcMin := round8(float64(sats) / 1e8)
+	btcMax := btcMin
+	currencyFiat := o.Prices[currency]
+	if currencyFiat <= 0 {
+		return offer{}, false
 	}
+	fiatMin := int(math.Round(currencyFiat))
+	fiatMax := fiatMin
+	fiatExact := round2(currencyFiat)
+	price := currencyFiat / btcMax
 
 	result := offer{
 		OfferID:            o.ID,
@@ -961,8 +929,9 @@ func mapPeachOfferCurrency(o peachOffer, direction, currency string, btcPrice in
 }
 
 type peachOffer struct {
+	Premium        *float64            `json:"premium"`
 	ID             string              `json:"id"`
-	Amount         json.RawMessage     `json:"amount"` // int64 (sell) or [min,max] int64 array (buy)
+	Amount         json.RawMessage     `json:"amount"` // Fixed trade amount in sats.
 	MeansOfPayment map[string][]string `json:"meansOfPayment"`
 	Prices         map[string]float64  `json:"prices"`
 	// User carries only the maker id inline; reputation lives behind a separate
@@ -1012,7 +981,7 @@ func peachResult(all []peachOffer, direction, currency string, btcPrice int, com
 	}
 	var offers []offer
 	for _, o := range all {
-		mapped, ok := mapPeachOfferCurrency(o, direction, currency, btcPrice)
+		mapped, ok := mapPeachOfferCurrency(o, direction, currency)
 		if !ok {
 			continue
 		}
@@ -2579,6 +2548,8 @@ func fetchAndStoreKrakenOHLC(sdb *dbutil.DB, currency string) {
 
 // settleClosedOffers computes avg_ref_price for offers that just closed and do
 // not have a settled historical reference price yet.
+// Legacy unpriced Peach bids are left out (offerprice.IsPlaceholder): their
+// averages stay empty on purpose, so they would be settled again and again.
 func settleClosedOffers(sdb *dbutil.DB) {
 	rows, err := sdb.Query(`
 		SELECT id, fiat_currency,
@@ -2586,7 +2557,9 @@ func settleClosedOffers(sdb *dbutil.DB) {
 		       to_char(last_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 		FROM offers
 		WHERE is_live = FALSE AND avg_ref_price IS NULL
-	`)
+		  AND NOT (exchange = 'peachbitcoin' AND direction = 'bid'
+		           AND NOT starts_with(COALESCE(offer_id, ''), ?))
+	`, offerprice.PeachBidPrefix)
 	if err != nil {
 		fmt.Printf("[Settle] query error: %v\n", err)
 		return

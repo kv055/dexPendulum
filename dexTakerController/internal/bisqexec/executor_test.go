@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,7 @@ type durableFake struct {
 	actions map[uint][]db.BisqAction
 	leases  map[uint]db.BisqLease
 	fence   int64
+	unspent bool
 }
 
 func newDurableFake() *durableFake {
@@ -143,7 +145,8 @@ func (f *durableFake) ParkBisqRun(_ context.Context, l db.BisqLease, reason stri
 	f.runs[l.TransactionID].ReviewReason = reason
 	return nil
 }
-func (f *durableFake) AbortUnsubmittedBisqSpot(ctx context.Context, l db.BisqLease, reason string) error {
+func (f *durableFake) AbortUnspentBisqSpot(ctx context.Context, l db.BisqLease, reason string) error {
+	f.unspent = true
 	return f.ParkBisqRun(ctx, l, "unused: "+reason)
 }
 func (f *durableFake) FinishBisqRun(_ context.Context, l db.BisqLease) error {
@@ -463,14 +466,27 @@ func (d *transientReconcileDriver) NextBisqStep(_ context.Context, _ tradeflow.O
 	}, nil
 }
 
-func TestOnlyOriginalUnsubmittedBisqSpotCanRetireAdmission(t *testing.T) {
-	for _, cause := range []error{cexaccount.ErrSpotNotSubmitted, context.DeadlineExceeded} {
-		store := newDurableFake()
-		id := seededRun(t, store)
-		driver := &transientReconcileDriver{recordingRunner: &recordingRunner{}, performErr: cause}
-		New(nil, store, nil, driver).WithEnabled(true).Execute(context.Background(), id)
-		if (store.runs[id].Stage == db.BisqStageReviewRequired) != (cause == cexaccount.ErrSpotNotSubmitted) || len(store.actions[id]) != 1 {
-			t.Fatalf("cause=%v stage=%s", cause, store.runs[id].Stage)
+func TestOnlyProvenEmptyBisqSpotRetiresAdmission(t *testing.T) {
+	for _, cause := range []error{cexaccount.ErrSpotNotSubmitted, cexaccount.ErrSpotNotFilled, context.DeadlineExceeded} {
+		empty := !errors.Is(cause, context.DeadlineExceeded)
+		for name, seed := range map[string][]db.BisqAction{
+			"perform":   nil,
+			"reconcile": {{Kind: "spot_buy", State: "intent", Request: json.RawMessage(`{"amount":0.01}`)}},
+		} {
+			store := newDurableFake()
+			id := seededRun(t, store)
+			for _, action := range seed {
+				action.TransactionID = id
+				store.actions[id] = append(store.actions[id], action)
+			}
+			driver := &transientReconcileDriver{recordingRunner: &recordingRunner{}, performErr: cause, reconcileErr: cause}
+			New(nil, store, nil, driver).WithEnabled(true).Execute(context.Background(), id)
+			if (store.runs[id].Stage == db.BisqStageReviewRequired) != empty || len(store.actions[id]) != 1 {
+				t.Fatalf("%s cause=%v stage=%s", name, cause, store.runs[id].Stage)
+			}
+			if store.unspent != empty {
+				t.Fatalf("%s cause=%v retired=%t", name, cause, store.unspent)
+			}
 		}
 	}
 }
@@ -630,5 +646,100 @@ func TestFirstSpendPauseDoesNotBlockIntentReconciliation(t *testing.T) {
 	svc.WithEnabled(false).WithWorkerEnabled(true).Execute(t.Context(), id)
 	if driver.reconcile != 1 || driver.calls != 1 {
 		t.Fatal("lost response was not reconciled exactly once in drain mode")
+	}
+}
+
+// hedgefullDriver offers buy, hedge and withdrawal in order.
+type hedgefullDriver struct {
+	*recordingRunner
+	performed    []string
+	hedgeCtxErr  error
+	spotErr      error
+	hedgeErr     error
+	reconcileErr error
+}
+
+func (d *hedgefullDriver) NextBisqStep(_ context.Context, _ tradeflow.Order, actions []db.BisqAction) (*tradeflow.BisqStep, error) {
+	receipts := map[string]string{"spot_buy": `{"filled_btc":0.01}`, "open_hedge": `{"hedge":{"btc_notional":0.01}}`, "cex_withdraw": `{}`}
+	for i, kind := range []string{"spot_buy", "open_hedge", "cex_withdraw"} {
+		if i < len(actions) && actions[i].State == "confirmed" {
+			continue
+		}
+		return &tradeflow.BisqStep{Kind: kind, Request: json.RawMessage(`{}`),
+			Perform: func(ctx context.Context, _ string) (json.RawMessage, error) {
+				d.performed = append(d.performed, kind)
+				if kind == "spot_buy" && d.spotErr != nil {
+					return nil, d.spotErr
+				}
+				if kind == "open_hedge" {
+					d.hedgeCtxErr = ctx.Err()
+					if d.hedgeErr != nil {
+						return nil, d.hedgeErr
+					}
+				}
+				return json.RawMessage(receipts[kind]), nil
+			},
+			Reconcile: func(context.Context, db.BisqAction) (json.RawMessage, error) {
+				if d.reconcileErr != nil {
+					return nil, d.reconcileErr
+				}
+				return json.RawMessage(receipts[kind]), nil
+			}}, nil
+	}
+	return nil, nil
+}
+
+// An outage after the buy outlasts the deadline. The late run must confirm the
+// buy, open the hedge once and park before the withdrawal.
+func TestExpiredRunHedgesBoughtBTCThenParks(t *testing.T) {
+	store := newDurableFake()
+	id := seededRun(t, store)
+	driver := &hedgefullDriver{recordingRunner: &recordingRunner{}, spotErr: errors.New("reply lost")}
+	alerts := &fakeBisqAnomaly{}
+	svc := New(nil, store, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts)
+	svc.Execute(t.Context(), id)
+	store.runs[id].DeadlineAt = time.Now().Add(-time.Minute)
+
+	// The first query after the outage still fails: keep trying, do not park.
+	driver.reconcileErr = context.DeadlineExceeded
+	svc.Execute(t.Context(), id)
+	if store.runs[id].Stage != db.BisqStageAccepted || alerts.calls != 0 {
+		t.Fatalf("parked with an unverified buy: %q", store.runs[id].ReviewReason)
+	}
+	driver.reconcileErr = nil
+	svc.Execute(t.Context(), id)
+	svc.Execute(t.Context(), id)
+	if got := strings.Join(driver.performed, ","); got != "spot_buy,open_hedge" || driver.hedgeCtxErr != nil {
+		t.Fatalf("performed %s, hedge context %v", got, driver.hedgeCtxErr)
+	}
+	if store.runs[id].Stage != db.BisqStageReviewRequired || alerts.calls != 1 || !strings.Contains(alerts.last, "0.01000000 BTC short is open. Nothing was withdrawn") {
+		t.Fatalf("stage=%s alert=%q", store.runs[id].Stage, alerts.last)
+	}
+}
+
+func TestExpiredRunReportsUnhedgedBTC(t *testing.T) {
+	store := newDurableFake()
+	id := seededRun(t, store)
+	store.actions[id] = []db.BisqAction{{TransactionID: id, Kind: "spot_buy", State: "confirmed", Receipt: json.RawMessage(`{"filled_btc":0.01}`)}}
+	store.runs[id].DeadlineAt = time.Now().Add(-time.Minute)
+	driver := &hedgefullDriver{recordingRunner: &recordingRunner{}, hedgeErr: errors.New("margin is insufficient"), reconcileErr: errors.New("order does not exist")}
+	alerts := &fakeBisqAnomaly{}
+	svc := New(nil, store, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts)
+	svc.Execute(t.Context(), id)
+	svc.Execute(t.Context(), id)
+	if len(driver.performed) != 1 || !strings.Contains(alerts.last, "UNHEDGED: 0.01000000 BTC") {
+		t.Fatalf("performed=%v alert=%q", driver.performed, alerts.last)
+	}
+}
+
+func TestExpiredRunStopsRetryingAfterGrace(t *testing.T) {
+	store := newDurableFake()
+	id := seededRun(t, store)
+	store.actions[id] = []db.BisqAction{{TransactionID: id, Kind: "spot_buy", State: "intent", Request: json.RawMessage(`{}`)}}
+	store.runs[id].DeadlineAt = time.Now().Add(-hedgeRecoveryGrace - time.Second)
+	driver := &hedgefullDriver{recordingRunner: &recordingRunner{}, reconcileErr: context.DeadlineExceeded}
+	New(nil, store, nil, driver).WithEnabled(true).Execute(t.Context(), id)
+	if store.runs[id].Stage != db.BisqStageReviewRequired || len(driver.performed) != 0 {
+		t.Fatal("unverified buy retried forever")
 	}
 }

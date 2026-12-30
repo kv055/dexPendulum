@@ -207,6 +207,48 @@ func (e PreTradeCheckResultStatus) Valid() bool {
 	}
 }
 
+// Defines values for ResolveReviewRequestAction.
+const (
+	ResolveReviewRequestActionClose         ResolveReviewRequestAction = "close"
+	ResolveReviewRequestActionResumeRelease ResolveReviewRequestAction = "resume_release"
+	ResolveReviewRequestActionRetryRefill   ResolveReviewRequestAction = "retry_refill"
+)
+
+// Valid indicates whether the value is a known member of the ResolveReviewRequestAction enum.
+func (e ResolveReviewRequestAction) Valid() bool {
+	switch e {
+	case ResolveReviewRequestActionClose:
+		return true
+	case ResolveReviewRequestActionResumeRelease:
+		return true
+	case ResolveReviewRequestActionRetryRefill:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ResolveReviewResultAction.
+const (
+	ResolveReviewResultActionClose         ResolveReviewResultAction = "close"
+	ResolveReviewResultActionResumeRelease ResolveReviewResultAction = "resume_release"
+	ResolveReviewResultActionRetryRefill   ResolveReviewResultAction = "retry_refill"
+)
+
+// Valid indicates whether the value is a known member of the ResolveReviewResultAction enum.
+func (e ResolveReviewResultAction) Valid() bool {
+	switch e {
+	case ResolveReviewResultActionClose:
+		return true
+	case ResolveReviewResultActionResumeRelease:
+		return true
+	case ResolveReviewResultActionRetryRefill:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ResolvedRouteMarketSide.
 const (
 	ResolvedRouteMarketSideAsk ResolvedRouteMarketSide = "ask"
@@ -788,6 +830,35 @@ type Readiness struct {
 	Phase         string  `json:"phase"`
 }
 
+// ResolveReviewRequest defines model for ResolveReviewRequest.
+type ResolveReviewRequest struct {
+	Action ResolveReviewRequestAction `json:"action"`
+
+	// Confirmed The operator has checked the venue, the exchange and the wallet.
+	Confirmed bool `json:"confirmed"`
+
+	// Note Required for close. Describes how the trade was settled.
+	Note *string `json:"note,omitempty"`
+}
+
+// ResolveReviewRequestAction defines model for ResolveReviewRequest.Action.
+type ResolveReviewRequestAction string
+
+// ResolveReviewResult defines model for ResolveReviewResult.
+type ResolveReviewResult struct {
+	Action              ResolveReviewResultAction `json:"action"`
+	Message             string                    `json:"message"`
+	Operator            string                    `json:"operator"`
+	PreviousStatus      string                    `json:"previous_status"`
+	ReleaseEnqueued     bool                      `json:"release_enqueued"`
+	Status              string                    `json:"status"`
+	TransactionComplete bool                      `json:"transaction_complete"`
+	TransactionId       int                       `json:"transaction_id"`
+}
+
+// ResolveReviewResultAction defines model for ResolveReviewResult.Action.
+type ResolveReviewResultAction string
+
 // ResolvedRoute defines model for ResolvedRoute.
 type ResolvedRoute struct {
 	BtcAmount              float32                 `json:"btc_amount"`
@@ -997,6 +1068,12 @@ type InspectRecoveryParams struct {
 	XDashboardOperator string `json:"X-Dashboard-Operator"`
 }
 
+// ResolveTransactionReviewParams defines parameters for ResolveTransactionReview.
+type ResolveTransactionReviewParams struct {
+	// XDashboardOperator Dashboard login name of the operator, set by dexMonitor.
+	XDashboardOperator string `json:"X-Dashboard-Operator"`
+}
+
 // RecordSettlementParams defines parameters for RecordSettlement.
 type RecordSettlementParams struct {
 	XDashboardOperator string `json:"X-Dashboard-Operator"`
@@ -1082,6 +1159,9 @@ type ConfirmTransactionFiatReceivedJSONRequestBody = ManualFiatConfirmRequest
 
 // PostApiTransactionsIdPoolRefillReconcileJSONRequestBody defines body for PostApiTransactionsIdPoolRefillReconcile for application/json ContentType.
 type PostApiTransactionsIdPoolRefillReconcileJSONRequestBody PostApiTransactionsIdPoolRefillReconcileJSONBody
+
+// ResolveTransactionReviewJSONRequestBody defines body for ResolveTransactionReview for application/json ContentType.
+type ResolveTransactionReviewJSONRequestBody = ResolveReviewRequest
 
 // RecordSettlementJSONRequestBody defines body for RecordSettlement for application/json ContentType.
 type RecordSettlementJSONRequestBody = SettlementInput
@@ -2436,6 +2516,24 @@ type ClientInterface interface {
 	//
 	// Corresponds with GET /api/transactions/{id}/recovery (the `InspectRecovery` operationId).
 	InspectRecovery(ctx context.Context, id int, params *InspectRecoveryParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ResolveTransactionReviewWithBody Resume, retry or close a trade parked for review
+	//
+	// Operator decision about a trade on which all workers have stopped. resume_release hands a paid trade back to the release worker. retry_refill hands a pool refill that bought nothing back to the refill worker; it is refused unless the exchange agrees that nothing was bought, or reports a complete fill to continue with. close ends a trade that was settled by hand and frees its reservations; it is refused while a futures position or an unfinished swap remains. No action moves funds itself.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /api/transactions/{id}/resolve-review (the `ResolveTransactionReview` operationId).
+	ResolveTransactionReviewWithBody(ctx context.Context, id int, params *ResolveTransactionReviewParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ResolveTransactionReview Resume, retry or close a trade parked for review
+	//
+	// Operator decision about a trade on which all workers have stopped. resume_release hands a paid trade back to the release worker. retry_refill hands a pool refill that bought nothing back to the refill worker; it is refused unless the exchange agrees that nothing was bought, or reports a complete fill to continue with. close ends a trade that was settled by hand and frees its reservations; it is refused while a futures position or an unfinished swap remains. No action moves funds itself.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /api/transactions/{id}/resolve-review (the `ResolveTransactionReview` operationId).
+	ResolveTransactionReview(ctx context.Context, id int, params *ResolveTransactionReviewParams, body ResolveTransactionReviewJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// RecordSettlementWithBody Record a completed trade from reconciled statements
 	//
@@ -3948,6 +4046,44 @@ func (c *Client) PostApiTransactionsIdPoolRefillReconcile(ctx context.Context, i
 // Corresponds with GET /api/transactions/{id}/recovery (the `InspectRecovery` operationId).
 func (c *Client) InspectRecovery(ctx context.Context, id int, params *InspectRecoveryParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewInspectRecoveryRequest(c.Server, id, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ResolveTransactionReviewWithBody Resume, retry or close a trade parked for review
+//
+// Operator decision about a trade on which all workers have stopped. resume_release hands a paid trade back to the release worker. retry_refill hands a pool refill that bought nothing back to the refill worker; it is refused unless the exchange agrees that nothing was bought, or reports a complete fill to continue with. close ends a trade that was settled by hand and frees its reservations; it is refused while a futures position or an unfinished swap remains. No action moves funds itself.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /api/transactions/{id}/resolve-review (the `ResolveTransactionReview` operationId).
+func (c *Client) ResolveTransactionReviewWithBody(ctx context.Context, id int, params *ResolveTransactionReviewParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewResolveTransactionReviewRequestWithBody(c.Server, id, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ResolveTransactionReview Resume, retry or close a trade parked for review
+//
+// Operator decision about a trade on which all workers have stopped. resume_release hands a paid trade back to the release worker. retry_refill hands a pool refill that bought nothing back to the refill worker; it is refused unless the exchange agrees that nothing was bought, or reports a complete fill to continue with. close ends a trade that was settled by hand and frees its reservations; it is refused while a futures position or an unfinished swap remains. No action moves funds itself.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /api/transactions/{id}/resolve-review (the `ResolveTransactionReview` operationId).
+func (c *Client) ResolveTransactionReview(ctx context.Context, id int, params *ResolveTransactionReviewParams, body ResolveTransactionReviewJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewResolveTransactionReviewRequest(c.Server, id, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -6267,6 +6403,66 @@ func NewInspectRecoveryRequest(server string, id int, params *InspectRecoveryPar
 	return req, nil
 }
 
+// NewResolveTransactionReviewRequest calls the generic ResolveTransactionReview builder with application/json body
+func NewResolveTransactionReviewRequest(server string, id int, params *ResolveTransactionReviewParams, body ResolveTransactionReviewJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewResolveTransactionReviewRequestWithBody(server, id, params, "application/json", bodyReader)
+}
+
+// NewResolveTransactionReviewRequestWithBody constructs an http.Request for the ResolveTransactionReview method, with any body, and a specified content type
+func NewResolveTransactionReviewRequestWithBody(server string, id int, params *ResolveTransactionReviewParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "integer", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/api/transactions/" + pathParam0 + "/resolve-review"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "X-Dashboard-Operator", params.XDashboardOperator, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("X-Dashboard-Operator", headerParam0)
+
+	}
+
+	return req, nil
+}
+
 // NewRecordSettlementRequest calls the generic RecordSettlement builder with application/json body
 func NewRecordSettlementRequest(server string, id int, params *RecordSettlementParams, body RecordSettlementJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -7102,6 +7298,24 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with GET /api/transactions/{id}/recovery (the `InspectRecovery` operationId).
 	InspectRecoveryWithResponse(ctx context.Context, id int, params *InspectRecoveryParams, reqEditors ...RequestEditorFn) (*InspectRecoveryResponse, error)
+
+	// ResolveTransactionReviewWithBodyWithResponse Resume, retry or close a trade parked for review
+	//
+	// Operator decision about a trade on which all workers have stopped. resume_release hands a paid trade back to the release worker. retry_refill hands a pool refill that bought nothing back to the refill worker; it is refused unless the exchange agrees that nothing was bought, or reports a complete fill to continue with. close ends a trade that was settled by hand and frees its reservations; it is refused while a futures position or an unfinished swap remains. No action moves funds itself.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/transactions/{id}/resolve-review (the `ResolveTransactionReview` operationId).
+	ResolveTransactionReviewWithBodyWithResponse(ctx context.Context, id int, params *ResolveTransactionReviewParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ResolveTransactionReviewResponse, error)
+
+	// ResolveTransactionReviewWithResponse Resume, retry or close a trade parked for review
+	//
+	// Operator decision about a trade on which all workers have stopped. resume_release hands a paid trade back to the release worker. retry_refill hands a pool refill that bought nothing back to the refill worker; it is refused unless the exchange agrees that nothing was bought, or reports a complete fill to continue with. close ends a trade that was settled by hand and frees its reservations; it is refused while a futures position or an unfinished swap remains. No action moves funds itself.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /api/transactions/{id}/resolve-review (the `ResolveTransactionReview` operationId).
+	ResolveTransactionReviewWithResponse(ctx context.Context, id int, params *ResolveTransactionReviewParams, body ResolveTransactionReviewJSONRequestBody, reqEditors ...RequestEditorFn) (*ResolveTransactionReviewResponse, error)
 
 	// RecordSettlementWithBodyWithResponse Record a completed trade from reconciled statements
 	//
@@ -10432,6 +10646,75 @@ func (r InspectRecoveryResponse) ContentType() string {
 	return ""
 }
 
+type ResolveTransactionReviewResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *ResolveReviewResult
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON503 the response for an HTTP 503 `application/json` response
+	JSON503 *Unavailable
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ResolveTransactionReviewResponse) GetJSON200() *ResolveReviewResult {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ResolveTransactionReviewResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ResolveTransactionReviewResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ResolveTransactionReviewResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON503 returns the response for an HTTP 503 `application/json` response
+func (r ResolveTransactionReviewResponse) GetJSON503() *Unavailable {
+	return r.JSON503
+}
+
+// GetBody returns the raw response body bytes
+func (r ResolveTransactionReviewResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ResolveTransactionReviewResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ResolveTransactionReviewResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ResolveTransactionReviewResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type RecordSettlementResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -11840,6 +12123,36 @@ func (c *ClientWithResponses) InspectRecoveryWithResponse(ctx context.Context, i
 		return nil, err
 	}
 	return ParseInspectRecoveryResponse(rsp)
+}
+
+// ResolveTransactionReviewWithBodyWithResponse Resume, retry or close a trade parked for review
+//
+// Operator decision about a trade on which all workers have stopped. resume_release hands a paid trade back to the release worker. retry_refill hands a pool refill that bought nothing back to the refill worker; it is refused unless the exchange agrees that nothing was bought, or reports a complete fill to continue with. close ends a trade that was settled by hand and frees its reservations; it is refused while a futures position or an unfinished swap remains. No action moves funds itself.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/transactions/{id}/resolve-review (the `ResolveTransactionReview` operationId).
+func (c *ClientWithResponses) ResolveTransactionReviewWithBodyWithResponse(ctx context.Context, id int, params *ResolveTransactionReviewParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ResolveTransactionReviewResponse, error) {
+	rsp, err := c.ResolveTransactionReviewWithBody(ctx, id, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseResolveTransactionReviewResponse(rsp)
+}
+
+// ResolveTransactionReviewWithResponse Resume, retry or close a trade parked for review
+//
+// Operator decision about a trade on which all workers have stopped. resume_release hands a paid trade back to the release worker. retry_refill hands a pool refill that bought nothing back to the refill worker; it is refused unless the exchange agrees that nothing was bought, or reports a complete fill to continue with. close ends a trade that was settled by hand and frees its reservations; it is refused while a futures position or an unfinished swap remains. No action moves funds itself.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /api/transactions/{id}/resolve-review (the `ResolveTransactionReview` operationId).
+func (c *ClientWithResponses) ResolveTransactionReviewWithResponse(ctx context.Context, id int, params *ResolveTransactionReviewParams, body ResolveTransactionReviewJSONRequestBody, reqEditors ...RequestEditorFn) (*ResolveTransactionReviewResponse, error) {
+	rsp, err := c.ResolveTransactionReview(ctx, id, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseResolveTransactionReviewResponse(rsp)
 }
 
 // RecordSettlementWithBodyWithResponse Record a completed trade from reconciled statements
@@ -14361,6 +14674,60 @@ func ParseInspectRecoveryResponse(rsp *http.Response) (*InspectRecoveryResponse,
 			return nil, err
 		}
 		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest Unavailable
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseResolveTransactionReviewResponse parses an HTTP response from a ResolveTransactionReviewWithResponse call
+func ParseResolveTransactionReviewResponse(rsp *http.Response) (*ResolveTransactionReviewResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ResolveTransactionReviewResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest ResolveReviewResult
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
 		var dest Conflict

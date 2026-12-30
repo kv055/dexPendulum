@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"commons/offerprice"
 )
 
 // peachRetryDelay is the wait before the single retry of a Peach page that
@@ -107,6 +111,15 @@ func sweepPeachBook(ctx context.Context, client *http.Client, baseURL, direction
 	if !complete && !failed {
 		fmt.Printf("[PeachBitcoin] pagination incomplete after %d pages\n", peachSearchMaxPages)
 	}
+	// Offers that arrive but cannot be read in any currency mean Peach changed
+	// the format (e.g. renamed a field), not that the book is empty. Fail, so
+	// the run does not confirm every live offer of this side as closed. This
+	// looks at the whole book: one odd offer alone on a page is harmless.
+	if complete && len(all) > 0 && !slices.ContainsFunc(all, func(o peachOffer) bool { return peachOfferReadable(o, direction) }) {
+		slog.ErrorContext(ctx, "peach book unreadable: no offer has the expected fields",
+			"exchange", "peachbitcoin", "direction", direction, "offers", len(all))
+		all, complete = nil, false
+	}
 	slog.InfoContext(ctx, "peach book download",
 		"exchange", "peachbitcoin",
 		"direction", direction,
@@ -115,6 +128,17 @@ func sweepPeachBook(ctx context.Context, client *http.Client, baseURL, direction
 		"complete", complete,
 		"duration_ms", time.Since(started).Milliseconds())
 	return all, complete
+}
+
+// peachOfferReadable reports whether the offer maps to a quote in at least one
+// of its currencies.
+func peachOfferReadable(o peachOffer, direction string) bool {
+	for currency := range o.Prices {
+		if _, ok := mapPeachOfferCurrency(o, direction, currency); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // fetchPeachPageWithRetry fetches one page and retries it once, after
@@ -137,19 +161,29 @@ func fetchPeachPageWithRetry(ctx context.Context, client *http.Client, baseURL, 
 // error, a failed body read and an HTTP 5xx answer; a 4xx answer or a body
 // that does not parse would fail again unchanged.
 func fetchPeachPage(ctx context.Context, client *http.Client, baseURL, direction string, page int) (pr peachSearchResponse, retryable bool, err error) {
-	reqURL := fmt.Sprintf("%s/v1/offer/search?page=%d&size=%d&sortBy=lowestPremium",
-		strings.TrimRight(baseURL, "/"), page, peachSearchPageSize)
-	body, err := json.Marshal(map[string]any{"type": direction})
-	if err != nil {
-		fmt.Printf("[PeachBitcoin] marshal error: %v\n", err)
-		return pr, false, err
+	base := strings.TrimRight(baseURL, "/")
+	var body io.Reader
+	var method, reqURL string
+	if direction == "bid" {
+		// The legacy POST book contains unpriced indications of interest.
+		// Peach Web uses this public v069-backed book with explicit bounds.
+		method = http.MethodGet
+		reqURL = fmt.Sprintf("%s/v1/offer/search/buy?page=%d&size=%d&minPremium=-1000&maxPremium=1000", base, page, peachSearchPageSize)
+	} else if direction == "ask" {
+		method = http.MethodPost
+		reqURL = fmt.Sprintf("%s/v1/offer/search?page=%d&size=%d&sortBy=lowestPremium", base, page, peachSearchPageSize)
+		body = strings.NewReader(`{"type":"ask"}`)
+	} else {
+		return pr, false, fmt.Errorf("unknown Peach direction %q", direction)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, body)
 	if err != nil {
 		fmt.Printf("[PeachBitcoin] Request error: %v\n", err)
 		return pr, false, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Printf("[PeachBitcoin] Error: %v\n", err)
@@ -165,9 +199,52 @@ func fetchPeachPage(ctx context.Context, client *http.Client, baseURL, direction
 		fmt.Printf("[PeachBitcoin] HTTP %d: %s\n", resp.StatusCode, string(respBody))
 		return pr, resp.StatusCode >= http.StatusInternalServerError, fmt.Errorf("peach search: HTTP %d", resp.StatusCode)
 	}
+	if direction == "bid" {
+		pr, retryable, err = decodePeachBidPage(respBody)
+		if err != nil {
+			fmt.Printf("[PeachBitcoin] Bid parse error: %v\n", err)
+		}
+		return pr, retryable, err
+	}
 	if err := json.Unmarshal(respBody, &pr); err != nil {
 		fmt.Printf("[PeachBitcoin] Parse error: %v — body: %s\n", err, string(respBody))
 		return pr, false, err
 	}
 	return pr, false, nil
+}
+
+// The priced book uses numeric IDs, unlike the string IDs of legacy asks.
+// Decode the ID separately and keep the original pagination metadata.
+func decodePeachBidPage(body []byte) (peachSearchResponse, bool, error) {
+	var page struct {
+		Offers []struct {
+			peachOffer
+			ID     int64  `json:"id"`
+			Type   string `json:"type"`
+			UserID string `json:"userId"`
+		} `json:"offers"`
+		Total     int  `json:"total"`
+		Remaining *int `json:"remaining"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil {
+		return peachSearchResponse{}, false, err
+	}
+	if page.Offers == nil || page.Remaining == nil || *page.Remaining < 0 {
+		return peachSearchResponse{}, false, fmt.Errorf("invalid Peach bid page")
+	}
+	result := peachSearchResponse{Total: page.Total, Remaining: *page.Remaining}
+	for _, bid := range page.Offers {
+		// Without a valid ID and type the ID stays empty and the mapper skips
+		// the offer. It is kept so sweepPeachBook can tell an unreadable book
+		// from an empty one.
+		o := bid.peachOffer
+		if bid.ID > 0 && bid.Type == "bid" {
+			o.ID = fmt.Sprintf("%s%d", offerprice.PeachBidPrefix, bid.ID)
+		}
+		if o.User.ID == "" {
+			o.User.ID = bid.UserID
+		}
+		result.Offers = append(result.Offers, o)
+	}
+	return result, false, nil
 }

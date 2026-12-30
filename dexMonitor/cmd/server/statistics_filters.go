@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 
+	"commons/offerprice"
 	"dexmonitor/internal/pastorders"
 )
 
@@ -68,6 +69,10 @@ func computeStatisticsOfferMetrics(
 	maxFiatLimitEUR float64,
 ) statisticsOfferMetrics {
 	var metrics statisticsOfferMetrics
+	// Even historical averages for these offers only reflect the market feed.
+	if offerprice.IsPlaceholder(offerString(offer, "exchange"), offerString(offer, "direction"), offerString(offer, "offer_id")) {
+		return metrics
+	}
 	raw, ok := statisticsRawPremium(offer, liveLifecycle)
 	if ok {
 		metrics.rawPremium = raw

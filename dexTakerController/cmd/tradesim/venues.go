@@ -122,6 +122,14 @@ func (v *venue) buy(amount float64, p pretrade.Params) (*cexaccount.SpotOrderRes
 	if err := v.CheckSpotSize(amount); err != nil {
 		return nil, err
 	}
+	if (v.fault == "spot-no-fill" || v.fault == "refill-no-fill") && v.Calls.Buy == 1 {
+		v.event("Kraken closed the price-limited order without a fill")
+		return &cexaccount.SpotOrderResult{
+			Provider: p.Provider, Pair: "BTCEUR", Side: "buy", RequestedBTC: amount, OrderID: v.offer + "-empty",
+			Status: "canceled", SubmittedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			Execution: &cexaccount.ExecutionDetail{OrderStatus: "canceled"},
+		}, nil
+	}
 	requested := amount
 	status := "filled"
 	if v.fault == "partial-fill" {

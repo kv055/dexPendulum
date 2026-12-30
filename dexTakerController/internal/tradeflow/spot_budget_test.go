@@ -127,7 +127,7 @@ func TestBinanceSimulationHedgelessRefill(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = tf.startRefill(ctx, tx.ID, o, pretrade.Params{Provider: "binance", FiatCurrency: "EUR", RequiredCapital: 1000}, "bc1qtest", .01003, 1)
+	_, _, err = tf.startRefill(ctx, tx.ID, o, pretrade.Params{Provider: "binance", FiatCurrency: "EUR", RequiredCapital: 1000}, "bc1qtest", .01003)
 	if err == nil || !strings.Contains(err.Error(), "approved price limit") || svc.spots.Load()+svc.withdrawals.Load() != 0 {
 		t.Fatalf("recovered refill crossed budget: %v", err)
 	}

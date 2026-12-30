@@ -53,8 +53,9 @@ func (s *simulation) reconcile(tx *db.Transaction, q *db.ExecutionQuote) *audit 
 		relay.AmountSat == tradesim.PrincipalSat+v.deposit() && relay.FeeSat == tradesim.NetworkSat &&
 		relay.DepositAddress == escrowAddress, "Escrow receipt matches funded output")
 	type order struct {
-		Spot       *cexaccount.SpotOrderResult
-		Withdrawal *tradeflow.WithdrawalResult
+		NothingBought string `json:"nothing_bought"`
+		Spot          *cexaccount.SpotOrderResult
+		Withdrawal    *tradeflow.WithdrawalResult
 	}
 	var trade order
 	if v.full() {
@@ -71,10 +72,16 @@ func (s *simulation) reconcile(tx *db.Transaction, q *db.ExecutionQuote) *audit 
 			} `json:"security_deposit_return"`
 		}
 		err = json.Unmarshal(tx.BTCPoolRefillDetails, &refill)
-		if len(refill.Attempts) == 1 {
-			trade = refill.Attempts[0]
+		var filled []order
+		for _, attempt := range refill.Attempts {
+			if attempt.NothingBought == "" {
+				filled = append(filled, attempt)
+			}
 		}
-		a.check(err == nil && len(refill.Attempts) == 1 && tx.BTCPoolRefillStatus == "restored" &&
+		if len(filled) == 1 {
+			trade = filled[0]
+		}
+		a.check(err == nil && len(filled) == 1 && len(refill.Attempts) == v.Calls.Buy && tx.BTCPoolRefillStatus == "restored" &&
 			sats(tx.BTCPoolTargetBTC) == initialPool, "One replacement purchase and a restored refill")
 		if v.deposit() > 0 {
 			a.check(refill.Return != nil && refill.Return.Status == "returned" && refill.Return.TxID == v.txid(4) &&

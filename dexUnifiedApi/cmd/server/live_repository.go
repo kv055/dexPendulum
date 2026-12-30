@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"commons/offerprice"
 	dbutil "dexunifiedapi/db"
 )
 
@@ -114,6 +115,11 @@ func (r liveOfferRepository) Load(ctx context.Context) ([]LiveOffer, error) {
 			&o.ProtocolVersion,
 		); err != nil {
 			return nil, fmt.Errorf("scan live offer: %w", err)
+		}
+		// During rollout, legacy bids can still be live until the first complete
+		// priced book replaces them. Never route a market-price placeholder.
+		if offerprice.IsPlaceholder(o.Exchange, o.Direction, derefStringOrEmpty(o.OfferID)) {
+			continue
 		}
 		if refPrice.Valid {
 			o.ReferencePrice = refPrice.Float64

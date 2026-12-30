@@ -1237,6 +1237,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/taker-controller/transactions/{id}/resolve-review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume, retry or close a trade parked for review
+         * @description Operator decision about a trade on which all workers have stopped. resume_release hands a paid trade back to the release worker. retry_refill hands a pool refill that bought nothing back to the refill worker; it is refused unless the exchange agrees that nothing was bought, or reports a complete fill to continue with. close ends a trade that was settled by hand and frees its reservations; it is refused while a futures position or an unfinished swap remains. No action moves funds itself.
+         */
+        post: operations["proxyResolveTransactionReview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/taker-controller/transactions/{id}/confirm-fiat-received": {
         parameters: {
             query?: never;
@@ -2245,6 +2265,25 @@ export interface components {
             transaction_id: number;
             status: string;
             observations: string[];
+        };
+        ResolveReviewRequest: {
+            /** @enum {string} */
+            action: "resume_release" | "retry_refill" | "close";
+            /** @description The operator has checked the venue, the exchange and the wallet. */
+            confirmed: boolean;
+            /** @description Required for close. Describes how the trade was settled. */
+            note?: string;
+        };
+        ResolveReviewResult: {
+            transaction_id: number;
+            /** @enum {string} */
+            action: "resume_release" | "retry_refill" | "close";
+            previous_status: string;
+            status: string;
+            transaction_complete: boolean;
+            release_enqueued: boolean;
+            operator: string;
+            message: string;
         };
         ManualFiatConfirmRequest: {
             note?: string;
@@ -5018,6 +5057,36 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    proxyResolveTransactionReview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResolveReviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Decision recorded */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResolveReviewResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             503: components["responses"]["Unavailable"];
         };

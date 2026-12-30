@@ -249,6 +249,37 @@ func TestQueuedRoboSatsRejectsStaleOrMismatchedQuote(t *testing.T) {
 	}
 }
 
+// The release worker parks a paid trade while its RoboSats job is still running.
+// The runner must not replace that reason with its own generic one.
+func TestRunningRoboSatsJobKeepsTheReleaseWorkersReason(t *testing.T) {
+	for name, tc := range map[string]struct {
+		arrival    json.RawMessage
+		wantReason string
+	}{
+		"fiat arrived":    {json.RawMessage(`{"bank":"kraken"}`), "release refused: order in dispute"},
+		"no fiat arrival": {nil, "worker stopped before preparation completed; inspect before restarting"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _ := queuedRoboSats(t, persistOrder())
+			r.job.State = "running"
+			if err := mutateRow(r, r.job.TransactionID, func(tx *db.Transaction) {
+				tx.DexFiatArrival = tc.arrival
+				tx.SetStatus(db.StatusTransactionNeedsReview, "release refused: order in dispute")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tf := New(happyFake(), r).WithHedgelessExecution(&fakeHedgelessDEX{}, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
+			if err := tf.runRoboSatsJob(context.Background(), r, r.job); err != nil {
+				t.Fatal(err)
+			}
+			tx := r.only(t)
+			if r.job.State != "needs_review" || r.job.LastError != tc.wantReason || tx.StatusReason == nil || *tx.StatusReason != tc.wantReason {
+				t.Fatalf("job=%s %q reason=%v, want %q", r.job.State, r.job.LastError, tx.StatusReason, tc.wantReason)
+			}
+		})
+	}
+}
+
 type slowRoboPreflight struct{ *fakeHedgelessDEX }
 
 func (d slowRoboPreflight) CheckRoboSats(context.Context, dexaccount.OfferInput) error {
@@ -282,13 +313,13 @@ func TestQueuedRoboSatsExpiresDuringPreflight(t *testing.T) {
 }
 
 func TestRoboSatsAdmissionRetiresOnlyBeforeSubmission(t *testing.T) {
-	for _, cause := range []error{cexaccount.ErrSpotNotSubmitted, context.DeadlineExceeded} {
+	for _, cause := range []error{cexaccount.ErrSpotNotSubmitted, cexaccount.ErrSpotNotFilled, context.DeadlineExceeded} {
 		r, _ := queuedRoboSats(t, persistOrder())
 		svc := happyFake()
 		svc.spotErr = cause
 		tf := New(svc, r).WithHedgelessExecution(&fakeHedgelessDEX{}, &fakeHedgelessWallet{}).WithRoboSats(&robosats.Coordinator{Store: r}, true, nil, nil)
 		err := tf.runRoboSatsJob(context.Background(), r, r.job)
-		unused := cause == cexaccount.ErrSpotNotSubmitted
+		unused := errors.Is(cause, cexaccount.ErrNothingBought)
 		if svc.spotCallCount != 1 || (r.job.State == "done") != unused || r.only(t).TransactionComplete != unused || svc.hedgeCallCount+svc.withdrawCallCount != 0 {
 			t.Fatalf("cause=%v state=%s err=%v complete=%t", cause, r.job.State, err, r.only(t).TransactionComplete)
 		}

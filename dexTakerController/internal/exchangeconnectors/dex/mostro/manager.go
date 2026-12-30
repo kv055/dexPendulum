@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"commons/credentialcrypto"
+	"dexTakerController/internal/releaseerr"
 	"github.com/google/uuid"
 	"github.com/nbd-wtf/go-nostr"
 )
@@ -317,10 +318,13 @@ func latest(events []nostr.Event, kind int, author, d string) *nostr.Event {
 	}
 	return out
 }
-func (m *Manager) run(ctx context.Context, s *Session, action string) error {
-	identity, trade, err := s.keys()
+
+// openSession connects to the relays and applies every message the trade already
+// received. It publishes nothing.
+func (m *Manager) openSession(ctx context.Context, s *Session) (conn Connection, identity, trade string, err error) {
+	identity, trade, err = s.keys()
 	if err != nil {
-		return err
+		return nil, "", "", err
 	}
 	since := nostr.Timestamp(s.CreatedAt.Add(-48 * time.Hour).Unix())
 	kind := 14
@@ -331,17 +335,30 @@ func (m *Manager) run(ctx context.Context, s *Session, action string) error {
 	if kind == 14 {
 		filter.Authors = []string{s.Request.Node}
 	}
-	conn, err := m.transport().Open(ctx, filter)
+	conn, err = m.transport().Open(ctx, filter)
 	if err != nil {
+		return nil, "", "", err
+	}
+	if err = m.replay(ctx, s, trade, conn.History()); err == nil {
+		err = m.drain(ctx, s, trade, conn)
+	}
+	if err != nil {
+		conn.Close()
+		return nil, "", "", err
+	}
+	return conn, identity, trade, nil
+}
+
+func (m *Manager) run(ctx context.Context, s *Session, action string) error {
+	conn, identity, trade, err := m.openSession(ctx, s)
+	if err != nil {
+		if action == "release" {
+			// The release message is only created further down.
+			err = releaseerr.MarkNotSent(err)
+		}
 		return err
 	}
 	defer conn.Close()
-	if err := m.replay(ctx, s, trade, conn.History()); err != nil {
-		return err
-	}
-	if err := m.drain(ctx, s, trade, conn); err != nil {
-		return err
-	}
 	if s.Released {
 		return m.confirmSettlement(ctx, s)
 	}
@@ -637,27 +654,27 @@ func (m *Manager) payRequested(ctx context.Context, s *Session, beforePayment fu
 }
 func (m *Manager) Release(ctx context.Context, requestID uint64, orderID string) error {
 	if m == nil || m.Store == nil || m.Wallet == nil {
-		return fmt.Errorf("mostro: recovery dependencies are not configured")
+		return releaseerr.MarkNotSent(fmt.Errorf("mostro: recovery dependencies are not configured"))
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	unlock, err := m.Store.LockMostro(ctx, requestID)
 	if err != nil {
-		return err
+		return releaseerr.MarkNotSent(err)
 	}
 	defer unlock()
 	s, err := m.Store.LoadMostroSession(ctx, requestID)
 	if err != nil {
-		return err
+		return releaseerr.MarkNotSent(err)
 	}
 	if s == nil || (s.Request.OrderID != orderID && s.TradeRef() != orderID) {
-		return fmt.Errorf("mostro: release session does not match transaction")
+		return releaseerr.Refusef("mostro: release session does not match transaction")
 	}
 	if err := m.Store.AuthorizeMostroRelease(ctx, requestID); err != nil {
-		return err
+		return releaseerr.MarkNotSent(err)
 	}
 	if !s.Funded || s.State == "needs_review" {
-		return fmt.Errorf("mostro: session is not releasable")
+		return releaseerr.Refusef("mostro: session is not releasable")
 	}
 	return m.run(ctx, s, "release")
 }

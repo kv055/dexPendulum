@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"commons/offerprice"
 	"dexmonitor/internal/pastorders"
 )
 
@@ -150,6 +151,7 @@ type statisticsContext struct {
 const statisticsOffersQuery = `
 SELECT
 	id,
+	offer_id,
 	exchange,
 	direction,
 	price,
@@ -340,7 +342,7 @@ func loadStatisticsContextForParams(p dashboardAnalyticsParams) (statisticsConte
 		refPrice := offerRefPrice(o)
 		priceDiff := computeDirectionalPremiumPct(direction, price, refPrice)
 		var priceDiffPtr *float64
-		if refPrice > 0 {
+		if refPrice > 0 && !offerprice.IsPlaceholder(offerString(o, "exchange"), direction, offerString(o, "offer_id")) {
 			priceDiffPtr = &priceDiff
 		}
 		generalOffers = append(generalOffers, pastorders.Offer{

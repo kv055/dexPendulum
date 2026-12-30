@@ -103,10 +103,13 @@ CI) checks this against `main`, plus unique uids/titles, known datasource uids, 
 ### Alerts
 
 Provisioned in [grafana/provisioning/alerting/](grafana/provisioning/alerting/), folder
-*DEX Alerts*: bisq/bisq2 down, LND unsynced, snapshot stale, scrape target down, price
-feed stale, disk full forecast / disk low, host memory below 5% available, and Grafana
-provisioning failing. The memory rule exists because bisq's Java heap was raised to 3000m
-(`BISQ_HEAP_MAX`, ~3.3 GB container usage), leaving the 7.75 GB host with roughly 1 GB spare.
+*DEX Alerts*: bisq/bisq2 down, venue order book empty, LND unsynced, snapshot stale,
+scrape target down, price feed stale, disk full forecast / disk low, host memory below 5%
+available, and Grafana provisioning failing. The memory rule exists because bisq's Java
+heap was raised to 3000m (`BISQ_HEAP_MAX`, ~3.3 GB container usage), leaving the 7.75 GB
+host with roughly 1 GB spare. The empty-book rule fires when any venue side
+(exchange + ask/bid) has zero live offers for an hour — the backstop for per-side feed
+breakage such as Peach bids failing while asks succeed.
 
 Every alert is sent to Telegram ([notifications.yml](grafana/provisioning/alerting/notifications.yml)):
 the `Telegram` contact point uses `GRAFANA_TELEGRAM_BOT_TOKEN` / `GRAFANA_TELEGRAM_CHAT_ID`

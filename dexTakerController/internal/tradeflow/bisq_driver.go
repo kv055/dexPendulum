@@ -790,6 +790,9 @@ func (d *ProductionBisqStepDriver) spotBuyStep(order Order, pre bisqPreTradeRece
 	}
 	clientOrderID := spotClientOrderID(order.TransactionID)
 	finalizeSpot := func(ctx context.Context, spot *cexaccount.SpotOrderResult) (json.RawMessage, error) {
+		if err := spot.Unfilled(); err != nil {
+			return nil, err
+		}
 		if !terminalSpotFill(spot, pre.SpotAmountBTC) {
 			return nil, fmt.Errorf("spot order on %s has no confirmed final fill matching %.8f BTC", order.Provider, pre.SpotAmountBTC)
 		}
@@ -1314,11 +1317,15 @@ func (d *ProductionBisqStepDriver) hedgelessRefillStep(order Order, pre bisqPreT
 				TradeMode:            order.TradeMode,
 				QuotedReferencePrice: quotedReferencePrice(order),
 			}
-			spot, wd, err := d.TF.startRefill(ctx, order.TransactionID, order, preParams, pre.LNDWithdrawAddress, pre.PlannedBuyBTC, 1)
+			spot, wd, err := d.TF.startRefill(ctx, order.TransactionID, order, preParams, pre.LNDWithdrawAddress, pre.PlannedBuyBTC)
 			if err != nil {
 				// Never block FinishBisqRun / StatusDexPositionTaken for a live
 				// funded Bisq trade: isolate the refill failure to BTCPoolRefillStatus.
-				return parkRefillOnly(err)
+				// The refill worker continues from the saved state or parks it.
+				status := d.TF.refillStatus(order.TransactionID)
+				slog.Error("bisq: hedgeless pool refill did not finish after Bisq take; keeping live Bisq trade active",
+					"transaction_id", order.TransactionID, "provider", order.Provider, "refill_status", status, "err", err)
+				return json.Marshal(bisqRefillReceipt{Status: status, Error: err.Error()})
 			}
 			rec := bisqRefillReceipt{Status: refillWithdrawalInitiated}
 			if spot != nil {
@@ -1335,9 +1342,13 @@ func (d *ProductionBisqStepDriver) hedgelessRefillStep(order Order, pre bisqPreT
 				return nil, err
 			}
 			switch tx.BTCPoolRefillStatus {
-			case refillWithdrawalInitiated, refillAwaitingDeposit, refillRestored, refillNeedsReview:
+			case refillSpotBuyPending, refillSpotBought, refillWithdrawalInitiated, refillAwaitingDeposit, refillRestored, refillNeedsReview:
+				// The refill worker continues from the recorded attempt.
 				return json.Marshal(bisqRefillReceipt{Status: tx.BTCPoolRefillStatus})
 			default:
+				if len(decodeRefillDetails(tx.BTCPoolRefillDetails).Attempts) > 0 {
+					return json.Marshal(bisqRefillReceipt{Status: tx.BTCPoolRefillStatus})
+				}
 				return parkRefillOnly(fmt.Errorf("hedgeless refill interrupted in state %q; reconcile replacement buy/withdrawal manually", tx.BTCPoolRefillStatus))
 			}
 		},
