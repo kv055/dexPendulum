@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"commons/offerprice"
 	"commons/peach"
 	"dexTakerController/internal/releaseerr"
 )
@@ -79,7 +80,7 @@ func (t *Taker) takePeach(ctx context.Context, in OfferInput) (*TakeResult, erro
 		return nil, fmt.Errorf("peach: return address source is not configured")
 	}
 
-	offerID := strings.TrimSpace(in.OfferID)
+	offerID := strings.TrimPrefix(strings.TrimSpace(in.OfferID), offerprice.PeachBidPrefix)
 	buyOfferID, err := peach.ParseNumericOfferID(offerID)
 	if err != nil {
 		return nil, err
@@ -309,7 +310,7 @@ func (t *Taker) pollPeachDeposit(ctx context.Context, execution map[string]any) 
 	if err != nil {
 		return "", "", err
 	}
-	offerID := StringField(execution, "offer_id")
+	offerID := strings.TrimPrefix(StringField(execution, "offer_id"), offerprice.PeachBidPrefix)
 	if offerID == "" {
 		return "", "", fmt.Errorf("peach: offer_id missing from execution")
 	}

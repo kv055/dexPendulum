@@ -124,7 +124,14 @@ aggregate over `order_lifecycle` for the offer:
 
 The function uses the overall average premium only for cleanup. If it falls
 below `deleteBelowPremiumPct`, the closed offer is deleted as non-premium noise.
-If no lifecycle rows exist, the offer is marked `ignored_no_lifecycle`. If
+Legacy Peach bids (pre-v069 listings without the `bid:` offer ID prefix)
+carried market-price placeholders rather than real quotes
+(`offerprice.IsPlaceholder`). Before aggregating, closed analysis marks those
+legacy bids `non_premium` with zero observations and NULL price and premium
+averages so they are neither retried nor treated as quoted offers. Priced
+Peach bids (`bid:<id>` from `GET /v1/offer/search/buy`) are analyzed normally
+from their lifecycle rows. Other offers without lifecycle rows are marked
+`ignored_no_lifecycle`. If
 lifecycle rows exist but none are profitable, the offer is marked `non_premium`
 and keeps only basic historical averages.
 

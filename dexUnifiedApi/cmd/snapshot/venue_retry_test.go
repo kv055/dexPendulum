@@ -203,18 +203,24 @@ type peachTwoPageBook struct {
 func (b *peachTwoPageBook) client() *http.Client {
 	return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		b.calls.Add(1)
+		if req.Method == http.MethodPost {
+			if req.URL.Query().Get("page") == "0" {
+				return jsonResponse(http.StatusOK, `{"offers":[],"remaining":1}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"offers":[],"remaining":0}`), nil
+		}
 		switch req.URL.Query().Get("page") {
 		case "0":
 			if b.hold != nil {
 				<-b.hold
 			}
-			return jsonResponse(http.StatusOK, `{"offers":[{"id":"p-eur","amount":[30000,60000],"meansOfPayment":{"EUR":["sepa"]},"prices":{"EUR":17}}],"remaining":1}`), nil
+			return jsonResponse(http.StatusOK, `{"offers":[{"id":21,"type":"bid","amount":30000,"premium":0,"meansOfPayment":{"EUR":["sepa"]},"prices":{"EUR":17}}],"remaining":1}`), nil
 		default:
 			if b.failPage1.Load() > 0 {
 				b.failPage1.Add(-1)
 				return jsonResponse(http.StatusServiceUnavailable, "<html>"), nil
 			}
-			return jsonResponse(http.StatusOK, `{"offers":[{"id":"p-chf","amount":[30000,60000],"meansOfPayment":{"CHF":["twint"]},"prices":{"CHF":16}}],"remaining":0}`), nil
+			return jsonResponse(http.StatusOK, `{"offers":[{"id":22,"type":"bid","amount":30000,"premium":1,"meansOfPayment":{"CHF":["twint"]},"prices":{"CHF":16}}],"remaining":0}`), nil
 		}
 	})}
 }
@@ -237,11 +243,11 @@ func TestPeachBookCacheDownloadsEachDirectionOnce(t *testing.T) {
 			t.Fatalf("%s result = %+v, want complete", name, r)
 		}
 	}
-	if len(eur.Offers) != 1 || eur.Offers[0].OfferID != "p-eur" {
-		t.Fatalf("EUR offers = %+v, want p-eur", eur.Offers)
+	if len(eur.Offers) != 1 || eur.Offers[0].OfferID != "bid:21" {
+		t.Fatalf("EUR offers = %+v, want bid:21", eur.Offers)
 	}
-	if len(chf.Offers) != 1 || chf.Offers[0].OfferID != "p-chf" {
-		t.Fatalf("CHF offers = %+v, want p-chf", chf.Offers)
+	if len(chf.Offers) != 1 || chf.Offers[0].OfferID != "bid:22" {
+		t.Fatalf("CHF offers = %+v, want bid:22", chf.Offers)
 	}
 	if len(gbp.Offers) != 0 {
 		t.Fatalf("GBP offers = %+v, want none", gbp.Offers)
