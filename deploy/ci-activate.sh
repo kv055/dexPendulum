@@ -179,7 +179,14 @@ if [[ -f "$pid_file" ]]; then
   fi
 fi
 if [[ "$status" != done && "$alive" -eq 0 ]]; then
-  status=dead
+  # The deploy may have written its result and exited between the two checks
+  # above. The result is always written before the exit, so look once more.
+  if [[ -f "$result_file" ]]; then
+    status=done
+    result="$(tr -d '[:space:]' <"$result_file")"
+  else
+    status=dead
+  fi
 fi
 
 bytes=0
