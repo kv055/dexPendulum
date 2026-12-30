@@ -142,6 +142,15 @@ func parkUnconfirmedSpot(store transactionStore, id uint, spot *cexaccount.SpotO
 	})
 }
 
+// retireUnspentRow ends a trade whose spot buy provably bought nothing. Nothing
+// is owed or held, so it needs neither a review nor a settlement statement.
+func retireUnspentRow(store transactionStore, id uint, cause error) error {
+	return mutateRow(store, id, func(tx *db.Transaction) {
+		tx.SetStatus(db.StatusCexTradeflowNeedsReview, cause.Error())
+		tx.TransactionComplete = true
+	})
+}
+
 // recordSpotBuy persists the spot fill immediately after it succeeds.
 func recordSpotBuy(store transactionStore, id uint, spot *cexaccount.SpotOrderResult, filledBTC float64) error {
 	details, err := bundleCexDetails(spot, nil, nil)

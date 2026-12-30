@@ -26,7 +26,7 @@ var failures = []string{
 	"crash-after-fill", "spot-timeout", "partial-fill", "hedge-failed", "hedge-timeout",
 	"withdraw-timeout", "withdraw-unknown", "withdraw-stuck", "offer-gone", "fiat-missing",
 	"release-timeout", "release-unknown", "close-failed", "close-timeout", "deposit-missing",
-	"database-offline", "restart-before-release",
+	"database-offline", "restart-before-release", "spot-no-fill", "refill-no-fill",
 }
 
 // Only the external account snapshot crosses the crash boundary. The fresh
@@ -101,7 +101,11 @@ func (s *simulation) tick(ctx context.Context) error {
 // still own BTC at the venue, in flight, in escrow or as a returning bond.
 func (v *venue) accounted() error {
 	b, r, c := v.Balances, v.Receipts, v.Calls
-	if c.Buy != 1 || c.Open > 1 || c.Withdraw > 1 || c.Take > 1 || c.Fund > 1 || c.Release > 1 || c.Close > 1 || c.Refund > 1 {
+	buys := 1
+	if v.fault == "refill-no-fill" {
+		buys = 2 // The first order closed empty.
+	}
+	if c.Buy != buys || c.Open > 1 || c.Withdraw > 1 || c.Take > 1 || c.Fund > 1 || c.Release > 1 || c.Close > 1 || c.Refund > 1 {
 		return fmt.Errorf("unexpected financial calls %+v", c)
 	}
 	owned := b.SpotSat + b.PendingSat + b.PoolSat + b.ReserveSat + b.EscrowSat + b.DepositSat + b.ReturningSat
@@ -153,7 +157,7 @@ func runFailure(conn *gorm.DB, repo *db.TransactionRepository, fault string) err
 	if fault == "deposit-missing" {
 		mode = tradesim.DepositScenario
 	}
-	if fault == "fiat-missing" {
+	if fault == "fiat-missing" || fault == "refill-no-fill" {
 		mode = pretrade.TradeModeHedgelessDoubleCollateral
 	}
 	s, err := prepare(ctx, repo, mode)
@@ -229,6 +233,47 @@ func (s *simulation) exercise(ctx context.Context, conn *gorm.DB, fault string) 
 			}
 			return s.blocked(ctx, db.StatusCexTradeflowNeedsReview, "", true)
 		}
+	case "spot-no-fill":
+		if err := s.start(ctx); err == nil || !strings.Contains(err.Error(), "returned 409:") {
+			return fmt.Errorf("expected an empty order, got %v", err)
+		}
+		q, err := s.repo.LoadExecutionQuote(ctx, s.Quote.ID)
+		if err != nil {
+			return err
+		}
+		s.ID = q.TransactionID
+		if err := s.tick(ctx); err != nil {
+			return err
+		}
+		tx, err := s.repo.GetTransaction(s.ID)
+		if err != nil {
+			return err
+		}
+		s.Status, s.Complete = tx.Status, tx.TransactionComplete
+		if !s.Complete || v.Calls.Open != 0 || v.Calls.Withdraw != 0 || v.Receipts.PurchasedSat != 0 {
+			return errors.New("an empty order did not end the trade")
+		}
+		unlock, err := s.repo.BeginTrade(ctx, .01)
+		if err != nil {
+			return fmt.Errorf("an empty order still blocks new trades: %w", err)
+		}
+		unlock()
+		return nil
+	case "refill-no-fill":
+		if err := s.start(ctx); err == nil || s.ID == 0 {
+			return fmt.Errorf("expected a trade without a replacement purchase, got %v", err)
+		}
+		if err := s.read(db.StatusDexPositionTaken, "pending"); err != nil {
+			return err
+		}
+		// A restarted worker repeats the purchase that provably bought nothing.
+		_, fresh := connect()
+		s.wire(fresh)
+		s.flow.SimulationRefillTick(ctx)
+		if err := s.read(db.StatusDexPositionTaken, "withdrawal_initiated"); err != nil {
+			return err
+		}
+		s.Next = "confirm"
 	case "withdraw-stuck":
 		if err := s.until(ctx, "confirm"); err != nil {
 			return err

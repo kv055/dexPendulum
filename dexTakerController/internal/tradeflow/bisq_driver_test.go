@@ -473,16 +473,17 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 	chain.err = nil
 	chain.confs = 1
 
-	// Refill fails on Binance -> MUST NOT error out bisqexec; instead isolate to BTCPoolRefillStatus=needs_review!
+	// Refill fails on Binance -> MUST NOT error out bisqexec; instead isolate to BTCPoolRefillStatus,
+	// where the refill worker looks the unclear order up.
 	refillReceipt := runStep(bisqActionRefillPool)
-	if !strings.Contains(string(refillReceipt), `"status":"needs_review"`) {
+	if !strings.Contains(string(refillReceipt), `"status":"spot_buy_pending"`) {
 		t.Fatalf("refill receipt = %s", refillReceipt)
 	}
 	if step, err := tf.NextBisqStep(context.Background(), order, actions); err != nil || step != nil {
 		t.Fatalf("after refill_pool: step=%+v err=%v", step, err)
 	}
 	got, _ := store.GetTransaction(tx.ID)
-	if got.BTCPoolRefillStatus != refillNeedsReview || got.CexBitcoinAmount != 0.01 {
+	if got.BTCPoolRefillStatus != refillSpotBuyPending || got.CexBitcoinAmount != 0.01 {
 		t.Fatalf("hedgeless row after isolated refill error: refill=%q btc=%.8f", got.BTCPoolRefillStatus, got.CexBitcoinAmount)
 	}
 

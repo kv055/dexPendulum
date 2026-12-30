@@ -300,9 +300,9 @@ func (r *TransactionRepository) ParkBisqRun(ctx context.Context, l BisqLease, re
 	return r.parkBisq(ctx, l, reason, false)
 }
 
-// AbortUnsubmittedBisqSpot is called only by the original Perform invocation,
-// never by recovery or on an ambiguous exchange response.
-func (r *TransactionRepository) AbortUnsubmittedBisqSpot(ctx context.Context, l BisqLease, reason string) error {
+// AbortUnspentBisqSpot retires a run whose spot buy provably bought nothing. It
+// is never called on an ambiguous exchange response.
+func (r *TransactionRepository) AbortUnspentBisqSpot(ctx context.Context, l BisqLease, reason string) error {
 	return r.parkBisq(ctx, l, reason, true)
 }
 

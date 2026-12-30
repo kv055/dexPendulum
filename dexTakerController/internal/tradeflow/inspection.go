@@ -59,6 +59,9 @@ func (tf *TradeFlow) InspectRecovery(ctx context.Context, tx *db.Transaction) []
 			}
 		}
 	}
+	if details := decodeRefillDetails(tx.BTCPoolRefillDetails); tx.BTCPoolRefillStatus == refillPending && !details.RetryUntil.IsZero() {
+		add("The refill worker tries the purchase again until %s UTC. Last result. %s", details.RetryUntil.Format("2006-01-02 15:04"), details.LastError)
+	}
 	attempts := append([]db.HedgeAttemptMeta{}, meta.HedgeAttempts...)
 	attempts = append(attempts, meta.HedgeCloseAttempts...)
 	for _, a := range attempts {
@@ -115,6 +118,10 @@ func (tf *TradeFlow) InspectRecovery(ctx context.Context, tx *db.Transaction) []
 			return lines
 		}
 		last := details.Attempts[len(details.Attempts)-1]
+		if last.NothingBought != "" {
+			add("Replacement purchase %d bought nothing. %s", last.Attempt, last.NothingBought)
+			return lines
+		}
 		spotKey = refillSpotClientOrderID(tx.ID, last.Attempt)
 		withdrawalKey = fmt.Sprintf("pool-refill-%d-%d", tx.ID, last.Attempt)
 		spot, wd, target = last.Spot, last.Withdrawal, details.LNDAddress

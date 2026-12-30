@@ -3,7 +3,7 @@ import { apiFetch, errorMessage } from '../api/client';
 import { confirmFiatReceived } from '../utils/api';
 import { useTimezone } from '../hooks/useTimezone';
 import { formatDateTimeParts } from '../utils/formatters';
-import { RecordSettlement, RecoveryCheck } from './TradeReconciliation';
+import { RecordSettlement, RecoveryCheck, ResolveReview } from './TradeReconciliation';
 import { LoadingSpinner } from './LoadingSpinner';
 
 interface MmTransaction {
@@ -74,6 +74,26 @@ function canConfirmFiat(entry: Pick<MmTransaction, 'status' | 'direction' | 'tra
   return entry.status === 'DexPositionTaken'
     && !entry.transaction_complete
     && (entry.direction || 'bid').toLowerCase() === 'bid';
+}
+
+/** Rows on which every worker has stopped. Mirrors db.ParkedForReview. */
+function isParked(entry: MmTransaction) {
+  if (entry.status === 'DexPositionReleased') {
+    return entry.trade_mode === 'hedgeless_double_collateral' && entry.btc_pool_refill_status === 'needs_review';
+  }
+  return !entry.transaction_complete && entry.status.endsWith('NeedsReview');
+}
+
+/** The pool refill stopped before the BTC was bought. The DEX sale itself can still be running. */
+function canRetryRefill(entry: MmTransaction) {
+  const { attempts = [] } = (entry.btc_pool_refill_details ?? {}) as { attempts?: { withdrawal?: unknown; spot_bought_at?: string }[] };
+  const last = attempts.at(-1);
+  return !entry.transaction_complete && entry.btc_pool_refill_status === 'needs_review' &&
+    ['DexPositionTaken', 'DexFiatHasArrived', 'DexPositionReleased'].includes(entry.status) && !last?.withdrawal && !last?.spot_bought_at;
+}
+
+function isClosedReview(entry: Pick<MmTransaction, 'status' | 'transaction_complete'>) {
+  return !!entry.transaction_complete && entry.status.endsWith('NeedsReview');
 }
 
 function formatFiatAmount(entry: MmTransaction) {
@@ -201,7 +221,8 @@ export function MmTransactionsLog() {
         const created = formatDateTimeParts(entry.created_at, timezone);
         const updated = formatDateTimeParts(entry.updated_at, timezone);
         const isOpen = expanded === entry.id;
-        const statusLabel = STATUS_LABELS[entry.status] ?? entry.status;
+        const closedReview = isClosedReview(entry);
+        const statusLabel = closedReview ? 'Closed' : STATUS_LABELS[entry.status] ?? entry.status;
         const premium = formatSignedPct(entry.premium_over_cex_price_to_break_even_prediction ?? 0);
         const detail = details[entry.id] ?? entry;
         const needsSettlement = detail.transaction_complete && hasFinancialActivity(detail);
@@ -221,7 +242,7 @@ export function MmTransactionsLog() {
               <span className="text-text shrink-0 hidden 2xl:inline">
                 {Number.isFinite(entry.fiat_amount) ? entry.fiat_amount.toLocaleString('de-DE', { maximumFractionDigits: 2 }) : 'n/a'} {entry.fiat_currency}
               </span>
-              <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[0.65rem] ${statusTone(entry.status)}`}>
+              <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[0.65rem] ${statusTone(closedReview ? '' : entry.status)}`}>
                 {statusLabel}
               </span>
               <span className="ml-auto text-muted">{isOpen ? '▲' : '▼'}</span>
@@ -248,6 +269,24 @@ export function MmTransactionsLog() {
               <>
                 {!detailLoading && (!detail.transaction_complete || detail.btc_pool_refill_status === 'needs_review') &&
                   <RecoveryCheck id={entry.id} />}
+                {!detailLoading && (isParked(detail) || canRetryRefill(detail)) &&
+                  <ResolveReview
+                    id={entry.id}
+                    dex={entry.dex}
+                    cex={entry.cex}
+                    canClose={isParked(detail)}
+                    canRetryRefill={canRetryRefill(detail)}
+                    canResume={detail.status === 'TransactionNeedsReview' && detail.dex_fiat_arrival != null}
+                    onResolved={result => {
+                      setConfirmResult(current => ({ ...current, [entry.id]: { ok: true, message: result.message } }));
+                      const change = { status: result.status, transaction_complete: result.transaction_complete };
+                      setEntries(current => current.map(e => e.id === entry.id ? { ...e, ...change } : e));
+                      setDetails(current => ({ ...current, [entry.id]: { ...detail, ...change } }));
+                      void apiFetch<MmTransaction>(`/api/taker-controller/transactions/${entry.id}`)
+                        .then(row => setDetails(current => ({ ...current, [entry.id]: row })))
+                        .catch(() => setError('Decision recorded. Reload to see the current trade.'));
+                    }}
+                  />}
                 {!detailLoading && needsSettlement && !detail.realized_at && !detail.realized_settlement &&
                   (detail.trade_mode !== 'hedgeless_double_collateral' || detail.btc_pool_refill_status === 'restored') &&
                   <RecordSettlement id={entry.id} onSaved={receipt => {

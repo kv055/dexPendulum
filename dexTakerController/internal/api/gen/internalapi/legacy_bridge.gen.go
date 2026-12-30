@@ -717,6 +717,15 @@ func (response legacyInspectRecoveryResponse) VisitInspectRecoveryResponse(w htt
 	return response.server.serveLegacy(w, response.request)
 }
 
+type legacyResolveTransactionReviewResponse struct {
+	server  *LegacyStrictServer
+	request *legacyRequest
+}
+
+func (response legacyResolveTransactionReviewResponse) VisitResolveTransactionReviewResponse(w http.ResponseWriter) error {
+	return response.server.serveLegacy(w, response.request)
+}
+
 type legacyRecordSettlementResponse struct {
 	server  *LegacyStrictServer
 	request *legacyRequest
@@ -1200,6 +1209,13 @@ func (server *LegacyStrictServer) InspectRecovery(ctx context.Context, _ Inspect
 		return nil, err
 	}
 	return legacyInspectRecoveryResponse{server: server, request: request}, nil
+}
+func (server *LegacyStrictServer) ResolveTransactionReview(ctx context.Context, _ ResolveTransactionReviewRequestObject) (ResolveTransactionReviewResponseObject, error) {
+	request, err := legacyRequestFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return legacyResolveTransactionReviewResponse{server: server, request: request}, nil
 }
 func (server *LegacyStrictServer) RecordSettlement(ctx context.Context, _ RecordSettlementRequestObject) (RecordSettlementResponseObject, error) {
 	request, err := legacyRequestFromContext(ctx)

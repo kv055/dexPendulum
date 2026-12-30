@@ -23,6 +23,7 @@ type durableFake struct {
 	actions map[uint][]db.BisqAction
 	leases  map[uint]db.BisqLease
 	fence   int64
+	unspent bool
 }
 
 func newDurableFake() *durableFake {
@@ -144,7 +145,8 @@ func (f *durableFake) ParkBisqRun(_ context.Context, l db.BisqLease, reason stri
 	f.runs[l.TransactionID].ReviewReason = reason
 	return nil
 }
-func (f *durableFake) AbortUnsubmittedBisqSpot(ctx context.Context, l db.BisqLease, reason string) error {
+func (f *durableFake) AbortUnspentBisqSpot(ctx context.Context, l db.BisqLease, reason string) error {
+	f.unspent = true
 	return f.ParkBisqRun(ctx, l, "unused: "+reason)
 }
 func (f *durableFake) FinishBisqRun(_ context.Context, l db.BisqLease) error {
@@ -464,14 +466,27 @@ func (d *transientReconcileDriver) NextBisqStep(_ context.Context, _ tradeflow.O
 	}, nil
 }
 
-func TestOnlyOriginalUnsubmittedBisqSpotCanRetireAdmission(t *testing.T) {
-	for _, cause := range []error{cexaccount.ErrSpotNotSubmitted, context.DeadlineExceeded} {
-		store := newDurableFake()
-		id := seededRun(t, store)
-		driver := &transientReconcileDriver{recordingRunner: &recordingRunner{}, performErr: cause}
-		New(nil, store, nil, driver).WithEnabled(true).Execute(context.Background(), id)
-		if (store.runs[id].Stage == db.BisqStageReviewRequired) != (cause == cexaccount.ErrSpotNotSubmitted) || len(store.actions[id]) != 1 {
-			t.Fatalf("cause=%v stage=%s", cause, store.runs[id].Stage)
+func TestOnlyProvenEmptyBisqSpotRetiresAdmission(t *testing.T) {
+	for _, cause := range []error{cexaccount.ErrSpotNotSubmitted, cexaccount.ErrSpotNotFilled, context.DeadlineExceeded} {
+		empty := !errors.Is(cause, context.DeadlineExceeded)
+		for name, seed := range map[string][]db.BisqAction{
+			"perform":   nil,
+			"reconcile": {{Kind: "spot_buy", State: "intent", Request: json.RawMessage(`{"amount":0.01}`)}},
+		} {
+			store := newDurableFake()
+			id := seededRun(t, store)
+			for _, action := range seed {
+				action.TransactionID = id
+				store.actions[id] = append(store.actions[id], action)
+			}
+			driver := &transientReconcileDriver{recordingRunner: &recordingRunner{}, performErr: cause, reconcileErr: cause}
+			New(nil, store, nil, driver).WithEnabled(true).Execute(context.Background(), id)
+			if (store.runs[id].Stage == db.BisqStageReviewRequired) != empty || len(store.actions[id]) != 1 {
+				t.Fatalf("%s cause=%v stage=%s", name, cause, store.runs[id].Stage)
+			}
+			if store.unspent != empty {
+				t.Fatalf("%s cause=%v retired=%t", name, cause, store.unspent)
+			}
 		}
 	}
 }

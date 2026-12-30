@@ -2016,6 +2016,49 @@ paths:
       security:
         - dashboardSession: []
       x-raw-reason: Forward the authenticated operator and preserve the upstream response.
+  /api/taker-controller/transactions/{id}/resolve-review:
+    post:
+      operationId: proxyResolveTransactionReview
+      tags:
+        - raw
+      summary: Resume, retry or close a trade parked for review
+      description: >
+        Operator decision about a trade on which all workers have stopped. resume_release hands a paid trade back to
+        the release worker. retry_refill hands a pool refill that bought nothing back to the refill worker; it is
+        refused unless the exchange agrees that nothing was bought, or reports a complete fill to continue with. close
+        ends a trade that was settled by hand and frees its reservations; it is refused while a futures position or an
+        unfinished swap remains. No action moves funds itself.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResolveReviewRequest"
+      responses:
+        "200":
+          description: Decision recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ResolveReviewResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+      security:
+        - dashboardSession: []
+      x-raw-reason: Forward the authenticated operator and preserve the upstream response.
   /api/taker-controller/transactions/{id}/confirm-fiat-received:
     post:
       operationId: proxyConfirmTransactionFiatReceived
@@ -4040,6 +4083,43 @@ components:
           type: array
           items:
             type: string
+    ResolveReviewRequest:
+      type: object
+      additionalProperties: false
+      required: [action, confirmed]
+      properties:
+        action:
+          type: string
+          enum: [resume_release, retry_refill, close]
+        confirmed:
+          type: boolean
+          description: The operator has checked the venue, the exchange and the wallet.
+        note:
+          type: string
+          maxLength: 500
+          description: Required for close. Describes how the trade was settled.
+    ResolveReviewResult:
+      type: object
+      additionalProperties: false
+      required: [transaction_id, action, previous_status, status, transaction_complete, release_enqueued, operator, message]
+      properties:
+        transaction_id:
+          type: integer
+        action:
+          type: string
+          enum: [resume_release, retry_refill, close]
+        previous_status:
+          type: string
+        status:
+          type: string
+        transaction_complete:
+          type: boolean
+        release_enqueued:
+          type: boolean
+        operator:
+          type: string
+        message:
+          type: string
     ManualFiatConfirmRequest:
       type: object
       additionalProperties: false

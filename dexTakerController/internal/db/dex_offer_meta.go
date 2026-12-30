@@ -61,6 +61,8 @@ type DexOfferMeta struct {
 	// being blindly re-placed, and so settlement can prove the trade's own
 	// exposure is flat before marking the transaction complete.
 	HedgeCloseAttempts []HedgeAttemptMeta `json:"hedge_close_attempts,omitempty"`
+	// ReviewResolutions lists what operators decided while this trade was parked.
+	ReviewResolutions []ReviewResolution `json:"review_resolutions,omitempty"`
 }
 
 // RefundHedge is separate from the retired pre-take short. A nonempty

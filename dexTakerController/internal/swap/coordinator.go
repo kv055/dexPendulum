@@ -19,6 +19,8 @@ const (
 	StateRefundPending  = "refund_pending"
 	StateRefunded       = "refunded"
 	StateNeedsReview    = "needs_review"
+	// StateClosed means an operator checked the funds and closed the trade.
+	StateClosed = "closed"
 )
 
 type Prepared struct {

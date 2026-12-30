@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"commons/peach"
+	"dexTakerController/internal/releaseerr"
 )
 
 // ErrPeachAwaitingBuyerPaymentMade is returned by Releaser.Release when the
@@ -410,82 +411,13 @@ func (r *Releaser) reconcilePeachRelease(ctx context.Context, contractID string)
 }
 
 func (r *Releaser) releasePeach(ctx context.Context, contractID string) (*ReleaseResult, error) {
-	client, err := r.peachClient(ctx)
+	client, partialSigHex, released, err := r.signPeachRelease(ctx, contractID)
 	if err != nil {
-		return nil, err
+		return nil, releaseerr.MarkNotSent(err)
 	}
-	if client == nil || client.Identity() == nil {
-		return nil, fmt.Errorf("peach client is not configured")
+	if released != nil {
+		return released, nil
 	}
-	contract, err := client.GetContract(ctx, contractID)
-	if err != nil {
-		return nil, fmt.Errorf("peach: get contract %s: %w", contractID, err)
-	}
-	if contract == nil || contract.ID != contractID {
-		return nil, fmt.Errorf("peach: contract identity mismatch for %s", contractID)
-	}
-	if !strings.EqualFold(contract.Seller.ID, client.UserID()) {
-		return nil, fmt.Errorf("peach: refusing release for contract %s: we are not the seller", contractID)
-	}
-	if contract.DisputeActive || strings.EqualFold(contract.TradeStatus, "dispute") {
-		return nil, fmt.Errorf("peach: refusing release for disputed contract %s", contractID)
-	}
-	if contract.Canceled || strings.EqualFold(contract.TradeStatus, "tradeCanceled") {
-		return nil, fmt.Errorf("peach: refusing release for canceled contract %s", contractID)
-	}
-	// Already released -> idempotent return.
-	if strings.TrimSpace(contract.ReleaseTxID) != "" && contract.PaymentConfirmed != nil {
-		return &ReleaseResult{
-			ReleaseTxID: strings.TrimSpace(contract.ReleaseTxID),
-			Raw: map[string]any{
-				"exchange":     "peachbitcoin",
-				"contract_id":  contractID,
-				"trade_status": contract.TradeStatus,
-			},
-		}, nil
-	}
-
-	if err := peach.VerifyBuyerReleaseAddress(contract); err != nil {
-		return nil, err
-	}
-	if err := client.Identity().VerifyContractTradeDetails(contract); err != nil {
-		return nil, err
-	}
-
-	if contract.EscrowVersion != peach.EscrowVersionV4 {
-		return nil, fmt.Errorf("peach: unsupported escrow version %d on contract %s (expected escrow v4)", contract.EscrowVersion, contractID)
-	}
-	if contract.EscrowV4 == nil || !contract.EscrowV4.BuyerHasSigned || contract.EscrowV4.Release == nil {
-		return nil, fmt.Errorf("%w (contract %s status=%s)", ErrPeachAwaitingBuyerPaymentMade, contractID, contract.TradeStatus)
-	}
-
-	sellOfferID := peach.SellOfferIDFromContract(contractID)
-	fundingResp, err := client.GetFundingStatus(ctx, sellOfferID)
-	if err != nil {
-		return nil, fmt.Errorf("peach: get funding status for %s: %w", sellOfferID, err)
-	}
-	if fundingResp == nil || len(fundingResp.Funding.TxIDs) == 0 {
-		return nil, fmt.Errorf("peach: funding status missing for contract %s", contractID)
-	}
-
-	var rawFundingTxHex string
-	if r.rawTxFetcher != nil && len(fundingResp.Funding.TxIDs) == 1 {
-		rawFundingTxHex, err = r.rawTxFetcher.FetchTransactionHex(ctx, fundingResp.Funding.TxIDs[0])
-		if err != nil {
-			return nil, fmt.Errorf("peach: fetch funding tx %s to verify escrow output: %w", fundingResp.Funding.TxIDs[0], err)
-		}
-	}
-
-	partialSigHex, err := client.Identity().CreateEscrowV4SellerSignature(
-		contract,
-		fundingResp.Funding,
-		rawFundingTxHex,
-		client.NonceGuard(),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("peach: sign escrow v4 release for %s: %w", contractID, err)
-	}
-
 	resp, err := client.ConfirmPaymentSeller(ctx, contractID, peach.ConfirmPaymentSellerRequest{
 		MusigPartialSignature: partialSigHex,
 	})
@@ -511,6 +443,87 @@ func (r *Releaser) releasePeach(ctx context.Context, contractID string) (*Releas
 			"tx_id":       releaseTxID,
 		},
 	}, nil
+}
+
+// signPeachRelease checks the contract and signs the Escrow V4 release. It confirms
+// nothing. An already released contract returns its payout instead.
+func (r *Releaser) signPeachRelease(ctx context.Context, contractID string) (*peach.Client, string, *ReleaseResult, error) {
+	client, err := r.peachClient(ctx)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if client == nil || client.Identity() == nil {
+		return nil, "", nil, fmt.Errorf("peach client is not configured")
+	}
+	contract, err := client.GetContract(ctx, contractID)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("peach: get contract %s: %w", contractID, err)
+	}
+	if contract == nil || contract.ID != contractID {
+		return nil, "", nil, releaseerr.Refusef("peach: contract identity mismatch for %s", contractID)
+	}
+	if !strings.EqualFold(contract.Seller.ID, client.UserID()) {
+		return nil, "", nil, releaseerr.Refusef("peach: refusing release for contract %s: we are not the seller", contractID)
+	}
+	if contract.DisputeActive || strings.EqualFold(contract.TradeStatus, "dispute") {
+		return nil, "", nil, releaseerr.Refusef("peach: refusing release for disputed contract %s", contractID)
+	}
+	if contract.Canceled || strings.EqualFold(contract.TradeStatus, "tradeCanceled") {
+		return nil, "", nil, releaseerr.Refusef("peach: refusing release for canceled contract %s", contractID)
+	}
+	// Already released -> idempotent return.
+	if strings.TrimSpace(contract.ReleaseTxID) != "" && contract.PaymentConfirmed != nil {
+		return client, "", &ReleaseResult{
+			ReleaseTxID: strings.TrimSpace(contract.ReleaseTxID),
+			Raw: map[string]any{
+				"exchange":     "peachbitcoin",
+				"contract_id":  contractID,
+				"trade_status": contract.TradeStatus,
+			},
+		}, nil
+	}
+
+	if err := peach.VerifyBuyerReleaseAddress(contract); err != nil {
+		return nil, "", nil, releaseerr.Refusef("%w", err)
+	}
+	if err := client.Identity().VerifyContractTradeDetails(contract); err != nil {
+		return nil, "", nil, releaseerr.Refusef("%w", err)
+	}
+
+	if contract.EscrowVersion != peach.EscrowVersionV4 {
+		return nil, "", nil, releaseerr.Refusef("peach: unsupported escrow version %d on contract %s (expected escrow v4)", contract.EscrowVersion, contractID)
+	}
+	if contract.EscrowV4 == nil || !contract.EscrowV4.BuyerHasSigned || contract.EscrowV4.Release == nil {
+		return nil, "", nil, fmt.Errorf("%w (contract %s status=%s)", ErrPeachAwaitingBuyerPaymentMade, contractID, contract.TradeStatus)
+	}
+
+	sellOfferID := peach.SellOfferIDFromContract(contractID)
+	fundingResp, err := client.GetFundingStatus(ctx, sellOfferID)
+	if err != nil {
+		return nil, "", nil, fmt.Errorf("peach: get funding status for %s: %w", sellOfferID, err)
+	}
+	if fundingResp == nil || len(fundingResp.Funding.TxIDs) == 0 {
+		return nil, "", nil, fmt.Errorf("peach: funding status missing for contract %s", contractID)
+	}
+
+	var rawFundingTxHex string
+	if r.rawTxFetcher != nil && len(fundingResp.Funding.TxIDs) == 1 {
+		rawFundingTxHex, err = r.rawTxFetcher.FetchTransactionHex(ctx, fundingResp.Funding.TxIDs[0])
+		if err != nil {
+			return nil, "", nil, fmt.Errorf("peach: fetch funding tx %s to verify escrow output: %w", fundingResp.Funding.TxIDs[0], err)
+		}
+	}
+
+	partialSigHex, err := client.Identity().CreateEscrowV4SellerSignature(
+		contract,
+		fundingResp.Funding,
+		rawFundingTxHex,
+		client.NonceGuard(),
+	)
+	if err != nil {
+		return nil, "", nil, releaseerr.Refusef("peach: sign escrow v4 release for %s: %w", contractID, err)
+	}
+	return client, partialSigHex, nil, nil
 }
 
 // ---------- Counterparty Payment Details & Encrypted Chat ----------

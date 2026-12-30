@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"commons/credentialcrypto"
+	"dexTakerController/internal/releaseerr"
 	lnd "dexTakerController/internal/wallethub"
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip44"
@@ -265,6 +266,40 @@ func TestTakeAndReleaseReconcileBondAndEscrow(t *testing.T) {
 	}
 	if n.closed != 3 {
 		t.Fatalf("connection cleanup count=%d", n.closed)
+	}
+}
+
+// The release worker retries only what is marked NotSent. Once the release
+// message was handed to a relay the outcome is ambiguous.
+func TestReleaseMarksOnlyFailuresBeforePublish(t *testing.T) {
+	m, s, n, w, r := fixture(t, false)
+	var recipient string
+	n.onPublish = func(e nostr.Event) {
+		recipient = e.PubKey
+		n.send(t, recipient, r, "pay-invoice", invoicePayload("escrow"))
+	}
+	w.onPay = func(string) { n.send(t, recipient, r, "hold-invoice-payment-accepted", json.RawMessage("null")) }
+	if _, err := m.Take(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	published := len(n.publishIDs)
+	if err := m.Release(context.Background(), r.RequestID, r.OrderID); !errors.Is(err, releaseerr.NotSent) {
+		t.Fatalf("release without fiat receipt: err=%v, want NotSent", err)
+	}
+	s.authorized = true
+	if err := m.Release(context.Background(), r.RequestID, "another-order"); !errors.Is(err, releaseerr.Refused) {
+		t.Fatalf("other order: err=%v, want Refused", err)
+	}
+	n.openError = errors.New("no relay reachable")
+	if err := m.Release(context.Background(), r.RequestID, r.OrderID); !errors.Is(err, releaseerr.NotSent) || errors.Is(err, releaseerr.Refused) {
+		t.Fatalf("relays down: err=%v, want NotSent without a refusal", err)
+	}
+	if len(n.publishIDs) != published {
+		t.Fatal("a release was published before the boundary")
+	}
+	n.openError, n.failPublish = nil, true
+	if err := m.Release(context.Background(), r.RequestID, r.OrderID); err == nil || errors.Is(err, releaseerr.NotSent) || len(n.publishIDs) != published+1 {
+		t.Fatalf("lost acknowledgement: err=%v published=%d, want an unmarked error", err, len(n.publishIDs)-published)
 	}
 }
 func TestRetryAfterLostPublishRestoresExactKeyAndEvent(t *testing.T) {

@@ -171,9 +171,13 @@ func TestRecordedSpotDebitIncludesEveryFillAndEURFee(t *testing.T) {
 	if cents, err := recordedSpotDebit(&tx); err != nil || cents != 5121 {
 		t.Fatalf("debit=%d err=%v", cents, err)
 	}
+	tx.BTCPoolRefillDetails = json.RawMessage(`{"attempts":[{"nothing_bought":"expired","spot":{"execution":{"filled_fiat":0}}},{"nothing_bought":"not sent"},{"spot":{"execution":{"filled_fiat":40}}}]}`)
+	if cents, err := recordedSpotDebit(&tx); err != nil || cents != 5020 {
+		t.Fatalf("empty attempts changed the debit: %d %v", cents, err)
+	}
 	tx.TradeMode = "hedgeless_double_collateral"
 	tx.Status = StatusDexPositionReleased
-	for _, raw := range []string{"", "null", "{", `{"attempts":[{}]}`, `{"attempts":[{"spot":{"execution":{"filled_fiat":-1}}}]}`} {
+	for _, raw := range []string{"", "null", "{", `{"attempts":[{}]}`, `{"attempts":[{"nothing_bought":"expired"}]}`, `{"attempts":[{"spot":{"execution":{"filled_fiat":-1}}}]}`} {
 		tx.BTCPoolRefillDetails = json.RawMessage(raw)
 		if _, err := recordedSpotDebit(&tx); err == nil {
 			t.Fatalf("accepted invalid refill: %q", raw)

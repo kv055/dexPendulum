@@ -19,6 +19,7 @@ import (
 
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
+	"dexTakerController/internal/releaseerr"
 )
 
 const (
@@ -30,7 +31,12 @@ const (
 	DefaultSweepInterval = 2 * time.Minute
 	// DefaultMaxFailures is how many consecutive failed release jobs a trade may
 	// accumulate before the worker stops retrying it and parks it for review.
+	// While the venue is unreachable and no release was sent, the worker only
+	// alerts at this count and keeps retrying for DefaultOutageMaxAge.
 	DefaultMaxFailures = 5
+	// DefaultOutageMaxAge bounds how long the worker retries a release that
+	// never reached the venue before it parks the trade for review.
+	DefaultOutageMaxAge = 24 * time.Hour
 	// DefaultAwaitingBuyerMaxAge bounds how long a paid trade may wait for the
 	// buyer to click "payment started/sent" on the DEX before parking for review.
 	// Benign awaiting-buyer responses do not count toward DefaultMaxFailures.
@@ -86,11 +92,13 @@ type Worker struct {
 	sweepInterval       time.Duration
 	maxFailures         int
 	awaitingBuyerMaxAge time.Duration
+	outageMaxAge        time.Duration
 	now                 func() time.Time
 
 	mu       sync.Mutex
-	pending  map[uint]struct{} // queued or in flight
-	failures map[uint]int      // consecutive failed jobs per transaction
+	pending  map[uint]struct{}  // queued or in flight
+	failures map[uint]int       // consecutive failed jobs per transaction
+	outages  map[uint]time.Time // when a release first failed to reach its venue
 }
 
 // NewWorker creates a release worker. When repo can list release-pending rows (the
@@ -104,8 +112,10 @@ func NewWorker(repo txStore, rel releaser) *Worker {
 		sweepInterval:       DefaultSweepInterval,
 		maxFailures:         DefaultMaxFailures,
 		awaitingBuyerMaxAge: DefaultAwaitingBuyerMaxAge,
+		outageMaxAge:        DefaultOutageMaxAge,
 		pending:             make(map[uint]struct{}),
 		failures:            make(map[uint]int),
+		outages:             make(map[uint]time.Time),
 	}
 	if returner, ok := rel.(securityDepositReturner); ok {
 		w.returner = returner
@@ -209,13 +219,47 @@ func isAwaitingBuyerError(err error) bool {
 		errors.Is(err, dexaccount.ErrHodlHodlAwaitingBuyerPaid)
 }
 
+// finish takes a job off the queue. reset also forgets its earlier failures.
+func (w *Worker) finish(txID uint, reset bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.pending, txID)
+	if reset {
+		delete(w.failures, txID)
+		delete(w.outages, txID)
+	}
+}
+
+// recordFailure counts a failed job. outage reports since when the venue has
+// been unreachable; it is zero unless err proves that no release was sent.
+// Outages and other failures are counted separately, so one database error
+// during a long outage does not use up the limit.
+func (w *Worker) recordFailure(txID uint, err error) (failures int, outage time.Time) {
+	unsent := errors.Is(err, releaseerr.NotSent) && !errors.Is(err, releaseerr.Refused)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.pending, txID)
+	since, ongoing := w.outages[txID]
+	if unsent != ongoing {
+		w.failures[txID] = 0
+	}
+	w.failures[txID]++
+	if !unsent {
+		delete(w.outages, txID)
+		return w.failures[txID], time.Time{}
+	}
+	if !ongoing {
+		since = w.nowTime()
+		w.outages[txID] = since
+	}
+	return w.failures[txID], since
+}
+
 // process runs one release job and tracks consecutive failures for the trade.
 func (w *Worker) process(ctx context.Context, txID uint) {
 	unlock, err := w.repo.LockExecution(ctx)
 	if err != nil {
-		w.mu.Lock()
-		delete(w.pending, txID)
-		w.mu.Unlock()
+		w.finish(txID, false)
 		log.Printf("dexrelease: deferring tx %d: %v", txID, err)
 		return
 	}
@@ -223,47 +267,60 @@ func (w *Worker) process(ctx context.Context, txID uint) {
 	err = w.releaseWithRetry(ctx, txID)
 
 	if err == nil {
-		w.mu.Lock()
-		delete(w.pending, txID)
-		delete(w.failures, txID)
-		w.mu.Unlock()
+		w.finish(txID, true)
 		return
 	}
 	if ctx.Err() != nil {
-		w.mu.Lock()
-		delete(w.pending, txID)
-		w.mu.Unlock()
+		w.finish(txID, false)
+		return
+	}
+	if errors.Is(err, errBuyerDeadline) {
+		w.finish(txID, true)
+		w.giveUp(ctx, txID, 0, err)
+		return
+	}
+	if isAwaitingBuyerError(err) {
+		w.finish(txID, true)
+		log.Printf("dexrelease: tx %d awaiting buyer: %v", txID, err)
 		return
 	}
 
-	if isAwaitingBuyerError(err) || errors.Is(err, errBuyerDeadline) {
-		w.mu.Lock()
-		delete(w.pending, txID)
-		delete(w.failures, txID)
-		w.mu.Unlock()
-		if errors.Is(err, errBuyerDeadline) {
-			w.giveUp(ctx, txID, 0, err)
-		} else {
-			log.Printf("dexrelease: tx %d awaiting buyer: %v", txID, err)
+	failures, outage := w.recordFailure(txID, err)
+	log.Printf("dexrelease: tx %d release failed after retries (%d/%d): %v", txID, failures, w.maxFailures, err)
+	if !outage.IsZero() && w.nowTime().Sub(outage) < w.outageMaxAge {
+		// The buyer has paid and nothing was sent, so another try is safe and
+		// wanted as soon as the venue is back.
+		if failures == w.maxFailures {
+			w.alertOutage(ctx, txID, outage, err)
 		}
 		return
 	}
-
-	w.mu.Lock()
-	delete(w.pending, txID)
-	w.failures[txID]++
-	failures := w.failures[txID]
-	w.mu.Unlock()
-
-	log.Printf("dexrelease: tx %d release failed after retries (%d/%d): %v", txID, failures, w.maxFailures, err)
-	if errors.Is(err, errReleaseUncertain) || errors.Is(err, db.ErrInvalidFiatEvidence) || failures >= w.maxFailures {
+	if !outage.IsZero() || failures >= w.maxFailures || errors.Is(err, errReleaseUncertain) ||
+		errors.Is(err, releaseerr.Refused) || errors.Is(err, db.ErrInvalidFiatEvidence) {
 		if depositErr := w.markDepositReturnNeedsReview(ctx, txID, failures, err); depositErr != nil {
 			log.Printf("dexrelease: tx %d mark deposit return needs review: %v", txID, depositErr)
 		}
 		w.giveUp(ctx, txID, failures, err)
-		w.mu.Lock()
-		delete(w.failures, txID)
-		w.mu.Unlock()
+		w.finish(txID, true)
+	}
+}
+
+// alertOutage tells the operator once that a paid trade cannot be released yet.
+func (w *Worker) alertOutage(ctx context.Context, txID uint, since time.Time, cause error) {
+	if w.notifier == nil {
+		return
+	}
+	tx, err := w.repo.GetTransaction(txID)
+	if err != nil {
+		log.Printf("dexrelease: tx %d outage alert: load transaction: %v", txID, err)
+		return
+	}
+	meta, _ := db.ParseDexOfferCreation(tx.DexOfferCreation)
+	exchange, tradeID := deriveExchange(tx, meta), meta.ContractID()
+	detail := fmt.Sprintf("Transaction %d on %s is paid, but the release cannot be sent since %s. Retries continue until %s. %v",
+		txID, exchange, since.UTC().Format(time.RFC3339), since.Add(w.outageMaxAge).UTC().Format(time.RFC3339), cause)
+	if err := w.notifier.NotifyAnomaly(ctx, exchange, tradeID, "BTC release delayed", detail); err != nil {
+		log.Printf("dexrelease: tx %d outage alert: %v", txID, err)
 	}
 }
 
@@ -282,6 +339,9 @@ func (w *Worker) giveUp(ctx context.Context, txID uint, failures int, cause erro
 	exchange := deriveExchange(tx, meta)
 	reason := fmt.Sprintf("BTC release needs review after %d failed jobs. Check the venue before taking any action. %v", failures, cause)
 	alertTitle := "BTC release stuck"
+	if errors.Is(cause, releaseerr.NotSent) {
+		reason = fmt.Sprintf("BTC release needs review: no release was sent after %d failed jobs. %v", failures, cause)
+	}
 	if errors.Is(cause, errBuyerDeadline) {
 		reason = "BTC release paused for review. " + cause.Error()
 	}
@@ -317,7 +377,7 @@ func (w *Worker) releaseWithRetry(ctx context.Context, txID uint) error {
 	for attempt := 1; attempt <= w.maxRetries; attempt++ {
 		if err := w.release(ctx, txID); err != nil {
 			lastErr = err
-			if errors.Is(err, errReleaseUncertain) || errors.Is(err, db.ErrInvalidFiatEvidence) || isAwaitingBuyerError(err) || errors.Is(err, errBuyerDeadline) {
+			if errors.Is(err, errReleaseUncertain) || errors.Is(err, releaseerr.Refused) || errors.Is(err, db.ErrInvalidFiatEvidence) || isAwaitingBuyerError(err) || errors.Is(err, errBuyerDeadline) {
 				return err
 			}
 			log.Printf("dexrelease: tx %d release attempt %d/%d: %v", txID, attempt, w.maxRetries, err)
@@ -376,24 +436,14 @@ func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db
 	}
 	result, err := w.releaser.Release(ctx, in)
 	if err != nil || result == nil {
-		// If the venue explicitly reported the buyer has not marked
-		// payment made/started/paid yet, no release call was sent: clear the intent
-		// so the periodic sweep can retry cleanly once the buyer confirms.
+		// No release was sent because the buyer has not marked the payment
+		// yet. The sweep tries again once the buyer confirms.
 		if isAwaitingBuyerError(err) {
-			meta.ReleaseIntent = nil
 			if meta.AwaitingBuyerSince == nil {
 				since := w.nowTime().UTC()
 				meta.AwaitingBuyerSince = &since
 			}
-			cleared, mErr := db.MarshalDexOfferCreation(*meta)
-			if mErr != nil {
-				return nil, fmt.Errorf("%w: encode wait: %v", errReleaseUncertain, mErr)
-			}
-			tx.DexOfferCreation = cleared
-			if saveErr := w.repo.UpdateTransaction(tx); saveErr != nil {
-				return nil, fmt.Errorf("%w: persist wait: %v", errReleaseUncertain, saveErr)
-			}
-			return nil, err
+			return nil, w.dropReleaseIntent(tx, meta, err)
 		}
 		// A lost response may hide a completed payout. Read once before
 		// parking. Never submit the release a second time.
@@ -403,12 +453,31 @@ func (w *Worker) submitRelease(ctx context.Context, tx *db.Transaction, meta *db
 				return proof, nil
 			}
 		}
+		if errors.Is(err, releaseerr.NotSent) {
+			return nil, w.dropReleaseIntent(tx, meta, err)
+		}
 		if err == nil {
 			err = errors.New("empty receipt")
 		}
 		return nil, fmt.Errorf("%w: %v", errReleaseUncertain, err)
 	}
 	return result, nil
+}
+
+// dropReleaseIntent forgets an intent whose request never left, so that a later
+// job may submit it. It returns cause, or an uncertain error if the row still
+// holds the intent.
+func (w *Worker) dropReleaseIntent(tx *db.Transaction, meta *db.DexOfferMeta, cause error) error {
+	meta.ReleaseIntent = nil
+	raw, err := db.MarshalDexOfferCreation(*meta)
+	if err != nil {
+		return fmt.Errorf("%w: encode retry: %v", errReleaseUncertain, err)
+	}
+	tx.DexOfferCreation = raw
+	if err := w.repo.UpdateTransaction(tx); err != nil {
+		return fmt.Errorf("%w: persist retry: %v", errReleaseUncertain, err)
+	}
+	return cause
 }
 
 // release performs one idempotent release for a transaction id.
@@ -646,7 +715,9 @@ func (w *Worker) returnSecurityDeposit(ctx context.Context, tx *db.Transaction, 
 			a.UpdatedAt = time.Now().UTC()
 		})
 		_ = w.repo.UpdateTransaction(tx)
-		return fmt.Errorf("return security deposit on %s: %w", exchange, err)
+		// The BTC is already released here, so the cause must not be read as a
+		// release that was never sent.
+		return fmt.Errorf("return security deposit on %s: %v", exchange, err)
 	}
 	latest, err = w.repo.GetTransaction(tx.ID)
 	if err != nil {

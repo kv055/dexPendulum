@@ -76,6 +76,29 @@ Check the recorded client order ID, the live futures position and the returned
 BTC together before resolving the row. A verified replacement still requires
 operator action. An unresolved row blocks new trade admission.
 
+### Resolve a parked trade
+
+A parked row blocks every new trade. The dashboard's trade history offers three
+ways out, all through `POST /api/transactions/{id}/resolve-review`:
+
+- **Resume release** hands a paid trade back to the release worker. The worker
+  reads the live DEX trade first, so a payout that already went out is adopted
+  and not sent again.
+- **Retry refill** hands a hedgeless pool refill back to the refill worker, also
+  while the DEX sale is still running. The worker already retries for an hour by
+  itself when nothing was bought. The exchange must confirm that the earlier
+  order bought nothing, or report a complete fill, which is then withdrawn. The
+  price limit stays the one approved for the trade. If the market has moved
+  above it, or a refill order was only partly filled, buy the rest by hand and
+  close the trade after the DEX sale ends.
+- **Close** ends the row after the operator settled it by hand, and frees its
+  reservations. `VerifyHedgeFlat` must first prove that no hedge position or
+  hedge order is left. A running Bisq or RoboSats worker or an unsettled
+  submarine swap also blocks the close. A note is required.
+
+All decisions are stored on the row in `review_resolutions` with the operator
+name. A closed trade still needs its settlement statement before the next trade.
+
 ### Tradeflow recovery
 
 `TradeFlow.Run` persists the spot buy, hedge, and withdrawal stages. If the

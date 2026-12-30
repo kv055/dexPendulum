@@ -6,6 +6,7 @@ import (
 	identity "commons/robosats"
 	"context"
 	"crypto/sha256"
+	"dexTakerController/internal/releaseerr"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -788,40 +789,11 @@ var ErrAwaitingBuyerFiatSent = errors.New("robosats: buyer has not marked fiat s
 // ConfirmBoundFiat uses the admitted robot and endpoint even if credentials
 // or federation aliases have changed since the trade was taken.
 func (c *Coordinator) ConfirmBoundFiat(ctx context.Context, requestID uint64, ref string) (*Position, error) {
-	s, err := c.Progress(ctx, requestID)
+	client, id, err := c.checkBoundFiat(ctx, requestID, ref)
 	if err != nil {
-		return nil, err
+		return nil, releaseerr.MarkNotSent(err)
 	}
-	if requestID == 0 || s == nil || s.Request.RequestID != requestID || !s.Funded || s.TradeRef() != ref ||
-		s.RecoveryEncrypted == "" || s.Request.CoordinatorURL == "" || c.DialPinned == nil {
-		return nil, fmt.Errorf("robosats: funded trade and pinned identity required for release")
-	}
-	id, err := identity.NativeOrderID(s.Request.CoordinatorID, s.Request.OrderID)
-	if err != nil || id != s.Request.OrderID {
-		return nil, fmt.Errorf("robosats: invalid bound order")
-	}
-	api, err := c.SessionAPI(ctx, s)
-	if err != nil {
-		return nil, err
-	}
-	client, ok := api.(*Client)
-	if !ok {
-		return nil, fmt.Errorf("robosats: pinned release client unavailable")
-	}
-	pos, err := client.InspectPosition(ctx, id)
-	if err != nil {
-		return nil, fmt.Errorf("robosats: inspect before release: %w", err)
-	}
-	if !pos.MatchesSeller(id, s.RobotNick) || !pos.EscrowLocked {
-		return nil, fmt.Errorf("robosats: release requires our bound seller order with locked escrow")
-	}
-	if pos.Status == StatusSendingFiat {
-		return nil, ErrAwaitingBuyerFiatSent
-	}
-	if pos.Status != StatusFiatSent {
-		return nil, fmt.Errorf("robosats: refusing release for order %s in status %d", id, pos.Status)
-	}
-	pos, err = client.ConfirmFiatReceived(ctx, id)
+	pos, err := client.ConfirmFiatReceived(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -829,6 +801,44 @@ func (c *Coordinator) ConfirmBoundFiat(ctx context.Context, requestID uint64, re
 		return nil, fmt.Errorf("robosats: release response order mismatch")
 	}
 	return pos, nil
+}
+
+// checkBoundFiat proves the order is ours and ready for release. It confirms nothing.
+func (c *Coordinator) checkBoundFiat(ctx context.Context, requestID uint64, ref string) (*Client, string, error) {
+	s, err := c.Progress(ctx, requestID)
+	if err != nil {
+		return nil, "", err
+	}
+	if requestID == 0 || s == nil || s.Request.RequestID != requestID || !s.Funded || s.TradeRef() != ref ||
+		s.RecoveryEncrypted == "" || s.Request.CoordinatorURL == "" || c.DialPinned == nil {
+		return nil, "", releaseerr.Refusef("robosats: funded trade and pinned identity required for release")
+	}
+	id, err := identity.NativeOrderID(s.Request.CoordinatorID, s.Request.OrderID)
+	if err != nil || id != s.Request.OrderID {
+		return nil, "", releaseerr.Refusef("robosats: invalid bound order")
+	}
+	api, err := c.SessionAPI(ctx, s)
+	if err != nil {
+		return nil, "", err
+	}
+	client, ok := api.(*Client)
+	if !ok {
+		return nil, "", fmt.Errorf("robosats: pinned release client unavailable")
+	}
+	pos, err := client.InspectPosition(ctx, id)
+	if err != nil {
+		return nil, "", fmt.Errorf("robosats: inspect before release: %w", err)
+	}
+	if !pos.MatchesSeller(id, s.RobotNick) || !pos.EscrowLocked {
+		return nil, "", releaseerr.Refusef("robosats: release requires our bound seller order with locked escrow")
+	}
+	if pos.Status == StatusSendingFiat {
+		return nil, "", ErrAwaitingBuyerFiatSent
+	}
+	if pos.Status != StatusFiatSent {
+		return nil, "", releaseerr.Refusef("robosats: refusing release for order %s in status %d", id, pos.Status)
+	}
+	return client, id, nil
 }
 
 // CheckBoundRelease is strictly read-only. It queries the pinned coordinator

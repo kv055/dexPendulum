@@ -361,7 +361,7 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				if errors.Is(stepErr, errRoboPreparedQuote) {
 					return park(stepErr.Error())
 				}
-				if errors.Is(stepErr, errRoboQuoteExpired) || errors.Is(stepErr, errRoboPreparationUnspent) || (order.TradeMode != cexaccount.TradeModeHedgelessDoubleCollateral && errors.Is(stepErr, cexaccount.ErrSpotNotSubmitted)) {
+				if errors.Is(stepErr, errRoboQuoteExpired) || errors.Is(stepErr, errRoboPreparationUnspent) || (order.TradeMode != cexaccount.TradeModeHedgelessDoubleCollateral && errors.Is(stepErr, cexaccount.ErrNothingBought)) {
 					return abort(stepErr)
 				}
 				if stepErr != nil {
@@ -380,6 +380,9 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 			} else if job.State != "needs_review" {
 				switch tx.Status {
 				case db.StatusTransactionNeedsReview:
+					if len(tx.DexFiatArrival) > 0 && tx.StatusReason != nil {
+						return park(*tx.StatusReason) // The release worker parked a paid trade.
+					}
 					return park("worker stopped before preparation completed; inspect before restarting")
 				case db.StatusHedgelessTradeStarted, db.StatusHedgelessFundingInitiated:
 					session, loadErr := tf.robo.Progress(ctx, uint64(tx.ID))
