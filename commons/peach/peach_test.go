@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -338,6 +339,18 @@ func TestEscrowV4EndToEndMuSig2AndLeafSpend(t *testing.T) {
 
 	// Step 4: Seller confirms fiat received and signs partial sig.
 	guard := NewMemoryNonceGuard()
+	if sig, err := seller.CreateEscrowV4SellerSignature(contract, funding, fundingTxHex, nil); err == nil || sig != "" {
+		t.Fatal("signed without a nonce guard")
+	}
+	if sig, err := seller.CreateEscrowV4SellerSignature(contract, funding, "", guard); err == nil || sig != "" {
+		t.Fatal("signed without the raw funding transaction")
+	}
+	if sig, err := seller.CreateEscrowV4SellerSignature(contract, funding, fundingTxHex, brokenNonceGuard{}); !errors.Is(err, ErrNonceClaimUnavailable) || sig != "" {
+		t.Fatalf("signed although the claim was not stored: %v", err)
+	}
+	if len(guard.used) != 0 {
+		t.Fatal("a refused release claimed the nonce")
+	}
 	sellerPartialHex, err := seller.CreateEscrowV4SellerSignature(contract, funding, fundingTxHex, guard)
 	if err != nil {
 		t.Fatalf("CreateEscrowV4SellerSignature: %v", err)
@@ -352,7 +365,7 @@ func TestEscrowV4EndToEndMuSig2AndLeafSpend(t *testing.T) {
 		SellerPublicNonce: sellerData.MusigPublicNonce,
 		BuyerPublicNonce:  strings.Repeat("03", 66),
 		MsgHex:            strings.Repeat("ff", 32),
-	}); err == nil {
+	}); !errors.Is(err, ErrNonceAlreadyUsed) {
 		t.Fatal("expected NONCE_ALREADY_USED when reusing seller nonce on a different session")
 	}
 
@@ -629,3 +642,8 @@ func TestClientAuthRegisterAndChatFlow(t *testing.T) {
 		t.Fatalf("unexpected decrypted chat messages: %+v", msgs)
 	}
 }
+
+// brokenNonceGuard stands for storage that cannot record a claim.
+type brokenNonceGuard struct{}
+
+func (brokenNonceGuard) ClaimNonceSession(NonceSession) error { return ErrNonceClaimUnavailable }

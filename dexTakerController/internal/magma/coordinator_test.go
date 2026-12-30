@@ -141,6 +141,13 @@ func TestCoordinatorSyncAutoRegistersCompletedOrder(t *testing.T) {
 	if registrar.updated.ChannelPoint != "txid:0" || registrar.updated.ProviderLabel != providerLabel {
 		t.Fatalf("registrar = %+v", registrar.updated)
 	}
+	again, err := coordinator.syncOrder(context.Background(), updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.AutoRegistered || again.RemotePubkey != updated.RemotePubkey {
+		t.Errorf("second sync lost registration %v->%v, pubkey %q->%q", updated.AutoRegistered, again.AutoRegistered, updated.RemotePubkey, again.RemotePubkey)
+	}
 }
 
 func TestCoordinatorPayOrderIsIdempotentWhenPaid(t *testing.T) {

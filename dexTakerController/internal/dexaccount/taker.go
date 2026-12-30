@@ -2,6 +2,7 @@ package dexaccount
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq2"
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
+	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl/escrow"
 	"dexTakerController/internal/exchangeconnectors/dex/mostro"
 	"dexTakerController/internal/exchangeconnectors/dex/robosats"
 )
@@ -47,6 +49,7 @@ type Taker struct {
 	peachFactory    PeachFactory
 	peachPayout     PeachPayoutInfoLoader
 	peachReturnAddr PeachReturnAddressFunc
+	hhEscrow        HodlHodlEscrowConfig
 }
 
 type MostroTaker interface {
@@ -70,6 +73,13 @@ func NewTaker(
 		robosats: robosatsClient,
 		mostro:   mostroClient,
 	}
+}
+
+// WithHodlHodlEscrow attaches the escrow secrets used to verify a deposit
+// address before it is funded.
+func (t *Taker) WithHodlHodlEscrow(cfg HodlHodlEscrowConfig) *Taker {
+	t.hhEscrow = cfg
+	return t
 }
 
 // WithBisq2 attaches the Bisq Easy REST client used to take bids and resolve
@@ -366,7 +376,31 @@ func (t *Taker) fundableHodlContract(ctx context.Context, in OfferInput, id stri
 	if c.Status != hodlhodl.ContractDepositing {
 		return nil, ErrDepositPending
 	}
+	if err := t.verifyHodlEscrow(c); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+// verifyHodlEscrow proves from the witness script that our key can spend from the
+// deposit address, as HodlHodl's API documentation requires before a deposit.
+// Without it, a wrong address in one API answer would be funded.
+func (t *Taker) verifyHodlEscrow(c *hodlhodl.Contract) error {
+	if strings.TrimSpace(c.Escrow.WitnessScript) == "" {
+		return ErrDepositPending
+	}
+	script, err := hex.DecodeString(strings.TrimSpace(c.Escrow.WitnessScript))
+	if err != nil {
+		return fmt.Errorf("hodlhodl: decode escrow witness script: %w", err)
+	}
+	key, err := t.hhEscrow.contractKey(c.Escrow.Index)
+	if err != nil {
+		return fmt.Errorf("hodlhodl: verify escrow of contract %s: %w", c.ID, err)
+	}
+	if err := escrow.VerifyAddress(c.Escrow.Address, script, key); err != nil {
+		return fmt.Errorf("hodlhodl: contract %s has an escrow we cannot spend from. Do not fund it: %w", c.ID, err)
+	}
+	return nil
 }
 
 // HodlFundingSats applies the same contract limit in both funding paths.
@@ -414,11 +448,17 @@ func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, e
 		return nil, err
 	}
 	if escrowAddress != "" {
-		contract, err = t.fundableHodlContract(ctx, in, contract.ID, contract)
-		if err != nil {
+		fundable, err := t.fundableHodlContract(ctx, in, contract.ID, contract)
+		switch {
+		case errors.Is(err, ErrDepositPending):
+			// The contract exists. Record it without an address, so that
+			// ResolveDeposit asks again instead of losing track of it.
+			escrowAddress = ""
+		case err != nil:
 			return nil, err
+		default:
+			contract, escrowAddress = fundable, fundable.Escrow.Address
 		}
-		escrowAddress = contract.Escrow.Address
 	}
 	exec := map[string]any{
 		"exchange":                      "hodlhodl",

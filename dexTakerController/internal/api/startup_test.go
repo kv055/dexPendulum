@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"dexTakerController/internal/db"
 )
 
 func TestStartupProbesReflectReadiness(t *testing.T) {
@@ -59,6 +61,12 @@ func TestStartupGateBlocksRoutesUntilDatabaseReady(t *testing.T) {
 		}
 	}
 	state.SetDatabaseReady(true, "lnd_bootstrap", nil)
+	unavailable := httptest.NewRecorder()
+	server.startupGate(http.HandlerFunc(server.handleStats)).ServeHTTP(unavailable, httptest.NewRequest(http.MethodGet, "/api/stats", nil))
+	if unavailable.Code != http.StatusServiceUnavailable {
+		t.Fatalf("stats without repository = %d, want 503", unavailable.Code)
+	}
+	server.WithRepository(&db.TransactionRepository{})
 	rec := httptest.NewRecorder()
 	server.startupGate(next).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/lnd/wallet/state", nil))
 	if rec.Code != http.StatusNoContent {

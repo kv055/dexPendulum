@@ -34,7 +34,7 @@ build() {
   else
     docker run --rm -v "$work/src":/src:ro -v "$work/bin":/out \
       -v dexarb-gomod:/go/pkg/mod -v dexarb-gocache:/cache -e GOCACHE=/cache \
-      -e CGO_ENABLED=0 -e GOMAXPROCS=4 -w "/src/$module" golang:1.27.4 \
+      -e CGO_ENABLED=0 -e GOMAXPROCS=4 -w "/src/$module" golang:1.27.5 \
       go "${action[@]}" -o "/out/$binary" "$package"
   fi
 }

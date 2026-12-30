@@ -331,8 +331,9 @@ func main() {
 	if mostroManager != nil {
 		mostroTaker = mostroManager
 	}
-	dexTaker := dexaccount.NewTaker(repo, bq, hh, rs, mostroTaker).WithBisq2(b2)
-	peachCache := newPeachClientCache(repo, peachBaseURL, peachNetwork, peachMnemonic)
+	hhEscrow := dexaccount.HodlHodlEscrowConfig{EncryptedSeed: hhEscrowSeed, PaymentPassword: hhEscrowPaymentPassword}
+	dexTaker := dexaccount.NewTaker(repo, bq, hh, rs, mostroTaker).WithBisq2(b2).WithHodlHodlEscrow(hhEscrow)
+	peachCache := newPeachClientCache(repo, db.NewPeachNonceGuard(database), peachBaseURL, peachNetwork, peachMnemonic)
 	peachFactory := peachCache.Client
 	var liveLNDClient atomic.Pointer[lnd.Client]
 	peachReturnAddrFn := func(addrCtx context.Context) (string, error) {
@@ -407,10 +408,7 @@ func main() {
 	})
 	// dexReleaser performs Stage-6 BTC release; dexReleaseWorker drains the webhook-fed
 	// queue and runs the (idempotent) releases in the background.
-	dexReleaser := dexaccount.NewReleaser(repo, bq, hh, robosatsCoord, dexaccount.HodlHodlEscrowConfig{
-		EncryptedSeed:   hhEscrowSeed,
-		PaymentPassword: hhEscrowPaymentPassword,
-	})
+	dexReleaser := dexaccount.NewReleaser(repo, bq, hh, robosatsCoord, hhEscrow)
 	dexReleaser.WithMostro(mostroManager).WithBisq2(b2).WithPeachFactory(peachFactory).WithRawTxFetcher(btc)
 	if mostroManager != nil {
 		dexPaymentResolver.WithMostro(mostroManager)
@@ -1024,7 +1022,7 @@ func main() {
 				if balanceErr != nil {
 					return balanceErr
 				}
-				if confirmedSat := int64(balanceBTC * 1e8); confirmedSat < quote.LockupAmountSat+quote.FundingTxFeeSat {
+				if confirmedSat := dexaccount.BTCToSats(balanceBTC); confirmedSat < quote.LockupAmountSat+quote.FundingTxFeeSat {
 					return fmt.Errorf("confirmed LND on-chain balance changed: available %d sats, required %d sats", confirmedSat, quote.LockupAmountSat+quote.FundingTxFeeSat)
 				}
 				return nil
@@ -1261,7 +1259,8 @@ func connectDatabaseWithRetry(ctx context.Context, databaseURL string, state *ap
 	for {
 		database, err := db.InitDB(databaseURL)
 		if err == nil {
-			state.SetDatabaseReady(true, "database_ready", nil)
+			// Publish readiness only after the repository and services are installed.
+			state.SetDatabaseReady(false, "configuring_services", nil)
 			log.Println("database dependency is ready")
 			return database, nil
 		}
@@ -1402,6 +1401,7 @@ type peachCredRepo interface {
 
 type peachClientCache struct {
 	repo        peachCredRepo
+	nonceGuard  peach.NonceUseGuard
 	baseURL     string
 	network     string
 	envMnemonic string
@@ -1411,9 +1411,10 @@ type peachClientCache struct {
 	client      *peach.Client
 }
 
-func newPeachClientCache(repo peachCredRepo, baseURL, network, envMnemonic string) *peachClientCache {
+func newPeachClientCache(repo peachCredRepo, nonceGuard peach.NonceUseGuard, baseURL, network, envMnemonic string) *peachClientCache {
 	return &peachClientCache{
 		repo:        repo,
+		nonceGuard:  nonceGuard,
 		baseURL:     strings.TrimSpace(baseURL),
 		network:     strings.TrimSpace(network),
 		envMnemonic: strings.TrimSpace(envMnemonic),
@@ -1464,7 +1465,7 @@ func (p *peachClientCache) Client(ctx context.Context) (*peach.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("initialize Peach identity: %w", err)
 	}
-	p.client = peach.NewClient(id, peach.ClientConfig{BaseURL: p.baseURL})
+	p.client = peach.NewClient(id, peach.ClientConfig{BaseURL: p.baseURL, NonceGuard: p.nonceGuard})
 	p.fingerprint = fp
 	return p.client, nil
 }

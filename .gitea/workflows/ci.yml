@@ -849,6 +849,9 @@ jobs:
           if [ -d release-downloads ]; then
             find release-downloads -path '*/image-receipt-*/*.json' -exec cp {} release-artifacts/receipts/ \;
           fi
+      - name: Install verified dotenvx release
+        run: bash deploy/ci-install-dotenvx.sh
+
       - name: Validate and stage encrypted environment bundle
         timeout-minutes: 3
         env:
@@ -864,7 +867,6 @@ jobs:
           KEY_FIAT_CONTROLLER: ${{ secrets.DOTENV_PRIVATE_KEY_FIAT_CONTROLLER }}
         run: |
           set -Eeuo pipefail
-          curl -sfS https://dotenvx.sh | sh
           bash deploy/ci-stage-env.sh "$NEW_SHA"
 
       - name: Push deploy commit into the VPS repo

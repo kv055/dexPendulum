@@ -527,7 +527,7 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 		}
 		var result *dexaccount.ReleaseResult
 		if !easy || meta.Execution["bisq2_fiat_confirmed"] != contractID {
-			result, err = w.submitRelease(ctx, tx, &meta, dexaccount.ReleaseInput{Exchange: exchange, ContractID: contractID, RequestID: uint64(tx.ID)})
+			result, err = w.submitRelease(ctx, tx, &meta, dexaccount.ReleaseInput{Exchange: exchange, ContractID: contractID, RequestID: uint64(tx.ID), Execution: meta.Execution})
 			if err != nil {
 				return fmt.Errorf("release on %s: %w", exchange, err)
 			}

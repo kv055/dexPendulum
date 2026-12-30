@@ -189,7 +189,7 @@ SELECT
 	counterparty_stake_btc,
 	counterparty_stake_pct
 FROM offers
-WHERE last_seen >= ?
+WHERE fiat_currency = ? AND last_seen >= ?
 ORDER BY last_seen DESC
 `
 
@@ -288,9 +288,13 @@ func buildOfferLifecyclePremiumPoints(
 
 func loadStatisticsContextForParams(p dashboardAnalyticsParams) (statisticsContext, error) {
 	query := statisticsOffersQuery
-	args := []any{}
+	fiat := strings.ToUpper(strings.TrimSpace(p.Fiat))
+	if fiat == "" {
+		fiat = "EUR"
+	}
+	args := []any{fiat}
 	if p.hasCustomPastRange() {
-		query = strings.Replace(query, "WHERE last_seen >= ?", "WHERE last_seen >= ? AND last_seen < ?", 1)
+		query = strings.Replace(query, "last_seen >= ?", "last_seen >= ? AND last_seen < ?", 1)
 		args = append(args, p.pastRangeStart.Format("2006-01-02 15:04:05"), p.pastRangeEnd.Format("2006-01-02 15:04:05"))
 	} else {
 		historyHours := p.Hours

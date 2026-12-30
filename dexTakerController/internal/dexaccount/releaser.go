@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,8 @@ import (
 	"dexTakerController/internal/exchangeconnectors/dex/mostro"
 	"dexTakerController/internal/exchangeconnectors/dex/robosats"
 	"dexTakerController/internal/releaseerr"
+
+	"github.com/btcsuite/btcd/btcec/v2"
 )
 
 // HodlHodlEscrowConfig holds the secrets needed to sign a HodlHodl release locally: the
@@ -27,6 +30,18 @@ import (
 type HodlHodlEscrowConfig struct {
 	EncryptedSeed   string
 	PaymentPassword string
+}
+
+// contractKey derives our private key for the escrow with the given index.
+func (c HodlHodlEscrowConfig) contractKey(index uint32) (*btcec.PrivateKey, error) {
+	if strings.TrimSpace(c.EncryptedSeed) == "" || strings.TrimSpace(c.PaymentPassword) == "" {
+		return nil, fmt.Errorf("hodlhodl escrow seed/payment password not configured")
+	}
+	seed, err := escrow.DecryptSeed(c.EncryptedSeed, c.PaymentPassword)
+	if err != nil {
+		return nil, err
+	}
+	return escrow.DeriveKey(seed, index)
 }
 
 var ErrRoboSatsAwaitingBuyerFiatSent = robosats.ErrAwaitingBuyerFiatSent
@@ -100,6 +115,9 @@ type ReleaseInput struct {
 	Exchange string
 	// ContractID is the venue-native contract/trade/order id taken from execution.
 	ContractID string
+	// Execution is our stored record of the trade from when it was taken and
+	// funded. HodlHodl and Peach releases are checked against it before signing.
+	Execution map[string]any
 }
 
 // ReleaseResult is the outcome of a release.
@@ -222,7 +240,7 @@ func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult
 		}
 		return &ReleaseResult{Verified: true, Raw: map[string]any{"exchange": "mostro", "order_id": contractID, "state": "released"}}, nil
 	case db.DexHodlHodl:
-		return r.releaseHodlHodl(ctx, contractID)
+		return r.releaseHodlHodl(ctx, contractID, in.Execution)
 	case db.DexBisq:
 		return r.releaseBisq(ctx, contractID)
 	case db.DexBisq2:
@@ -230,7 +248,7 @@ func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult
 	case db.DexRoboSats:
 		return r.releaseRoboSats(ctx, in.RequestID, contractID)
 	case db.DexPeachBitcoin:
-		return r.releasePeach(ctx, contractID)
+		return r.releasePeach(ctx, contractID, in.Execution)
 	default:
 		return nil, releaseerr.MarkNotSent(fmt.Errorf("dexaccount: release not supported for exchange %q", in.Exchange))
 	}
@@ -312,8 +330,8 @@ func (r *Releaser) ReturnSecurityDeposit(ctx context.Context, in SecurityDeposit
 }
 
 // releaseHodlHodl signs the multisig release locally and submits it.
-func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string) (*ReleaseResult, error) {
-	signedHex, released, err := r.signHodlHodlRelease(ctx, contractID)
+func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string, execution map[string]any) (*ReleaseResult, error) {
+	signedHex, released, err := r.signHodlHodlRelease(ctx, contractID, execution)
 	if err != nil {
 		return nil, releaseerr.MarkNotSent(err)
 	}
@@ -338,9 +356,10 @@ func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string) (*Rel
 }
 
 // signHodlHodlRelease fetches the contract (for the escrow index + witness script) and
-// the unsigned release transaction, decrypts and derives the per-contract key and signs
-// locally. It submits nothing. An already completed contract returns its payout instead.
-func (r *Releaser) signHodlHodlRelease(ctx context.Context, contractID string) (string, *ReleaseResult, error) {
+// the unsigned release transaction, checks that it spends the escrow this trade funded,
+// decrypts and derives the per-contract key and signs locally. It submits nothing. An
+// already completed contract returns its payout instead.
+func (r *Releaser) signHodlHodlRelease(ctx context.Context, contractID string, execution map[string]any) (string, *ReleaseResult, error) {
 	if r.hodlhodl == nil {
 		return "", nil, fmt.Errorf("hodlhodl client is not configured")
 	}
@@ -373,25 +392,26 @@ func (r *Releaser) signHodlHodlRelease(ctx context.Context, contractID string) (
 	if err != nil {
 		return "", nil, fmt.Errorf("get release transaction: %w", err)
 	}
-	if rt == nil || strings.TrimSpace(rt.Hex) == "" || len(rt.InAmounts) == 0 || rt.GoesToBuyer <= 0 {
-		return "", nil, releaseerr.Refusef("hodlhodl: release transaction for contract %s failed output sanity check (goes_to_buyer=%d, inputs=%d)", contractID, func() int64 {
-			if rt == nil {
-				return 0
-			}
-			return rt.GoesToBuyer
-		}(), func() int {
-			if rt == nil {
-				return 0
-			}
-			return len(rt.InAmounts)
-		}())
+	if rt == nil {
+		return "", nil, fmt.Errorf("hodlhodl: empty release transaction for contract %s", contractID)
 	}
-
-	seed, err := escrow.DecryptSeed(r.hhEscrow.EncryptedSeed, r.hhEscrow.PaymentPassword)
+	goesToBuyer, err := strconv.ParseFloat(strings.TrimSpace(rt.GoesToBuyer), 64)
+	if err != nil {
+		return "", nil, releaseerr.Refusef("hodlhodl: release for contract %s has unreadable buyer payout %q", contractID, rt.GoesToBuyer)
+	}
+	fundingTxs, err := r.releaseFundingTxs(ctx, rt.Hex)
 	if err != nil {
 		return "", nil, err
 	}
-	key, err := escrow.DeriveKey(seed, contract.Escrow.Index)
+	if err := escrow.VerifyRelease(rt.Hex, witnessScript, escrow.ReleaseTerms{
+		EscrowAddress: StringField(execution, "escrow_address"),
+		InAmounts:     rt.InAmounts,
+		GoesToBuyer:   BTCToSats(goesToBuyer),
+	}, fundingTxs); err != nil {
+		return "", nil, releaseerr.Refusef("hodlhodl: release for contract %s does not match the funded trade: %w", contractID, err)
+	}
+
+	key, err := r.hhEscrow.contractKey(contract.Escrow.Index)
 	if err != nil {
 		return "", nil, err
 	}
@@ -400,6 +420,25 @@ func (r *Releaser) signHodlHodlRelease(ctx context.Context, contractID string) (
 		return "", nil, releaseerr.Refusef("%w", err)
 	}
 	return signedHex, nil, nil
+}
+
+// releaseFundingTxs loads the transactions a release spends from our own Bitcoin
+// source. A failed lookup is not a refusal: the worker tries again.
+func (r *Releaser) releaseFundingTxs(ctx context.Context, unsignedHex string) (map[string]string, error) {
+	ids, err := escrow.InputTxIDs(unsignedHex)
+	if err != nil {
+		return nil, releaseerr.Refusef("hodlhodl: %w", err)
+	}
+	if r.rawTxFetcher == nil {
+		return nil, fmt.Errorf("hodlhodl: no Bitcoin transaction source is configured to verify the escrow")
+	}
+	txs := make(map[string]string, len(ids))
+	for _, id := range ids {
+		if txs[id], err = r.rawTxFetcher.FetchTransactionHex(ctx, id); err != nil {
+			return nil, fmt.Errorf("hodlhodl: fetch escrow funding transaction %s: %w", id, err)
+		}
+	}
+	return txs, nil
 }
 
 // releaseBisq tells the bisq daemon the fiat arrived; it signs+broadcasts the payout

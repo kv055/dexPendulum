@@ -520,6 +520,7 @@ func (h *LiveHub) applySellerRatings(byOfferID map[int64]peachMakerRating) {
 		h.offers[i].SellerRatingSignals = s.signals
 	}
 	h.offersMu.Unlock()
+	h.rebuildRouteBook()
 	h.broadcastAll()
 }
 

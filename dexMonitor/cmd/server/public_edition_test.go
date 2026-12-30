@@ -95,3 +95,21 @@ func TestGatePredicateFollowsPublicEdition(t *testing.T) {
 		t.Fatal("public edition must keep /api/trading/accounts behind a session")
 	}
 }
+
+func TestPublicAccessIgnoresSessionCookie(t *testing.T) {
+	withPublicEdition(t, true)
+	handler := monitorAccess(nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	for _, path := range []string{"/api/ohlc", "/api/auth/me", "/api/trading/accounts", "/ws/private"} {
+		req := httptest.NewRequest("GET", path, nil)
+		req.AddCookie(&http.Cookie{Name: "dex_session", Value: "synthetic"})
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		want := http.StatusUnauthorized
+		if path == "/api/ohlc" {
+			want = http.StatusNoContent
+		}
+		if w.Code != want {
+			t.Errorf("%s returned %d, want %d", path, w.Code, want)
+		}
+	}
+}

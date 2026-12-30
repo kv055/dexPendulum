@@ -300,6 +300,7 @@ func (h *LiveHub) mergeSellerSignals(patches map[int64]map[string]any) {
 		}
 	}
 	h.offersMu.Unlock()
+	h.rebuildRouteBook()
 	h.broadcastAll()
 }
 

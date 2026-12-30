@@ -335,9 +335,7 @@ func main() {
 	handler := tracing.WrapHandler(
 		metricsReg.Middleware(
 			sameOriginMutationGuard(
-				authSvc.LoadAndSave(
-					authSvc.Gate(gatePredicate())(tracing.RouteNamer(limitRequestBody(mux))),
-				),
+				monitorAccess(authSvc, tracing.RouteNamer(limitRequestBody(mux))),
 			),
 		),
 		serviceName,
@@ -3596,7 +3594,12 @@ func handleTradingBankAccountByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func loadTradingBankAccountByID(ctx context.Context, id int64) (*tradingBankAccount, error) {
-	return tradingAccounts().GetBankAccount(ctx, id)
+	row, err := tradingAccounts().GetBankAccount(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	tradingaccounts.MaskBankAccount(row)
+	return row, nil
 }
 
 // maxJSONBodyBytes bounds request bodies so a client can't stream an unbounded

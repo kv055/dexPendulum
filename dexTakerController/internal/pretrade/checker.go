@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -410,7 +411,8 @@ func (c *BidChecker) checkLSPAndLiquidity(ctx context.Context, side string, p Pa
 				return fmt.Errorf("read confirmed LND on-chain balance: %w", balanceErr)
 			}
 		} else {
-			report.ConfirmedOnchainSat = int64(onchainBTC * 1e8)
+			// Round: 100002 sats comes back from a float as 100001.99999999999.
+			report.ConfirmedOnchainSat = int64(math.Round(onchainBTC * 1e8))
 		}
 	} else if isHedgeless {
 		report.BlockingReason = "confirmed LND on-chain balance is not available"

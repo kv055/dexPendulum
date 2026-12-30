@@ -2,12 +2,11 @@
 // requires: decrypt the account seed, derive the per-contract key, and sign the release
 // transaction. It is isolated and unit-tested because it moves real BTC.
 //
-// IMPORTANT (pending live verification): three details cannot be pinned without a real
-// HodlHodl contract and are implemented to the most standard interpretation, clearly
-// marked: (1) the AES-GCM byte layout inside the `ES1:` seed blob, (2) that derivation is
-// a single non-hardened BIP32 step m/<index> from the seed master, and (3) the position of
-// our signature within each input's P2WSH multisig witness stack. Validate all three
-// against a live release_transaction before mainnet use.
+// The seed layout, the escrow address type and the presigned witness are tested against the
+// examples in https://hodlhodl.com/api/docs. DeriveKey follows the documented path m/<index>
+// with standard BIP32, but the docs' own example key does not follow from their example seed
+// (see TestDocsSeedAndKeyVectors). VerifyAddress therefore has to find our key in the escrow
+// script before BTC is sent there. No release has been checked against a live contract yet.
 package escrow
 
 import (
@@ -33,14 +32,14 @@ import (
 const (
 	// aes128KeyLen is the PBKDF2 output length for AES-128.
 	aes128KeyLen = 16
-	// gcmNonceLen is the standard AES-GCM nonce length; assumed prepended to the
-	// ciphertext in the ES1 blob.
+	// gcmNonceLen is the AES-GCM nonce length. The nonce precedes the ciphertext in
+	// the ES1 blob.
 	gcmNonceLen = 12
 )
 
 // DecryptSeed decrypts a HodlHodl `ES1:<ciphertext_hex>:<salt_hex>:pbkdf2:<iters>` seed
 // blob with the account payment password. The PBKDF2-HMAC-SHA256 output (16 bytes) is the
-// AES-128-GCM key; the ciphertext is assumed to be nonce(12) || ciphertext || tag.
+// AES-128-GCM key; the ciphertext is nonce(12) || ciphertext || tag(16).
 func DecryptSeed(encryptedSeed, paymentPassword string) ([]byte, error) {
 	parts := strings.Split(strings.TrimSpace(encryptedSeed), ":")
 	if len(parts) != 5 || parts[0] != "ES1" || parts[3] != "pbkdf2" {
@@ -113,13 +112,9 @@ func SignRelease(unsignedHex string, inAmounts []int64, witnessScript []byte, ke
 	if len(witnessScript) == 0 {
 		return "", errors.New("escrow: empty witness script")
 	}
-	raw, err := hex.DecodeString(strings.TrimSpace(unsignedHex))
+	tx, err := decodeTx(unsignedHex)
 	if err != nil {
-		return "", fmt.Errorf("escrow: decode tx hex: %w", err)
-	}
-	tx, err := parseTx(raw)
-	if err != nil {
-		return "", fmt.Errorf("escrow: parse tx: %w", err)
+		return "", err
 	}
 	if len(inAmounts) != len(tx.TxIn) {
 		return "", fmt.Errorf("escrow: have %d input amounts but tx has %d inputs", len(inAmounts), len(tx.TxIn))

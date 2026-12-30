@@ -16,11 +16,16 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"commons/peach"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq"
 	"dexTakerController/internal/exchangeconnectors/dex/bisq2"
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl/escrow"
 	"dexTakerController/internal/releaseerr"
+	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/wire"
 	"golang.org/x/crypto/pbkdf2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -118,25 +123,83 @@ func es1Seed(t *testing.T, seed []byte, password string) string {
 	return fmt.Sprintf("ES1:%x:%x:pbkdf2:1000", gcm.Seal(nonce, nonce, seed, nil), salt)
 }
 
-func TestReleaseHodlHodlMarksOnlyFailuresBeforeSubmit(t *testing.T) {
-	// The unsigned transaction from the BIP143 P2WPKH example.
-	const unsignedTx = "0100000002fff7f7881a8099afa6940d42d1e7f6362bec38171ea3edf433541db4e4ad969f" +
-		"0000000000eeffffffef51e1b804cc89d182d279655c3aa89e815b1b309fe287d9b2b55d57b90ec68a" +
-		"0100000000ffffffff02202cb206000000001976a9148280b37df378db99f66f85c95a783a76ac7a6d59" +
-		"88ac9093510d000000001976a9143bde42dbee7e4dbe6a21b2d50ce2f0167faa815988ac11000000"
-	seed := []byte("hodlhodl-release-boundary-test-1")
-	key, err := escrow.DeriveKey(seed, 7)
+const testHodlSeed = "hodlhodl-release-boundary-test-1"
+
+// testHodlEscrow returns the mainnet 2-of-3 escrow that HodlHodl would build
+// around our key with the given index, and the secrets that sign for it.
+func testHodlEscrow(t *testing.T, index uint32) (secrets HodlHodlEscrowConfig, witnessScriptHex, address string) {
+	t.Helper()
+	builder := txscript.NewScriptBuilder().AddOp(txscript.OP_2)
+	for _, party := range []string{"hodlhodl-release-boundary-server", testHodlSeed, "hodlhodl-release-boundary-buyer1"} {
+		key, err := escrow.DeriveKey([]byte(party), index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		builder.AddData(key.PubKey().SerializeCompressed())
+	}
+	script, err := builder.AddOp(txscript.OP_3).AddOp(txscript.OP_CHECKMULTISIG).Script()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub := "21" + hex.EncodeToString(key.PubKey().SerializeCompressed())
+	program := sha256.Sum256(script)
+	addr, err := btcutil.NewAddressScriptHash(append([]byte{txscript.OP_0, 32}, program[:]...), &chaincfg.MainNetParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return HodlHodlEscrowConfig{EncryptedSeed: es1Seed(t, []byte(testHodlSeed), "pw"), PaymentPassword: "pw"},
+		hex.EncodeToString(script), addr.EncodeAddress()
+}
+
+// testHodlRelease returns an unsigned release of a 100,000 sat escrow and the
+// transactions that funded it, by id.
+func testHodlRelease(t *testing.T, witnessScriptHex, address string) (unsignedHex string, funding map[string]string) {
+	t.Helper()
+	addr, err := btcutil.DecodeAddress(address, &chaincfg.MainNetParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkScript, err := txscript.PayToAddrScript(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deposit := wire.NewMsgTx(2)
+	deposit.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
+	deposit.AddTxOut(wire.NewTxOut(100_000, pkScript))
+	depositHex, err := peach.SerializeTxHex(deposit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := hex.DecodeString(witnessScriptHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, hash := sha256.Sum256(script), deposit.TxHash()
+	release := wire.NewMsgTx(1)
+	release.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&hash, 0), append([]byte{34, txscript.OP_0, 32}, program[:]...), nil))
+	release.AddTxOut(wire.NewTxOut(98_000, []byte{txscript.OP_TRUE}))
+	unsignedHex, err = peach.SerializeTxHex(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return unsignedHex, map[string]string{hash.String(): depositHex}
+}
+
+type failingRawTxFetcher struct{}
+
+func (failingRawTxFetcher) FetchTransactionHex(context.Context, string) (string, error) {
+	return "", errors.New("bitcoin node is down")
+}
+
+func TestReleaseHodlHodlMarksOnlyFailuresBeforeSubmit(t *testing.T) {
+	secrets, script, address := testHodlEscrow(t, 7)
+	unsignedTx, funding := testHodlRelease(t, script, address)
 	contract := hodlhodl.Contract{ID: "C1", YourRole: "seller"}
-	contract.Escrow.Index = 7
-	contract.Escrow.WitnessScript = "52" + pub + pub + "52ae"
+	contract.Escrow.Index, contract.Escrow.WitnessScript = 7, script
 
 	var (
-		down    string // request that fails, as "METHOD /path-suffix"
-		submits int
+		down        string // request that fails, as "METHOD /path-suffix"
+		goesToBuyer = "0.00098000"
+		submits     int
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodPost {
@@ -150,7 +213,8 @@ func TestReleaseHodlHodlMarksOnlyFailuresBeforeSubmit(t *testing.T) {
 		switch {
 		case req.Method == http.MethodHead:
 		case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/release_transaction"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"transaction": hodlhodl.ReleaseTransaction{Hex: unsignedTx, InAmounts: []int64{500, 600000000}, GoesToBuyer: 1}})
+			// The documented shape: satoshi inputs, but BTC decimal strings for the payouts.
+			_, _ = fmt.Fprintf(w, `{"status":"success","transaction":{"hex":%q,"in_amounts":[100000],"goes_to_buyer":%q,"goes_to_seller":"0.0"}}`, unsignedTx, goesToBuyer)
 		case req.Method == http.MethodGet:
 			_ = json.NewEncoder(w).Encode(map[string]any{"contract": contract})
 		default:
@@ -158,36 +222,59 @@ func TestReleaseHodlHodlMarksOnlyFailuresBeforeSubmit(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	secrets := HodlHodlEscrowConfig{EncryptedSeed: es1Seed(t, seed, "pw"), PaymentPassword: "pw"}
-	release := func(client *hodlhodl.Client) error {
-		_, err := NewReleaser(nil, nil, client, nil, secrets).Release(context.Background(), ReleaseInput{Exchange: "hodlhodl", ContractID: "C1"})
+	in := ReleaseInput{Exchange: "hodlhodl", ContractID: "C1", Execution: map[string]any{"escrow_address": address}}
+	releaseWith := func(client *hodlhodl.Client, source PeachRawTxFetcher) error {
+		_, err := NewReleaser(nil, nil, client, nil, secrets).WithRawTxFetcher(source).Release(context.Background(), in)
 		return err
 	}
 	signing := hodlhodl.NewClient(srv.URL, "key").WithSignatureKey("signature")
+	release := func() error { return releaseWith(signing, fakeRawTxFetcher{hexByTxID: funding}) }
 
 	contract.Status = hodlhodl.ContractPaid
 	for _, down = range []string{"GET /contracts/C1", "GET /release_transaction"} {
-		if err := release(signing); !errors.Is(err, releaseerr.NotSent) || errors.Is(err, releaseerr.Refused) {
+		if err := release(); !errors.Is(err, releaseerr.NotSent) || errors.Is(err, releaseerr.Refused) {
 			t.Fatalf("%s failed: err=%v, want NotSent without a refusal", down, err)
 		}
 	}
 	down = ""
-	if err := release(hodlhodl.NewClient(srv.URL, "key")); !errors.Is(err, releaseerr.NotSent) {
+	if err := releaseWith(hodlhodl.NewClient(srv.URL, "key"), fakeRawTxFetcher{hexByTxID: funding}); !errors.Is(err, releaseerr.NotSent) {
 		t.Fatalf("missing signature key: err=%v, want NotSent", err)
 	}
+	for name, source := range map[string]PeachRawTxFetcher{"node down": failingRawTxFetcher{}, "no node": nil} {
+		if err := releaseWith(signing, source); !errors.Is(err, releaseerr.NotSent) || errors.Is(err, releaseerr.Refused) {
+			t.Fatalf("%s: err=%v, want NotSent without a refusal", name, err)
+		}
+	}
 	contract.Status = hodlhodl.ContractInProgress
-	if err := release(signing); !errors.Is(err, ErrHodlHodlAwaitingBuyerPaid) || errors.Is(err, releaseerr.Refused) {
+	if err := release(); !errors.Is(err, ErrHodlHodlAwaitingBuyerPaid) || errors.Is(err, releaseerr.Refused) {
 		t.Fatalf("buyer has not marked payment: err=%v", err)
 	}
 	contract.Status = hodlhodl.ContractDisputed
-	if err := release(signing); !errors.Is(err, releaseerr.Refused) {
+	if err := release(); !errors.Is(err, releaseerr.Refused) {
 		t.Fatalf("dispute: err=%v, want Refused", err)
 	}
+
+	// A release that does not match the trade we funded needs an operator.
+	contract.Status = hodlhodl.ContractPaid
+	_, _, otherAddress := testHodlEscrow(t, 8)
+	for name, recorded := range map[string]map[string]any{"another escrow": {"escrow_address": otherAddress}, "no recorded escrow": nil} {
+		in.Execution = recorded
+		if err := release(); !errors.Is(err, releaseerr.Refused) {
+			t.Fatalf("%s: err=%v, want Refused", name, err)
+		}
+	}
+	in.Execution = map[string]any{"escrow_address": address}
+	for _, goesToBuyer = range []string{"0.00097000", "", "NaN"} {
+		if err := release(); !errors.Is(err, releaseerr.Refused) {
+			t.Fatalf("payout %q: err=%v, want Refused", goesToBuyer, err)
+		}
+	}
+	goesToBuyer = "0.00098000"
 	if submits != 0 {
 		t.Fatalf("submitted %d releases before the boundary", submits)
 	}
-	contract.Status, down = hodlhodl.ContractPaid, "POST /release_transaction"
-	if err := release(signing); err == nil || errors.Is(err, releaseerr.NotSent) || submits != 1 {
+	down = "POST /release_transaction"
+	if err := release(); err == nil || errors.Is(err, releaseerr.NotSent) || submits != 1 {
 		t.Fatalf("failed submit: err=%v submits=%d, want an unmarked error", err, submits)
 	}
 }

@@ -73,13 +73,25 @@ type NonceSession struct {
 	MsgHex            string
 }
 
+var (
+	// ErrNonceAlreadyUsed means the seller nonce is bound to another signing
+	// session. Signing again would leak the seller's key, so it is permanent.
+	ErrNonceAlreadyUsed = errors.New("peach: NONCE_ALREADY_USED")
+	// ErrNonceClaimUnavailable means the claim could not be recorded. Nothing
+	// was signed, so the same session may be tried again.
+	ErrNonceClaimUnavailable = errors.New("peach: nonce claim could not be recorded")
+)
+
 // NonceUseGuard prevents a MuSig2 secret nonce from ever signing two different
 // (buyerPublicNonce, msg) sessions, which would leak the seller's MuSig2 key.
+// A guard that signs real trades must survive restarts and be shared by every
+// process that holds the key. Session fields are lowercase hex.
 type NonceUseGuard interface {
 	ClaimNonceSession(session NonceSession) error
 }
 
-// MemoryNonceGuard is a thread-safe in-memory NonceUseGuard.
+// MemoryNonceGuard is a thread-safe in-memory NonceUseGuard. It forgets every
+// claim on restart, so it only suits tests and clients that never release.
 type MemoryNonceGuard struct {
 	mu   sync.Mutex
 	used map[string]NonceSession
@@ -99,7 +111,7 @@ func (g *MemoryNonceGuard) ClaimNonceSession(s NonceSession) error {
 		if prev.BuyerPublicNonce == s.BuyerPublicNonce && prev.MsgHex == s.MsgHex {
 			return nil
 		}
-		return errors.New("peach: NONCE_ALREADY_USED")
+		return ErrNonceAlreadyUsed
 	}
 	g.used[s.SellerPublicNonce] = s
 	return nil
@@ -648,15 +660,19 @@ func VerifyFundingOutput(rawTxHex string, funding FundingStatus, escrowOutputScr
 }
 
 // CreateEscrowV4SellerSignature verifies the contract, escrow, buyer release
-// transaction, buyer Peach ID signature, optional raw funding transaction, and
-// one-shot nonce guard, then produces the seller's 32-byte hex MuSig2 partial
-// signature for POST /v1/contract/:id/payment/confirm.
+// transaction, buyer Peach ID signature, raw funding transaction, and one-shot
+// nonce guard, then produces the seller's 32-byte hex MuSig2 partial signature
+// for POST /v1/contract/:id/payment/confirm. The raw funding transaction and
+// the guard are both required.
 func (id *Identity) CreateEscrowV4SellerSignature(
 	contract *Contract,
 	funding FundingStatus,
 	rawFundingTxHex string,
 	guard NonceUseGuard,
 ) (string, error) {
+	if guard == nil {
+		return "", errors.New("peach: MISSING_DATA: a nonce guard is required to sign")
+	}
 	if contract == nil || contract.EscrowV4 == nil || contract.EscrowV4.Release == nil {
 		return "", errors.New("peach: MISSING_DATA: contract missing escrowV4 release")
 	}
@@ -671,14 +687,8 @@ func (id *Identity) CreateEscrowV4SellerSignature(
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(rawFundingTxHex) != "" {
-		if err := VerifyFundingOutput(rawFundingTxHex, funding, escrow.OutputScript, contract.Amount); err != nil {
-			return "", err
-		}
-	} else {
-		if len(funding.TxIDs) != 1 || len(funding.Vouts) != 1 || len(funding.Amounts) != 1 || funding.Amounts[0] != contract.Amount {
-			return "", errors.New("peach: INVALID_RELEASE: funding output mismatch")
-		}
+	if err := VerifyFundingOutput(rawFundingTxHex, funding, escrow.OutputScript, contract.Amount); err != nil {
+		return "", err
 	}
 
 	rel := contract.EscrowV4.Release
@@ -730,16 +740,6 @@ func (id *Identity) CreateEscrowV4SellerSignature(
 		return "", errors.New("peach: INVALID_RELEASE: invalid sellerPublicNonce")
 	}
 
-	if guard != nil {
-		if err := guard.ClaimNonceSession(NonceSession{
-			SellerPublicNonce: keys.SellerPublicNonce,
-			BuyerPublicNonce:  rel.BuyerPublicNonce,
-			MsgHex:            msgHex,
-		}); err != nil {
-			return "", err
-		}
-	}
-
 	secNonceBytes, err := id.UnsealSellerNonce(contract.ID, keys.SellerPublicNonce, rel.SellerSecretNonceSealed)
 	if err != nil {
 		return "", err
@@ -763,6 +763,17 @@ func (id *Identity) CreateEscrowV4SellerSignature(
 	combinedNonce, err := musig2.AggregateNonces([][musigPubNonceBytes]byte{buyerPubNonce, sellerPubNonce})
 	if err != nil {
 		return "", fmt.Errorf("peach: aggregate musig2 nonces: %w", err)
+	}
+
+	// Claim last, right before the nonce is used. Re-encoding the decoded bytes
+	// makes a retry of the same session compare equal whatever letter case the
+	// API sends.
+	if err := guard.ClaimNonceSession(NonceSession{
+		SellerPublicNonce: hex.EncodeToString(sellerPubNonceBytes),
+		BuyerPublicNonce:  hex.EncodeToString(buyerPubNonceBytes),
+		MsgHex:            msgHex,
+	}); err != nil {
+		return "", err
 	}
 
 	partialSig, err := musig2.Sign(

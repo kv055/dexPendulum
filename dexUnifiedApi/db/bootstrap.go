@@ -1,6 +1,7 @@
 package dbutil
 
 import (
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -41,6 +42,51 @@ var monitorPublicColumns = []struct {
 }{
 	{table: "accounts", columns: "id, provider, category, is_active"},
 	{table: "api_keys", columns: "id, account_id, is_active, permissions, permissions_checked_at, permission_check_error"},
+}
+
+// sensitiveTables lists what each service may do with tables that hold logins,
+// credentials or signing state. A role that is named with no privileges gets
+// none. dex_unified_api owns the schema and is never restricted here, and a role
+// that is not named keeps its ordinary read and write access. Before a service
+// starts using one of these tables, add the privilege it needs.
+var sensitiveTables = []struct {
+	table  string
+	grants map[string]string
+}{
+	// Monitor edits seeds. The taker reads them to sign and stores the LND seed.
+	{table: "seeds", grants: map[string]string{
+		roleTakerController: "SELECT, INSERT",
+		roleFiatController:  "",
+	}},
+	// The taker records the result of a permission check, never the key itself.
+	{table: "api_keys", grants: map[string]string{
+		roleTakerController: "SELECT, UPDATE (permissions, permissions_checked_at, permission_check_error)",
+		roleFiatController:  "",
+	}},
+	{table: "sessions", grants: map[string]string{
+		roleTakerController: "",
+		roleFiatController:  "",
+	}},
+	{table: "app_users", grants: map[string]string{
+		roleTakerController: "",
+		roleFiatController:  "",
+	}},
+	// The fiat controller's scraper logs in to banks with these two.
+	{table: "totp_secrets", grants: map[string]string{
+		roleTakerController: "",
+		roleFiatController:  "SELECT, INSERT, UPDATE",
+	}},
+	{table: "passkey_credentials", grants: map[string]string{
+		roleTakerController: "",
+		roleFiatController:  "SELECT, INSERT, DELETE",
+	}},
+	// A claim must never be changed or removed: that would allow a second
+	// signature with the same nonce.
+	{table: "peach_nonce_claims", grants: map[string]string{
+		roleMonitor:         "",
+		roleTakerController: "SELECT, INSERT",
+		roleFiatController:  "",
+	}},
 }
 
 // grafanaROTables are the non-secret market and telemetry tables that
@@ -154,10 +200,18 @@ func EnsureAppRoles(admin *DB, cfg RoleBootstrapConfig) error {
 			roleUnifiedAPI, roleList),
 	}
 
-	for _, stmt := range statements {
-		if _, err := admin.DB.Exec(stmt); err != nil {
-			return fmt.Errorf("bootstrap roles/grants with %q: %w", stmt, err)
+	// The broad grant and the narrowing that follows commit together. This runs
+	// again on every snapshot cycle, so in separate statements the excess
+	// privileges would come back for a moment each time.
+	if err := inPrivilegeTx(admin, func(tx *sql.Tx) error {
+		for _, stmt := range statements {
+			if _, err := tx.Exec(stmt); err != nil {
+				return fmt.Errorf("bootstrap roles/grants with %q: %w", stmt, err)
+			}
 		}
+		return narrowTablePrivileges(tx)
+	}); err != nil {
+		return err
 	}
 
 	// Schema initialization runs as dex_unified_api. Older databases may have
@@ -177,9 +231,6 @@ func EnsureAppRoles(admin *DB, cfg RoleBootstrapConfig) error {
 		return fmt.Errorf("ensure trade_direction ownership: %w", err)
 	}
 
-	if err := ReconcileTransactionPrivileges(admin); err != nil {
-		return err
-	}
 	if err := ReconcileReadOnlyRoles(admin, cfg); err != nil {
 		return err
 	}
@@ -196,7 +247,68 @@ func ReconcileReadOnlyRoles(admin *DB, cfg RoleBootstrapConfig) error {
 	return ensureMonitorPublicRole(admin, cfg)
 }
 
-// ReconcileTransactionPrivileges narrows write privileges on public.transactions
+// ReconcileTablePrivileges narrows the broad service grants to what each service
+// uses. Call it after migrations as well: a new table starts with the default
+// privileges.
+func ReconcileTablePrivileges(admin *DB) error {
+	return inPrivilegeTx(admin, narrowTablePrivileges)
+}
+
+// inPrivilegeTx runs fn in one transaction. The lock keeps the server, snapshot
+// and migrate processes from changing the same grants at once, which PostgreSQL
+// reports as "tuple concurrently updated".
+func inPrivilegeTx(admin *DB, fn func(*sql.Tx) error) error {
+	tx, err := admin.DB.Begin()
+	if err != nil {
+		return fmt.Errorf("begin privilege reconciliation: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended('dex:bootstrap:privileges', 0))`); err != nil {
+		return fmt.Errorf("lock privilege reconciliation: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit privilege reconciliation: %w", err)
+	}
+	return nil
+}
+
+func narrowTablePrivileges(tx *sql.Tx) error {
+	if err := narrowTransactionPrivileges(tx); err != nil {
+		return err
+	}
+	return narrowSensitiveTables(tx)
+}
+
+// narrowSensitiveTables applies sensitiveTables. REVOKE ALL also clears column
+// privileges, so the grants that follow are exact.
+func narrowSensitiveTables(tx *sql.Tx) error {
+	for _, sensitive := range sensitiveTables {
+		var exists bool
+		if err := tx.QueryRow(`SELECT to_regclass($1) IS NOT NULL`, "public."+sensitive.table).Scan(&exists); err != nil {
+			return fmt.Errorf("check table %s: %w", sensitive.table, err)
+		}
+		if !exists {
+			continue
+		}
+		for role, privileges := range sensitive.grants {
+			if _, err := tx.Exec(fmt.Sprintf(`REVOKE ALL ON public.%s FROM %s`, sensitive.table, role)); err != nil {
+				return fmt.Errorf("revoke %s from %s: %w", sensitive.table, role, err)
+			}
+			if privileges == "" {
+				continue
+			}
+			if _, err := tx.Exec(fmt.Sprintf(`GRANT %s ON public.%s TO %s`, privileges, sensitive.table, role)); err != nil {
+				return fmt.Errorf("grant %s to %s: %w", sensitive.table, role, err)
+			}
+		}
+	}
+	return nil
+}
+
+// narrowTransactionPrivileges narrows write privileges on public.transactions
 // once the table exists:
 //   - dex_monitor has no direct SQL writes to transactions (it proxies via HTTP),
 //     so INSERT/UPDATE/DELETE are revoked.
@@ -205,8 +317,12 @@ func ReconcileReadOnlyRoles(admin *DB, cfg RoleBootstrapConfig) error {
 //     columns it updates (status, status_reason, dex_fiat_arrival, updated_at).
 //   - dex_taker_controller retains full lifecycle ownership, and dex_unified_api
 //     remains the schema/migration owner.
-func ReconcileTransactionPrivileges(admin *DB) error {
-	if !tableExists(admin, "transactions") {
+func narrowTransactionPrivileges(tx *sql.Tx) error {
+	var exists bool
+	if err := tx.QueryRow(`SELECT to_regclass('public.transactions') IS NOT NULL`).Scan(&exists); err != nil {
+		return fmt.Errorf("check table transactions: %w", err)
+	}
+	if !exists {
 		return nil
 	}
 	statements := []string{
@@ -215,7 +331,7 @@ func ReconcileTransactionPrivileges(admin *DB) error {
 		fmt.Sprintf(`GRANT UPDATE (status, status_reason, dex_fiat_arrival, updated_at) ON public.transactions TO %s`, roleFiatController),
 	}
 	for _, stmt := range statements {
-		if _, err := admin.DB.Exec(stmt); err != nil {
+		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("reconcile transactions privileges with %q: %w", stmt, err)
 		}
 	}

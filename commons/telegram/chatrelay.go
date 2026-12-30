@@ -184,7 +184,10 @@ func (r *ChatRelay) snapshot() []*ActiveChat {
 }
 
 func (r *ChatRelay) pollChat(ctx context.Context, ac *ActiveChat) {
-	msgs, err := ac.Chat.Messages(ctx, ac.OrderID)
+	r.mu.RLock()
+	chat := ac.Chat
+	r.mu.RUnlock()
+	msgs, err := chat.Messages(ctx, ac.OrderID)
 	if err != nil {
 		r.log.Warn("telegram relay: read messages", "exchange", ac.Exchange, "order_id", ac.OrderID, "error", err)
 		return
@@ -281,12 +284,16 @@ func (r *ChatRelay) Reply(ctx context.Context, exchange, orderID, text string) e
 	}
 	key := sessionKey(exchange, orderID)
 	r.mu.RLock()
-	ac, ok := r.active[key]
+	ac := r.active[key]
+	var chat TradeChat
+	if ac != nil {
+		chat = ac.Chat
+	}
 	r.mu.RUnlock()
-	if !ok || ac.Chat == nil {
+	if chat == nil {
 		return fmt.Errorf("telegram relay: no active chat for %s #%s", exchange, orderID)
 	}
-	if err := ac.Chat.SendMessage(ctx, ac.OrderID, text); err != nil {
+	if err := chat.SendMessage(ctx, ac.OrderID, text); err != nil {
 		return err
 	}
 	r.rememberOutbound(ac, text)

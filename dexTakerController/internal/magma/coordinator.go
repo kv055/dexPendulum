@@ -380,6 +380,10 @@ func (c *Coordinator) syncOrder(ctx context.Context, record OrderRecord) (OrderR
 		AnnounceChannel:     record.AnnounceChannel,
 		ChannelExpiryBlocks: record.ChannelExpiryBlocks,
 	}, remote)
+	// These fields are local receipts and are absent from Magma's response.
+	updated.AutoRegistered = record.AutoRegistered
+	updated.RemotePubkey = record.RemotePubkey
+	updated.FundingOutpoint = record.FundingOutpoint
 	updated.PaymentHash = record.PaymentHash
 	updated.CreatedAt = record.CreatedAt
 	if remote.OrderState == "FAILED" && updated.FailureReason == "" {

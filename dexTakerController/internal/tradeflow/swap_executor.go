@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
+	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/lsp"
 	"dexTakerController/internal/pretrade"
 	"dexTakerController/internal/swap"
@@ -72,7 +72,7 @@ func (e SwapExecutor) EnsureOutbound(ctx context.Context, reservationID string, 
 	if err != nil {
 		return preparationError("balance_check", false, fmt.Errorf("read confirmed LND on-chain balance: %w", err))
 	}
-	onchain := int64(math.Floor(btc * 1e8))
+	onchain := dexaccount.BTCToSats(btc)
 	record, err := e.Coordinator.ExecuteWithinBudget(ctx, reservationID, tradeID, report.SwapShortfallSat, report.RequiredLightningSat, report.UsableOutboundSat, report.UsableInboundSat, onchain, report.ExpectedLockupSat+report.EstimatedFundingFeeSat)
 	if err != nil {
 		var executionErr *swap.ExecutionError

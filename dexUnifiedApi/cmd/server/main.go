@@ -235,8 +235,8 @@ func runMigrate() error {
 	if err := dbutil.EnsureUnifiedSchema(appDB); err != nil {
 		return fmt.Errorf("schema migration error: %w", err)
 	}
-	if err := dbutil.ReconcileTransactionPrivileges(adminDB); err != nil {
-		return fmt.Errorf("reconcile transaction privileges error: %w", err)
+	if err := dbutil.ReconcileTablePrivileges(adminDB); err != nil {
+		return fmt.Errorf("reconcile table privileges error: %w", err)
 	}
 	if err := reconcileReadOnlyRoles(adminDB); err != nil {
 		return fmt.Errorf("reconcile read-only roles: %w", err)
