@@ -542,8 +542,8 @@ func main() {
 					PaymentTag: acct.PaymentTag,
 				}, nil
 			},
-			BankFn: func(ctx context.Context, accountID int64) (*cexaccount.BankAccountSnapshot, error) {
-				row, err := repo.GetBankAccountForAccount(ctx, accountID)
+			BankFn: func(ctx context.Context, accountID int64, currency string) (*cexaccount.BankAccountSnapshot, error) {
+				row, err := repo.GetBankAccountForAccount(ctx, accountID, currency)
 				if err != nil || row == nil {
 					return nil, err
 				}

@@ -19,6 +19,12 @@ func (f paymentRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) 
 func paymentResponse(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}
 }
+
+// lndPaymentNotFound is the verbatim HTTP 404 body LND 0.18.4 returns from
+// /v2/router/track for a hash it has never paid. The nested "error" object is
+// correct: every first bond and escrow payment starts with this reply.
+const lndPaymentNotFound = `{"error":{"code":5,"message":"payment isn't initiated","details":[]}}`
+
 func TestHoldPaymentTracksBeforeSendingAndReturnsInFlight(t *testing.T) {
 	hash := strings.Repeat("a", 64)
 	calls := 0
@@ -28,7 +34,7 @@ func TestHoldPaymentTracksBeforeSendingAndReturnsInFlight(t *testing.T) {
 			if r.Method != "GET" || !strings.HasPrefix(r.URL.Path, "/v2/router/track/") {
 				t.Fatal("did not track first")
 			}
-			return paymentResponse(404, `{"code":5,"message":"payment not found"}`), nil
+			return paymentResponse(404, lndPaymentNotFound), nil
 		}
 		if r.Method != "POST" || r.URL.Path != "/v2/router/send" {
 			t.Fatal("wrong router endpoint")
@@ -64,7 +70,7 @@ func TestHoldPaymentDoesNotResubmitExistingOrAmbiguousPayments(t *testing.T) {
 					t.Fatal("resubmitted payment")
 				}
 				if state == "unavailable" {
-					return paymentResponse(503, `{"code":14,"message":"unavailable"}`), nil
+					return paymentResponse(503, `{"error":{"code":14,"message":"unavailable","details":[]}}`), nil
 				}
 				h := hash
 				if state == "wrong_hash" {
@@ -144,7 +150,7 @@ func TestShortHoldDeadlineOnlyAllowsTracking(t *testing.T) {
 		if r.Method != "GET" {
 			t.Fatal("payment submitted with a short deadline")
 		}
-		return paymentResponse(404, `{"code":5,"message":"not found"}`), nil
+		return paymentResponse(404, lndPaymentNotFound), nil
 	})}}
 	if _, err := c.HoldPayment(ctx, "invoice", strings.Repeat("a", 64), 1); err == nil || calls != 1 {
 		t.Fatalf("err=%v calls=%d", err, calls)

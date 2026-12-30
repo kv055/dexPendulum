@@ -1213,17 +1213,30 @@ func (e *LNDAPIError) Error() string {
 	return b.String()
 }
 
-// newLNDAPIError parses an LND REST error body ("code"/"message") and maps
-// known failure modes to actionable operator guidance.
+// newLNDAPIError parses an LND REST error body and maps known failure modes to
+// actionable operator guidance. LND uses two shapes: ordinary calls answer
+// {"code":2,"message":"..."}, while streaming calls (/v2/router/track and
+// /v2/router/send) wrap the same fields as {"error":{"code":5,"message":"..."}}.
 func newLNDAPIError(method, path string, status int, rawBody []byte) error {
 	apiErr := &LNDAPIError{Method: method, Path: path, StatusCode: status}
-	var body struct {
+	type lndStatus struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	}
+	var body struct {
+		lndStatus
+		Error json.RawMessage `json:"error"`
+	}
 	if err := json.Unmarshal(rawBody, &body); err == nil {
-		apiErr.Code = body.Code
-		apiErr.Detail = strings.TrimSpace(body.Message)
+		st := body.lndStatus
+		var nested lndStatus
+		// Some gateway versions repeat the message as a plain "error" string;
+		// only an object carries the streaming status.
+		if json.Unmarshal(body.Error, &nested) == nil && (nested.Code != 0 || nested.Message != "") {
+			st = nested
+		}
+		apiErr.Code = st.Code
+		apiErr.Detail = strings.TrimSpace(st.Message)
 	} else if trimmed := strings.TrimSpace(string(rawBody)); trimmed != "" {
 		apiErr.Detail = trimmed
 	}

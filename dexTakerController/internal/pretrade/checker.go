@@ -283,7 +283,7 @@ func (c *BidChecker) Run(ctx context.Context, p Params) Report {
 	resolved, err := c.resolvePaymentMethod(ctx, p.PaymentMethod, p.PaymentMethods)
 	if err == nil {
 		report.ResolvedPaymentMethod = resolved
-		err = c.checkPaymentSetup(ctx, resolved)
+		err = c.checkPaymentSetup(ctx, resolved, p.FiatCurrency)
 	}
 	if err != nil {
 		paymentRes.Passed = false
@@ -759,10 +759,10 @@ func (c *BidChecker) resolvePaymentMethod(ctx context.Context, paymentMethod str
 
 // checkPaymentSetup validates one catalog method against the payment account
 // its payment_methods row links to: Fiat Transmitter → accounts row with the
-// provider's required fields, Bank → a bank_accounts row under that account
-// (active, iban_bic, IBAN present). Crypto, Cash, Gift Cards and Others are
+// provider's required fields, Bank → a bank_accounts row in the trade's fiat
+// currency under that account (active, iban_bic, IBAN present). Crypto, Cash, Gift Cards and Others are
 // never supported for automated trading.
-func (c *BidChecker) checkPaymentSetup(ctx context.Context, paymentMethod string) error {
+func (c *BidChecker) checkPaymentSetup(ctx context.Context, paymentMethod, currency string) error {
 	method := strings.TrimSpace(paymentMethod)
 	if method == "" {
 		return fmt.Errorf("payment method is required; select one on the offer or in the dashboard payment filter")
@@ -796,7 +796,7 @@ func (c *BidChecker) checkPaymentSetup(ctx context.Context, paymentMethod string
 	case paymentmethods.CategoryFiatTransmitter:
 		return c.checkFiatTransmitterSetup(ctx, method, row)
 	case paymentmethods.CategoryBankTransfer:
-		return c.checkBankAccountSetup(ctx, method, row)
+		return c.checkBankAccountSetup(ctx, method, currency, row)
 	default:
 		return fmt.Errorf(
 			"%s (%s) is not supported for automated trading",
@@ -843,18 +843,24 @@ func (c *BidChecker) checkFiatTransmitterSetup(ctx context.Context, method strin
 	return nil
 }
 
-func (c *BidChecker) checkBankAccountSetup(ctx context.Context, method string, row *PaymentMethodSnapshot) error {
+func (c *BidChecker) checkBankAccountSetup(ctx context.Context, method, currency string, row *PaymentMethodSnapshot) error {
 	if row.AccountID == nil {
 		return fmt.Errorf(
 			"%s is not linked to a Bank account; link one under Accounts Management → payment accounts",
 			method,
 		)
 	}
-	acct, err := c.paymentSetup.BankAccountForAccount(ctx, *row.AccountID)
+	acct, err := c.paymentSetup.BankAccountForAccount(ctx, *row.AccountID, currency)
 	if err != nil {
 		return fmt.Errorf("loading bank account for %s pre-trade check: %w", method, err)
 	}
 	if acct == nil {
+		if currency = strings.ToUpper(strings.TrimSpace(currency)); currency != "" {
+			return fmt.Errorf(
+				"the Bank account linked to %s has no %s bank account; add an IBAN for %s under Trading Accounts",
+				method, currency, currency,
+			)
+		}
 		return fmt.Errorf(
 			"the Bank account linked to %s has no bank account details; add an IBAN under Trading Accounts",
 			method,

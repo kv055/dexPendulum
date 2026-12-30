@@ -79,7 +79,7 @@ func TestLookupLightningPaymentNormalizesHashEncoding(t *testing.T) {
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": 5, "message": "payment not found"})
+			_, _ = w.Write([]byte(lndPaymentNotFound))
 		}
 	}))
 	defer server.Close()

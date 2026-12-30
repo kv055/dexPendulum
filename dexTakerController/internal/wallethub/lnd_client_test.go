@@ -168,3 +168,23 @@ func TestLNDAPIErrorUnknownMessageFallsBackToLNDText(t *testing.T) {
 		t.Fatalf("LNDAPIError = %+v", err)
 	}
 }
+
+func TestLNDAPIErrorReadsBothRESTShapes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body   string
+		code   int
+		detail string
+	}{
+		"unary call":             {`{"code":5,"message":"unable to locate invoice","details":[]}`, 5, "unable to locate invoice"},
+		"streaming call":         {lndPaymentNotFound, 5, "payment isn't initiated"},
+		"error string duplicate": {`{"error":"wallet locked","code":2,"message":"wallet locked"}`, 2, "wallet locked"},
+		"not JSON":               {"bad gateway", 0, "bad gateway"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := newLNDAPIError(http.MethodGet, "/v2/router/track/x", 404, []byte(tc.body)).(*LNDAPIError)
+			if err.Code != tc.code || err.Detail != tc.detail {
+				t.Fatalf("code=%d detail=%q, want %d %q", err.Code, err.Detail, tc.code, tc.detail)
+			}
+		})
+	}
+}

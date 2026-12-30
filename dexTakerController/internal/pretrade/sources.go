@@ -195,9 +195,9 @@ type PaymentSetupFetcher interface {
 	// priority among names, or (nil, nil) when none is eligible.
 	PickPaymentMethod(ctx context.Context, names []string) (*PaymentMethodSnapshot, error)
 	FiatAccountByID(ctx context.Context, id int64) (*FiatAccountSnapshot, error)
-	// BankAccountForAccount returns one bank_accounts row for the linked
-	// accounts.id (preferring active rows, lowest id).
-	BankAccountForAccount(ctx context.Context, accountID int64) (*BankAccountSnapshot, error)
+	// BankAccountForAccount returns one bank_accounts row in the trade's fiat
+	// currency for the linked accounts.id (preferring active rows, lowest id).
+	BankAccountForAccount(ctx context.Context, accountID int64, currency string) (*BankAccountSnapshot, error)
 }
 
 // ChatTemplateFetcher loads the configured chat-request template for a payment
@@ -212,7 +212,7 @@ type PaymentSetupFetcherFuncs struct {
 	MethodFn func(ctx context.Context, name string) (*PaymentMethodSnapshot, error)
 	PickFn   func(ctx context.Context, names []string) (*PaymentMethodSnapshot, error)
 	FiatFn   func(ctx context.Context, id int64) (*FiatAccountSnapshot, error)
-	BankFn   func(ctx context.Context, accountID int64) (*BankAccountSnapshot, error)
+	BankFn   func(ctx context.Context, accountID int64, currency string) (*BankAccountSnapshot, error)
 }
 
 func (f PaymentSetupFetcherFuncs) PaymentMethodByName(ctx context.Context, name string) (*PaymentMethodSnapshot, error) {
@@ -236,11 +236,11 @@ func (f PaymentSetupFetcherFuncs) FiatAccountByID(ctx context.Context, id int64)
 	return f.FiatFn(ctx, id)
 }
 
-func (f PaymentSetupFetcherFuncs) BankAccountForAccount(ctx context.Context, accountID int64) (*BankAccountSnapshot, error) {
+func (f PaymentSetupFetcherFuncs) BankAccountForAccount(ctx context.Context, accountID int64, currency string) (*BankAccountSnapshot, error) {
 	if f.BankFn == nil {
 		return nil, fmt.Errorf("bank account fetcher not configured")
 	}
-	return f.BankFn(ctx, accountID)
+	return f.BankFn(ctx, accountID, currency)
 }
 
 // DexConnectionChecker verifies that the DEX knows which of our payout

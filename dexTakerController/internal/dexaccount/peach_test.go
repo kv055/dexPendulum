@@ -32,7 +32,7 @@ type fakePeachPayoutLoader struct {
 	info *peach.AccountPayoutInfo
 }
 
-func (f fakePeachPayoutLoader) GetPeachAccountPayoutInfo(context.Context, string) (*peach.AccountPayoutInfo, error) {
+func (f fakePeachPayoutLoader) GetPeachAccountPayoutInfo(context.Context, string, string) (*peach.AccountPayoutInfo, error) {
 	return f.info, nil
 }
 

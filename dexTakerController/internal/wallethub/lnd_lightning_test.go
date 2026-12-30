@@ -121,7 +121,7 @@ func TestHoldPaymentIncludesCLTVLimit(t *testing.T) {
 			Transport: paymentRoundTripper(func(r *http.Request) (*http.Response, error) {
 				calls++
 				if calls == 1 {
-					return paymentResponse(http.StatusNotFound, `{"code":5,"message":"payment not found"}`), nil
+					return paymentResponse(http.StatusNotFound, lndPaymentNotFound), nil
 				}
 				var req map[string]any
 				_ = json.NewDecoder(r.Body).Decode(&req)

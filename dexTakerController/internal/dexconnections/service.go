@@ -69,7 +69,7 @@ type PeachFactory func(ctx context.Context) (*peach.Client, error)
 // payment method so Peach connections can verify required fields (IBAN, handle,
 // email, phone, etc.) without duplicating bank details.
 type PeachPayoutStore interface {
-	GetPeachAccountPayoutInfo(ctx context.Context, paymentMethodName string) (*peach.AccountPayoutInfo, error)
+	GetPeachAccountPayoutInfo(ctx context.Context, paymentMethodName, currency string) (*peach.AccountPayoutInfo, error)
 }
 
 // Service computes connection status.
@@ -376,7 +376,7 @@ func (s *Service) peachVenue(ctx context.Context, conn *VenueConnection, method 
 		conn.Summary = fmt.Sprintf("Sends PGP-encrypted %s details from the linked %s account.", peachMethods[0], method.AccountProvider)
 		return
 	}
-	info, err := payoutStore.GetPeachAccountPayoutInfo(ctx, method.Name)
+	info, err := payoutStore.GetPeachAccountPayoutInfo(ctx, method.Name, "")
 	if err != nil {
 		conn.Status = StatusUnavailable
 		conn.Summary = fmt.Sprintf("Couldn't read linked account details: %v", err)
@@ -678,7 +678,7 @@ func (s *Service) CheckConnection(ctx context.Context, dex, method, currency str
 			return fmt.Errorf("%s is not mapped to a Peach payment method", method)
 		}
 		if payoutStore, ok := s.store.(PeachPayoutStore); ok {
-			info, err := payoutStore.GetPeachAccountPayoutInfo(ctx, method)
+			info, err := payoutStore.GetPeachAccountPayoutInfo(ctx, method, currency)
 			if err != nil {
 				return err
 			}

@@ -232,11 +232,11 @@ func paymentRequestMessage(template, amount, currency string) string {
 	return tradechat.RenderPaymentRequest(template, amount, currency)
 }
 
-func (p *PaymentResolver) paymentRequestVariables(ctx context.Context, paymentMethodName string) (map[string]string, error) {
+func (p *PaymentResolver) paymentRequestVariables(ctx context.Context, paymentMethodName, currency string) (map[string]string, error) {
 	if p.repo == nil {
 		return nil, nil
 	}
-	return p.repo.GetChatTemplateVariables(ctx, paymentMethodName)
+	return p.repo.GetChatTemplateVariables(ctx, paymentMethodName, currency)
 }
 
 type chatPaymentEnvelope struct {
@@ -281,7 +281,7 @@ func (p *PaymentResolver) CaptureChatPayment(ctx context.Context, req ChatReques
 			return nil, fmt.Errorf("dexaccount: load chat template: %w", err)
 		}
 	}
-	variables, err := p.paymentRequestVariables(ctx, req.PaymentMethod)
+	variables, err := p.paymentRequestVariables(ctx, req.PaymentMethod, req.ExpectedCurrency)
 	if err != nil {
 		return nil, fmt.Errorf("dexaccount: load payment template variables: %w", err)
 	}
