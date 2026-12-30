@@ -1,7 +1,9 @@
-# Grafana-managed alert rules (provisioned). In-Grafana only: no contact point is
-# configured here, so these fire and turn red in the Alerting UI / Alert-list panel
-# but nothing is pushed externally. robosats/peach/hodlhodl are intentionally NOT
-# alerted — they stay visual warnings on the Exchange health dashboard.
+# Grafana-managed alert rules (provisioned). Firing alerts are routed to
+# Telegram via the contact point in notifications.yml.
+#
+# The empty-book rule watches every venue and side through dex_live_offers
+# (live offers per exchange/direction), so Peach bids are covered alongside
+# bisq, bisq2, RoboSats, HodlHodl and Mostro asks and bids.
 apiVersion: 1
 
 groups:
@@ -39,6 +41,72 @@ groups:
                 uid: prometheus
               editorMode: code
               expr: dex_exchange_up{exchange=~"bisq|bisq2"}
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            relativeTimeRange:
+              from: 0
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              conditions:
+                - type: query
+                  evaluator:
+                    type: lt
+                    params: [1]
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                    params: []
+              refId: C
+      # WARNING: one venue side (exchange + ask/bid) with zero live offers for
+      # an hour. Backstop for per-side feed breakage dex_exchange_up cannot see:
+      # Peach bids failing while asks succeed, or Peach renaming a bid field so
+      # every bid is skipped as unpriced. Failed fetches keep last-known offers
+      # through LIVE_OFFER_STALE_GRACE (5m) then expire them, so a broken feed
+      # lands here a little over an hour after it breaks. A dead snapshot
+      # pipeline does NOT trip this (live counts go stale, not zero) — that is
+      # "Snapshot data stale".
+      # The 15m window is required: the collector's offers query times out during
+      # most snapshot runs, so the series drops out every ~5 minutes (up to 12
+      # minutes seen on prod). With a bare `dex_live_offers` each drop-out resets
+      # the pending timer and the alert never fires. 15m window + 45m pending
+      # = 1h without an offer.
+      - uid: dexarb-venue-book-empty
+        title: Venue order book empty
+        condition: C
+        for: 45m
+        noDataState: OK
+        execErrState: Error
+        isPaused: false
+        labels:
+          severity: warning
+        annotations:
+          summary: "No live {{ $labels.direction }} offers on {{ $labels.exchange }} for 1h"
+          description: "dex_live_offers has been 0 for {{ $labels.exchange }} {{ $labels.direction }} for an hour. Either that side's feed broke (failed/incomplete fetch, or every offer skipped as unpriced — see the Venue connectivity dashboard and the snapshot worker logs) or the book is genuinely empty."
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              datasource:
+                type: prometheus
+                uid: prometheus
+              editorMode: code
+              expr: max_over_time(dex_live_offers[15m])
               instant: true
               intervalMs: 1000
               maxDataPoints: 43200

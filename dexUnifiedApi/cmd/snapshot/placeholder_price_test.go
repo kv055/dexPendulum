@@ -66,3 +66,46 @@ func TestClosedPeachBidSkipsPlaceholderHistory(t *testing.T) {
 		}
 	}
 }
+
+// The analysis leaves a legacy bid's averages empty on purpose. Settling must
+// not refill them: it would redo thousands of offers, and for currencies
+// without candles (SEK, NOK) ask Kraken for each of them on every run.
+func TestSettleSkipsLegacyPeachBids(t *testing.T) {
+	db := openClosedOfferAnalysisDB(t)
+	closed := time.Now().Add(-24 * time.Hour)
+	if _, err := db.Exec(`INSERT INTO ohlc (time, fiat_currency, open, high, low, close) VALUES (?, 'EUR', 60000, 60000, 60000, 60000)`, closed.Add(-30*time.Minute).UTC()); err != nil {
+		t.Fatal(err)
+	}
+	want := map[int64]bool{}
+	for _, tc := range []struct {
+		exchange, direction string
+		offerID             any
+		settled             bool
+	}{
+		{"peachbitcoin", "bid", "42", false},
+		{"peachbitcoin", "bid", nil, false},
+		{"peachbitcoin", "bid", "bid:42", true},
+		{"peachbitcoin", "ask", "43", true},
+		{"bisq", "bid", "44", true},
+		{"bisq", "bid", nil, true},
+	} {
+		id := insertClosedOfferTimed(t, db, nil, false, closed)
+		if _, err := db.Exec(`UPDATE offers SET exchange = ?::dex_provider, direction = ?, offer_id = ? WHERE id = ?`, tc.exchange, tc.direction, tc.offerID, id); err != nil {
+			t.Fatal(err)
+		}
+		want[id] = tc.settled
+	}
+
+	settleClosedOffers(db)
+
+	for id, settled := range want {
+		var ref sql.NullFloat64
+		var label string
+		if err := db.QueryRow(`SELECT avg_ref_price, exchange || ' ' || direction || ' ' || COALESCE(offer_id, 'no id') FROM offers WHERE id = ?`, id).Scan(&ref, &label); err != nil {
+			t.Fatal(err)
+		}
+		if ref.Valid != settled {
+			t.Errorf("%s: settled = %t, want %t", label, ref.Valid, settled)
+		}
+	}
+}
