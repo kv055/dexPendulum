@@ -773,7 +773,6 @@ func TestMapPeachOffer(t *testing.T) {
 		name      string
 		in        peachOffer
 		direction string
-		btcPrice  int
 		wantOK    bool
 		wantFiat  int
 		wantBTC   float64
@@ -787,23 +786,19 @@ func TestMapPeachOffer(t *testing.T) {
 				Prices:         map[string]float64{"EUR": 17},
 			},
 			direction: "ask",
-			btcPrice:  55359,
 			wantOK:    true,
 			wantFiat:  17,
 			wantBTC:   0.0003,
 		},
 		{
-			name: "buy derives fiat from market price",
+			name: "unpriced bid is skipped",
 			in: peachOffer{
 				ID:             "353910",
 				Amount:         buyAmount,
 				MeansOfPayment: map[string][]string{"EUR": {"sepa"}},
 			},
 			direction: "bid",
-			btcPrice:  55359,
-			wantOK:    true,
-			wantFiat:  331, // round(0.0059873 * 55359)
-			wantBTC:   0.0059873,
+			wantOK:    false,
 		},
 		{
 			name: "sell without EUR price skipped",
@@ -814,7 +809,6 @@ func TestMapPeachOffer(t *testing.T) {
 				Prices:         map[string]float64{"SAT": 66950},
 			},
 			direction: "ask",
-			btcPrice:  55359,
 			wantOK:    false,
 		},
 		{
@@ -826,7 +820,6 @@ func TestMapPeachOffer(t *testing.T) {
 				Prices:         map[string]float64{"EUR": 17},
 			},
 			direction: "ask",
-			btcPrice:  55359,
 			wantOK:    false,
 		},
 	}
@@ -835,7 +828,7 @@ func TestMapPeachOffer(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, ok := mapPeachOffer(tc.in, tc.direction, tc.btcPrice)
+			got, ok := mapPeachOfferCurrency(tc.in, tc.direction, "EUR")
 			if ok != tc.wantOK {
 				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
 			}
@@ -880,7 +873,7 @@ func TestMapPeachOfferCarriesMakerID(t *testing.T) {
 	}
 	in.User.ID = "maker-9"
 
-	got, ok := mapPeachOffer(in, "ask", 55359)
+	got, ok := mapPeachOfferCurrency(in, "ask", "EUR")
 	if !ok {
 		t.Fatal("mapPeachOffer returned ok=false")
 	}

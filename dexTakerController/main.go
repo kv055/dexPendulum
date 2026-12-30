@@ -418,7 +418,8 @@ func main() {
 	// The worker also sweeps DexFiatHasArrived rows (start-up + every
 	// DEX_RELEASE_SWEEP_INTERVAL) so a lost webhook or a restart cannot strand a
 	// paid trade; after DEX_RELEASE_MAX_FAILURES failed jobs it parks the row for
-	// review and alerts via Telegram.
+	// review and alerts via Telegram. While no release could be sent because the
+	// venue is unreachable it only alerts then and keeps retrying for a day.
 	dexReleaseWorker := dexrelease.NewWorker(repo, dexReleaser).
 		WithAnomalyNotifier(anomalyNotifier).
 		WithSweepInterval(parseDexReleaseSweepInterval(envOr("DEX_RELEASE_SWEEP_INTERVAL", ""))).
@@ -783,6 +784,7 @@ func main() {
 		WithTransactionalLiquiditySettings(transactionalLiquiditySettingsRepo).
 		WithPreTradeSettings(preTradeSettingsRepo).
 		WithManualFiatConfirmation(repo).
+		WithParkedTrades(repo, hc).
 		WithLSPChannelConfig(lspChannelConfigRepo).
 		WithSubmarineSwapHistory(submarineSwapRepo).
 		WithMagmaLSP(magmaCoordinator)

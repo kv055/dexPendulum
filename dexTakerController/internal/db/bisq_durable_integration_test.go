@@ -392,7 +392,7 @@ func TestBisqUnsubmittedSpotReleasesAdmissionPostgres(t *testing.T) {
 			}
 		}
 	}
-	if err := repo.AbortUnsubmittedBisqSpot(ctx, *l, "ask above limit"); err != nil {
+	if err := repo.AbortUnspentBisqSpot(ctx, *l, "ask above limit"); err != nil {
 		t.Fatal(err)
 	}
 	var reserved int64

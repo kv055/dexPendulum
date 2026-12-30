@@ -73,6 +73,11 @@ type Server struct {
 	manualFiat       manualFiatConfirmer
 	preTradeSettings preTradeSettingsBackend
 
+	// parkedTrades and hedgeVerifier back the operator actions for trades that
+	// are parked for review.
+	parkedTrades  parkedTradeStore
+	hedgeVerifier hedgeVerifier
+
 	// bisqPayments is the bisq1 gRPC client used to list/form/create/delete payment accounts in
 	// the bisq daemon's own profile, set via WithBisqPayments. Nil when the DEX stack is
 	// disabled, in which case the payment-account routes answer 503.
@@ -367,6 +372,7 @@ func (s *Server) registerLegacyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/transactions/{id}/payment-details", s.handleTransactionPaymentDetails)
 	mux.HandleFunc("GET /api/transactions/{id}/recovery", s.handleRecovery)
 	mux.HandleFunc("POST /api/transactions/{id}/settlement", s.handleSettlement)
+	mux.HandleFunc("POST /api/transactions/{id}/resolve-review", s.handleResolveReview)
 	mux.HandleFunc("POST /api/transactions/{id}/pool-refill/reconcile", s.handlePoolRefillReconcile)
 	mux.HandleFunc("POST /api/transactions/{id}/confirm-fiat-received", s.handleConfirmFiatReceived)
 	mux.HandleFunc("GET /api/stats", s.handleStats)

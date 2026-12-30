@@ -95,6 +95,19 @@ func (rc *recoveryContext) ownsFill(spot *cexaccount.SpotOrderResult) bool {
 	return !strings.EqualFold(rc.order.Provider, "binance") || rc.matchesBinanceOrder(spot, requested)
 }
 
+// spentNothing returns the exchange's proof that this trade's own order closed
+// empty before any later step started.
+func (rc *recoveryContext) spentNothing(tx *db.Transaction, spot *cexaccount.SpotOrderResult) error {
+	if rc.bundle.Spot != nil || rc.bundle.Hedge != nil || rc.bundle.Withdrawal != nil || tx.CexBitcoinAmount != 0 ||
+		len(hedgeAttempts(tx)) != 0 || !strings.EqualFold(spot.Provider, rc.order.Provider) {
+		return nil
+	}
+	if strings.EqualFold(rc.order.Provider, "binance") && !rc.matchesBinanceOrder(spot, rc.requestedSpotBTC()) {
+		return nil
+	}
+	return spot.Unfilled()
+}
+
 func (rc *recoveryContext) matchesBinanceOrder(spot *cexaccount.SpotOrderResult, requested float64) bool {
 	return rc.id != 0 && spot.ClientOrderID == spotClientOrderID(rc.id) && strings.EqualFold(spot.Side, "buy") &&
 		strings.EqualFold(spot.Pair, "BTC"+rc.order.FiatCurrency) && sameBTC(spot.RequestedBTC, requested)
@@ -137,8 +150,9 @@ func (rc *recoveryContext) matchesPlannedSpot(spot *cexaccount.SpotOrderResult) 
 // ResumeFromTradeflowStarted recovers a row stuck at CexTradeflowStarted. If the spot
 // fill was already recorded (so the buy definitely happened), it resumes from the
 // hedge step. A proven fill the trade cannot use is hedged and parked for review.
-// If the spot outcome is unknown it cannot safely re-buy, so it parks the
-// row at CexTradeflowNeedsReview for a human. It never calls MarketBuyBTC.
+// An order that provably bought nothing ends the trade. If the spot outcome is
+// unknown it cannot safely re-buy, so it parks the row at CexTradeflowNeedsReview
+// for a human. It never calls MarketBuyBTC.
 func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Transaction) (err error) {
 	defer func() { metrics.TradeflowRecoveries.WithLabelValues("tradeflow_started", metrics.Result(err)).Inc() }()
 	if tf.store == nil {
@@ -152,7 +166,14 @@ func (tf *TradeFlow) ResumeFromTradeflowStarted(ctx context.Context, tx *db.Tran
 
 	if !rc.confirmedSpot() && !rc.ownsFill(rc.bundle.Spot) {
 		if querier, ok := tf.svc.(spotOrderQuerier); ok {
-			if queried, qerr := querier.QuerySpotOrder(ctx, rc.order.Provider, rc.order.FiatCurrency, "", spotClientOrderID(tx.ID)); qerr == nil && rc.ownsFill(queried) {
+			queried, qerr := querier.QuerySpotOrder(ctx, rc.order.Provider, rc.order.FiatCurrency, "", spotClientOrderID(tx.ID))
+			if qerr == nil && queried != nil {
+				if empty := rc.spentNothing(tx, queried); empty != nil {
+					slog.Info("tradeflow recovery: spot order bought nothing; trade ended", "transaction_id", tx.ID, "order_id", queried.OrderID)
+					return retireUnspentRow(tf.store, tx.ID, empty)
+				}
+			}
+			if qerr == nil && rc.ownsFill(queried) {
 				if err := recordSpotBuy(tf.store, tx.ID, queried, queried.Execution.FilledBTC); err != nil {
 					return fmt.Errorf("tradeflow recovery: persist reconciled spot buy: %w", err)
 				}

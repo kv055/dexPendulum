@@ -5,6 +5,8 @@ import type { components } from '../generated/monitor-api';
 type Statement = components['schemas']['SettlementInput'];
 type Receipt = components['schemas']['TradeSettlement'];
 type Inspection = components['schemas']['TradeRecovery'];
+type Decision = components['schemas']['ResolveReviewRequest'];
+type Resolution = components['schemas']['ResolveReviewResult'];
 
 const amounts = [
   ['fiat_credit_eur_cents', 'Bank credit', 1],
@@ -39,6 +41,57 @@ export function RecoveryCheck({ id }: { id: number }) {
       {lines.map((line, i) => <li key={i}>{line}</li>)}
     </ul>
   </section>;
+}
+
+/** Lets the operator restart a parked release or pool refill, or close a trade settled by hand. */
+export function ResolveReview({ id, dex, cex, canResume, canRetryRefill, canClose, onResolved }: {
+  id: number;
+  dex: string;
+  cex: string;
+  canResume: boolean;
+  canRetryRefill: boolean;
+  canClose: boolean;
+  onResolved: (result: Resolution) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function submit(form: HTMLFormElement, action: Decision['action']) {
+    if (busy) return;
+    const data = new FormData(form);
+    const decision: Decision = { action, confirmed: data.has('confirmed') };
+    if (action === 'close') decision.note = String(data.get('note')).trim();
+    setBusy(true);
+    setError('');
+    try {
+      onResolved(await apiPost<Resolution>(`/api/taker-controller/transactions/${id}/resolve-review`, decision));
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <details className="my-2 text-[0.72rem]">
+    <summary className="cursor-pointer text-accent">{canClose ? 'Resolve parked trade' : 'Resolve parked refill'}</summary>
+    {canResume && <form className="mt-2 grid max-w-lg gap-2" onSubmit={event => { event.preventDefault(); void submit(event.currentTarget, 'resume_release'); }}>
+      <p>The buyer has paid, but the BTC release stopped. This hands the trade back to the release worker.</p>
+      <label><input required name="confirmed" type="checkbox" /> I checked the trade on {dex}: there is no dispute, and the BTC should go to the buyer.</label>
+      <button className={button} disabled={busy}>Resume release for #{id}</button>
+    </form>}
+    {canRetryRefill && <form className="mt-2 grid max-w-lg gap-2" onSubmit={event => { event.preventDefault(); void submit(event.currentTarget, 'retry_refill'); }}>
+      <p>The BTC that this trade took from the pool was not bought back. This hands the purchase back to the refill worker, within the price you approved.</p>
+      <label><input required name="confirmed" type="checkbox" /> The order history on {cex} shows no purchase for this trade, or a complete one that was not withdrawn. I did not buy the BTC myself.</label>
+      <button className={button} disabled={busy}>Retry refill for #{id}</button>
+    </form>}
+    {canClose && <form className="mt-3 grid max-w-lg gap-2" onSubmit={event => { event.preventDefault(); void submit(event.currentTarget, 'close'); }}>
+      <p>Close the trade only after you settled it by hand. The bot stops watching it. New trades stay blocked until you record the settlement statement.</p>
+      <label className="grid grid-cols-2 items-center gap-2">How was it settled?
+        <input className={field} required name="note" maxLength={500} />
+      </label>
+      <label><input required name="confirmed" type="checkbox" /> No BTC, fiat, bond, order or withdrawal of this trade is still open on the DEX, the exchange or in the wallet.</label>
+      <button className={button} disabled={busy}>Close trade #{id}</button>
+    </form>}
+    {error && <span role="alert" className="text-red">{error}</span>}
+  </details>;
 }
 
 export function RecordSettlement({ id, onSaved }: { id: number; onSaved: (receipt: Receipt) => void }) {

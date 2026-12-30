@@ -33,7 +33,7 @@ type DurableStore interface {
 	GetBisqRun(context.Context, uint) (*db.BisqExecutionRun, []db.BisqAction, error)
 	ListBisqRuns(context.Context) ([]db.BisqExecutionRun, error)
 	ParkBisqRun(context.Context, db.BisqLease, string) error
-	AbortUnsubmittedBisqSpot(context.Context, db.BisqLease, string) error
+	AbortUnspentBisqSpot(context.Context, db.BisqLease, string) error
 	FinishBisqRun(context.Context, db.BisqLease) error
 }
 
@@ -125,6 +125,16 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				slog.Warn("bisq: park anomaly notification failed", "transaction_id", id, "error", err)
 			}
 		}
+	}
+	// A spot buy that provably bought nothing leaves nothing to review.
+	retireUnspent := func(cause error) error {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+		defer cancel()
+		if err := store.AbortUnspentBisqSpot(cleanup, *lease, cause.Error()); err != nil {
+			slog.Error("bisq: cannot retire unused spot admission", "transaction_id", id, "error", err)
+			return err
+		}
+		return nil
 	}
 	withExecLock := func(fn func() error) error {
 		unlock, lockErr := store.LockExecution(leaseCtx)
@@ -233,12 +243,16 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				park("ambiguous " + step.Kind + "; no safe reconciliation available")
 				return
 			}
-			var waiting, completeFailed bool
+			var waiting, completeFailed, retired bool
 			lockErr := withExecLock(func() error {
 				receipt, recErr := step.Reconcile(ctx, *previous)
 				if errors.Is(recErr, tradeflow.ErrBisqWaiting) {
 					waiting = true
 					return nil
+				}
+				if step.Kind == "spot_buy" && errors.Is(recErr, cexaccount.ErrNothingBought) {
+					retired = true
+					return retireUnspent(recErr)
 				}
 				if recErr != nil {
 					return recErr
@@ -253,7 +267,7 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				park("Bisq " + step.Kind + " still working at the execution deadline. Reconcile the original order and exposure before continuing.")
 				return
 			}
-			if errors.Is(lockErr, db.ErrExecutionBusy) || waiting || completeFailed {
+			if errors.Is(lockErr, db.ErrExecutionBusy) || waiting || completeFailed || retired {
 				return
 			}
 			if lockErr != nil {
@@ -326,14 +340,8 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				if step.Kind == "open_hedge" {
 					metrics.HedgeFailures.WithLabelValues(order.HedgeVenue).Inc()
 				}
-				if step.Kind == "spot_buy" && errors.Is(perfErr, cexaccount.ErrSpotNotSubmitted) {
-					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					defer cancel()
-					if err := store.AbortUnsubmittedBisqSpot(cleanup, *lease, perfErr.Error()); err != nil {
-						slog.Error("bisq: cannot retire unused spot admission", "transaction_id", id, "error", err)
-						return err
-					}
-					return nil
+				if step.Kind == "spot_buy" && errors.Is(perfErr, cexaccount.ErrNothingBought) {
+					return retireUnspent(perfErr)
 				}
 				// The persisted intent is deliberately retained. A later worker must
 				// reconcile the request, even when this error looks like a transport failure.

@@ -279,7 +279,7 @@ func TestPeachTakeReleaseChatAndCounterpartyLifecycle(t *testing.T) {
 
 	res, err := taker.Take(context.Background(), OfferInput{
 		Exchange:      "peachbitcoin",
-		OfferID:       "5555",
+		OfferID:       "bid:5555",
 		FiatAmount:    98.50,
 		BTCAmount:     0.001,
 		FiatCurrency:  "EUR",

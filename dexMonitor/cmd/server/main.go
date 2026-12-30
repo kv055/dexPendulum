@@ -2795,6 +2795,17 @@ func handleTakerControllerSettlement(w http.ResponseWriter, r *http.Request) {
 	forwardTakerControllerAsOperator(w, r, fmt.Sprintf("/api/transactions/%d/settlement", id))
 }
 
+// handleTakerControllerResolveReview proxies the operator's decision about a
+// parked trade: resume its release, retry its refill, or close it.
+func handleTakerControllerResolveReview(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
+	if err != nil || id == 0 {
+		writeAPIError(w, http.StatusBadRequest, apierror.New("invalid_request", "invalid transaction id"))
+		return
+	}
+	forwardTakerControllerAsOperator(w, r, fmt.Sprintf("/api/transactions/%d/resolve-review", id))
+}
+
 // handleTakerControllerConfirmFiatReceived proxies the operator's manual
 // "fiat received → release" action for one transaction.
 func handleTakerControllerConfirmFiatReceived(w http.ResponseWriter, r *http.Request) {

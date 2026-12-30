@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl/escrow"
 	"dexTakerController/internal/exchangeconnectors/dex/mostro"
 	"dexTakerController/internal/exchangeconnectors/dex/robosats"
+	"dexTakerController/internal/releaseerr"
 )
 
 // HodlHodlEscrowConfig holds the secrets needed to sign a HodlHodl release locally: the
@@ -201,17 +203,19 @@ func (r *Releaser) ReconcileRelease(ctx context.Context, in ReleaseInput) (*Rele
 	return nil, fmt.Errorf("no verified payout for %s contract %s", in.Exchange, in.ContractID)
 }
 
-// Release releases the escrowed BTC to the buyer on the given DEX.
+// Release releases the escrowed BTC to the buyer on the given DEX. Errors from
+// before the venue's release call carry releaseerr.NotSent; any other error
+// means the BTC may already have been released.
 func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult, error) {
 	contractID := strings.TrimSpace(in.ContractID)
 	if contractID == "" {
-		return nil, fmt.Errorf("dexaccount: contract_id is required to release")
+		return nil, releaseerr.MarkNotSent(fmt.Errorf("dexaccount: contract_id is required to release"))
 	}
 
 	switch db.DexPlatformFromSlug(in.Exchange) {
 	case db.DexMostro:
 		if r.mostro == nil {
-			return nil, fmt.Errorf("mostro client is not configured")
+			return nil, releaseerr.MarkNotSent(fmt.Errorf("mostro client is not configured"))
 		}
 		if err := r.mostro.Release(ctx, in.RequestID, contractID); err != nil {
 			return nil, err
@@ -228,7 +232,7 @@ func (r *Releaser) Release(ctx context.Context, in ReleaseInput) (*ReleaseResult
 	case db.DexPeachBitcoin:
 		return r.releasePeach(ctx, contractID)
 	default:
-		return nil, fmt.Errorf("dexaccount: release not supported for exchange %q", in.Exchange)
+		return nil, releaseerr.MarkNotSent(fmt.Errorf("dexaccount: release not supported for exchange %q", in.Exchange))
 	}
 }
 
@@ -307,69 +311,15 @@ func (r *Releaser) ReturnSecurityDeposit(ctx context.Context, in SecurityDeposit
 	}
 }
 
-// releaseHodlHodl signs and submits the multisig release: fetch the contract (for the
-// escrow index + witness script) and the unsigned release transaction, decrypt+derive the
-// per-contract key, sign locally, and submit the signed hex.
+// releaseHodlHodl signs the multisig release locally and submits it.
 func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string) (*ReleaseResult, error) {
-	if r.hodlhodl == nil {
-		return nil, fmt.Errorf("hodlhodl client is not configured")
-	}
-	if strings.TrimSpace(r.hhEscrow.EncryptedSeed) == "" || strings.TrimSpace(r.hhEscrow.PaymentPassword) == "" {
-		return nil, fmt.Errorf("hodlhodl escrow seed/payment password not configured")
-	}
-
-	contract, err := r.hodlhodl.GetContract(ctx, contractID)
+	signedHex, released, err := r.signHodlHodlRelease(ctx, contractID)
 	if err != nil {
-		return nil, fmt.Errorf("get contract: %w", err)
+		return nil, releaseerr.MarkNotSent(err)
 	}
-	if contract == nil || contract.ID != contractID || !strings.EqualFold(contract.YourRole, "seller") {
-		return nil, fmt.Errorf("hodlhodl: release contract identity mismatch")
+	if released != nil {
+		return released, nil
 	}
-	if contract.Status == hodlhodl.ContractCompleted && strings.TrimSpace(contract.Escrow.ReleaseTransactionID) != "" {
-		return &ReleaseResult{ReleaseTxID: contract.Escrow.ReleaseTransactionID}, nil
-	}
-	if contract.Status == hodlhodl.ContractPending || contract.Status == hodlhodl.ContractDepositing || contract.Status == hodlhodl.ContractInProgress {
-		return nil, fmt.Errorf("%w (contract %s status=%s)", ErrHodlHodlAwaitingBuyerPaid, contractID, contract.Status)
-	}
-	if contract.Status != hodlhodl.ContractPaid {
-		return nil, fmt.Errorf("hodlhodl: contract %s is not awaiting release (status=%s)", contractID, contract.Status)
-	}
-	witnessScript, err := hex.DecodeString(strings.TrimSpace(contract.Escrow.WitnessScript))
-	if err != nil {
-		return nil, fmt.Errorf("decode escrow witness script: %w", err)
-	}
-
-	rt, err := r.hodlhodl.GetReleaseTransaction(ctx, contractID)
-	if err != nil {
-		return nil, fmt.Errorf("get release transaction: %w", err)
-	}
-	if rt == nil || strings.TrimSpace(rt.Hex) == "" || len(rt.InAmounts) == 0 || rt.GoesToBuyer <= 0 {
-		return nil, fmt.Errorf("hodlhodl: release transaction for contract %s failed output sanity check (goes_to_buyer=%d, inputs=%d)", contractID, func() int64 {
-			if rt == nil {
-				return 0
-			}
-			return rt.GoesToBuyer
-		}(), func() int {
-			if rt == nil {
-				return 0
-			}
-			return len(rt.InAmounts)
-		}())
-	}
-
-	seed, err := escrow.DecryptSeed(r.hhEscrow.EncryptedSeed, r.hhEscrow.PaymentPassword)
-	if err != nil {
-		return nil, err
-	}
-	key, err := escrow.DeriveKey(seed, contract.Escrow.Index)
-	if err != nil {
-		return nil, err
-	}
-	signedHex, err := escrow.SignRelease(rt.Hex, rt.InAmounts, witnessScript, key)
-	if err != nil {
-		return nil, err
-	}
-
 	updated, err := r.hodlhodl.SubmitReleaseTransaction(ctx, contractID, signedHex)
 	if err != nil {
 		return nil, fmt.Errorf("submit release transaction: %w", err)
@@ -387,10 +337,96 @@ func (r *Releaser) releaseHodlHodl(ctx context.Context, contractID string) (*Rel
 	}, nil
 }
 
+// signHodlHodlRelease fetches the contract (for the escrow index + witness script) and
+// the unsigned release transaction, decrypts and derives the per-contract key and signs
+// locally. It submits nothing. An already completed contract returns its payout instead.
+func (r *Releaser) signHodlHodlRelease(ctx context.Context, contractID string) (string, *ReleaseResult, error) {
+	if r.hodlhodl == nil {
+		return "", nil, fmt.Errorf("hodlhodl client is not configured")
+	}
+	if strings.TrimSpace(r.hhEscrow.EncryptedSeed) == "" || strings.TrimSpace(r.hhEscrow.PaymentPassword) == "" {
+		return "", nil, fmt.Errorf("hodlhodl escrow seed/payment password not configured")
+	}
+
+	contract, err := r.hodlhodl.GetContract(ctx, contractID)
+	if err != nil {
+		return "", nil, fmt.Errorf("get contract: %w", err)
+	}
+	if contract == nil || contract.ID != contractID || !strings.EqualFold(contract.YourRole, "seller") {
+		return "", nil, releaseerr.Refusef("hodlhodl: release contract identity mismatch")
+	}
+	if contract.Status == hodlhodl.ContractCompleted && strings.TrimSpace(contract.Escrow.ReleaseTransactionID) != "" {
+		return "", &ReleaseResult{ReleaseTxID: contract.Escrow.ReleaseTransactionID}, nil
+	}
+	if contract.Status == hodlhodl.ContractPending || contract.Status == hodlhodl.ContractDepositing || contract.Status == hodlhodl.ContractInProgress {
+		return "", nil, fmt.Errorf("%w (contract %s status=%s)", ErrHodlHodlAwaitingBuyerPaid, contractID, contract.Status)
+	}
+	if contract.Status != hodlhodl.ContractPaid {
+		return "", nil, releaseerr.Refusef("hodlhodl: contract %s is not awaiting release (status=%s)", contractID, contract.Status)
+	}
+	witnessScript, err := hex.DecodeString(strings.TrimSpace(contract.Escrow.WitnessScript))
+	if err != nil {
+		return "", nil, releaseerr.Refusef("decode escrow witness script: %w", err)
+	}
+
+	rt, err := r.hodlhodl.GetReleaseTransaction(ctx, contractID)
+	if err != nil {
+		return "", nil, fmt.Errorf("get release transaction: %w", err)
+	}
+	if rt == nil || strings.TrimSpace(rt.Hex) == "" || len(rt.InAmounts) == 0 || rt.GoesToBuyer <= 0 {
+		return "", nil, releaseerr.Refusef("hodlhodl: release transaction for contract %s failed output sanity check (goes_to_buyer=%d, inputs=%d)", contractID, func() int64 {
+			if rt == nil {
+				return 0
+			}
+			return rt.GoesToBuyer
+		}(), func() int {
+			if rt == nil {
+				return 0
+			}
+			return len(rt.InAmounts)
+		}())
+	}
+
+	seed, err := escrow.DecryptSeed(r.hhEscrow.EncryptedSeed, r.hhEscrow.PaymentPassword)
+	if err != nil {
+		return "", nil, err
+	}
+	key, err := escrow.DeriveKey(seed, contract.Escrow.Index)
+	if err != nil {
+		return "", nil, err
+	}
+	signedHex, err := escrow.SignRelease(rt.Hex, rt.InAmounts, witnessScript, key)
+	if err != nil {
+		return "", nil, releaseerr.Refusef("%w", err)
+	}
+	return signedHex, nil, nil
+}
+
 // releaseBisq tells the bisq daemon the fiat arrived; it signs+broadcasts the payout
-// internally. Before confirming, it checks the live trade state and refuses release
-// if the trade has entered a dispute or failed.
+// internally.
 func (r *Releaser) releaseBisq(ctx context.Context, tradeID string) (*ReleaseResult, error) {
+	released, err := r.checkBisqRelease(ctx, tradeID)
+	if err != nil {
+		return nil, releaseerr.MarkNotSent(err)
+	}
+	if released != nil {
+		return released, nil
+	}
+	if err := r.bisq.ConfirmPaymentReceived(ctx, tradeID); err != nil {
+		return nil, fmt.Errorf("confirm payment received: %w", err)
+	}
+	result := &ReleaseResult{Raw: map[string]any{"exchange": "bisq", "trade_id": tradeID}}
+	if trade, err := r.bisq.GetPosition(ctx, tradeID); err == nil && trade != nil && trade.TradeID == tradeID {
+		result.ReleaseTxID = trade.PayoutTxID
+		result.Raw["state"] = trade.State
+		result.Raw["phase"] = trade.Phase
+	}
+	return result, nil
+}
+
+// checkBisqRelease reads the live trade and refuses a release once it has entered a
+// dispute or failed. It confirms nothing. An already published payout is returned.
+func (r *Releaser) checkBisqRelease(ctx context.Context, tradeID string) (*ReleaseResult, error) {
 	if r.bisq == nil {
 		return nil, fmt.Errorf("bisq client is not configured")
 	}
@@ -402,13 +438,13 @@ func (r *Releaser) releaseBisq(ctx context.Context, tradeID string) (*ReleaseRes
 		return nil, fmt.Errorf("bisq: trade %s not found", tradeID)
 	}
 	if existing.TradeID != tradeID {
-		return nil, fmt.Errorf("bisq: trade identity mismatch before release")
+		return nil, releaseerr.Refusef("bisq: trade identity mismatch before release")
 	}
 	if existing.InDispute() {
-		return nil, fmt.Errorf("bisq: refusing release for trade %s in dispute (%s)", tradeID, existing.DisputeState)
+		return nil, releaseerr.Refusef("bisq: refusing release for trade %s in dispute (%s)", tradeID, existing.DisputeState)
 	}
 	if existing.HasFailed || strings.TrimSpace(existing.ErrorMessage) != "" {
-		return nil, fmt.Errorf("bisq: refusing release for failed trade %s (%s)", tradeID, strings.TrimSpace(existing.ErrorMessage))
+		return nil, releaseerr.Refusef("bisq: refusing release for failed trade %s (%s)", tradeID, strings.TrimSpace(existing.ErrorMessage))
 	}
 	if existing.PayoutPublished() && strings.TrimSpace(existing.PayoutTxID) != "" {
 		return &ReleaseResult{
@@ -424,24 +460,21 @@ func (r *Releaser) releaseBisq(ctx context.Context, tradeID string) (*ReleaseRes
 	if !existing.FiatSent() {
 		return nil, fmt.Errorf("%w (trade %s phase=%s)", ErrBisqAwaitingBuyerPaymentStarted, tradeID, existing.Phase)
 	}
-	if err := r.bisq.ConfirmPaymentReceived(ctx, tradeID); err != nil {
-		return nil, fmt.Errorf("confirm payment received: %w", err)
-	}
-	result := &ReleaseResult{Raw: map[string]any{"exchange": "bisq", "trade_id": tradeID}}
-	if trade, err := r.bisq.GetPosition(ctx, tradeID); err == nil && trade != nil && trade.TradeID == tradeID {
-		result.ReleaseTxID = trade.PayoutTxID
-		result.Raw["state"] = trade.State
-		result.Raw["phase"] = trade.Phase
-	}
-	return result, nil
+	return nil, nil
 }
 
 func (r *Releaser) releaseBisq2(ctx context.Context, tradeID string) (*ReleaseResult, error) {
 	if r.bisq2 == nil {
-		return nil, fmt.Errorf("bisq2 client is not configured")
+		return nil, releaseerr.MarkNotSent(fmt.Errorf("bisq2 client is not configured"))
 	}
 	if err := r.bisq2.ConfirmFiatReceipt(ctx, tradeID); err != nil {
-		return nil, fmt.Errorf("bisq2: confirm fiat receipt: %w", err)
+		err = fmt.Errorf("bisq2: confirm fiat receipt: %w", err)
+		// Without a connection to the daemon no request left this process.
+		var conn *net.OpError
+		if errors.As(err, &conn) && conn.Op == "dial" {
+			err = releaseerr.MarkNotSent(err)
+		}
+		return nil, err
 	}
 	return &ReleaseResult{Raw: map[string]any{"exchange": "bisq2", "trade_id": tradeID, "event": "SELLER_CONFIRM_FIAT_RECEIPT"}}, nil
 }
@@ -449,7 +482,7 @@ func (r *Releaser) releaseBisq2(ctx context.Context, tradeID string) (*ReleaseRe
 // Release with the same robot and coordinator that funded this transaction.
 func (r *Releaser) releaseRoboSats(ctx context.Context, requestID uint64, ref string) (*ReleaseResult, error) {
 	if r.robosats == nil {
-		return nil, fmt.Errorf("robosats coordinator is not configured")
+		return nil, releaseerr.MarkNotSent(fmt.Errorf("robosats coordinator is not configured"))
 	}
 	pos, err := r.robosats.ConfirmBoundFiat(ctx, requestID, ref)
 	if err != nil {

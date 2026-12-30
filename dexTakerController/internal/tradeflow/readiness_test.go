@@ -236,7 +236,7 @@ func TestReadinessChatRecovery(t *testing.T) {
 				attempt.Spot.Execution.FilledBTC = .018
 				attempt.SpotBoughtAt = old
 			}
-			if err := appendRefillAttempt(store, id, "bc1qtest", attempt, phase); err != nil {
+			if err := replaceLastRefillAttempt(store, id, "bc1qtest", attempt, phase); err != nil {
 				t.Fatal(err)
 			}
 			chatCalls := 0

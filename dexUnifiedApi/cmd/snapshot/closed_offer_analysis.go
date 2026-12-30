@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"commons/offerprice"
 )
 
 const deleteBelowPremiumPct = -3.0
@@ -16,6 +18,7 @@ type closedOfferDB interface {
 }
 
 type closedOfferRecord struct {
+	offerID   string
 	id        int64
 	exchange  string
 	direction string
@@ -32,7 +35,7 @@ func analyzeClosedOffers(sdb closedOfferDB) {
 	graceCutoff := closedOfferAnalysisGraceCutoff(sdb, time.Now())
 
 	rows, err := sdb.Query(`
-		SELECT id, exchange, direction, price, btc_min, btc_max,
+		SELECT id, COALESCE(offer_id, ''), exchange, direction, price, btc_min, btc_max,
 		       to_char(first_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
 		       to_char(last_seen AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
 		FROM offers
@@ -52,7 +55,7 @@ func analyzeClosedOffers(sdb closedOfferDB) {
 	var batch []closedOfferRecord
 	for rows.Next() {
 		var o closedOfferRecord
-		if err := rows.Scan(&o.id, &o.exchange, &o.direction, &o.price, &o.btcMin, &o.btcMax, &o.firstSeen, &o.lastSeen); err != nil {
+		if err := rows.Scan(&o.id, &o.offerID, &o.exchange, &o.direction, &o.price, &o.btcMin, &o.btcMax, &o.firstSeen, &o.lastSeen); err != nil {
 			continue
 		}
 		batch = append(batch, o)
@@ -104,6 +107,24 @@ func resetIgnoredClosedOffersWithLifecycle(sdb closedOfferDB) {
 }
 
 func analyzeSingleClosedOffer(sdb closedOfferDB, offer closedOfferRecord) (string, bool) {
+	if offerprice.IsPlaceholder(offer.exchange, offer.direction, offer.offerID) {
+		// Finish once without treating old market-price placeholders as quotes.
+		// ignored_no_lifecycle would re-read the offer every cycle.
+		if _, err := sdb.Exec(`
+			UPDATE offers SET
+				historical_analysis_status  = ?,
+				avg_ref_price               = NULL,
+				avg_premium_pct             = NULL,
+				avg_lifecycle_price         = NULL,
+				lifecycle_observation_count = 0
+			WHERE id = ?
+		`, "non_premium", offer.id); err != nil {
+			fmt.Printf("[ClosedAnalysis] placeholder-price update error for offer %d: %v\n", offer.id, err)
+			return "analysis_error", false
+		}
+		return "non_premium", false
+	}
+
 	// Single query: overall aggregates + profitable-only conditional aggregates.
 	// AVG(CASE WHEN net_premium_pct > 0 THEN col END) returns NULL when no row matches,
 	// which maps cleanly to sql.NullFloat64.
