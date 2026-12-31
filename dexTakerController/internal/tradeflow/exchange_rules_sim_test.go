@@ -156,7 +156,7 @@ func (x *simExchange) placeHedge(clientID string, quantity float64) (order *simO
 	if reply == losesOrder {
 		return nil, true
 	}
-	o := &simOrder{id: strconv.Itoa(700 + x.sent), clientID: clientID, quantity: quantity, status: "filled", filled: quantity}
+	o := &simOrder{id: strconv.Itoa(701 + len(x.orders)), clientID: clientID, quantity: quantity, status: "filled", filled: quantity}
 	switch reply {
 	case closesEmpty, emptyNoReply:
 		o.status, o.filled = "cancelled", 0

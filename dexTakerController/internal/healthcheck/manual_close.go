@@ -36,7 +36,7 @@ func (h *HealthChecker) VerifyHedgeFlat(ctx context.Context, tx *db.Transaction)
 	}
 	attempts := append(append([]db.HedgeAttemptMeta{}, meta.HedgeAttempts...), meta.HedgeCloseAttempts...)
 	if meta.RefundHedge != nil {
-		attempts = append(attempts, db.HedgeAttemptMeta{ClientOrderID: meta.RefundHedge.ClientOrderID, OrderID: meta.RefundHedge.OrderID, At: meta.RefundHedge.StartedAt.Format(time.RFC3339Nano)})
+		attempts = append(attempts, meta.RefundHedge.Attempts...)
 	}
 	if recorded == nil && len(attempts) == 0 {
 		return nil // never hedged

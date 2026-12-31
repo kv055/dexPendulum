@@ -233,6 +233,7 @@ func (a *alerts) NotifyAnomaly(_ context.Context, _, _, reason, detail string) e
 // trade is one DEX flow. first starts it; next is one later check by the
 // background worker that owns this kind of trade.
 type trade struct {
+	tf          *tradeflow.TradeFlow
 	store       *tradeflow.ExchangeTestStore
 	first, next func(context.Context)
 	reason      func() string
@@ -247,7 +248,7 @@ func startHodlHodl(_ *testing.T, order tradeflow.Order, svc *simService, a *aler
 	order.Dex, order.ResolvedRoute.Settlement = "hodlhodl", "onchain_hub"
 	store := tradeflow.NewExchangeTestStore()
 	tf := newTradeFlow(svc, store, a)
-	return trade{store: store,
+	return trade{tf: tf, store: store,
 		first: func(ctx context.Context) { _, _ = tf.Run(ctx, order) },
 		next: func(ctx context.Context) { // The same choice as healthcheck.verify.
 			row, err := store.GetTransaction(1)
@@ -266,7 +267,7 @@ func startRoboSats(t *testing.T, order tradeflow.Order, svc *simService, a *aler
 	store, _ := tradeflow.ExchangeTestRoboSats(t, order)
 	tf := tradeflow.WithExchangeTestRoboSats(newTradeFlow(svc, store, a), store)
 	run := func(ctx context.Context) { _ = tradeflow.RunExchangeTestRoboSats(ctx, tf, store) }
-	return trade{store: store, first: run, next: run, reason: store.JobReason}
+	return trade{tf: tf, store: store, first: run, next: run, reason: store.JobReason}
 }
 
 func startBisq(t *testing.T, order tradeflow.Order, svc *simService, a *alerts) trade {
@@ -292,7 +293,7 @@ func startBisq(t *testing.T, order tradeflow.Order, svc *simService, a *alerts) 
 	store.run = db.BisqExecutionRun{TransactionID: 1, Version: db.BisqExecutionVersion, Stage: db.BisqStageAccepted, DeadlineAt: time.Now().Add(4 * time.Hour)}
 	executor := bisqexec.New(nil, store, nil, tf).WithEnabled(true).WithWorkerEnabled(true).WithAnomalyNotifier(a)
 	run := func(ctx context.Context) { executor.Execute(ctx, 1) }
-	return trade{store: store.ExchangeTestStore, first: run, next: run, reason: func() string { return store.run.ReviewReason }}
+	return trade{tf: tf, store: store.ExchangeTestStore, first: run, next: run, reason: func() string { return store.run.ReviewReason }}
 }
 
 // bisqStore keeps the Bisq run and its action log in memory.
@@ -426,31 +427,42 @@ func resultOf(row *db.Transaction) outcome {
 	return checking
 }
 
+type dexFlow struct {
+	name  string
+	start func(*testing.T, tradeflow.Order, *simService, *alerts) trade
+}
+
+var (
+	dexFlows  = []dexFlow{{"hodlhodl", startHodlHodl}, {"robosats", startRoboSats}, {"bisq", startBisq}}
+	exchanges = []string{"binance", "kraken", "coinbase"}
+)
+
+// newTrade connects one DEX flow to one simulated exchange, in parallel to other tests.
+func newTrade(t *testing.T, base tradeflow.Order, keys simKeys, dex dexFlow, exchange string) (*simExchange, *simService, *alerts, trade) {
+	t.Helper()
+	order := tradeflow.CopyExchangeTestOrder(t, base)
+	order.Provider, order.HedgeVenue = exchange, exchange+"_futures"
+	order.ResolvedRoute.Provider, order.ResolvedRoute.HedgeVenue = order.Provider, order.HedgeVenue
+	t.Parallel()
+	x := newSimExchange(t, exchange)
+	svc := &simService{x: x, Service: cexaccount.NewService(keys, cexaccount.Config{
+		BinanceBaseURL: x.url, BinanceFuturesBaseURL: x.url, KrakenBaseURL: x.url, KrakenFuturesBaseURL: x.url, CoinbaseBaseURL: x.url, CoinbaseINTXBaseURL: x.url}).WithLND(&lnd.Client{})}
+	a := &alerts{}
+	return x, svc, a, dex.start(t, order, svc, a)
+}
+
 func TestExchangeRules(t *testing.T) {
 	base := tradeflow.ExchangeTestOrder(t)
 	keys := newSimKeys(t)
-	dexes := []struct {
-		name  string
-		start func(*testing.T, tradeflow.Order, *simService, *alerts) trade
-	}{{"hodlhodl", startHodlHodl}, {"robosats", startRoboSats}, {"bisq", startBisq}}
-
 	for _, tc := range ruleCases() {
-		for _, dex := range dexes {
-			for _, exchange := range []string{"binance", "kraken", "coinbase"} {
+		for _, dex := range dexFlows {
+			for _, exchange := range exchanges {
 				t.Run(fmt.Sprintf("%s/%s/%s/%s", tc.rule, tc.name, dex.name, exchange), func(t *testing.T) {
-					order := tradeflow.CopyExchangeTestOrder(t, base)
-					order.Provider, order.HedgeVenue = exchange, exchange+"_futures"
-					order.ResolvedRoute.Provider, order.ResolvedRoute.HedgeVenue = order.Provider, order.HedgeVenue
-					t.Parallel()
-
-					x := newSimExchange(t, exchange)
+					x, svc, a, run := newTrade(t, base, keys, dex, exchange)
+					svc.crash = tc.crash
 					if tc.setup != nil {
 						tc.setup(x)
 					}
-					svc := &simService{x: x, crash: tc.crash, Service: cexaccount.NewService(keys, cexaccount.Config{
-						BinanceBaseURL: x.url, BinanceFuturesBaseURL: x.url, KrakenBaseURL: x.url, KrakenFuturesBaseURL: x.url, CoinbaseBaseURL: x.url, CoinbaseINTXBaseURL: x.url}).WithLND(&lnd.Client{})}
-					a := &alerts{}
-					run := dex.start(t, order, svc, a)
 					run.store.AfterSave = func(tx *db.Transaction) {
 						if tx.CexBitcoinAmount > 0 {
 							svc.stop(afterBuySaved)

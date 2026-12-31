@@ -48,12 +48,16 @@ func (s *ExchangeTestStore) Age(t *testing.T, d time.Duration) {
 			*at = at.Add(-d)
 		}
 	}
-	for i := range meta.HedgeAttempts {
-		at, err := time.Parse(time.RFC3339, meta.HedgeAttempts[i].At)
+	hedges := meta.HedgeAttempts
+	if meta.RefundHedge != nil {
+		hedges = meta.RefundHedge.Attempts
+	}
+	for i := range hedges {
+		at, err := time.Parse(time.RFC3339, hedges[i].At)
 		if err != nil {
 			t.Fatal(err)
 		}
-		meta.HedgeAttempts[i].At = at.Add(-d).Format(time.RFC3339)
+		hedges[i].At = at.Add(-d).Format(time.RFC3339)
 	}
 	if meta.Transfer != nil {
 		for i := range meta.Transfer.Attempts {
@@ -67,6 +71,7 @@ func (s *ExchangeTestStore) Age(t *testing.T, d time.Duration) {
 
 func (s *ExchangeTestStore) Row(t *testing.T) *db.Transaction { return s.only(t) }
 func (s *ExchangeTestStore) JobReason() string                { return s.job.LastError }
+func (s *ExchangeTestStore) JobState() string                 { return s.job.State }
 
 func NewExchangeTestStore() *ExchangeTestStore {
 	return &ExchangeTestStore{roboMemory: &roboMemory{fakeStore: newFakeStore()}}

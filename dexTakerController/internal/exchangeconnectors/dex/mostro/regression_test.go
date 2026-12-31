@@ -183,15 +183,18 @@ func TestPreflightChecksSignedEconomicsBeforeAllocating(t *testing.T) {
 }
 func TestReconcileRequiresDaemonAndWalletSettlementWithoutCommands(t *testing.T) {
 	for _, tc := range []struct {
-		name, escrow, bond          string
-		released, complete, wantErr bool
+		name, escrow, bond         string
+		node                       string // the node's last message
+		complete, wantErr, stopped bool
 	}{
-		{"still funded", "IN_FLIGHT", "IN_FLIGHT", false, false, false},
-		{"daemon only", "IN_FLIGHT", "IN_FLIGHT", true, false, true},
-		{"wallet only", "SUCCEEDED", "FAILED", false, false, true},
-		{"bond still locked", "SUCCEEDED", "IN_FLIGHT", true, false, true},
-		{"bond slashed", "SUCCEEDED", "SUCCEEDED", true, false, true},
-		{"complete", "SUCCEEDED", "FAILED", true, true, false},
+		{"still funded", "IN_FLIGHT", "IN_FLIGHT", "", false, false, false},
+		{"daemon only", "IN_FLIGHT", "IN_FLIGHT", "released", false, true, false},
+		{"wallet only", "SUCCEEDED", "FAILED", "", false, true, false},
+		{"bond still locked", "SUCCEEDED", "IN_FLIGHT", "released", false, true, false},
+		{"bond slashed", "SUCCEEDED", "SUCCEEDED", "released", false, true, false},
+		{"complete", "SUCCEEDED", "FAILED", "released", true, false, false},
+		{"cancelled", "IN_FLIGHT", "IN_FLIGHT", "canceled", false, true, true},
+		{"locked payment came back", "FAILED", "IN_FLIGHT", "", false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, store, n, w, req := fixture(t, true)
@@ -210,14 +213,19 @@ func TestReconcileRequiresDaemonAndWalletSettlementWithoutCommands(t *testing.T)
 			if err := store.SaveMostroSession(context.Background(), s, nil); err != nil {
 				t.Fatal(err)
 			}
-			if tc.released {
-				addHistory(t, n, s, "released", json.RawMessage("null"))
+			if tc.node != "" {
+				addHistory(t, n, s, tc.node, json.RawMessage("null"))
 			}
 			w.statuses[strings.Repeat("a", 64)] = tc.escrow
 			w.statuses[strings.Repeat("b", 64)] = tc.bond
 			complete, err := m.Reconcile(context.Background(), req.RequestID, s.TradeRef())
-			if complete != tc.complete || (err != nil) != tc.wantErr {
+			if complete != tc.complete || (err != nil) != tc.wantErr || errors.Is(err, ErrNeedsReview) != tc.stopped {
 				t.Fatalf("complete=%v err=%v", complete, err)
+			}
+			if tc.stopped {
+				if _, err := m.Reconcile(context.Background(), req.RequestID, s.TradeRef()); !errors.Is(err, ErrNeedsReview) {
+					t.Fatalf("the next check sees another result: %v", err)
+				}
 			}
 			if len(n.publishIDs) != 0 || len(w.calls) != 0 {
 				t.Fatal("read-only reconciliation issued commands")

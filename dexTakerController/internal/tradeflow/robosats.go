@@ -291,8 +291,17 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 		return complete()
 	}
 
-	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.RefundHedge != nil {
-		return nil // Healthcheck monitors the replacement hedge under operator review.
+	if tx.Status == db.StatusTransactionNeedsReview && db.HasRelayCompleted(tx.CexToDexWithdrawalTxDetails) && len(tx.DexFiatArrival) == 0 {
+		// RoboSats ended the trade, and the healthcheck handed it to the operator, who
+		// can close it only once this job has stopped.
+		if job.State == "needs_review" {
+			return nil
+		}
+		reason := "RoboSats ended the trade"
+		if tx.StatusReason != nil && *tx.StatusReason != "" {
+			reason = *tx.StatusReason
+		}
+		return repo.SetRoboSatsJob(ctx, tx.ID, "needs_review", reason)
 	}
 
 	var stepErr error

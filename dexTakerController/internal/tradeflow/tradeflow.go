@@ -1092,14 +1092,17 @@ func (tf *TradeFlow) resolveWithdrawTarget(ctx context.Context, order Order, set
 // at most 18 chars; Binance's charset covers lowercase, digits and hyphens);
 // absurdly large ids fall back to a deterministic compact hash of the same
 // inputs so resumed runs still reuse the same key.
-func hedgeClientOrderID(txID uint, attempt int) string {
-	id := fmt.Sprintf("tf-%d-h%d", txID, attempt)
+func hedgeClientOrderID(txID uint, attempt int) string { return clientOrderID(txID, "h", attempt) }
+
+// clientOrderID keeps the first hedge ("h") and the one for returned BTC ("r") apart.
+func clientOrderID(txID uint, kind string, attempt int) string {
+	id := fmt.Sprintf("tf-%d-%s%d", txID, kind, attempt)
 	if len(id) <= 18 {
 		return id
 	}
 	h := fnv.New64a()
 	fmt.Fprintf(h, "%d/%d", txID, attempt)
-	return fmt.Sprintf("hx%012x", h.Sum64()&0xffffffffffff)
+	return fmt.Sprintf("%sx%012x", kind, h.Sum64()&0xffffffffffff)
 }
 
 // ephemeralHedgeBase mints a unique-per-invocation key base for trades without a

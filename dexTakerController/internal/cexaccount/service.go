@@ -429,10 +429,14 @@ func (s *Service) HedgePositions(ctx context.Context, rawProvider string) (*Hedg
 			continue
 		}
 		position := hedgePositionFromTransaction(tx)
-		if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.RefundHedge != nil && !tx.TransactionComplete {
+		if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.RefundHedge != nil && !tx.TransactionComplete &&
+			(!meta.RefundHedge.Done || meta.RefundHedge.OpenBTC > 0) {
 			r := meta.RefundHedge
 			replacement := position
 			replacement.SizeBTC, replacement.Fee = r.SizeBTC, 0
+			if r.Done {
+				replacement.SizeBTC = r.OpenBTC
+			}
 			replacement.OpenedAt = r.StartedAt.UTC().Format(time.RFC3339)
 			replacement.OpenDetails, _ = json.Marshal(r)
 			replacement.ClosedAt, replacement.CloseDetails = "", nil

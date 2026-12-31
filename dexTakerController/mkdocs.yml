@@ -3,7 +3,7 @@ docs_dir: docs
 
 nav:
   - Overview: README.md
-  - Rules from purchase to transfer: exchange-rules.md
+  - Rules for purchase, hedge and transfer: exchange-rules.md
   - main.go: main.md
   - internal:
       - accounthealth:

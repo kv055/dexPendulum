@@ -26,7 +26,7 @@ var failures = []string{
 	"crash-after-fill", "spot-timeout", "partial-fill", "hedge-failed", "hedge-timeout",
 	"withdraw-timeout", "withdraw-unknown", "withdraw-stuck", "offer-gone", "fiat-missing",
 	"release-timeout", "release-unknown", "close-failed", "close-timeout", "deposit-missing",
-	"database-offline", "restart-before-release", "spot-no-fill", "refill-no-fill",
+	"database-offline", "restart-before-release", "spot-no-fill", "refill-no-fill", "dex-cancelled",
 }
 
 // Only the external account snapshot crosses the crash boundary. The fresh
@@ -108,6 +108,9 @@ func (v *venue) accounted() error {
 	opens := 1
 	if v.fault == "hedge-failed" {
 		opens = 3 // Every order was refused.
+	}
+	if v.refunded {
+		opens = 2 // The BTC came back after its hedge was closed.
 	}
 	if c.Buy != buys || c.Open > opens || c.Withdraw > 1 || c.Take > 1 || c.Fund > 1 || c.Release > 1 || c.Close > 1 || c.Refund > 1 {
 		return fmt.Errorf("unexpected financial calls %+v", c)
@@ -306,6 +309,27 @@ func (s *simulation) exercise(ctx context.Context, conn *gorm.DB, fault string) 
 		}
 		if v.Calls.Release != 0 || v.Balances.BankCents != 0 || v.Balances.EscrowSat != tradesim.PrincipalSat {
 			return errors.New("unpaid escrow released")
+		}
+		return nil
+	case "dex-cancelled":
+		if err := s.until(ctx, "receive"); err != nil {
+			return err
+		}
+		v.cancelled = true
+		if err := s.blocked(ctx, db.StatusDexPositionTaken, "", true); err != nil {
+			return err
+		}
+		if v.Calls.Open != 1 || v.Calls.Close != 1 || v.Balances.ShortSat != 0 {
+			return errors.New("a cancelled trade was hedged again before its BTC was back")
+		}
+		v.returnEscrow()
+		_, fresh := connect()
+		s.wire(fresh)
+		if err := s.blocked(ctx, db.StatusTransactionNeedsReview, "", true); err != nil {
+			return err
+		}
+		if v.Calls.Open != 2 || v.Calls.Close != 1 || v.Calls.Release != 0 || v.Balances.ShortSat != tradesim.PrincipalSat {
+			return errors.New("returned BTC needs exactly one new hedge")
 		}
 		return nil
 	case "release-unknown":

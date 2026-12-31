@@ -12,9 +12,8 @@
 //     directional/liquidation risk and funding drag rather than a hedge.
 //   - The hedge exists strictly to cover price risk during the pre-take window
 //     (CEX spot buy -> withdrawal confirmation -> DEX offer take).
-//   - A failed trade stops the unwind. A proven Bisq or RoboSats refund
-//     can authorize a separate, single-shot Binance short under review.
-//     See refundhedge.go for the evidence and reconciliation requirements.
+//   - A trade that the DEX ends early stops the unwind. If the BTC comes back
+//     after the hedge was closed, it gets one new hedge. See ended_sale.go.
 //
 // Enforcement across the lifecycle:
 //   - verifyDexPositionTaken unwinds any open futures hedge via ensureHedgeClosed
@@ -196,6 +195,12 @@ func (h *HealthChecker) completeReleasedTransaction(ctx context.Context, tx *db.
 // or parked for review: progress (if any) is already persisted and the next
 // tick resumes it.
 func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transaction) (bool, error) {
+	return h.hedgeClosed(ctx, tx, true)
+}
+
+// hedgeClosed is ensureHedgeClosed. Without mayClose it only finds out how the close
+// orders that were already sent ended. A hedge without such orders counts as open.
+func (h *HealthChecker) hedgeClosed(ctx context.Context, tx *db.Transaction, mayClose bool) (bool, error) {
 	leg, err := hedgeOpenLegOf(tx)
 	if err != nil {
 		return false, h.parkHedgeClose(ctx, tx, "hedge_close_unusable", "hedge close needs review: "+err.Error())
@@ -209,11 +214,14 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 	if raw := strings.TrimSpace(string(tx.CexCounterPositionCloseDetails)); raw != "" && raw != "null" && raw != "{}" {
 		return false, h.parkHedgeClose(ctx, tx, "hedge_proof_mismatch", "existing close proof does not match the recorded hedge")
 	}
+	attempts := hedgeCloseAttemptsOf(tx)
+	if !mayClose && len(attempts) == 0 {
+		return false, nil
+	}
 	if h.hedge == nil {
 		return false, fmt.Errorf("hedge close is not configured")
 	}
 
-	attempts := hedgeCloseAttemptsOf(tx)
 	closed, pending, working, absentAttempts := h.reconcileCloseFills(ctx, leg, attempts)
 	if working {
 		for _, a := range attempts {
@@ -256,6 +264,9 @@ func (h *HealthChecker) ensureHedgeClosed(ctx context.Context, tx *db.Transactio
 		return true, nil
 	}
 
+	if !mayClose {
+		return false, liveErr
+	}
 	if pending {
 		// A logged close may have filled an unknown amount: placing another
 		// one now could close another trade's position on the shared

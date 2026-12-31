@@ -211,21 +211,24 @@ func TestQueuedRoboSatsRejectsStaleOrMismatchedQuote(t *testing.T) {
 	}
 }
 
-// The release worker parks a paid trade while its RoboSats job is still running.
-// The runner must not replace that reason with its own generic one.
-func TestRunningRoboSatsJobKeepsTheReleaseWorkersReason(t *testing.T) {
+// The release worker and the healthcheck stop a trade while its RoboSats job is still
+// running. The runner must not replace their reason with its own generic one.
+func TestRunningRoboSatsJobKeepsTheReasonOfAStoppedTrade(t *testing.T) {
 	for name, tc := range map[string]struct {
-		arrival    json.RawMessage
+		change     func(*db.Transaction)
 		wantReason string
 	}{
-		"fiat arrived":    {json.RawMessage(`{"bank":"kraken"}`), "release refused: order in dispute"},
-		"no fiat arrival": {nil, "worker stopped before preparation completed; inspect before restarting"},
+		"fiat arrived": {func(tx *db.Transaction) { tx.DexFiatArrival = json.RawMessage(`{"bank":"kraken"}`) }, "release refused: order in dispute"},
+		"escrow was locked": {func(tx *db.Transaction) {
+			tx.CexToDexWithdrawalTxDetails = json.RawMessage(`{"payment_hash":"escrow"}`)
+		}, "release refused: order in dispute"},
+		"nothing was locked yet": {func(*db.Transaction) {}, "worker stopped before preparation completed; inspect before restarting"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, _ := queuedRoboSats(t, persistOrder())
 			r.job.State = "running"
 			if err := mutateRow(r, r.job.TransactionID, func(tx *db.Transaction) {
-				tx.DexFiatArrival = tc.arrival
+				tc.change(tx)
 				tx.SetStatus(db.StatusTransactionNeedsReview, "release refused: order in dispute")
 			}); err != nil {
 				t.Fatal(err)

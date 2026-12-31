@@ -2,7 +2,7 @@
 
 This documentation mirrors the production Go source tree. Each Markdown file describes the role, runtime behavior, declarations, and dependencies of its matching source file.
 
-- [Rules from purchase to transfer](exchange-rules.md) - what every trade does when an exchange step succeeds, fails or stays unknown
+- [Rules for purchase, hedge and transfer](exchange-rules.md) - what every trade does when an exchange step fails or stays unknown, or when the DEX ends the trade early
 
 - [internal/accounthealth/accounthealth.go](internal/accounthealth/accounthealth.md) - package `accounthealth`
 - [internal/api/server.go](internal/api/server.md) - package `api`

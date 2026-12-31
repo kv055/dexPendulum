@@ -624,7 +624,7 @@ func (r refundRepo) GetTransactionsByCEX(string) ([]db.Transaction, error) {
 
 func TestReplacementHedgeRemainsVisibleAfterOriginalClose(t *testing.T) {
 	tx := db.Transaction{ID: 42, Status: db.StatusTransactionNeedsReview, CexCounterPositionOpenDetails: json.RawMessage(`{"venue":"binance_futures","instrument":"BTCUSDT"}`), CexCounterPositionCloseDetails: json.RawMessage(`{"proof":"live_flat"}`)}
-	tx.DexOfferCreation, _ = db.MarshalDexOfferCreation(db.DexOfferMeta{RefundHedge: &db.RefundHedge{ClientOrderID: "tf-42-r1", SizeBTC: .01, StartedAt: time.Now()}})
+	tx.DexOfferCreation, _ = db.MarshalDexOfferCreation(db.DexOfferMeta{RefundHedge: &db.RefundHedge{SizeBTC: .01, StartedAt: time.Now(), Attempts: []db.HedgeAttemptMeta{{ClientOrderID: "tf-42-r1"}}}})
 	got, err := NewService(refundRepo{tx: tx}, Config{}).HedgePositions(context.Background(), "binance")
 	if err != nil || len(got.Active) != 1 || len(got.Past) != 1 || got.Active[0].SizeBTC != .01 || got.Active[0].CloseDetails != nil || !strings.Contains(string(got.Active[0].OpenDetails), "tf-42-r1") {
 		t.Fatalf("positions %+v err=%v", got, err)

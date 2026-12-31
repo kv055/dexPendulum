@@ -71,15 +71,16 @@ type DexOfferMeta struct {
 	ReviewResolutions []ReviewResolution `json:"review_resolutions,omitempty"`
 }
 
-// RefundHedge is separate from the retired pre-take short. A nonempty
-// ClientOrderID is a durable intent, never permission to re-submit.
+// RefundHedge is the new hedge for BTC that came back from a DEX trade after its first
+// hedge was closed.
 type RefundHedge struct {
-	Proof         string    `json:"proof"`
-	ClientOrderID string    `json:"client_order_id"`
-	SizeBTC       float64   `json:"size_btc"`
-	StartedAt     time.Time `json:"started_at"`
-	OrderID       string    `json:"order_id,omitempty"`
-	Verified      bool      `json:"verified,omitempty"`
+	Proof     string             `json:"proof"` // that the BTC is back
+	SizeBTC   float64            `json:"size_btc"`
+	StartedAt time.Time          `json:"started_at"`
+	Attempts  []HedgeAttemptMeta `json:"attempts,omitempty"`
+	OpenBTC   float64            `json:"open_btc,omitempty"`
+	// Done is set once the hedge is open or was given up. The operator does the rest.
+	Done bool `json:"done,omitempty"`
 }
 
 // HedgeAccountIdentity pins the exchange API key and (when supported by the

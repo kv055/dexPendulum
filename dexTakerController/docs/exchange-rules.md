@@ -1,9 +1,11 @@
-# Rules from purchase to transfer
+# Rules for purchase, hedge and transfer
 
 Every trade that buys BTC on an exchange goes through the same three steps: buy
 the BTC, hedge it, send it out. These rules are the same for every DEX and for
 Binance, Kraken and Coinbase. `internal/tradeflow/exchange_steps.go` is the only
 code that applies them, and `TestExchangeRules` checks them for every combination.
+[Trades that the DEX ends early](#when-the-dex-ends-a-trade-early) have one rule as
+well.
 
 ## Principles
 
@@ -41,10 +43,36 @@ result.
 - A hedge opens only while the futures account has no other BTC position.
 - BTC leaves the exchange only after the full hedge is saved.
 
+## When the DEX ends a trade early
+
+The sale price is fixed once the DEX holds the BTC, so the hedge is closed then. The
+DEX can still report that the trade was cancelled, expired, failed or is in dispute.
+`internal/healthcheck/ended_sale.go` applies this rule for every DEX. `TestEndedSale`
+checks it, and `TestReturnedBTC` checks the new hedge.
+
+| Case | What happens |
+| --- | --- |
+| Hedge still open | It stays open. Once the BTC is back, sell it and close the hedge together |
+| Hedge closed, BTC is back | One new hedge of the same size, with the hedge rules above. Then sell the BTC and close the hedge together |
+| Hedge closed, BTC is not back, or only part of it | No new hedge. The program keeps checking whether the BTC is back |
+| The buyer's payment has arrived | No new hedge. Settle the trade on the DEX |
+
+You get one alert for each case. "BTC is back" needs proof, and only this proof
+differs between DEXes:
+
+- **Bisq:** a confirmed payout from the trade's deposit to our payout address, which
+  the Bisq wallet shows as confirmed.
+- **HodlHodl, Peach:** a confirmed transaction in our wallet that spends the trade's
+  deposit. It may be up to 10,000 sats smaller than the hedge, for the mining fee.
+- **RoboSats, Mostro:** our Lightning node reports that the locked payment failed.
+- **Bisq 2:** the BTC never left our wallet, because no payment to the buyer was
+  started.
+
 ## What may differ
 
 - **DEX:** where the BTC is sent (our wallet, or the Bisq wallet) and everything
-  after it arrives. Each DEX has its own way to take an offer and pay.
+  after it arrives. Each DEX has its own way to take an offer and pay, and its own
+  proof that BTC came back.
 - **Exchange:** only how to ask it. Kraken cannot look up a hedge order that
   closed more than a few seconds ago, or a transfer by our ID. The rule stays the
   same, so an unknown result on Kraken more often ends in a review.

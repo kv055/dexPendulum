@@ -21,7 +21,7 @@ import (
 
 // This file is the only code that buys BTC on an exchange for a trade, hedges it and
 // sends it out. Every DEX uses it, on the first run and after a restart. The rules
-// are in docs/exchange-rules.md, and TestExchangeRules checks them.
+// are in docs/exchange-rules.md. TestExchangeRules and TestReturnedBTC check them.
 
 const (
 	exchangeAttempts   = 3                // for a hedge or transfer that provably did nothing
@@ -44,6 +44,7 @@ type exchangeSteps struct {
 	order     Order
 	requested float64 // BTC that the purchase asks for
 	ephemeral string  // replaces id in the IDs of a trade that is not saved
+	returned  bool    // hedges BTC that came back from the DEX instead of the purchase
 
 	// The saved trade.
 	tx       *db.Transaction
@@ -166,7 +167,7 @@ func (s *exchangeSteps) checking(e stepError, sent time.Time, limitReached strin
 		e.stopped, e.title, e.detail = true, "Your turn: "+e.title, limitReached
 		return &e
 	}
-	alert := "checking: " + e.title
+	alert := s.alertKey("checking: " + e.title)
 	e.title = "Checking automatically: " + e.title
 	if s.id == 0 {
 		return &e
@@ -182,6 +183,15 @@ func (s *exchangeSteps) checking(e stepError, sent time.Time, limitReached strin
 		}
 	}
 	return &e
+}
+
+// alertKey lets the operator hear about returned BTC even if the first hedge of the
+// same trade already raised the same alert.
+func (s *exchangeSteps) alertKey(key string) string {
+	if s.returned {
+		return "returned BTC: " + key
+	}
+	return key
 }
 
 // incomplete stops a trade whose saved data lacks an earlier step. That never happens
@@ -374,6 +384,22 @@ func (s *exchangeSteps) hedge(ctx context.Context) (*cexaccount.HedgeOpenResult,
 		title: "Your turn: trade stopped after the hedge", detail: detail}
 }
 
+// hedgeOrders is the list of hedge orders that the current step adds to.
+func (s *exchangeSteps) hedgeOrders(meta *db.DexOfferMeta) *[]db.HedgeAttemptMeta {
+	if s.returned {
+		return &meta.RefundHedge.Attempts
+	}
+	return &meta.HedgeAttempts
+}
+
+// exposure is the BTC that needs the hedge, for the operator.
+func (s *exchangeSteps) exposure() string {
+	if s.returned {
+		return fmt.Sprintf("%.8f BTC came back from the DEX", s.meta.RefundHedge.SizeBTC)
+	}
+	return fmt.Sprintf("%.8f BTC was bought on %s", s.receipts.Spot.Execution.FilledBTC, s.order.Provider)
+}
+
 func (s *exchangeSteps) unhedged(detail string, status db.TransactionStatus, cause error) error {
 	metrics.HedgeFailures.WithLabelValues(s.order.HedgeVenue).Inc()
 	return &stepError{stopped: true, leg: LegHedge, venue: s.order.HedgeVenue, status: status, title: "Your turn: BTC is not hedged", detail: detail, cause: cause}
@@ -381,11 +407,11 @@ func (s *exchangeSteps) unhedged(detail string, status db.TransactionStatus, cau
 
 // hedgeUnsent keeps trying a hedge that did not leave yet.
 func (s *exchangeSteps) hedgeUnsent(cause error) error {
-	bought, venue := s.receipts.Spot.Execution.FilledBTC, s.order.HedgeVenue
+	venue := s.order.HedgeVenue
 	return s.checking(stepError{leg: LegHedge, venue: venue, status: db.StatusHedgeFailedNeedsReview, cause: cause,
 		title:  "BTC is not hedged yet",
-		detail: fmt.Sprintf("UNHEDGED: %.8f BTC was bought on %s, but the hedge on %s could not be sent yet (%s). The program keeps trying for %s", bought, s.order.Provider, venue, explain(cause), minutes(exchangeCheckLimit)),
-	}, time.Time{}, fmt.Sprintf("UNHEDGED: %.8f BTC was bought on %s, but the hedge on %s could not be sent for %s (%s). Sell or hedge the BTC, then close this trade", bought, s.order.Provider, venue, minutes(exchangeCheckLimit), explain(cause)))
+		detail: fmt.Sprintf("UNHEDGED: %s, but the hedge on %s could not be sent yet (%s). The program keeps trying for %s", s.exposure(), venue, explain(cause), minutes(exchangeCheckLimit)),
+	}, time.Time{}, fmt.Sprintf("UNHEDGED: %s, but the hedge on %s could not be sent for %s (%s). Sell or hedge the BTC, then close this trade", s.exposure(), venue, minutes(exchangeCheckLimit), explain(cause)))
 }
 
 // hedgeSize is the planned hedge, or for an incomplete purchase what was bought,
@@ -416,7 +442,7 @@ func (s *exchangeSteps) hedgeSize(ctx context.Context, unusable error) (float64,
 func (s *exchangeSteps) openHedge(ctx context.Context, size float64) (*cexaccount.HedgeOpenResult, error) {
 	var refusal error
 	for {
-		for _, a := range s.meta.HedgeAttempts {
+		for _, a := range *s.hedgeOrders(&s.meta) {
 			if a.Empty {
 				continue
 			}
@@ -426,13 +452,13 @@ func (s *exchangeSteps) openHedge(ctx context.Context, size float64) (*cexaccoun
 			}
 			refusal = fmt.Errorf("order %s was closed without a fill", a.ClientOrderID)
 		}
-		n := len(s.meta.HedgeAttempts)
+		n := len(*s.hedgeOrders(&s.meta))
 		if n >= exchangeAttempts {
 			if refusal == nil {
 				refusal = errors.New("every order was refused or closed without a fill")
 			}
-			return nil, s.unhedged(fmt.Sprintf("UNHEDGED: %.8f BTC was bought on %s, but %s opened no hedge in %d attempts (%s). Sell or hedge the BTC, then close this trade",
-				s.receipts.Spot.Execution.FilledBTC, s.order.Provider, s.order.HedgeVenue, n, explain(refusal)), db.StatusHedgeFailedNeedsReview, refusal)
+			return nil, s.unhedged(fmt.Sprintf("UNHEDGED: %s, but %s opened no hedge in %d attempts (%s). Sell or hedge the BTC, then close this trade",
+				s.exposure(), s.order.HedgeVenue, n, explain(refusal)), db.StatusHedgeFailedNeedsReview, refusal)
 		}
 		if n > 0 {
 			if err := pause(ctx, exchangeAttemptDelay); err != nil {
@@ -467,8 +493,8 @@ func (s *exchangeSteps) sendHedge(ctx context.Context, attempt int, size float64
 		return nil, s.hedgeUnsent(fmt.Errorf("check the futures account: %w", err))
 	}
 	if position.Side != "flat" || position.SizeBTC != 0 {
-		return nil, s.unhedged(fmt.Sprintf("UNHEDGED: %.8f BTC was bought on %s. The futures account on %s already holds a %s position of %.8f BTC, so no hedge was sent. Check that position, then sell or hedge the BTC and close this trade",
-			s.receipts.Spot.Execution.FilledBTC, s.order.Provider, venue, position.Side, position.SizeBTC), db.StatusHedgeFailedNeedsReview, nil)
+		return nil, s.unhedged(fmt.Sprintf("UNHEDGED: %s. The futures account on %s already holds a %s position of %.8f BTC, so no hedge was sent. Check that position, then sell or hedge the BTC and close this trade",
+			s.exposure(), venue, position.Side, position.SizeBTC), db.StatusHedgeFailedNeedsReview, nil)
 	}
 
 	a := db.HedgeAttemptMeta{Attempt: attempt, ClientOrderID: s.hedgeID(attempt), Venue: venue, Instrument: instrument, Account: account, SizeBTC: size, At: time.Now().UTC().Format(time.RFC3339)}
@@ -482,7 +508,8 @@ func (s *exchangeSteps) sendHedge(ctx context.Context, attempt int, size float64
 	switch {
 	case errors.Is(err, cex.ErrNotSent):
 		if saveErr := s.save(func(_ *db.Transaction, meta *db.DexOfferMeta) error {
-			meta.HedgeAttempts = slices.DeleteFunc(meta.HedgeAttempts, func(old db.HedgeAttemptMeta) bool { return old.ClientOrderID == a.ClientOrderID })
+			orders := s.hedgeOrders(meta)
+			*orders = slices.DeleteFunc(*orders, func(old db.HedgeAttemptMeta) bool { return old.ClientOrderID == a.ClientOrderID })
 			return nil
 		}); saveErr != nil {
 			return nil, saveErr
@@ -515,16 +542,20 @@ func (s *exchangeSteps) hedgeID(attempt int) string {
 	if s.id == 0 {
 		return fmt.Sprintf("%s-%d", s.ephemeral, attempt)
 	}
+	if s.returned {
+		return clientOrderID(s.id, "r", attempt)
+	}
 	return hedgeClientOrderID(s.id, attempt)
 }
 
 func (s *exchangeSteps) noteHedge(a db.HedgeAttemptMeta) error {
 	return s.save(func(_ *db.Transaction, meta *db.DexOfferMeta) error {
 		same := func(old db.HedgeAttemptMeta) bool { return old.ClientOrderID == a.ClientOrderID }
-		if i := slices.IndexFunc(meta.HedgeAttempts, same); i >= 0 {
-			meta.HedgeAttempts[i] = a
+		orders := s.hedgeOrders(meta)
+		if i := slices.IndexFunc(*orders, same); i >= 0 {
+			(*orders)[i] = a
 		} else {
-			meta.HedgeAttempts = append(meta.HedgeAttempts, a)
+			*orders = append(*orders, a)
 		}
 		return nil
 	})
@@ -586,14 +617,13 @@ func (s *exchangeSteps) settleHedge(ctx context.Context, a db.HedgeAttemptMeta, 
 		a.Empty = true
 		return nil, s.noteHedge(a)
 	}
-	bought := s.receipts.Spot.Execution.FilledBTC
 	sent, _ := time.Parse(time.RFC3339, a.At)
 	return nil, s.checking(stepError{leg: LegHedge, venue: venue, status: db.StatusHedgeFailedNeedsReview, cause: unknown,
 		title: "hedge result unknown",
-		detail: fmt.Sprintf("%.8f BTC was bought on %s. The result of hedge order %s on %s is not known yet (%s), so the BTC may be unhedged. No second hedge is sent. The program looks the order up for %s",
-			bought, s.order.Provider, a.ClientOrderID, venue, explain(unknown), minutes(exchangeCheckLimit)),
-	}, sent, fmt.Sprintf("%.8f BTC was bought on %s. The result of hedge order %s on %s is still unknown after %s (%s), so the BTC may be unhedged. Check that order and the futures position, then sell the BTC and close any short together",
-		bought, s.order.Provider, a.ClientOrderID, venue, minutes(exchangeCheckLimit), explain(unknown)))
+		detail: fmt.Sprintf("%s. The result of hedge order %s on %s is not known yet (%s), so the BTC may be unhedged. No second hedge is sent. The program looks the order up for %s",
+			s.exposure(), a.ClientOrderID, venue, explain(unknown), minutes(exchangeCheckLimit)),
+	}, sent, fmt.Sprintf("%s. The result of hedge order %s on %s is still unknown after %s (%s), so the BTC may be unhedged. Check that order and the futures position, then sell the BTC and close any short together",
+		s.exposure(), a.ClientOrderID, venue, minutes(exchangeCheckLimit), explain(unknown)))
 }
 
 // hedgeOrderClosed reports whether an order can no longer fill.
@@ -778,6 +808,70 @@ func (s *exchangeSteps) saveTransfer(result *WithdrawalResult, target, settlemen
 	return nil
 }
 
+// ---- BTC that came back from the DEX ----
+
+// HedgeReturnedBTC opens one new hedge for BTC that came back after its hedge was
+// closed, with the same rules as the first hedge. proof is why the BTC counts as back.
+//
+// The trade stops for the operator before anything is sent, so no other worker goes on
+// with the sale. Call this again until the saved RefundHedge is done.
+func (tf *TradeFlow) HedgeReturnedBTC(ctx context.Context, tx *db.Transaction, proof string) error {
+	if tf.store == nil {
+		return errors.New("tradeflow: a new hedge requires a transaction store")
+	}
+	rc, err := loadRecoveryContext(tx)
+	if err != nil {
+		return err
+	}
+	s, err := tf.exchangeSteps(tx.ID, rc.order, rc.requestedSpotBTC())
+	if err != nil {
+		return err
+	}
+	first := s.receipts.Hedge
+	switch {
+	case first == nil || !(first.BTCNotional > 0):
+		return errors.New("tradeflow: the first hedge of this trade is not saved")
+	case s.meta.RefundHedge == nil:
+		if err := s.save(func(tx *db.Transaction, meta *db.DexOfferMeta) error {
+			meta.RefundHedge = &db.RefundHedge{Proof: proof, SizeBTC: first.BTCNotional, StartedAt: time.Now().UTC()}
+			meta.CheckingSince = nil
+			tx.SetStatus(db.StatusTransactionNeedsReview, "The BTC came back from the DEX. A new hedge is being opened")
+			return nil
+		}); err != nil {
+			return err
+		}
+	case s.meta.RefundHedge.Done:
+		return nil
+	}
+	s.returned = true
+	s.order.HedgeVenue, s.order.HedgeInstrument, s.order.HedgeSide, s.order.HedgeAccount = first.Venue, first.Instrument, first.Side, first.Account
+	ctx, cancel := exchangeStepsContext(ctx)
+	defer cancel()
+
+	size, venue, opened := s.meta.RefundHedge.SizeBTC, first.Venue, 0.0
+	hedge, err := s.openHedge(ctx, size)
+	var step *stepError
+	switch {
+	case err == nil:
+		opened = hedge.BTCNotional
+		step = &stepError{stopped: true, leg: LegHedge, venue: venue, title: "Your turn: BTC came back and is hedged again",
+			detail: fmt.Sprintf("%s. The new hedge of %.8f BTC on %s is open. Sell the BTC and close the short together, then close this trade", s.exposure(), opened, venue)}
+		if !sameBTC(opened, size) {
+			step.title = "Your turn: BTC came back and is only partly hedged"
+			step.detail = fmt.Sprintf("UNHEDGED: %s, but the new hedge on %s filled only %.8f of %.8f BTC. Sell the BTC and close the short together, then close this trade", s.exposure(), venue, opened, size)
+		}
+	case !errors.As(err, &step):
+		return err
+	case !step.stopped:
+		return nil // Saved on the trade, and the operator was told.
+	}
+	step.status = db.StatusTransactionNeedsReview
+	if err := s.end(step, func(meta *db.DexOfferMeta) { meta.RefundHedge.Done, meta.RefundHedge.OpenBTC = true, opened }); !errors.Is(err, step) {
+		return err
+	}
+	return nil
+}
+
 // ---- Trades that run all steps in one go ----
 
 // finish hedges and sends a saved purchase. If the trade must stop, it is saved for
@@ -794,17 +888,21 @@ func (s *exchangeSteps) finish(ctx context.Context, target, settlement string) (
 	return &Result{SpotBuy: s.receipts.Spot, Hedge: hedge, TradeMode: cexaccount.TradeModeHedgefullSingleCollateral, Withdrawal: withdrawal, TransactionID: s.id}, nil
 }
 
-// end saves a stopped trade for review. The operator is told first, so a restart in
-// between can repeat the alert but never lose it.
-func (s *exchangeSteps) end(err error) error {
+// end saves a stopped trade for review, with anything else that must be saved at the
+// same time. The operator is told first, so a restart in between can repeat the alert
+// but never lose it.
+func (s *exchangeSteps) end(err error, also ...func(*db.DexOfferMeta)) error {
 	var step *stepError
 	if !errors.As(err, &step) || !step.stopped || s.id == 0 {
 		return err
 	}
 	slog.Error("exchange steps: trade needs review", "transaction_id", s.id, "leg", step.leg, "err", step.detail)
-	s.tf.notifyNeedsReview(s.id, step.venue, string(step.status), step.title, step.detail)
+	s.tf.notifyNeedsReview(s.id, step.venue, s.alertKey(string(step.status)), step.title, step.detail)
 	if saveErr := s.save(func(tx *db.Transaction, meta *db.DexOfferMeta) error {
 		meta.CheckingSince = nil
+		for _, change := range also {
+			change(meta)
+		}
 		tx.SetStatus(step.status, step.detail)
 		return nil
 	}); saveErr != nil {

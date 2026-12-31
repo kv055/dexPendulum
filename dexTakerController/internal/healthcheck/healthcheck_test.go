@@ -14,8 +14,8 @@ import (
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
 )
 
-// fakeRecoverer counts the trades that were continued.
-type fakeRecoverer struct{ resumed int }
+// fakeRecoverer counts the trades that were continued and the new hedges.
+type fakeRecoverer struct{ resumed, newHedges int }
 
 type fakeBisqPositionSource struct {
 	trade *bisq.Trade
@@ -123,6 +123,18 @@ func (f *fakeAnomalyNotifier) NotifyAnomaly(_ context.Context, _, _, reason, det
 func (f *fakeRecoverer) ResumeExchangeTrade(context.Context, *db.Transaction) error {
 	f.resumed++
 	return nil
+}
+
+func (f *fakeRecoverer) HedgeReturnedBTC(_ context.Context, tx *db.Transaction, proof string) error {
+	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
+	if err != nil {
+		return err
+	}
+	f.newHedges++
+	meta.RefundHedge = &db.RefundHedge{Proof: proof, Done: true}
+	tx.SetStatus(db.StatusTransactionNeedsReview, "")
+	tx.DexOfferCreation, err = db.MarshalDexOfferCreation(meta)
+	return err
 }
 
 func newChecker(rec TradeflowRecoverer) *HealthChecker {
@@ -243,11 +255,11 @@ func TestVerifyBisqPositionTakenEscalatesAfterObservationDelayOnce(t *testing.T)
 	}
 	tx := bisqTakenTransaction(t)
 
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(90 * time.Minute)
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	if len(notifier.calls) != 0 {
@@ -255,7 +267,7 @@ func TestVerifyBisqPositionTakenEscalatesAfterObservationDelayOnce(t *testing.T)
 	}
 
 	now = now.Add(30 * time.Minute)
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	if len(notifier.calls) != 1 {
@@ -266,7 +278,7 @@ func TestVerifyBisqPositionTakenEscalatesAfterObservationDelayOnce(t *testing.T)
 	}
 
 	now = now.Add(time.Hour)
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	if len(notifier.calls) != 1 {
@@ -287,14 +299,14 @@ func TestVerifyBisqPositionTakenRetriesPendingPaymentPayload(t *testing.T) {
 	}
 	tx := bisqTakenTransaction(t)
 
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	if len(tx.CounterpartyPaymentInfo) != 0 || store.updates != 0 {
 		t.Fatal("pending payload must not be stored as payment details")
 	}
 
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	if resolver.calls != 2 {
@@ -321,11 +333,11 @@ func TestVerifyBisqPositionTakenWaitsForEnabledNotifierAndRetriesFailures(t *tes
 	}
 	tx := bisqTakenTransaction(t)
 
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Hour)
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	if len(notifier.calls) != 0 {
@@ -334,7 +346,7 @@ func TestVerifyBisqPositionTakenWaitsForEnabledNotifierAndRetriesFailures(t *tes
 
 	notifier.enabled = true
 	notifier.err = errors.New("telegram unavailable")
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err == nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err == nil {
 		t.Fatal("expected notifier error")
 	}
 	if len(notifier.calls) != 1 {
@@ -342,7 +354,7 @@ func TestVerifyBisqPositionTakenWaitsForEnabledNotifierAndRetriesFailures(t *tes
 	}
 
 	notifier.err = nil
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	if len(notifier.calls) != 2 {
@@ -359,13 +371,13 @@ func TestVerifyBisqPositionTakenDisabledOrMissingDependencies(t *testing.T) {
 		anomaly:                 notifier,
 		bisqFiatEscalationDelay: 0,
 	}
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	if len(notifier.calls) != 0 {
 		t.Fatal("zero delay should disable escalation")
 	}
-	if err := (&HealthChecker{}).verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := (&HealthChecker{}).verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatalf("missing dependencies should be a no-op: %v", err)
 	}
 	h = NewHealthChecker(nil, nil, nil, nil).
@@ -388,13 +400,13 @@ func TestVerifyBisqPositionTakenUsesOneFetchAndPrioritizesFailure(t *testing.T) 
 		anomaly:                 notifier,
 		bisqFiatEscalationDelay: time.Nanosecond,
 	}
-	if err := h.verifyBisqPositionTaken(context.Background(), bisqTakenTransaction(t)); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), bisqTakenTransaction(t)); err != nil {
 		t.Fatal(err)
 	}
 	if source.calls != 1 {
 		t.Fatalf("GetPosition calls = %d, want 1", source.calls)
 	}
-	if len(notifier.calls) != 1 || notifier.calls[0].reason != "bisq trade failure" {
+	if len(notifier.calls) != 1 || notifier.calls[0].reason != "Your turn: Bisq trade failed" {
 		t.Fatalf("unexpected alerts: %#v", notifier.calls)
 	}
 }
