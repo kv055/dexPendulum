@@ -842,18 +842,20 @@ func (r Repository) Create(ctx context.Context, payload AccountPayload) (int64, 
 			return 0, err
 		}
 	}
+	// category is an enum: pass it unchanged, an SQL expression around it is text.
+	categoryParam := sql.NullString{String: category, Valid: category != ""}
 	var id int64
 	err = r.DB.QueryRowContext(ctx, `
 		INSERT INTO accounts (provider, category, email, password, phone, payment_tag, notification_channels, payment_priority, is_active)
 		VALUES (
-			$1, NULLIF($2, ''), NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), $7,
-			CASE WHEN $2 IN (`+paymentCategorySQL+`)
+			$1, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), $7,
+			CASE WHEN $8
 				THEN (SELECT COALESCE(MAX(payment_priority), 0) + 1 FROM accounts WHERE category IN (`+paymentCategorySQL+`))
 				ELSE NULL END,
 			TRUE
 		)
 		RETURNING id
-	`, provider, category, email, password, phone, paymentTag, notificationChannels).Scan(&id)
+	`, provider, categoryParam, email, password, phone, paymentTag, notificationChannels, isPaymentCategory(category)).Scan(&id)
 	return id, err
 }
 

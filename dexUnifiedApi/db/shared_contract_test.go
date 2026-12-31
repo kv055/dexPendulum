@@ -150,7 +150,7 @@ func TestGlobalEnumTypesAndColumns(t *testing.T) {
 	}
 
 	columns := map[string]string{
-		"accounts.provider":                             "account_provider",
+		"accounts.provider":                             "text",
 		"accounts.category":                             "account_category",
 		"offers.exchange":                               "dex_provider",
 		"offers.direction":                              "trade_direction",

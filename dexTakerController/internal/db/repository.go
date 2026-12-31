@@ -294,7 +294,7 @@ func (r *TransactionRepository) GetLatestSeedForProvider(ctx context.Context, pr
 		SELECT s.seed_phrase
 		FROM seeds s
 		JOIN accounts a ON a.id = s.account_id
-		WHERE lower(a.provider) = lower(?)
+		WHERE lower(a.provider::text) = lower(?)
 		ORDER BY s.created_at DESC, s.id DESC
 		LIMIT 1
 	`, provider).Scan(&seedPhrase).Error

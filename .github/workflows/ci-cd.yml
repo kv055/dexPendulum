@@ -234,8 +234,8 @@ jobs:
         working-directory: ${{ matrix.module }}
         run: go test ./...
 
-      - name: Verify trade and fiat safeguards against PostgreSQL
-        if: matrix.module == 'dexFiatController' || matrix.module == 'dexTakerController'
+      - name: Verify trade, fiat and account storage against PostgreSQL
+        if: matrix.module == 'dexFiatController' || matrix.module == 'dexTakerController' || matrix.module == 'dexMonitor'
         run: bash scripts/test-trading-postgres.sh "${{ matrix.module }}"
 
       - name: Simulate both trade modes and reconcile settlement

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from the repository root. Only the disposable container receives schema writes.
 set -euo pipefail
-module=${1:?expected dexTakerController or dexFiatController}
+module=${1:?expected dexTakerController, dexFiatController or dexMonitor}
 password=$(openssl rand -hex 24)
 pg=$(docker run --rm -d -e POSTGRES_PASSWORD="$password" -p 127.0.0.1::5432 postgres:17-alpine)
 trap 'docker rm -f "$pg" >/dev/null' EXIT
@@ -25,6 +25,13 @@ case "$module" in
     BISQ_TEST_DATABASE_URL="$dsn" IDEMPOTENCY_TEST_DATABASE_URL="$dsn" \
       MOSTRO_TEST_DATABASE_URL="$dsn" ROBOSATS_TEST_DATABASE_URL="$dsn" \
       go test -count=1 -v ./internal/db
+    ;;
+  dexMonitor)
+    cat dexUnifiedApi/db/schema/{00,01,08,09,10,11,13,14,15,20}_*.sql \
+        dexUnifiedApi/db/migrations/20261231120000_*.sql |
+      docker exec -i "$pg" psql -v ON_ERROR_STOP=1 -U postgres
+    cd "$module"
+    ACCOUNTS_TEST_DATABASE_URL="$dsn" go test -count=1 -v -run '^TestAccountsOnRealSchema$' ./internal/tradingaccounts
     ;;
   *) echo "Unsupported module $module" >&2; exit 1 ;;
 esac
