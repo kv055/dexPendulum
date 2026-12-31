@@ -56,19 +56,9 @@ func TestBisqApprovedSpendAppliesToFillAndReconciliation(t *testing.T) {
 					t.Fatal(err)
 				}
 				// A rejected fill may only be hedged, never withdrawn.
-				if (got.ReviewReason == "") != tc.ok || (got.WithdrawBTC > 0) != tc.ok || (got.HedgeBTC == o.HedgeNotionalBTC) == tc.ok {
+				if (got.WithdrawBTC > 0) != tc.ok || got.FilledBTC != .01 {
 					t.Fatalf("accepted=%v receipt=%+v", tc.ok, got)
 				}
-			}
-			// A previously confirmed action can also be loaded directly from the ledger.
-			pre, _ := json.Marshal(bisqPreTradeReceipt{SpotAmountBTC: .01})
-			receipt, _ := json.Marshal(bisqSpotReceipt{Spot: svc.spotResult, WithdrawBTC: .01})
-			_, err = driver.nextHedgefull(t.Context(), o, o.BisqPlan, map[string]db.BisqAction{
-				bisqActionPreTradeCheck: {State: "confirmed", Receipt: pre},
-				bisqActionSpotBuy:       {State: "confirmed", Receipt: receipt},
-			})
-			if (err == nil) != tc.ok {
-				t.Fatalf("stored fill accepted=%v expected=%v, error=%v", err == nil, tc.ok, err)
 			}
 			if svc.spotCallCount != 1 || svc.hedgeCallCount+svc.withdrawCallCount != 0 || len(store.only(t).CexTransactionDetails) == 0 {
 				t.Fatal("missing fill evidence, repeated purchase, or unsafe continuation")

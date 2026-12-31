@@ -54,6 +54,12 @@ type DexOfferMeta struct {
 	// recovery can prove a fill belongs to THIS trade instead of attributing
 	// another trade's aggregate position to it.
 	HedgeAttempts []HedgeAttemptMeta `json:"hedge_attempts,omitempty"`
+	// PurchaseSentAt is saved before the BTC purchase is sent.
+	PurchaseSentAt *time.Time `json:"purchase_sent_at,omitempty"`
+	// Transfer is nil on trades that were hedged before transfers were logged.
+	Transfer *TransferLog `json:"transfer,omitempty"`
+	// CheckingSince is set while the result of an exchange step is not known.
+	CheckingSince *time.Time `json:"checking_since,omitempty"`
 	// HedgeCloseAttempts is the durable log of reduce-only hedge closes for
 	// this trade, mirroring HedgeAttempts. Each attempt's client order id is
 	// recorded BEFORE the close order is sent, so a timed-out or crashed
@@ -118,6 +124,22 @@ type HedgeAttemptMeta struct {
 	SizeBTC         float64               `json:"size_btc,omitempty"` // Open attempts only; can be below the planned notional.
 	At              string                `json:"at,omitempty"`
 	FirstNotFoundAt *time.Time            `json:"first_not_found_at,omitempty"`
+	// Empty is set once the exchange proved that an open attempt opened nothing.
+	Empty bool `json:"empty,omitempty"`
+}
+
+// TransferLog lists the transfers from the exchange that were started. It is saved
+// together with the hedge, so a log without attempts proves that no BTC was sent.
+type TransferLog struct {
+	Attempts []TransferAttempt `json:"attempts,omitempty"`
+}
+
+// TransferAttempt is one transfer. RequestID is saved before the transfer is sent.
+type TransferAttempt struct {
+	RequestID string    `json:"request_id"`
+	At        time.Time `json:"at"`
+	// Refused is set once the exchange proved that it did not accept the transfer.
+	Refused bool `json:"refused,omitempty"`
 }
 
 // ResolvedRoute is the immutable execution route selected by Unified API and

@@ -17,21 +17,6 @@ import (
 	lnd "dexTakerController/internal/wallethub"
 )
 
-func TestRoboSatsDoesNotRetryAnAmbiguousInitialHedge(t *testing.T) {
-	svc := happyFake()
-	svc.hedgeErr = errors.New("lost hedge response")
-	order := Order{Dex: "robosats", QuoteID: "q", HedgeVenue: "binance_futures", HedgeSide: "short", HedgeNotionalBTC: 0.01}
-	if _, err := New(svc, newFakeStore()).openHedgeWithRetry(context.Background(), order, 0); err == nil {
-		t.Fatal("ambiguous hedge accepted")
-	}
-	if svc.hedgeCallCount != 1 {
-		t.Fatal("hedge was retried")
-	}
-	if routingFeeLimit(order) != 0 {
-		t.Fatal("zero quoted routing budget was increased")
-	}
-}
-
 type roboMemory struct {
 	firstSpendErr error
 	*fakeStore
@@ -73,30 +58,6 @@ func (r *roboMemory) SaveRoboSatsSession(_ context.Context, s *robosats.Session)
 	return nil
 }
 
-func TestRoboSatsHedgePlacedButFillUnconfirmed_ParksWithoutRetry(t *testing.T) {
-	svc := happyFake()
-	svc.livePositions = nil // venue stays flat despite the placement receipt
-	order := Order{Dex: "robosats", QuoteID: "q", HedgeVenue: "binance_futures", HedgeSide: "short", HedgeNotionalBTC: 0.01}
-	if _, err := New(svc, newFakeStore()).openHedgeWithRetry(context.Background(), order, 0); err == nil {
-		t.Fatal("unconfirmed robo hedge accepted")
-	}
-	if svc.hedgeCallCount != 1 {
-		t.Fatal("hedge was retried")
-	}
-}
-
-func TestRoboSatsHedgeConfirmed_Accepted(t *testing.T) {
-	svc := happyFake() // baseline flat, then the short present
-	order := Order{Dex: "robosats", QuoteID: "q", HedgeVenue: "binance_futures", HedgeSide: "short", HedgeNotionalBTC: 0.01}
-	hedge, err := New(svc, newFakeStore()).openHedgeWithRetry(context.Background(), order, 0)
-	if err != nil {
-		t.Fatalf("confirmed robo hedge rejected: %v", err)
-	}
-	if hedge.OrderID != "hedge-456" {
-		t.Fatalf("order_id = %q, want hedge-456", hedge.OrderID)
-	}
-}
-
 func TestBoundAdmissionDoesNotRepeatPreflightOrMoneyMovement(t *testing.T) {
 	r := &roboMemory{fakeStore: newFakeStore(), quote: &db.ExecutionQuote{TransactionID: 42}}
 	svc := happyFake()
@@ -106,19 +67,20 @@ func TestBoundAdmissionDoesNotRepeatPreflightOrMoneyMovement(t *testing.T) {
 	}
 }
 
-func TestRoboSatsWorkerDoesNotReplayAmbiguousCEXOperations(t *testing.T) {
-	for _, status := range []db.TransactionStatus{db.StatusCexTradeflowStarted, db.StatusCexTradeflowNeedsReview, db.StatusCexTradeSuccessful, db.StatusHedgeFailedNeedsReview} {
+func TestRoboSatsWorkerLeavesAStoppedTradeAlone(t *testing.T) {
+	for _, status := range []db.TransactionStatus{db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview} {
 		t.Run(string(status), func(t *testing.T) {
 			r := &roboMemory{fakeStore: newFakeStore(), job: db.RoboSatsJob{TransactionID: 1, State: "running", OrderData: json.RawMessage(`{"Dex":"robosats","QuoteID":"q"}`)}}
-			r.CreateTransaction(&db.Transaction{Status: status})
+			tx := &db.Transaction{}
+			tx.SetStatus(status, "0.01 BTC is unhedged")
+			r.CreateTransaction(tx)
 			svc := happyFake()
-			tf := New(svc, r)
 			// Deliberately stale queued snapshot: the locked reload must win.
-			if err := tf.runRoboSatsJob(context.Background(), r, db.RoboSatsJob{TransactionID: 1, State: "queued"}); err != nil {
+			if err := New(svc, r).runRoboSatsJob(context.Background(), r, db.RoboSatsJob{TransactionID: 1, State: "queued"}); err != nil {
 				t.Fatal(err)
 			}
-			if r.job.State != "needs_review" || svc.spotCallCount+svc.hedgeCallCount+svc.withdrawCallCount != 0 {
-				t.Fatal("ambiguous CEX operation replayed")
+			if r.job.State != "needs_review" || r.job.LastError != "0.01 BTC is unhedged" || r.only(t).Status != status || svc.spotCallCount+svc.hedgeCallCount+svc.withdrawCallCount != 0 {
+				t.Fatalf("job=%s %q status=%s", r.job.State, r.job.LastError, r.only(t).Status)
 			}
 		})
 	}

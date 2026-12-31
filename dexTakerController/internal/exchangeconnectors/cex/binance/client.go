@@ -414,7 +414,7 @@ func (c *Client) ApplyWithdraw(ctx context.Context, req WithdrawRequest) (*Withd
 	}
 	resp, err := call.Execute()
 	if err != nil {
-		return nil, sharedbinance.WrapError("withdraw", true, err)
+		return nil, markRefusal(sharedbinance.WrapError("withdraw", true, err))
 	}
 	return &WithdrawResponse{ID: resp.Data.GetId()}, nil
 }
@@ -604,7 +604,7 @@ func (c *Client) LimitIOCBuyWithClientID(ctx context.Context, symbol string, qua
 	}
 	resp, err := call.Execute()
 	if err != nil {
-		return nil, sharedbinance.WrapError("limit ioc buy", true, err)
+		return nil, markRefusal(sharedbinance.WrapError("limit ioc buy", true, err))
 	}
 	return checkedBuyResponse(resp.Data, symbol, clientOrderID, quantityBTC)
 }

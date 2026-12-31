@@ -90,7 +90,7 @@ func (c *FuturesClient) CloseOrder(ctx context.Context, instrument, side string,
 func (c *FuturesClient) placeOrder(ctx context.Context, instrument, side string, btcSize float64, clientOrderID string, reduceOnly bool) (*cex.FuturesOrderResult, error) {
 	portfolioID, err := c.fetchPortfolioID(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("coinbase intx portfolio: %w", err)
+		return nil, cex.NotSent(fmt.Errorf("coinbase intx portfolio: %w", err))
 	}
 
 	intxSide := "SELL"
@@ -210,14 +210,21 @@ func decodeCoinbaseOrderStatus(raw []byte, lookup string) (*cex.FuturesOrderStat
 	if len(obj) == 0 {
 		return nil, fmt.Errorf("coinbase intx query order %q: empty order in response", lookup)
 	}
+	filled, known := floatFieldOK(obj, "filled_size", "filledSize", "filled_quantity", "filledQuantity", "executed_size", "executedSize", "cum_filled_size", "cumulative_filled_size")
+	status := normalizeINTXOrderStatus(stringField(obj, "status"))
+	// A filled order can still be sized from its fills. For any other status a
+	// missing amount is not an empty fill.
+	if !known && status != "filled" && status != "partially_filled" {
+		return nil, fmt.Errorf("coinbase intx query order %q: missing filled size", lookup)
+	}
 	return &cex.FuturesOrderStatus{
 		Venue:         "coinbase_futures",
 		Instrument:    hedgeInstrument,
 		OrderID:       strings.TrimSpace(stringField(obj, "order_id", "orderId", "id")),
 		ClientOrderID: strings.TrimSpace(stringField(obj, "client_order_id", "clientOrderId")),
 		Side:          normalizeINTXSide(stringField(obj, "side")),
-		Status:        normalizeINTXOrderStatus(stringField(obj, "status")),
-		FilledBTC:     floatField(obj, "filled_size", "filledSize", "filled_quantity", "filledQuantity", "executed_size", "executedSize", "cum_filled_size", "cumulative_filled_size"),
+		Status:        status,
+		FilledBTC:     filled,
 	}, nil
 }
 
@@ -283,21 +290,27 @@ func stringField(obj map[string]any, keys ...string) string {
 // floatField returns the first present numeric field, accepting JSON numbers and
 // decimal strings.
 func floatField(obj map[string]any, keys ...string) float64 {
+	v, _ := floatFieldOK(obj, keys...)
+	return v
+}
+
+// floatFieldOK also reports whether any of the fields was present.
+func floatFieldOK(obj map[string]any, keys ...string) (float64, bool) {
 	for _, key := range keys {
 		switch v := obj[key].(type) {
 		case float64:
-			return v
+			return v, true
 		case json.Number:
 			if f, err := v.Float64(); err == nil {
-				return f
+				return f, true
 			}
 		case string:
 			if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
-				return f
+				return f, true
 			}
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // CheckInstrument verifies the Coinbase INTX instrument is actively TRADING
@@ -542,7 +555,11 @@ func (c *FuturesClient) doRequest(ctx context.Context, method, path string, body
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		err := fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		if method == http.MethodPost && cex.RefusedStatus(resp.StatusCode) {
+			err = cex.Refused(err)
+		}
+		return nil, err
 	}
 	return raw, nil
 }

@@ -14,12 +14,8 @@ import (
 	"dexTakerController/internal/exchangeconnectors/dex/hodlhodl"
 )
 
-// fakeRecoverer records which recovery entrypoint was dispatched.
-type fakeRecoverer struct {
-	started    int
-	withdrawal int
-	hedge      int
-}
+// fakeRecoverer counts the trades that were continued.
+type fakeRecoverer struct{ resumed int }
 
 type fakeBisqPositionSource struct {
 	trade *bisq.Trade
@@ -124,18 +120,8 @@ func (f *fakeAnomalyNotifier) NotifyAnomaly(_ context.Context, _, _, reason, det
 	return f.err
 }
 
-func (f *fakeRecoverer) ResumeFromTradeflowStarted(_ context.Context, _ *db.Transaction) error {
-	f.started++
-	return nil
-}
-
-func (f *fakeRecoverer) ResumeWithdrawal(_ context.Context, _ *db.Transaction) error {
-	f.withdrawal++
-	return nil
-}
-
-func (f *fakeRecoverer) RecoverHedge(_ context.Context, _ *db.Transaction) error {
-	f.hedge++
+func (f *fakeRecoverer) ResumeExchangeTrade(context.Context, *db.Transaction) error {
+	f.resumed++
 	return nil
 }
 
@@ -155,55 +141,31 @@ func freshRow(status db.TransactionStatus) *db.Transaction {
 	return tx
 }
 
-func TestVerify_DispatchesToRecoverer(t *testing.T) {
-	rec := &fakeRecoverer{}
-	h := newChecker(rec)
-
-	if err := h.verify(context.Background(), staleRow(db.StatusCexTradeflowStarted)); err != nil {
-		t.Fatalf("CexTradeflowStarted: %v", err)
+func TestVerify_ResumesInterruptedTrades(t *testing.T) {
+	checked := freshRow(db.StatusCexTradeflowStarted)
+	since := time.Now()
+	raw, err := db.MarshalDexOfferCreation(db.DexOfferMeta{CheckingSince: &since})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := h.verify(context.Background(), staleRow(db.StatusCexTradeSuccessful)); err != nil {
-		t.Fatalf("CexTradeSuccessful: %v", err)
-	}
-	if err := h.verify(context.Background(), staleRow(db.StatusHedgeFailedNeedsReview)); err != nil {
-		t.Fatalf("HedgeFailedNeedsReview: %v", err)
-	}
-
-	if rec.started != 1 {
-		t.Errorf("ResumeFromTradeflowStarted: want 1 call, got %d", rec.started)
-	}
-	if rec.withdrawal != 1 {
-		t.Errorf("ResumeWithdrawal: want 1 call, got %d", rec.withdrawal)
-	}
-	if rec.hedge != 1 {
-		t.Errorf("RecoverHedge: want 1 call, got %d", rec.hedge)
-	}
-}
-
-func TestVerify_GracePeriodSkipsFreshRows(t *testing.T) {
-	rec := &fakeRecoverer{}
-	h := newChecker(rec)
-
-	if err := h.verify(context.Background(), freshRow(db.StatusCexTradeflowStarted)); err != nil {
-		t.Fatalf("unexpected: %v", err)
-	}
-	if err := h.verify(context.Background(), freshRow(db.StatusCexTradeSuccessful)); err != nil {
-		t.Fatalf("unexpected: %v", err)
-	}
-	if rec.started != 0 || rec.withdrawal != 0 {
-		t.Errorf("fresh rows must be skipped (started=%d withdrawal=%d)", rec.started, rec.withdrawal)
-	}
-}
-
-func TestVerify_NeedsReviewIsNoOp(t *testing.T) {
-	rec := &fakeRecoverer{}
-	h := newChecker(rec)
-
-	if err := h.verify(context.Background(), staleRow(db.StatusCexTradeflowNeedsReview)); err != nil {
-		t.Fatalf("CexTradeflowNeedsReview should be a no-op, got %v", err)
-	}
-	if rec.started+rec.withdrawal+rec.hedge != 0 {
-		t.Errorf("NeedsReview must not trigger any recovery call")
+	checked.DexOfferCreation = raw
+	for name, tc := range map[string]struct {
+		tx   *db.Transaction
+		want int
+	}{
+		"bought":                       {staleRow(db.StatusCexTradeflowStarted), 1},
+		"hedged":                       {staleRow(db.StatusCexTradeSuccessful), 1},
+		"bought, may still be running": {freshRow(db.StatusCexTradeflowStarted), 0},
+		"hedged, may still be running": {freshRow(db.StatusCexTradeSuccessful), 0},
+		"already being checked":        {checked, 1},
+		"stopped after the purchase":   {staleRow(db.StatusHedgeFailedNeedsReview), 0},
+		"stopped for the operator":     {staleRow(db.StatusCexTradeflowNeedsReview), 0},
+		"stopped, just now":            {freshRow(db.StatusHedgeFailedNeedsReview), 0},
+	} {
+		rec := &fakeRecoverer{}
+		if err := newChecker(rec).verify(t.Context(), tc.tx); err != nil || rec.resumed != tc.want {
+			t.Errorf("%s: resumed %d times, want %d (%v)", name, rec.resumed, tc.want, err)
+		}
 	}
 }
 
@@ -245,19 +207,6 @@ func TestVerifyDexPositionTakenDoesNotTreatVenuePaidAsFiatArrival(t *testing.T) 
 	}
 	if tx.Status != db.StatusDexPositionTaken {
 		t.Fatalf("status = %q, want %q", tx.Status, db.StatusDexPositionTaken)
-	}
-}
-
-func TestVerify_HedgeReviewIgnoresGracePeriod(t *testing.T) {
-	rec := &fakeRecoverer{}
-	h := newChecker(rec)
-
-	// Even a fresh HedgeFailedNeedsReview row is actionable (Run has already returned).
-	if err := h.verify(context.Background(), freshRow(db.StatusHedgeFailedNeedsReview)); err != nil {
-		t.Fatalf("unexpected: %v", err)
-	}
-	if rec.hedge != 1 {
-		t.Errorf("RecoverHedge should run regardless of grace period, got %d", rec.hedge)
 	}
 }
 

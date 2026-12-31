@@ -31,6 +31,7 @@ const (
 	paymentCents   = tradesim.PrincipalSat * tradesim.OfferEUR / 1e6
 	dexFeeSat      = tradesim.PrincipalSat * tradesim.DexBPS / 10_000
 	closePriceEUR  = 50400
+	partialSat     = 500_000
 	hedgeVenue     = "coinbase_futures"
 )
 
@@ -134,8 +135,8 @@ func (v *venue) buy(amount float64, p pretrade.Params) (*cexaccount.SpotOrderRes
 	requested := amount
 	status := "filled"
 	if v.fault == "partial-fill" {
-		amount = btc(500000)
-		status = "partially_filled"
+		amount = btc(partialSat)
+		status = "canceled" // The rest of the order was closed unfilled.
 	}
 	fill := valueCents(sats(amount))
 	fee := (fill*tradesim.SpotBPS + 5000) / 10000
@@ -170,7 +171,11 @@ func (v *venue) PrepareHedge(ctx context.Context, p pretrade.Params) error {
 }
 
 func (v *venue) CheckHedgeInstrument(_ context.Context, venue string, amount float64) error {
-	if !v.full() || venue != hedgeVenue || sats(amount) != tradesim.PrincipalSat {
+	want := int64(tradesim.PrincipalSat)
+	if v.fault == "partial-fill" && v.Receipts.PurchasedSat != 0 {
+		want = partialSat
+	}
+	if !v.full() || venue != hedgeVenue || sats(amount) != want {
 		return errors.New("unexpected hedge instrument or notional")
 	}
 	return nil
@@ -179,12 +184,12 @@ func (v *venue) CheckHedgeInstrument(_ context.Context, venue string, amount flo
 func (v *venue) OpenHedge(ctx context.Context, venue, side string, amount, leverage float64, key string) (*cexaccount.HedgeOpenResult, error) {
 	v.Calls.Open++
 	if v.fault == "hedge-failed" {
-		return nil, errors.New("simulated hedge-failed")
+		return nil, fmt.Errorf("%w: simulated hedge-failed", cex.ErrRefused)
 	}
 	if err := v.CheckHedgeInstrument(ctx, venue, amount); err != nil {
 		return nil, err
 	}
-	if side != "short" || leverage != 5 || key == "" || v.open != nil || v.Balances.SpotSat != grossSat {
+	if side != "short" || leverage != 5 || key == "" || v.open != nil || v.Balances.SpotSat != v.Receipts.PurchasedSat {
 		return nil, errors.New("invalid hedge open")
 	}
 	v.open = &cexaccount.HedgeOrderStatus{

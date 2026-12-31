@@ -494,8 +494,8 @@ func TestOnlyProvenEmptyBisqSpotRetiresAdmission(t *testing.T) {
 func TestReconciliationWaitAtDeadlineParksOnce(t *testing.T) {
 	store := newDurableFake()
 	id := seededRun(t, store)
-	store.actions[id] = []db.BisqAction{{TransactionID: id, Kind: "open_hedge", State: "intent", Request: json.RawMessage(`{"amount":0.01}`)}}
-	driver := &transientReconcileDriver{recordingRunner: &recordingRunner{}, kind: "open_hedge", reconcileErr: tradeflow.ErrBisqWaiting}
+	store.actions[id] = []db.BisqAction{{TransactionID: id, Kind: "take", State: "intent", Request: json.RawMessage(`{"amount":0.01}`)}}
+	driver := &transientReconcileDriver{recordingRunner: &recordingRunner{}, kind: "take", reconcileErr: tradeflow.ErrBisqWaiting}
 	alerts := &fakeBisqAnomaly{}
 	now := store.runs[id].DeadlineAt.Add(-time.Second)
 	svc := New(nil, store, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts).WithNow(func() time.Time { return now })
@@ -717,29 +717,27 @@ func TestExpiredRunHedgesBoughtBTCThenParks(t *testing.T) {
 	}
 }
 
-func TestExpiredRunReportsUnhedgedBTC(t *testing.T) {
-	store := newDurableFake()
-	id := seededRun(t, store)
-	store.actions[id] = []db.BisqAction{{TransactionID: id, Kind: "spot_buy", State: "confirmed", Receipt: json.RawMessage(`{"filled_btc":0.01}`)}}
-	store.runs[id].DeadlineAt = time.Now().Add(-time.Minute)
-	driver := &hedgefullDriver{recordingRunner: &recordingRunner{}, hedgeErr: errors.New("margin is insufficient"), reconcileErr: errors.New("order does not exist")}
-	alerts := &fakeBisqAnomaly{}
-	svc := New(nil, store, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts)
-	svc.Execute(t.Context(), id)
-	svc.Execute(t.Context(), id)
-	if len(driver.performed) != 1 || !strings.Contains(alerts.last, "UNHEDGED: 0.01000000 BTC") {
-		t.Fatalf("performed=%v alert=%q", driver.performed, alerts.last)
-	}
-}
-
-func TestExpiredRunStopsRetryingAfterGrace(t *testing.T) {
-	store := newDurableFake()
-	id := seededRun(t, store)
-	store.actions[id] = []db.BisqAction{{TransactionID: id, Kind: "spot_buy", State: "intent", Request: json.RawMessage(`{}`)}}
-	store.runs[id].DeadlineAt = time.Now().Add(-hedgeRecoveryGrace - time.Second)
-	driver := &hedgefullDriver{recordingRunner: &recordingRunner{}, reconcileErr: context.DeadlineExceeded}
-	New(nil, store, nil, driver).WithEnabled(true).Execute(t.Context(), id)
-	if store.runs[id].Stage != db.BisqStageReviewRequired || len(driver.performed) != 0 {
-		t.Fatal("unverified buy retried forever")
+// The code that all DEXes share decides when a purchase, hedge or transfer stops the
+// trade. Until it does, the executor asks again on every tick, past the deadline too.
+func TestExchangeStepOutlastsTheDeadline(t *testing.T) {
+	for _, cause := range []error{errors.New("database unavailable"), tradeflow.ErrBisqWaiting} {
+		store := newDurableFake()
+		id := seededRun(t, store)
+		store.actions[id] = []db.BisqAction{{TransactionID: id, Kind: "spot_buy", State: "confirmed", Receipt: json.RawMessage(`{"filled_btc":0.01}`)}}
+		store.runs[id].DeadlineAt = time.Now().Add(-time.Hour)
+		driver := &hedgefullDriver{recordingRunner: &recordingRunner{}, hedgeErr: cause, reconcileErr: cause}
+		alerts := &fakeBisqAnomaly{}
+		svc := New(nil, store, nil, driver).WithEnabled(true).WithAnomalyNotifier(alerts)
+		for range 3 {
+			svc.Execute(t.Context(), id)
+		}
+		if len(driver.performed) != 1 || store.runs[id].Stage != db.BisqStageAccepted || alerts.calls != 0 {
+			t.Fatalf("%v: performed=%v stage=%s alerts=%d", cause, driver.performed, store.runs[id].Stage, alerts.calls)
+		}
+		driver.reconcileErr = nil
+		svc.Execute(t.Context(), id)
+		if store.actions[id][1].State != "confirmed" {
+			t.Fatalf("%v: the hedge was not picked up", cause)
+		}
 	}
 }

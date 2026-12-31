@@ -86,13 +86,12 @@ func TestCommissionCurrencyIsRespectedDuringRefillAndRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			tf := New(svc, store)
-			spot, _, err := tf.startRefill(context.Background(), id, order, pretrade.Params{}, "wallet", order.BTCAmount)
-			rc := recoveryContext{order: order, bundle: cexDetailsBundle{Spot: spot}}
+			_, _, err = tf.startRefill(context.Background(), id, order, pretrade.Params{}, "wallet", order.BTCAmount)
 			if currency == "BTC" || currency == "btc" {
-				if err == nil || svc.withdrawCallCount != 0 || store.only(t).BTCPoolRefillStatus != refillNeedsReview || rc.confirmedSpot() {
+				if err == nil || svc.withdrawCallCount != 0 || store.only(t).BTCPoolRefillStatus != refillNeedsReview {
 					t.Fatalf("BTC fee ignored: %v", err)
 				}
-			} else if err != nil || svc.withdrawCallCount != 1 || !rc.confirmedSpot() {
+			} else if err != nil || svc.withdrawCallCount != 1 {
 				t.Fatalf("unrelated fee changed BTC availability: %v", err)
 			}
 		})

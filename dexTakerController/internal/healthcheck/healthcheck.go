@@ -35,9 +35,8 @@ const (
 // TradeflowRecoverer drives stuck/failed tradeflow rows forward. Implemented by
 // *tradeflow.TradeFlow; declared here so healthcheck depends only on what it needs.
 type TradeflowRecoverer interface {
-	ResumeFromTradeflowStarted(ctx context.Context, tx *db.Transaction) error
-	ResumeWithdrawal(ctx context.Context, tx *db.Transaction) error
-	RecoverHedge(ctx context.Context, tx *db.Transaction) error
+	// ResumeExchangeTrade continues a trade between its purchase and its transfer.
+	ResumeExchangeTrade(ctx context.Context, tx *db.Transaction) error
 }
 
 type transactionStore interface {
@@ -347,20 +346,16 @@ func (h *HealthChecker) verify(ctx context.Context, tx *db.Transaction) error {
 	switch tx.Status {
 	case db.StatusTransactionNeedsReview:
 		return nil // Unclassifiable legacy rows require explicit operator reconciliation.
-	case db.StatusCexTradeflowStarted:
-		return h.verifyCexTradeflowStarted(ctx, tx)
-	case db.StatusHedgeFailedNeedsReview:
-		return h.verifyHedgeFailedNeedsReview(ctx, tx)
-	case db.StatusCexTradeflowNeedsReview:
-		return nil // alert already fired when the row entered this state; park it.
+	case db.StatusCexTradeflowStarted, db.StatusCexTradeSuccessful:
+		return h.resumeExchangeTrade(ctx, tx)
+	case db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview:
+		return nil // The operator was told when the row entered this state.
 	case db.StatusHedgelessTradeStarted, db.StatusHedgelessFundingInitiated:
 		return nil // owned by tradeflow.RunRefillWorker; avoid competing money movement.
 	case db.StatusHedgelessPreparationFailed:
 		return nil // Terminal audit row; normally excluded by transaction_complete.
 	case db.StatusLiquidityPreparationNeedsReview, db.StatusHedgelessFundingNeedsReview, db.StatusDexTakenFundingNeedsReview:
 		return nil // Parked until durable external state is reconciled.
-	case db.StatusCexTradeSuccessful:
-		return h.verifyCexTradeSuccessful(ctx, tx)
 	case db.StatusCexCryptoWithdrawalInitiated:
 		return h.verifyCexCryptoWithdrawalInitiated(ctx, tx)
 	case db.StatusCexCryptoWithdrawalArrived:
@@ -382,31 +377,16 @@ func (h *HealthChecker) withinGrace(tx *db.Transaction) bool {
 	return time.Since(tx.UpdatedAt) < h.recoveryGracePeriod
 }
 
-// verifyCexTradeflowStarted recovers a row whose tradeflow died before the hedge:
-// resume from the hedge step if the spot fill is recorded, else park for review.
-func (h *HealthChecker) verifyCexTradeflowStarted(ctx context.Context, tx *db.Transaction) error {
-	if h.recoverer == nil || h.withinGrace(tx) {
-		return nil
-	}
-	return h.recoverer.ResumeFromTradeflowStarted(ctx, tx)
-}
-
-// verifyCexTradeSuccessful recovers a row whose spot+hedge completed but whose
-// withdrawal was never sent (or failed): retry the withdrawal idempotently.
-func (h *HealthChecker) verifyCexTradeSuccessful(ctx context.Context, tx *db.Transaction) error {
-	if h.recoverer == nil || h.withinGrace(tx) {
-		return nil
-	}
-	return h.recoverer.ResumeWithdrawal(ctx, tx)
-}
-
-// verifyHedgeFailedNeedsReview re-checks the venue: if the hedge is now open the row
-// is advanced to CexTradeSuccessful, otherwise it stays for manual reconciliation.
-func (h *HealthChecker) verifyHedgeFailedNeedsReview(ctx context.Context, tx *db.Transaction) error {
+// resumeExchangeTrade continues a trade that stopped before its BTC was sent. A trade
+// that is already being checked needs no grace period.
+func (h *HealthChecker) resumeExchangeTrade(ctx context.Context, tx *db.Transaction) error {
 	if h.recoverer == nil {
 		return nil
 	}
-	return h.recoverer.RecoverHedge(ctx, tx)
+	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); (err != nil || meta.CheckingSince == nil) && h.withinGrace(tx) {
+		return nil
+	}
+	return h.recoverer.ResumeExchangeTrade(ctx, tx)
 }
 
 // verifyCexCryptoWithdrawalInitiated is handled by dexrelay for bid tradeflow rows.

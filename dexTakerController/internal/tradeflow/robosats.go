@@ -326,15 +326,28 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				parked = true
 				return nil
 			}
-			if job.State == "queued" {
-				// Only this first execution can prove a rejection preceded
-				// all external actions. Never infer absence on recovery.
-				abort := func(cause error) error {
-					parked = true
-					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					defer cancel()
-					return repo.AbortUnspentRoboSats(cleanup, tx.ID, cause.Error())
+			// abort needs proof that nothing was spent.
+			abort := func(cause error) error {
+				parked = true
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				return repo.AbortUnspentRoboSats(cleanup, tx.ID, cause.Error())
+			}
+			// stopped hands over a trade that the exchange steps saved for review.
+			// They already told the operator.
+			stopped := func() error {
+				row, err := tf.store.GetTransaction(tx.ID)
+				if err != nil {
+					return err
 				}
+				reason := "exchange step needs review"
+				if row.StatusReason != nil && *row.StatusReason != "" {
+					reason = *row.StatusReason
+				}
+				parked = true
+				return repo.SetRoboSatsJob(ctx, tx.ID, "needs_review", reason)
+			}
+			if job.State == "queued" {
 				q, loadErr := repo.LoadExecutionQuote(ctx, order.QuoteID)
 				if loadErr != nil {
 					return loadErr
@@ -363,6 +376,9 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				}
 				if errors.Is(stepErr, errRoboQuoteExpired) || errors.Is(stepErr, errRoboPreparationUnspent) || (order.TradeMode != cexaccount.TradeModeHedgelessDoubleCollateral && errors.Is(stepErr, cexaccount.ErrNothingBought)) {
 					return abort(stepErr)
+				}
+				if _, stop := NeedsOperator(stepErr); stop {
+					return stopped()
 				}
 				if stepErr != nil {
 					fresh, err := tf.store.GetTransaction(tx.ID)
@@ -396,15 +412,16 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 					if errors.Is(stepErr, errRoboPreparedQuote) {
 						return park(stepErr.Error())
 					}
-				case db.StatusCexTradeflowStarted, db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview, db.StatusCexTradeSuccessful:
-					// A CEX call may have succeeded without a local receipt. Existing
-					// cross-venue recovery cannot prove absence of a delayed fill. Do not
-					// re-buy, re-hedge or re-withdraw automatically in this ambiguity.
-					reason := "CEX operation lacks a complete receipt; reconcile with exchange before resuming"
-					if tx.StatusReason != nil && strings.TrimSpace(*tx.StatusReason) != "" {
-						reason = *tx.StatusReason // Names the exposure left on the exchange.
+				case db.StatusCexTradeflowStarted, db.StatusCexTradeSuccessful:
+					stepErr = tf.resumeExchangeSteps(ctx, tx)
+					if errors.Is(stepErr, cexaccount.ErrNothingBought) {
+						return abort(stepErr)
 					}
-					return park(reason)
+					if _, stop := NeedsOperator(stepErr); stop {
+						return stopped()
+					}
+				case db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview:
+					return stopped()
 				case db.StatusCexCryptoWithdrawalInitiated, db.StatusCexCryptoWithdrawalArrived:
 					if tf.roboRelay == nil {
 						return fmt.Errorf("RoboSats relay unavailable")
