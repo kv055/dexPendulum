@@ -19,9 +19,8 @@ Shared health and error schemas live in `commons/api/openapi/`; committed,
 self-contained bundles under `api-docs/specs/` feed Swagger UI and every code
 generator.
 
-The bundles generate strict Go server interfaces and models in the services,
-typed Go clients in `commons/api/client/`, and the monitor frontend's TypeScript
-types. During the wire-compatible cutover, generated strict adapters own normal
+The bundles generate strict Go server interfaces and models in the services, and
+the monitor frontend's TypeScript types. During the wire-compatible cutover, generated strict adapters own normal
 JSON route registration and request binding. They buffer each established
 handler's response, validate its status, content type, and body against the
 contract, and only then send it to the client. A violation is rejected as a

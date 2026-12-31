@@ -91,7 +91,6 @@ function generatedLocations(contract) {
     server: `${contract.service}/internal/api/gen/${leaf}/api.gen.go`,
     bridge: `${contract.service}/internal/api/gen/${leaf}/legacy_bridge.gen.go`,
     bridgeTest: `${contract.service}/internal/api/gen/${leaf}/legacy_bridge.gen_test.go`,
-    client: `commons/api/client/${contract.id.replaceAll('-', '')}/client.gen.go`,
   };
 }
 
@@ -401,41 +400,25 @@ function generateGo() {
     for (const contract of manifest.contracts) {
       const locations = generatedLocations(contract);
       const packageName = contract.id === 'bisqstats-public' ? 'bisqstatsapi' : generatedPackage[contract.audience];
-      const configs = [
-        {
-          name: 'server',
-          output: locations.server,
-          package: packageName,
-          generate: {
-            models: true,
-            'std-http-server': true,
-            'strict-server': true,
-            'embedded-spec': true,
-          },
+      fs.mkdirSync(path.dirname(path.join(root, locations.server)), { recursive: true });
+      const configPath = path.join(tempDir, `${contract.id}.server.yaml`);
+      fs.writeFileSync(configPath, stringify({
+        package: packageName,
+        generate: {
+          models: true,
+          'std-http-server': true,
+          'strict-server': true,
+          'embedded-spec': true,
         },
-        {
-          name: 'client',
-          output: locations.client,
-          package: contract.id.replaceAll('-', ''),
-          generate: { models: true, client: true },
-        },
-      ];
-      for (const config of configs) {
-        fs.mkdirSync(path.dirname(path.join(root, config.output)), { recursive: true });
-        const configPath = path.join(tempDir, `${contract.id}.${config.name}.yaml`);
-        fs.writeFileSync(configPath, stringify({
-          package: config.package,
-          generate: config.generate,
-          output: path.join(root, config.output),
-          'output-options': { 'exclude-tags': ['raw'] },
-        }), 'utf8');
-        run('go', [
-          '-C', path.join(root, 'tools/openapi'),
-          'tool', 'oapi-codegen',
-          '--config', configPath,
-          path.join(root, contract.bundle),
-        ]);
-      }
+        output: path.join(root, locations.server),
+        'output-options': { 'exclude-tags': ['raw'] },
+      }), 'utf8');
+      run('go', [
+        '-C', path.join(root, 'tools/openapi'),
+        'tool', 'oapi-codegen',
+        '--config', configPath,
+        path.join(root, contract.bundle),
+      ]);
       generateLegacyBridge(contract, locations, packageName);
     }
   } finally {
@@ -547,7 +530,6 @@ function generatedFiles() {
     files.add(locations.server);
     files.add(locations.bridge);
     files.add(locations.bridgeTest);
-    files.add(locations.client);
   }
   return [...files].sort();
 }
