@@ -37,7 +37,7 @@ func (tf *TradeFlow) InspectRecovery(ctx context.Context, tx *db.Transaction) []
 			for _, a := range actions {
 				add("Bisq %s · %s · %s", a.Kind, a.State, a.ExternalKey)
 				if a.Kind == bisqActionCexWithdraw {
-					withdrawalKey = a.ExternalKey
+					withdrawalKey = a.ExternalKey // Used before transfers were logged.
 				}
 				if a.Kind == bisqActionPreTradeCheck && a.State == "confirmed" {
 					var pre bisqPreTradeReceipt
@@ -48,6 +48,9 @@ func (tf *TradeFlow) InspectRecovery(ctx context.Context, tx *db.Transaction) []
 				}
 			}
 		}
+	}
+	if meta.Transfer != nil && len(meta.Transfer.Attempts) > 0 {
+		withdrawalKey = meta.Transfer.Attempts[len(meta.Transfer.Attempts)-1].RequestID
 	}
 	if tx.BTCPoolRefillStatus != "" {
 		add("Pool target %.8f BTC · %s", tx.BTCPoolTargetBTC, tx.BTCPoolRefillStatus)

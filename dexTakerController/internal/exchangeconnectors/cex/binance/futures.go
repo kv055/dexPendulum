@@ -100,7 +100,7 @@ func (c *FuturesClient) CloseOrder(ctx context.Context, symbol, side string, btc
 func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btcQty float64, leverage int, clientOrderID string, reduceOnly bool) (*cex.FuturesOrderResult, error) {
 	if !reduceOnly && leverage > 0 {
 		if err := c.setLeverage(ctx, symbol, leverage); err != nil && !isBinanceNoNeedToChange(err) {
-			return nil, fmt.Errorf("binance futures set leverage (%s %dx): %w", symbol, leverage, err)
+			return nil, cex.NotSent(fmt.Errorf("binance futures set leverage (%s %dx): %w", symbol, leverage, err))
 		}
 	}
 
@@ -123,7 +123,7 @@ func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btc
 	}
 	resp, err := req.Execute()
 	if err != nil {
-		return nil, fmt.Errorf("binance futures order: %w", err)
+		return nil, markRefusal(fmt.Errorf("binance futures order: %w", err))
 	}
 	return &cex.FuturesOrderResult{
 		Venue: "binance_futures", Instrument: symbol, Side: side,
@@ -170,14 +170,11 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 		(resp.Data.GetSide() != "BUY" && resp.Data.GetSide() != "SELL") {
 		return nil, fmt.Errorf("binance futures query order: incomplete or mismatched order identity")
 	}
+	// A missing amount is not an empty fill.
 	rawExec := strings.TrimSpace(resp.Data.GetExecutedQty())
-	var executed float64
-	if rawExec != "" {
-		parsedExec, parseErr := strconv.ParseFloat(rawExec, 64)
-		if parseErr != nil || math.IsNaN(parsedExec) || math.IsInf(parsedExec, 0) || parsedExec < 0 {
-			return nil, fmt.Errorf("binance futures query order: invalid executedQty %q", rawExec)
-		}
-		executed = parsedExec
+	executed, parseErr := strconv.ParseFloat(rawExec, 64)
+	if parseErr != nil || math.IsNaN(executed) || math.IsInf(executed, 0) || executed < 0 {
+		return nil, fmt.Errorf("binance futures query order: missing or invalid executedQty %q", rawExec)
 	}
 	return &cex.FuturesOrderStatus{
 		Venue:         "binance_futures",

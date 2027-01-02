@@ -3,6 +3,7 @@ package kraken
 import (
 	"commons/apierror"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -156,7 +157,7 @@ func (c *FuturesClient) CloseOrder(ctx context.Context, symbol, side string, btc
 func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btcNotional float64, clientOrderID string, reduceOnly bool) (*cex.FuturesOrderResult, error) {
 	canonicalSymbol, _, supported := krakenSupportedLinearInstrument(symbol)
 	if (side != "short" && side != "long") || !supported || !validLinearSize(btcNotional) {
-		return nil, fmt.Errorf("kraken futures: require supported linear BTC perpetual (PF_XBTUSD/PF_XBTEUR) in whole 0.0001 BTC lots")
+		return nil, cex.NotSent(fmt.Errorf("kraken futures: require supported linear BTC perpetual (PF_XBTUSD/PF_XBTEUR) in whole 0.0001 BTC lots"))
 	}
 	symbol = canonicalSymbol
 	krakenSide := "sell"
@@ -180,10 +181,19 @@ func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btc
 		Body: &derivatives.OrderRequest{OrderType: "mkt", Symbol: symbol, Side: krakenSide, Size: strconv.FormatFloat(btcNotional, 'f', 4, 64), ClientOrderID: strings.TrimSpace(clientOrderID), ReduceOnly: reduceOnly},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("kraken futures sendorder: %w", err)
+		err = fmt.Errorf("kraken futures sendorder: %w", err)
+		var reply *apierror.HTTPError
+		if errors.As(err, &reply) && cex.RefusedStatus(reply.Status) {
+			err = cex.Refused(err)
+		}
+		return nil, err
 	}
 	if resp.Result.Result != "success" {
-		return nil, fmt.Errorf("kraken futures sendorder: result=%q error=%q", resp.Result.Result, resp.Result.Error)
+		err := fmt.Errorf("kraken futures sendorder: result=%q error=%q", resp.Result.Result, resp.Result.Error)
+		if futuresNotPlaced[resp.Result.Error] {
+			err = cex.Refused(err)
+		}
+		return nil, err
 	}
 	// Kraken reports per-order rejections (e.g. insufficientAvailableFunds) inside
 	// sendStatus while the top-level result stays "success". Only "placed" with a
@@ -191,12 +201,27 @@ func (c *FuturesClient) placeOrder(ctx context.Context, symbol, side string, btc
 	// pass a phantom fill downstream where it would be recorded as an open hedge.
 	ss := resp.Result.SendStatus
 	if !strings.EqualFold(strings.TrimSpace(ss.Status), "placed") {
-		return nil, fmt.Errorf("kraken futures sendorder: rejected: status=%q error=%q order_id=%q", ss.Status, resp.Result.Error, ss.OrderID)
+		err := fmt.Errorf("kraken futures sendorder: rejected: status=%q error=%q order_id=%q", ss.Status, resp.Result.Error, ss.OrderID)
+		if futuresNotPlaced[strings.TrimSpace(ss.Status)] {
+			err = cex.Refused(err)
+		}
+		return nil, err
 	}
 	if strings.TrimSpace(ss.OrderID) == "" {
 		return nil, fmt.Errorf("kraken futures sendorder: empty order_id (status=%q error=%q)", ss.Status, resp.Result.Error)
 	}
 	return &cex.FuturesOrderResult{Venue: "kraken_futures", Instrument: symbol, Side: side, OrderID: ss.OrderID, ClientOrderID: strings.TrimSpace(clientOrderID), Status: ss.Status}, nil
+}
+
+// futuresNotPlaced lists the replies that Kraken documents as "the order was not
+// placed", and the errors that it returns before it looks at the order.
+var futuresNotPlaced = map[string]bool{
+	"invalidPrice": true, "invalidSize": true, "invalidSide": true, "invalidOrderType": true,
+	"insufficientAvailableFunds": true, "selfFill": true, "tooManySmallOrders": true, "maxPositionViolation": true,
+	"marketSuspended": true, "marketInactive": true, "outsidePriceCollar": true, "postWouldExecute": true,
+	"iocWouldNotExecute": true, "wouldCauseLiquidation": true, "wouldNotReducePosition": true,
+	"apiLimitExceeded": true, "authenticationError": true, "nonceBelowThreshold": true, "nonceDuplicate": true,
+	"insufficientFunds": true, "marketUnavailable": true, "invalidArgument": true,
 }
 
 // QueryOrder returns the venue's record for one order, by exchange order id or by
@@ -222,14 +247,14 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 		query["cliOrdIds"] = []string{clientOrderID}
 	}
 	type krakenOrder struct {
-		Symbol        string  `json:"symbol"`
-		OrderID       string  `json:"orderId"`
-		OrderIDSnake  string  `json:"order_id"`
-		ClientOrderID string  `json:"cliOrdId"`
-		Side          string  `json:"side"`
-		Quantity      float64 `json:"quantity"`
-		Filled        float64 `json:"filled"`
-		FilledSize    float64 `json:"filledSize"`
+		Symbol        string   `json:"symbol"`
+		OrderID       string   `json:"orderId"`
+		OrderIDSnake  string   `json:"order_id"`
+		ClientOrderID string   `json:"cliOrdId"`
+		Side          string   `json:"side"`
+		Quantity      float64  `json:"quantity"`
+		Filled        *float64 `json:"filled"`
+		FilledSize    *float64 `json:"filledSize"`
 	}
 	type orderEntry struct {
 		Order  krakenOrder `json:"order"`
@@ -266,11 +291,17 @@ func (c *FuturesClient) QueryOrder(ctx context.Context, symbol, orderID, clientO
 		}
 		symbol = canonicalSymbol
 		// Both fields describe the same cumulative fill in native BTC units.
-		filledBTC := entry.Order.Filled
-		if filledBTC == 0 {
-			filledBTC = entry.Order.FilledSize
-		} else if entry.Order.FilledSize != 0 && entry.Order.FilledSize != filledBTC {
+		var filledBTC float64
+		switch filled, size := entry.Order.Filled, entry.Order.FilledSize; {
+		case filled == nil && size == nil:
+			// A missing amount is not an empty fill.
+			return nil, fmt.Errorf("kraken futures: missing filled quantity")
+		case filled != nil && size != nil && *filled != 0 && *size != 0 && *filled != *size:
 			return nil, fmt.Errorf("kraken futures: conflicting cumulative fills")
+		case filled != nil && *filled != 0 || size == nil:
+			filledBTC = *filled
+		default:
+			filledBTC = *size
 		}
 		if filledBTC != 0 && !validLinearSize(filledBTC) {
 			return nil, fmt.Errorf("kraken futures: invalid filled quantity")

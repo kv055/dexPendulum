@@ -117,7 +117,7 @@ func TestBisqDisputeAlertsAgainWhenStateChanges(t *testing.T) {
 
 	for _, state := range []string{"MEDIATION_REQUESTED", "MEDIATION_REQUESTED", "REFUND_REQUESTED", "REFUND_REQUESTED"} {
 		source.trade.DisputeState = state
-		if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+		if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -132,17 +132,17 @@ func TestBisqDisputeAlertRetriesFailedOrDisabledDelivery(t *testing.T) {
 	h := &HealthChecker{bisq: source, anomaly: notifier}
 	tx := bisqTakenTransaction(t)
 
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 		t.Fatal(err)
 	}
 	notifier.enabled = true
 	notifier.err = errors.New("telegram down")
-	if err := h.verifyBisqPositionTaken(context.Background(), tx); err == nil {
+	if err := h.verifyDexPositionTaken(context.Background(), tx); err == nil {
 		t.Fatal("expected delivery error")
 	}
 	notifier.err = nil
 	for i := 0; i < 2; i++ {
-		if err := h.verifyBisqPositionTaken(context.Background(), tx); err != nil {
+		if err := h.verifyDexPositionTaken(context.Background(), tx); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -155,10 +155,10 @@ func TestBisqFailureTakesPriorityOverDispute(t *testing.T) {
 	source := &fakeBisqPositionSource{trade: &bisq.Trade{HasFailed: true, ErrorMessage: "boom", DisputeState: "MEDIATION_REQUESTED"}}
 	notifier := &fakeAnomalyNotifier{enabled: true}
 	h := &HealthChecker{bisq: source, anomaly: notifier}
-	if err := h.verifyBisqPositionTaken(context.Background(), bisqTakenTransaction(t)); err != nil {
+	if err := h.verifyDexPositionTaken(context.Background(), bisqTakenTransaction(t)); err != nil {
 		t.Fatal(err)
 	}
-	if len(notifier.calls) != 1 || notifier.calls[0].reason != "bisq trade failure" {
+	if len(notifier.calls) != 1 || notifier.calls[0].reason != "Your turn: Bisq trade failed" {
 		t.Fatalf("calls = %+v", notifier.calls)
 	}
 }
@@ -362,13 +362,13 @@ func TestRoboSatsPositionTakenMonitorsDisputesCancelExpiryAndUnexpectedSettlemen
 		wantAlert string
 	}{
 		{name: "sending fiat normal", status: robosats.StatusSendingFiat},
-		{name: "in dispute", status: robosats.StatusInDispute, wantAlert: "robosats order in dispute; handle mediation in RoboSats"},
-		{name: "wait dispute resolution", status: robosats.StatusWaitDisputeResolution, wantAlert: "robosats order in dispute; handle mediation in RoboSats"},
-		{name: "maker lost dispute", status: robosats.StatusMakerLostDispute, wantAlert: "robosats order in dispute; handle mediation in RoboSats"},
-		{name: "taker lost dispute", status: robosats.StatusTakerLostDispute, wantAlert: "robosats order in dispute; handle mediation in RoboSats"},
-		{name: "cancelled", status: robosats.StatusCancelled, wantAlert: "robosats order cancelled or expired before completion"},
-		{name: "expired", status: robosats.StatusExpired, wantAlert: "robosats order cancelled or expired before completion"},
-		{name: "collaborative cancel", status: robosats.StatusCollaborativeCancel, wantAlert: "robosats order cancelled or expired before completion"},
+		{name: "in dispute", status: robosats.StatusInDispute, wantAlert: "Your turn: RoboSats dispute: order status 11"},
+		{name: "wait dispute resolution", status: robosats.StatusWaitDisputeResolution, wantAlert: "Your turn: RoboSats dispute: order status 16"},
+		{name: "maker lost dispute", status: robosats.StatusMakerLostDispute, wantAlert: "Your turn: RoboSats dispute: order status 17"},
+		{name: "taker lost dispute", status: robosats.StatusTakerLostDispute, wantAlert: "Your turn: RoboSats dispute: order status 18"},
+		{name: "cancelled", status: robosats.StatusCancelled, wantAlert: "Your turn: RoboSats order ended unexpectedly: status 4"},
+		{name: "expired", status: robosats.StatusExpired, wantAlert: "Your turn: RoboSats order ended unexpectedly: status 5"},
+		{name: "collaborative cancel", status: robosats.StatusCollaborativeCancel, wantAlert: "Your turn: RoboSats order ended unexpectedly: status 12"},
 		{name: "unexpected settlement", status: robosats.StatusSuccessfulTrade, wantAlert: "robosats order moved to settlement before recorded fiat arrival"},
 	}
 	for _, tc := range cases {

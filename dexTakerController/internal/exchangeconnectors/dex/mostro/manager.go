@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -130,8 +131,8 @@ func (m *Manager) Take(ctx context.Context, req TakeRequest) (*TakeResult, error
 			return nil, fmt.Errorf("mostro: retry changed the original trade terms")
 		}
 	}
-	if s.State == "needs_review" {
-		return nil, fmt.Errorf("mostro: trade requires review: %s", s.LastError)
+	if err := reviewError(s); err != nil {
+		return nil, err
 	}
 
 	err = m.run(ctx, s, "take-buy")
@@ -447,9 +448,14 @@ func (m *Manager) receive(ctx context.Context, s *Session, trade string, e nostr
 	s.Seen[e.ID] = true
 	return m.Store.SaveMostroSession(ctx, s, &e)
 }
+
+// ErrNeedsReview means that the trade no longer runs normally: the node cancelled it or
+// reported a dispute, or the locked payment came back.
+var ErrNeedsReview = errors.New("mostro: trade requires review")
+
 func reviewError(s *Session) error {
 	if s.State == "needs_review" {
-		return fmt.Errorf("mostro: trade requires review: %s", s.LastError)
+		return fmt.Errorf("%w: %s", ErrNeedsReview, s.LastError)
 	}
 	return nil
 }
@@ -725,6 +731,9 @@ func (m *Manager) confirmFunding(ctx context.Context, s *Session) error {
 			return err
 		}
 		p.Status = status
+		if purpose == "escrow" && status == "FAILED" {
+			return fmt.Errorf("%w: the locked payment came back", ErrNeedsReview)
+		}
 		if status != "IN_FLIGHT" {
 			return fmt.Errorf("mostro: funded %s has unexpected wallet status %s", purpose, status)
 		}
@@ -740,5 +749,5 @@ func (m *Manager) review(ctx context.Context, s *Session, cause error) error {
 	if err := m.Store.SaveMostroSession(ctx, s, nil); err != nil {
 		return fmt.Errorf("%v; persist review: %w", cause, err)
 	}
-	return fmt.Errorf("mostro: %w", cause)
+	return fmt.Errorf("%w: %w", ErrNeedsReview, cause)
 }

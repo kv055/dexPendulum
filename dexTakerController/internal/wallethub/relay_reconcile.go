@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/lightningnetwork/lnd/lnrpc"
@@ -60,6 +61,37 @@ func (c *Client) findOnChainSend(ctx context.Context, address string, amountSat 
 		}
 	}
 	return match, match != "", nil
+}
+
+// FindRefund looks for a confirmed transaction that brought an earlier payment back:
+// it spends an output of depositTxID that was not ours. The amount is what our wallet
+// received, after the mining fee.
+func (c *Client) FindRefund(ctx context.Context, depositTxID string) (txid string, amountSat int64, err error) {
+	depositTxID = strings.ToLower(strings.TrimSpace(depositTxID))
+	if depositTxID == "" {
+		return "", 0, fmt.Errorf("deposit transaction is required")
+	}
+	resp, err := c.node.GetTransactions(ctx, &lnrpc.GetTransactionsRequest{})
+	if err != nil {
+		return "", 0, err
+	}
+	for _, tx := range resp.Transactions {
+		if tx.NumConfirmations < 1 || !slices.ContainsFunc(tx.PreviousOutpoints, func(in *lnrpc.PreviousOutPoint) bool {
+			return !in.IsOurOutput && strings.HasPrefix(strings.ToLower(in.Outpoint), depositTxID+":")
+		}) {
+			continue
+		}
+		var received int64
+		for _, out := range tx.OutputDetails {
+			if out.IsOurAddress {
+				received += out.Amount
+			}
+		}
+		if received > 0 { // The deposit has one output for the trade, so only one refund exists.
+			return tx.TxHash, received, nil
+		}
+	}
+	return "", 0, nil
 }
 
 // LookupLightningPayment returns the LND status (SUCCEEDED, FAILED, IN_FLIGHT,

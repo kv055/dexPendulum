@@ -74,7 +74,7 @@ func TestVerifyHedgeFlatReadsReplacementHedge(t *testing.T) {
 		t.Fatalf("closed hedge rejected: %v", err)
 	}
 	meta, _ := db.ParseDexOfferCreation(tx.DexOfferCreation)
-	meta.RefundHedge = &db.RefundHedge{ClientOrderID: "refund-42", SizeBTC: 0.01}
+	meta.RefundHedge = &db.RefundHedge{SizeBTC: 0.01, Attempts: []db.HedgeAttemptMeta{{ClientOrderID: "tf-42-r1"}}}
 	tx.DexOfferCreation, _ = db.MarshalDexOfferCreation(meta)
 	if err := h.VerifyHedgeFlat(context.Background(), tx); !errors.Is(err, ErrHedgeNotFlat) {
 		t.Fatalf("open replacement hedge accepted: %v", err)

@@ -142,6 +142,10 @@ func spotBuyFailed(provider string, technical, cause error) error {
 		return apierror.Wrapf(technical, CodeSpotBuyFailed, "No spot order was submitted to %s. %s", provider, explain(cause)).
 			WithStatus(http.StatusConflict).WithLeg(LegSpot)
 	}
+	if errors.Is(cause, cexaccount.ErrSpotRefused) {
+		return apierror.Wrapf(technical, CodeSpotBuyFailed, "%s refused the spot order, so nothing was bought and no funds moved. Reason: %s", provider, explain(cause)).
+			WithStatus(http.StatusConflict).WithLeg(LegSpot)
+	}
 	if errors.Is(cause, cexaccount.ErrSpotNotFilled) {
 		return apierror.Wrapf(technical, CodeSpotBuyFailed,
 			"%s closed the spot order without buying anything. The price probably rose above your limit. No funds moved, so you can start a new trade.", provider).

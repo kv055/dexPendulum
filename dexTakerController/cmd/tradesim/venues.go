@@ -31,6 +31,7 @@ const (
 	paymentCents   = tradesim.PrincipalSat * tradesim.OfferEUR / 1e6
 	dexFeeSat      = tradesim.PrincipalSat * tradesim.DexBPS / 10_000
 	closePriceEUR  = 50400
+	partialSat     = 500_000
 	hedgeVenue     = "coinbase_futures"
 )
 
@@ -61,6 +62,7 @@ type venue struct {
 	scenario, offer, contract, withdrawalKey string
 	requestID                                uint64
 	confirmed, proved, released, replenished bool
+	cancelled, refunded                      bool
 	open, close                              *cexaccount.HedgeOrderStatus
 	checker                                  *cexaccount.Service
 }
@@ -134,8 +136,8 @@ func (v *venue) buy(amount float64, p pretrade.Params) (*cexaccount.SpotOrderRes
 	requested := amount
 	status := "filled"
 	if v.fault == "partial-fill" {
-		amount = btc(500000)
-		status = "partially_filled"
+		amount = btc(partialSat)
+		status = "canceled" // The rest of the order was closed unfilled.
 	}
 	fill := valueCents(sats(amount))
 	fee := (fill*tradesim.SpotBPS + 5000) / 10000
@@ -170,7 +172,11 @@ func (v *venue) PrepareHedge(ctx context.Context, p pretrade.Params) error {
 }
 
 func (v *venue) CheckHedgeInstrument(_ context.Context, venue string, amount float64) error {
-	if !v.full() || venue != hedgeVenue || sats(amount) != tradesim.PrincipalSat {
+	want := int64(tradesim.PrincipalSat)
+	if v.fault == "partial-fill" && v.Receipts.PurchasedSat != 0 {
+		want = partialSat
+	}
+	if !v.full() || venue != hedgeVenue || sats(amount) != want {
 		return errors.New("unexpected hedge instrument or notional")
 	}
 	return nil
@@ -179,22 +185,23 @@ func (v *venue) CheckHedgeInstrument(_ context.Context, venue string, amount flo
 func (v *venue) OpenHedge(ctx context.Context, venue, side string, amount, leverage float64, key string) (*cexaccount.HedgeOpenResult, error) {
 	v.Calls.Open++
 	if v.fault == "hedge-failed" {
-		return nil, errors.New("simulated hedge-failed")
+		return nil, fmt.Errorf("%w: simulated hedge-failed", cex.ErrRefused)
 	}
 	if err := v.CheckHedgeInstrument(ctx, venue, amount); err != nil {
 		return nil, err
 	}
-	if side != "short" || leverage != 5 || key == "" || v.open != nil || v.Balances.SpotSat != grossSat {
+	first := v.open == nil && v.Balances.SpotSat == v.Receipts.PurchasedSat
+	if side != "short" || leverage != 5 || key == "" || v.Balances.ShortSat != 0 || !(first || v.refunded) {
 		return nil, errors.New("invalid hedge open")
 	}
 	v.open = &cexaccount.HedgeOrderStatus{
-		Venue: venue, Instrument: "BTC-PERP", Side: side, OrderID: v.offer + "-open", ClientOrderID: key,
+		Venue: venue, Instrument: "BTC-PERP", Side: side, OrderID: fmt.Sprintf("%s-open%d", v.offer, v.Calls.Open), ClientOrderID: key,
 		Status: "filled", FilledBTC: amount,
 	}
 	v.Balances.ShortSat = sats(amount)
 	v.Balances.LockedCents = 10_000
-	v.Receipts.OpenFeeCents = 40
-	v.Balances.MarginCents -= v.Balances.LockedCents + v.Receipts.OpenFeeCents
+	v.Receipts.OpenFeeCents += 40
+	v.Balances.MarginCents -= v.Balances.LockedCents + 40
 	v.event("Coinbase Futures opened a %d sat short and locked €100 margin", sats(amount))
 	if v.fault == "hedge-timeout" {
 		return nil, context.DeadlineExceeded
@@ -479,7 +486,30 @@ func (v *venue) GetContract(_ context.Context, id string) (*hodlhodl.Contract, e
 	if v.released {
 		status = hodlhodl.ContractCompleted
 	}
+	if v.cancelled {
+		status = hodlhodl.ContractCanceled
+	}
 	return &hodlhodl.Contract{ID: id, Status: status, OfferID: v.offer}, nil
+}
+
+// returnEscrow gives back the escrow of a cancelled contract to our wallet.
+func (v *venue) returnEscrow() {
+	v.refunded = true
+	v.Balances.PoolSat += v.Balances.EscrowSat - tradesim.NetworkSat
+	v.Receipts.MinerSat += tradesim.NetworkSat
+	v.Balances.EscrowSat = 0
+	v.event("HodlHodl returned the escrow · %d sat mining fee", tradesim.NetworkSat)
+}
+
+func (v *venue) FindRefund(_ context.Context, deposit string) (string, int64, error) {
+	if !v.refunded || deposit != v.txid(2) {
+		return "", 0, nil
+	}
+	return v.txid(5), tradesim.PrincipalSat - tradesim.NetworkSat, nil
+}
+
+func (*venue) LookupLightningPayment(context.Context, string) (string, bool, error) {
+	return "", false, errors.New("this fixture only supports on-chain payments")
 }
 
 func (v *venue) IsContractCompleted(ctx context.Context, id string) (bool, error) {

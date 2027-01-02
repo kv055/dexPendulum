@@ -43,7 +43,7 @@ func TestSpotOrderWithoutFillEndsTheTrade(t *testing.T) {
 				t.Fatalf("err=%v hedge=%d withdrawal=%d", err, svc.hedgeCallCount, svc.withdrawCallCount)
 			}
 			row := store.only(t)
-			if row.TransactionComplete != tc.ended || row.Status != db.StatusCexTradeflowNeedsReview {
+			if row.TransactionComplete != tc.ended || isChecking(t, row) == tc.ended {
 				t.Fatalf("complete=%t status=%s", row.TransactionComplete, row.Status)
 			}
 			// A stored receipt would demand a settlement statement for no trade.
@@ -86,11 +86,11 @@ func TestRecoveryEndsATradeWhoseOrderBoughtNothing(t *testing.T) {
 			empty := closedEmpty("binance", spotClientOrderID(id), order.BTCAmount)
 			tc.change(store.rows[id], empty)
 			svc := &queryableSpotService{fakeService: happyFake(), queriedSpot: empty}
-			if err := New(svc, store).ResumeFromTradeflowStarted(t.Context(), store.rows[id]); err != nil {
+			if err := New(svc, store).ResumeExchangeTrade(t.Context(), store.rows[id]); err != nil {
 				t.Fatal(err)
 			}
 			row := store.rows[id]
-			if row.TransactionComplete != tc.ended || row.Status != db.StatusCexTradeflowNeedsReview {
+			if row.TransactionComplete != tc.ended || isChecking(t, row) == tc.ended {
 				t.Fatalf("complete=%t status=%s", row.TransactionComplete, row.Status)
 			}
 			if svc.spotCallCount+svc.hedgeCallCount+svc.withdrawCallCount != 0 {
@@ -119,6 +119,9 @@ func TestBisqSpotStepReportsAnEmptyOrder(t *testing.T) {
 	svc := &queryableSpotService{fakeService: happyFake(), queriedSpot: empty}
 	svc.spotResult = empty
 	store := newFakeStore()
+	if err := store.CreateTransaction(&db.Transaction{Dex: db.DexBisq, Status: db.StatusCexTradeflowStarted}); err != nil {
+		t.Fatal(err)
+	}
 	step, err := (&ProductionBisqStepDriver{TF: New(svc, store)}).spotBuyStep(order, bisqPreTradeReceipt{SpotAmountBTC: order.BTCAmount})
 	if err != nil {
 		t.Fatal(err)

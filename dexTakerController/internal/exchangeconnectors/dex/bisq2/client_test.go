@@ -171,3 +171,21 @@ func TestBitcoinConfirmedRequiresMatchingTerminalTrade(t *testing.T) {
 		t.Fatalf("confirmed: %v %v", ok, err)
 	}
 }
+
+func TestTradeStateKnowsEndedTrades(t *testing.T) {
+	for state, want := range map[string]bool{"": false, "BTC_SENT": false, "BTC_CONFIRMED": false,
+		"CANCELLED": true, "PEER_CANCELLED": true, "FAILED": true, "FAILED_AT_PEER": true, "REJECTED": true, "PEER_REJECTED": true} {
+		c := NewClient("http://localhost", "", nil)
+		c.wsCancel = func() {}
+		if state != "" {
+			c.ingestTopicPayload("TRADE_PROPERTIES", `[{"ours":{"tradeState":"`+state+`"}}]`, false)
+		}
+		got, ended, err := c.TradeState(t.Context(), "ours")
+		if err != nil || ended != want || got != state {
+			t.Errorf("%q: got %q ended=%v err=%v", state, got, ended, err)
+		}
+		if ok, err := c.BitcoinConfirmed(t.Context(), "ours"); ok != (state == "BTC_CONFIRMED") || (err != nil) != want {
+			t.Errorf("%q: confirmed=%v err=%v", state, ok, err)
+		}
+	}
+}

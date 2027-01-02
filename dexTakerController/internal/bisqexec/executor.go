@@ -13,7 +13,6 @@ import (
 
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
-	"dexTakerController/internal/metrics"
 	"dexTakerController/internal/tradeflow"
 	"github.com/google/uuid"
 	"google.golang.org/grpc/codes"
@@ -113,7 +112,7 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		defer stop()
 		_ = store.ReleaseBisqLease(cleanup, *lease)
 	}()
-	park := func(reason string) {
+	parkAs := func(title, reason string) {
 		if err := store.ParkBisqRun(leaseCtx, *lease, reason); err != nil {
 			slog.Error("bisq: park execution", "transaction_id", id, "error", err)
 			return
@@ -121,11 +120,12 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 		if s.anomaly != nil && s.anomaly.Enabled() {
 			notifyCtx, stop := context.WithTimeout(context.WithoutCancel(parent), 10*time.Second)
 			defer stop()
-			if err := s.anomaly.NotifyAnomaly(notifyCtx, "bisq", fmt.Sprintf("tx-%d", id), "Bisq execution parked for manual review", reason); err != nil {
+			if err := s.anomaly.NotifyAnomaly(notifyCtx, "bisq", fmt.Sprintf("tx-%d", id), title, reason); err != nil {
 				slog.Warn("bisq: park anomaly notification failed", "transaction_id", id, "error", err)
 			}
 		}
 	}
+	park := func(reason string) { parkAs("Bisq execution parked for manual review", reason) }
 	// A spot buy that provably bought nothing leaves nothing to review.
 	retireUnspent := func(cause error) error {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
@@ -263,7 +263,7 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				}
 				return nil
 			})
-			if waiting && !takeConfirmed && !s.now().Before(run.DeadlineAt) {
+			if waiting && !exchangeStep(step.Kind) && !takeConfirmed && !s.now().Before(run.DeadlineAt) {
 				park("Bisq " + step.Kind + " still working at the execution deadline. Reconcile the original order and exposure before continuing.")
 				return
 			}
@@ -271,20 +271,19 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 				return
 			}
 			if lockErr != nil {
-				retryUntil := run.DeadlineAt
-				if step.Kind == "spot_buy" || step.Kind == "open_hedge" {
-					// Parking now could leave bought BTC unhedged after an outage.
-					retryUntil = retryUntil.Add(hedgeRecoveryGrace)
+				if exchangeStep(step.Kind) {
+					if title, stop := tradeflow.NeedsOperator(lockErr); stop {
+						parkAs(title, lockErr.Error())
+						return
+					}
+					slog.Warn("bisq: exchange step not saved; will retry on next tick", "transaction_id", id, "kind", step.Kind, "error", lockErr)
+					return
 				}
-				if isTransientReconcileErr(lockErr) && (takeConfirmed || s.now().Before(retryUntil)) {
+				if isTransientReconcileErr(lockErr) && (takeConfirmed || s.now().Before(run.DeadlineAt)) {
 					slog.Warn("bisq: transient reconcile error; will retry on next tick", "transaction_id", id, "kind", step.Kind, "error", lockErr)
 					return
 				}
-				reason := "reconcile " + step.Kind + ": " + lockErr.Error()
-				if step.Kind == "open_hedge" {
-					reason += "." + exposureDetail(actions)
-				}
-				park(reason)
+				park("reconcile " + step.Kind + ": " + lockErr.Error())
 				return
 			}
 			continue
@@ -337,11 +336,12 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 			receipt, perfErr := step.Perform(actionCtx, action.ExternalKey)
 			stop()
 			if perfErr != nil {
-				if step.Kind == "open_hedge" {
-					metrics.HedgeFailures.WithLabelValues(order.HedgeVenue).Inc()
-				}
 				if step.Kind == "spot_buy" && errors.Is(perfErr, cexaccount.ErrNothingBought) {
 					return retireUnspent(perfErr)
+				}
+				if title, stop := tradeflow.NeedsOperator(perfErr); stop {
+					parkAs(title, perfErr.Error())
+					return nil
 				}
 				// The persisted intent is deliberately retained. A later worker must
 				// reconcile the request, even when this error looks like a transport failure.
@@ -360,9 +360,11 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 	}
 }
 
-// hedgeRecoveryGrace bounds how long after the deadline a network error may
-// delay finding out what was bought or hedged.
-const hedgeRecoveryGrace = 30 * time.Minute
+// exchangeStep reports whether the code that all DEXes share runs this step, from the
+// purchase to the transfer. It has its own time limits and stops the trade itself.
+func exchangeStep(kind string) bool {
+	return kind == "spot_buy" || kind == "open_hedge" || kind == "cex_withdraw"
+}
 
 // exposureDetail tells the operator what a parked run left on the exchange.
 func exposureDetail(actions []db.BisqAction) string {
