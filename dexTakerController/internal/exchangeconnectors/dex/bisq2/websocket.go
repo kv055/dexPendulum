@@ -15,6 +15,12 @@ import (
 	"github.com/coder/websocket"
 )
 
+// maxWSMessageBytes replaces the library's 32 KiB default. On connect the daemon
+// sends all open trades and their chats, each as one message with full user
+// profiles (several KB per trade or chat line). Hitting the limit drops the
+// connection, and every reconnect would hit it again.
+const maxWSMessageBytes = 16 << 20
+
 type wsEnvelope struct {
 	Type      string `json:"type"`
 	RequestID string `json:"requestId"`
@@ -124,6 +130,7 @@ func (c *Client) connectOnce(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "shutdown")
+	conn.SetReadLimit(maxWSMessageBytes)
 
 	for _, sub := range wsSubscriptions {
 		b, err := json.Marshal(sub)
@@ -152,11 +159,17 @@ func (c *Client) ingestWSMessage(raw []byte) {
 	switch env.Type {
 	case "SubscriptionResponse":
 		var resp subscriptionResponse
-		if err := json.Unmarshal(raw, &resp); err != nil || resp.Payload == nil {
+		if err := json.Unmarshal(raw, &resp); err != nil {
 			return
 		}
 		topic := topicByRequestID[resp.RequestID]
-		c.ingestTopicPayload(topic, *resp.Payload, false)
+		if resp.ErrorMessage != nil {
+			log.Printf("bisq2: subscription to %s refused: %s", topic, *resp.ErrorMessage)
+		}
+		if resp.Payload == nil {
+			return
+		}
+		c.ingestTopicPayload(topic, *resp.Payload)
 	case "WebSocketEvent":
 		var ev webSocketEvent
 		if err := json.Unmarshal(raw, &ev); err != nil {
@@ -165,14 +178,14 @@ func (c *Client) ingestWSMessage(raw []byte) {
 		if ev.Payload == "" {
 			return
 		}
-		c.ingestTopicPayload(ev.Topic, ev.Payload, true)
+		c.ingestTopicPayload(ev.Topic, ev.Payload)
 	}
 }
 
-func (c *Client) ingestTopicPayload(topic, payload string, single bool) {
+func (c *Client) ingestTopicPayload(topic, payload string) {
 	switch topic {
 	case "TRADE_CHAT_MESSAGES":
-		c.ingestChatPayload(payload, single)
+		c.ingestChatPayload(payload)
 	case "TRADES":
 		c.ingestTradesPayload(payload)
 	case "TRADE_PROPERTIES":
@@ -180,22 +193,17 @@ func (c *Client) ingestTopicPayload(topic, payload string, single bool) {
 	}
 }
 
-func (c *Client) ingestChatPayload(payload string, single bool) {
-	if single {
-		var msg openTradeMessageDTO
-		if err := json.Unmarshal([]byte(payload), &msg); err != nil {
-			return
-		}
-		c.storeMessage(msg)
-		return
-	}
+// ingestChatPayload stores chat messages. The daemon sends a list both on
+// subscribe and for live updates, where it usually holds a single message.
+func (c *Client) ingestChatPayload(payload string) {
 	var batch []openTradeMessageDTO
 	if err := json.Unmarshal([]byte(payload), &batch); err != nil {
 		var one openTradeMessageDTO
-		if err2 := json.Unmarshal([]byte(payload), &one); err2 == nil {
-			c.storeMessage(one)
+		if err2 := json.Unmarshal([]byte(payload), &one); err2 != nil {
+			log.Printf("bisq2: unreadable chat update: %v", err)
+			return
 		}
-		return
+		batch = []openTradeMessageDTO{one}
 	}
 	for _, msg := range batch {
 		c.storeMessage(msg)

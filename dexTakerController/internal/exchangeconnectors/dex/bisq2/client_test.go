@@ -110,7 +110,7 @@ func TestProcessTradeEventPatchesProtocol(t *testing.T) {
 func TestIngestTradePropertiesCachesBitcoinPaymentData(t *testing.T) {
 	t.Parallel()
 	c := NewClient("http://localhost", "", nil)
-	c.ingestTopicPayload("TRADE_PROPERTIES", `[{"trade-1":{"bitcoinPaymentData":"bc1qdest"}}]`, false)
+	c.ingestTopicPayload("TRADE_PROPERTIES", `[{"trade-1":{"bitcoinPaymentData":"bc1qdest"}}]`)
 	if got := c.BitcoinPaymentData("trade-1"); got != "bc1qdest" {
 		t.Fatalf("cached data = %q", got)
 	}
@@ -129,7 +129,7 @@ func TestIngestTradesCachesChannelAndInvoice(t *testing.T) {
 	c.ingestTopicPayload("TRADES", `[{
 		"channel":{"id":"chan-9","tradeId":"trade-2"},
 		"trade":{"id":"trade-2","bitcoinPaymentData":"lnbc1xyz"}
-	}]`, false)
+	}]`)
 	if got := c.BitcoinPaymentData("trade-2"); got != "lnbc1xyz" {
 		t.Fatalf("cached data = %q", got)
 	}
@@ -162,11 +162,11 @@ func TestWsURLRewritesScheme(t *testing.T) {
 func TestBitcoinConfirmedRequiresMatchingTerminalTrade(t *testing.T) {
 	c := NewClient("http://localhost", "", nil)
 	c.wsCancel = func() {} // Feed the subscription directly without a live daemon.
-	c.ingestTopicPayload("TRADES", `[{"trade":{"id":"other","tradeState":"BTC_CONFIRMED"}},{"trade":{"id":"ours","tradeState":"BTC_SENT"}}]`, false)
+	c.ingestTopicPayload("TRADES", `[{"trade":{"id":"other","tradeState":"BTC_CONFIRMED"}},{"trade":{"id":"ours","tradeState":"BTC_SENT"}}]`)
 	if ok, err := c.BitcoinConfirmed(t.Context(), "ours"); err != nil || ok {
 		t.Fatalf("pending: %v %v", ok, err)
 	}
-	c.ingestTopicPayload("TRADE_PROPERTIES", `[{"ours":{"tradeState":"BTC_CONFIRMED"}}]`, false)
+	c.ingestTopicPayload("TRADE_PROPERTIES", `[{"ours":{"tradeState":"BTC_CONFIRMED"}}]`)
 	if ok, err := c.BitcoinConfirmed(t.Context(), "ours"); err != nil || !ok {
 		t.Fatalf("confirmed: %v %v", ok, err)
 	}
@@ -178,7 +178,7 @@ func TestTradeStateKnowsEndedTrades(t *testing.T) {
 		c := NewClient("http://localhost", "", nil)
 		c.wsCancel = func() {}
 		if state != "" {
-			c.ingestTopicPayload("TRADE_PROPERTIES", `[{"ours":{"tradeState":"`+state+`"}}]`, false)
+			c.ingestTopicPayload("TRADE_PROPERTIES", `[{"ours":{"tradeState":"`+state+`"}}]`)
 		}
 		got, ended, err := c.TradeState(t.Context(), "ours")
 		if err != nil || ended != want || got != state {
