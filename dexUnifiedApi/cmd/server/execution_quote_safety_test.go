@@ -72,6 +72,7 @@ func TestExecutionQuoteRoboSatsBondUnitAndMaxPriceDriftBpsAndMostroProtocolZero(
 		t.Fatal(err)
 	}
 	est := tradecost.NewFixedEstimatorWithHedgeForTesting("binance", "robosats", 0.001, 0.0001, 0.001, 0.00005, 0.00002)
+	est.SetFixedDexFeeForTesting("mostro", 0.0010004) // 1000.4 sat on this order
 	tradeRouteOptimizer = tradecost.NewTradeRouteOptimizer(map[string]*tradecost.TradeCostEstimator{"binance": est})
 	limit := 1000.0
 	roboID := "lake:42"
@@ -144,7 +145,8 @@ func TestExecutionQuoteRoboSatsBondUnitAndMaxPriceDriftBpsAndMostroProtocolZero(
 	if err := db.QueryRow(`SELECT max_escrow_sat FROM execution_quotes WHERE id=?`, mostroResp.QuoteID).Scan(&mostroMaxEscrow); err != nil {
 		t.Fatal(err)
 	}
-	if mostroMaxEscrow <= 1_000_000 {
-		t.Fatalf("Mostro max_escrow_sat=%d omitted seller fee (want > 1000000)", mostroMaxEscrow)
+	// The taker rounds the seller fee up, so a budget of 1,001,000 is refused.
+	if mostroMaxEscrow != 1_001_001 {
+		t.Fatalf("Mostro max_escrow_sat=%d, want 1001001 to cover the rounded-up seller fee", mostroMaxEscrow)
 	}
 }

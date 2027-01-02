@@ -211,9 +211,10 @@ func handleExecutionQuotes(w http.ResponseWriter, r *http.Request) {
 	maxEscrow := int64(math.Round(btcAmount * 1e8))
 	if strings.EqualFold(offer.Exchange, "mostro") && bd.DexFeeBTC > 0 {
 		// Mostro's seller hold invoice charges principal + ceil(principal * fee/2).
-		// Include the estimated seller fee (rounded up) in both MaxEscrowSat and
+		// Include the estimated seller fee in both MaxEscrowSat and
 		// RequiredBTCLiquidity so budget validation and CEX spot sizing cover it.
-		maxEscrow += int64(math.Ceil(bd.DexFeeBTC * 1e8))
+		// DexFeeBTC is rounded to the nearest satoshi, so one more covers the ceil.
+		maxEscrow += int64(math.Round(bd.DexFeeBTC*1e8)) + 1
 		if route != nil {
 			route.RequiredBTCLiquidity = float64(maxBond+maxEscrow) / 1e8
 		}

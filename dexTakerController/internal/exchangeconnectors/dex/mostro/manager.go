@@ -510,7 +510,7 @@ func (m *Manager) apply(ctx context.Context, s *Session, msg MessageKind) error 
 	}
 	if s.Released || s.State == "released" {
 		switch msg.Action {
-		case "pay-invoice", "pay-bond-invoice", "hold-invoice-payment-accepted", "waiting-buyer-invoice", "buyer-invoice-accepted":
+		case "pay-invoice", "pay-bond-invoice", "hold-invoice-payment-accepted", "waiting-buyer-invoice", "buyer-invoice-accepted", "buyer-took-order":
 			return nil // delayed progress must never reopen a settled trade
 		}
 	}
@@ -551,7 +551,10 @@ func (m *Manager) apply(ctx context.Context, s *Session, msg MessageKind) error 
 		}
 		s.Payments[purpose] = &Payment{Purpose: purpose, Invoice: invoice, Hash: decoded.PaymentHash, AmountSat: amount, Status: "requested"}
 		s.State = "awaiting_payment"
-	case "hold-invoice-payment-accepted", "waiting-buyer-invoice", "buyer-invoice-accepted":
+	// As the seller we get waiting-buyer-invoice when the buyer still has to send
+	// a payout invoice, then buyer-took-order. If the buyer attached the invoice
+	// up front, buyer-took-order is the only confirmation of our escrow.
+	case "hold-invoice-payment-accepted", "waiting-buyer-invoice", "buyer-invoice-accepted", "buyer-took-order":
 		if s.Payments["escrow"] == nil {
 			return fmt.Errorf("escrow accepted before its invoice was recorded")
 		}
@@ -565,13 +568,26 @@ func (m *Manager) apply(ctx context.Context, s *Session, msg MessageKind) error 
 	case "cant-do", "canceled", "hold-invoice-payment-canceled", "bond-slashed", "dispute-initiated-by-peer", "dispute-initiated-by-you", "admin-canceled", "admin-settled", "cooperative-cancel-initiated-by-peer", "cooperative-cancel-accepted":
 		return fmt.Errorf("node reported %s; operator reconciliation required", msg.Action)
 	}
+	// buyer-took-order names the buyer inside the order; later messages use peer.
 	var payload struct {
 		Peer *struct {
 			Pubkey string `json:"pubkey"`
 		} `json:"peer"`
+		Order *struct {
+			BuyerTradePubkey string `json:"buyer_trade_pubkey"`
+		} `json:"order"`
 	}
-	if json.Unmarshal(msg.Payload, &payload) == nil && payload.Peer != nil {
-		key := payload.Peer.Pubkey
+	if json.Unmarshal(msg.Payload, &payload) != nil {
+		return nil
+	}
+	var key string
+	switch {
+	case payload.Peer != nil:
+		key = payload.Peer.Pubkey
+	case payload.Order != nil && payload.Order.BuyerTradePubkey != "":
+		key = payload.Order.BuyerTradePubkey
+	}
+	if payload.Peer != nil || key != "" {
 		b, err := hex.DecodeString(key)
 		if err != nil || len(b) != 32 {
 			return fmt.Errorf("invalid peer key")
