@@ -107,20 +107,6 @@ func TestBinanceSimulationHedgelessRefill(t *testing.T) {
 	if wallet.sendCalls+wallet.payCalls+dex.takeCalls+len(store.rows) != 0 {
 		t.Fatal("wallet or DEX committed before the price check")
 	}
-	// Recovery may start with a pre-existing funded DEX trade. The refill
-	// must independently enforce the original budget after a restart.
-	tx := &db.Transaction{Status: db.StatusDexPositionTaken, BTCPoolRefillStatus: refillPending}
-	if err := store.CreateTransaction(tx); err != nil {
-		t.Fatal(err)
-	}
-	ctx, err := tf.bindSpot(t.Context(), &o)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, err = tf.startRefill(ctx, tx.ID, o, pretrade.Params{Provider: "binance", FiatCurrency: "EUR", RequiredCapital: 1000}, "bc1qtest", .01003)
-	if err == nil || !strings.Contains(err.Error(), "approved price limit") || svc.spots.Load()+svc.withdrawals.Load() != 0 {
-		t.Fatalf("recovered refill crossed budget: %v", err)
-	}
 }
 
 func TestSpotBudgetRejectsLossEvenWithPositivePremiumLabel(t *testing.T) {

@@ -323,12 +323,10 @@ func (s *Service) executeDurable(parent context.Context, id uint) {
 			}
 			// Adapters also enforce the deadline at the venue boundary. Cancellation
 			// alone cannot undo an external request whose response was lost.
-			// Once the Bisq offer is already taken, post-take steps (e.g. hedgeless
-			// refill) use a bounded call timeout rather than the offer-take deadline.
-			// The same applies to a hedge for BTC that was already bought.
+			// A hedge for BTC that was already bought may take longer.
 			var actionCtx context.Context
 			var stop context.CancelFunc
-			if takeConfirmed || protective {
+			if protective {
 				actionCtx, stop = context.WithTimeout(ctx, 3*time.Minute)
 			} else {
 				actionCtx, stop = context.WithDeadline(ctx, run.DeadlineAt)

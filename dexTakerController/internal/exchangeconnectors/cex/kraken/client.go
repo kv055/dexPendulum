@@ -530,7 +530,7 @@ func NormalizeOrderQty(qty float64, f PairFilter) (float64, error) {
 	}
 	normalized := cex.RoundUpToStep(qty, math.Pow10(-decimals))
 	if f.OrderMin > 0 && normalized < f.OrderMin {
-		return 0, fmt.Errorf("kraken: quantity %.8f BTC is below %s ordermin %.8f", normalized, f.Pair, f.OrderMin)
+		return 0, fmt.Errorf("%w: kraken: quantity %.8f BTC is below %s ordermin %.8f", cex.ErrBelowMinimum, normalized, f.Pair, f.OrderMin)
 	}
 	return normalized, nil
 }

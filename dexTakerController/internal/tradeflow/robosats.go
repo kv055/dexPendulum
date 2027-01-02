@@ -488,23 +488,6 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				slog.Warn("RoboSats chat pending", "transaction_id", tx.ID, "err", e)
 			}
 		}
-		if fresh.TradeMode == cexaccount.TradeModeHedgelessDoubleCollateral &&
-			fresh.BTCPoolRefillStatus != refillRestored &&
-			fresh.BTCPoolRefillStatus != refillNeedsReview &&
-			ctx.Err() == nil {
-			if e = tf.withExecutionLock(ctx, func() error {
-				reloaded, getErr := tf.store.GetTransaction(tx.ID)
-				if getErr != nil {
-					return getErr
-				}
-				if reloaded.BTCPoolRefillStatus == refillRestored || reloaded.BTCPoolRefillStatus == refillNeedsReview {
-					return nil
-				}
-				return tf.advanceRefill(ctx, reloaded)
-			}); e != nil {
-				return e
-			}
-		}
 	}
 	return stepErr
 }
@@ -594,13 +577,7 @@ func (tf *TradeFlow) resumeRoboSatsHedgeless(ctx context.Context, id uint, order
 	if err := recordHedgelessDEXTaken(tf.store, id, order, funding, taken.Execution); err != nil {
 		return nil, err
 	}
-	tx, err := tf.store.GetTransaction(id)
-	if err != nil {
-		return nil, err
-	}
-	if err := tf.advanceRefill(ctx, tx); err != nil {
-		return nil, err
-	}
+	tf.startRefill(ctx, id)
 	return &Result{TradeMode: order.TradeMode, TransactionID: id, DEXFunding: funding}, nil
 }
 
@@ -609,17 +586,8 @@ func isRoboOrder(order Order) bool {
 }
 
 func (tf *TradeFlow) completeRoboSats(ctx context.Context, tx *db.Transaction) error {
-	if tx.TradeMode == cexaccount.TradeModeHedgelessDoubleCollateral && tx.BTCPoolRefillStatus != refillRestored {
-		return tf.withExecutionLock(ctx, func() error {
-			fresh, err := tf.store.GetTransaction(tx.ID)
-			if err != nil {
-				return err
-			}
-			if fresh.BTCPoolRefillStatus == refillRestored {
-				return nil
-			}
-			return tf.advanceRefill(ctx, fresh)
-		})
+	if isHedgeless(tx) && tx.BTCPoolRefillStatus != refillRestored {
+		return nil // The refill worker is not done.
 	}
 	// Perform read-only Tor and LND checks outside LockExecution so slow onion
 	// round-trips never starve release, healthcheck, or wallet endpoints.

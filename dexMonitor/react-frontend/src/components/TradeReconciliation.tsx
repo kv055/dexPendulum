@@ -63,8 +63,8 @@ export function ResolveReview({ id, dex, cex, canResume, canRetryRefill, canClos
       <button className={button} disabled={busy}>Resume release for #{id}</button>
     </form>}
     {canRetryRefill && <form className="mt-2 grid max-w-lg gap-2" onSubmit={event => { event.preventDefault(); submit(event.currentTarget, 'retry_refill'); }}>
-      <p>The BTC that this trade took from the pool was not bought back. This hands the purchase back to the refill worker, within the price you approved.</p>
-      <label><input required name="confirmed" type="checkbox" /> The order history on {cex} shows no purchase for this trade, or a complete one that was not withdrawn. I did not buy the BTC myself.</label>
+      <p>The BTC that this trade took from the pool was not fully bought back. This lets the program buy what is missing, within the price you approved.</p>
+      <label><input required name="confirmed" type="checkbox" /> I checked the order history on {cex}. I did not buy the missing BTC myself, and no BTC of this trade was withdrawn yet.</label>
       <button className={button} disabled={busy}>Retry refill for #{id}</button>
     </form>}
     {canClose && <form className="mt-3 grid max-w-lg gap-2" onSubmit={event => { event.preventDefault(); submit(event.currentTarget, 'close'); }}>

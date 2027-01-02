@@ -52,6 +52,12 @@ func (r *saleRig) check(times int) {
 	}
 }
 
+// withoutHedge makes this a trade that was paid from our own wallet.
+func (r *saleRig) withoutHedge(refill string) {
+	r.tx.TradeMode, r.tx.CexCounterPositionOpenDetails, r.tx.BTCPoolRefillStatus = "hedgeless_double_collateral", nil, refill
+	r.tx.CexBitcoinAmount = float64(tradeSats) / 1e8
+}
+
 func (r *saleRig) closeHedge(t *testing.T) {
 	t.Helper()
 	leg, err := hedgeOpenLegOf(r.tx)
@@ -335,8 +341,34 @@ func TestEndedSale(t *testing.T) {
 			r.back(tradeSats)
 			r.check(2)
 		}, saleWant{alerts: 2, parked: true}},
-		{"cancelled trade without a hedge", all, func(_ *testing.T, r *saleRig) {
-			r.tx.TradeMode, r.tx.CexCounterPositionOpenDetails = "hedgeless_double_collateral", nil
+		{"no hedge: cancelled, BTC not back", all, func(_ *testing.T, r *saleRig) {
+			r.withoutHedge("restored")
+			r.dex(cancelled)
+			r.check(4)
+		}, saleWant{alerts: 1}},
+		{"no hedge: cancelled, BTC back", all, func(_ *testing.T, r *saleRig) {
+			r.withoutHedge("awaiting_security_deposit")
+			r.dex(cancelled)
+			r.back(tradeSats)
+			r.check(4)
+		}, saleWant{alerts: 1, parked: true}},
+		{"no hedge: cancelled, BTC back before the purchase", all, func(_ *testing.T, r *saleRig) {
+			r.withoutHedge("needs_review")
+			r.dex(cancelled)
+			r.back(tradeSats)
+			r.check(4)
+		}, saleWant{alerts: 1, parked: true}},
+		{"no hedge: cancelled, BTC back while the program still buys", all, func(_ *testing.T, r *saleRig) {
+			r.withoutHedge("spot_bought")
+			r.dex(cancelled)
+			r.back(tradeSats)
+			r.check(2)
+			r.withoutHedge("restored")
+			r.check(2)
+		}, saleWant{alerts: 2, parked: true}},
+		{"no hedge: cancelled after the buyer's payment arrived", all, func(_ *testing.T, r *saleRig) {
+			r.withoutHedge("restored")
+			r.tx.Status, r.tx.DexFiatArrival = db.StatusDexFiatHasArrived, json.RawMessage(`{"source":"manual"}`)
 			r.dex(cancelled)
 			r.back(tradeSats)
 			r.check(4)
@@ -359,6 +391,35 @@ func TestEndedSale(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// A refill buys only while the DEX says that the sale goes on.
+func TestSaleProblem(t *testing.T) {
+	for _, dex := range []db.DexPlatform{db.DexBisq, db.DexHodlHodl, db.DexPeachBitcoin, db.DexRoboSats} {
+		for state, want := range map[saleState]struct{ problem, fails bool }{
+			running: {}, cancelled: {problem: true}, disputed: {problem: true}, unreachable: {fails: true}} {
+			t.Run(fmt.Sprintf("%s/%s", dex, state), func(t *testing.T) {
+				r := newSaleRig(t, dex, "binance")
+				r.withoutHedge("pending")
+				r.dex(state)
+				problem, err := r.h.SaleProblem(t.Context(), r.tx)
+				if (problem != "") != want.problem || (err != nil) != want.fails || len(r.alerts.calls) != 0 {
+					t.Errorf("problem=%q err=%v alerts=%v", problem, err, r.alerts.calls)
+				}
+				r.tx.Status, r.tx.DexFiatArrival = db.StatusDexFiatHasArrived, json.RawMessage(`{"source":"manual"}`)
+				if problem, _ := r.h.SaleProblem(t.Context(), r.tx); problem != "" {
+					t.Errorf("the buyer paid, but the sale ended: %s", problem)
+				}
+			})
+		}
+	}
+	for _, dex := range []db.DexPlatform{db.DexBisq, db.DexRoboSats} {
+		r := newSaleRig(t, dex, "binance")
+		r.h.bisq, r.h.robosats = nil, nil
+		if problem, err := r.h.SaleProblem(t.Context(), r.tx); problem != "" || err == nil {
+			t.Errorf("%s is not connected, but the sale goes on: %q", dex, problem)
 		}
 	}
 }

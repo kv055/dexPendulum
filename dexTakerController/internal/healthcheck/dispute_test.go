@@ -428,7 +428,7 @@ func TestRoboSatsPositionTakenEscalatesStaleFiatSentOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(notifier.calls) != 1 || !strings.Contains(notifier.calls[0].reason, "buyer marked fiat sent on RoboSats") {
+	if len(notifier.calls) != 1 || !strings.Contains(notifier.calls[0].reason, "the buyer says they paid") {
 		t.Fatalf("alerts = %+v", notifier.calls)
 	}
 }

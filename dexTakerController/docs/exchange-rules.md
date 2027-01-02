@@ -4,6 +4,7 @@ Every trade that buys BTC on an exchange goes through the same three steps: buy
 the BTC, hedge it, send it out. These rules are the same for every DEX and for
 Binance, Kraken and Coinbase. `internal/tradeflow/exchange_steps.go` is the only
 code that applies them, and `TestExchangeRules` checks them for every combination.
+[Trades without a hedge](#trades-without-a-hedge) use the same code to buy and send.
 [Trades that the DEX ends early](#when-the-dex-ends-a-trade-early) have one rule as
 well.
 
@@ -43,6 +44,42 @@ result.
 - A hedge opens only while the futures account has no other BTC position.
 - BTC leaves the exchange only after the full hedge is saved.
 
+## Trades without a hedge
+
+These trades pay the DEX from our own wallet. Afterwards the program buys the same
+amount on the exchange and sends it to our wallet. Only two things are different:
+when it buys, and that it must buy everything, because the BTC is already gone.
+`TestRefillRules` checks this part.
+
+**When it buys.** Once the offer is taken and the DEX has our BTC, never earlier. How
+a trade gets there depends on the DEX:
+
+- **Bisq:** send BTC to the Bisq wallet, take the offer, wait for the first
+  confirmation of the deposit.
+- **HodlHodl, Peach:** take the offer, send BTC to its deposit address.
+- **RoboSats:** take the offer, lock BTC over Lightning.
+
+| Case | Buy | Send to our wallet |
+| --- | --- | --- |
+| Everything worked | Send it | Wait for arrival |
+| Only part worked | Buy what is missing | Not possible |
+| Nothing happened, or refused | Try again | Try again, three attempts in total. Then stop: the BTC is still on the exchange |
+| Exchange unreachable before sending | Try again | Keep trying for 30 minutes, then stop |
+| Result unknown, or no reply | Never buy it again. Alert, look it up for 30 minutes, then stop | Never send again. Alert, look it up for 30 minutes, then stop |
+| Program restarted | No ID saved: buy now. ID saved: look it up | No ID saved: send now. ID saved: look it up |
+
+- **How long it tries to buy:** one hour from the first purchase that did not buy
+  everything, within the price limit of the whole trade. Then it stops. If the missing
+  part is below the exchange's smallest order, it stops at once.
+- **The DEX ended the trade before everything was bought:** it buys nothing more and
+  stops. It asks the DEX before every purchase, except in the first three minutes after
+  the DEX had the BTC. Without an answer it does not buy and tries again.
+- **The DEX ended the trade after everything was bought:** it still sends the BTC to
+  our wallet. Once the DEX returns its BTC, you have that much too much.
+- The transfer has no time limit, because it goes to our own wallet.
+- "Stop" ends only this purchase. The sale on the DEX goes on. New trades stay blocked
+  until our wallet is full again.
+
 ## When the DEX ends a trade early
 
 The sale price is fixed once the DEX holds the BTC, so the hedge is closed then. The
@@ -56,6 +93,9 @@ checks it, and `TestReturnedBTC` checks the new hedge.
 | Hedge closed, BTC is back | One new hedge of the same size, with the hedge rules above. Then sell the BTC and close the hedge together |
 | Hedge closed, BTC is not back, or only part of it | No new hedge. The program keeps checking whether the BTC is back |
 | The buyer's payment has arrived | No new hedge. Settle the trade on the DEX |
+
+A trade without a hedge has nothing to hedge again. Once the BTC is back and the
+program is done with its own purchase, the trade stops for you to close it.
 
 You get one alert for each case. "BTC is back" needs proof, and only this proof
 differs between DEXes:
@@ -76,8 +116,6 @@ differs between DEXes:
 - **Exchange:** only how to ask it. Kraken cannot look up a hedge order that
   closed more than a few seconds ago, or a transfer by our ID. The rule stays the
   same, so an unknown result on Kraken more often ends in a review.
-- Trades without a hedge pay the DEX from our own wallet and buy the BTC back
-  afterwards. They have no hedge step and are not covered here.
 
 ## What counts as proof of a refusal
 

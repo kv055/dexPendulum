@@ -315,24 +315,29 @@ func TestHandleCexTradeflowNotConfigured(t *testing.T) {
 }
 
 func TestHandleCexTradeflowAcceptsHedgelessWithoutHedgeFields(t *testing.T) {
-	runner := &fakeTradeFlowRunner{result: &tradeflow.Result{TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral}}
-	s := (&Server{}).WithTradeFlow(runner)
-	withTestQuote(s, authoritativeTestRoute(cexaccount.TradeModeHedgelessDoubleCollateral, "onchain_hub"))
-	payload, _ := json.Marshal(tradeflowRequest{QuoteID: "q",
-		Provider: "binance", MarketSide: "bid", BTCAmount: 0.01, FiatCurrency: "EUR",
-		RequiredCapital: 500, RequiredBTCLiquidity: 0.0115, SecurityDepositBTC: 0.0015,
-		OfferID: "offer-1", Dex: "hodlhodl", TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral,
-		ResolvedRoute:  authoritativeTestRoute(cexaccount.TradeModeHedgelessDoubleCollateral, "onchain_hub"),
-		IdempotencyKey: "test-key-hedgeless-1",
-	})
-	req := httptest.NewRequest(http.MethodPost, "/api/cex/tradeflow", bytes.NewReader(payload))
-	rec := httptest.NewRecorder()
-	s.handleCexTradeflow(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
-	if runner.gotOrder.RequiredBTCLiquidity != 0.0115 || runner.gotOrder.HedgeVenue != "" {
-		t.Fatalf("order = %+v", runner.gotOrder)
+	for _, provider := range []string{"binance", "kraken", "coinbase"} {
+		t.Run(provider, func(t *testing.T) {
+			route := authoritativeTestRoute(cexaccount.TradeModeHedgelessDoubleCollateral, "onchain_hub")
+			route.Provider = provider
+			runner := &fakeTradeFlowRunner{result: &tradeflow.Result{TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral}}
+			s := (&Server{}).WithTradeFlow(runner)
+			withTestQuote(s, route)
+			payload, _ := json.Marshal(tradeflowRequest{QuoteID: "q",
+				Provider: provider, MarketSide: "bid", BTCAmount: 0.01, FiatCurrency: "EUR",
+				RequiredCapital: 500, RequiredBTCLiquidity: 0.0115, SecurityDepositBTC: 0.0015,
+				OfferID: "offer-1", Dex: "hodlhodl", TradeMode: cexaccount.TradeModeHedgelessDoubleCollateral,
+				ResolvedRoute: route, IdempotencyKey: "test-key-hedgeless-1",
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/cex/tradeflow", bytes.NewReader(payload))
+			rec := httptest.NewRecorder()
+			s.handleCexTradeflow(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+			if runner.gotOrder.RequiredBTCLiquidity != 0.0115 || runner.gotOrder.HedgeVenue != "" {
+				t.Fatalf("order = %+v", runner.gotOrder)
+			}
+		})
 	}
 }
 

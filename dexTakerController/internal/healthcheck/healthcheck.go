@@ -91,12 +91,6 @@ type paymentResolver interface {
 	CaptureChatPayment(ctx context.Context, req dexaccount.ChatRequest) (json.RawMessage, error)
 }
 
-type bisqFiatEscalationState struct {
-	firstSeen time.Time
-	notifying bool
-	notified  bool
-}
-
 type anomalyDeliveryState struct {
 	notifying bool
 	notified  bool
@@ -141,8 +135,8 @@ type HealthChecker struct {
 	recoverer               TradeflowRecoverer
 	recoveryGracePeriod     time.Duration
 	bisqFiatEscalationDelay time.Duration
-	bisqFiatEscalationMu    sync.Mutex
-	bisqFiatEscalations     map[string]bisqFiatEscalationState
+	fiatSentMu              sync.Mutex
+	fiatSentSince           map[string]time.Time
 	bisqReleaseAnomalyMu    sync.Mutex
 	bisqReleaseAnomalies    map[string]anomalyDeliveryState
 	fiatArrivedAlertAfter   time.Duration
@@ -160,7 +154,6 @@ func NewHealthChecker(repo *db.TransactionRepository, btc *bitcoin.NetworkDataFe
 		recoverer:               recoverer,
 		recoveryGracePeriod:     defaultRecoveryGracePeriod,
 		bisqFiatEscalationDelay: defaultBisqFiatEscalationDelay,
-		bisqFiatEscalations:     make(map[string]bisqFiatEscalationState),
 		bisqReleaseAnomalies:    make(map[string]anomalyDeliveryState),
 		fiatArrivedAlertAfter:   defaultFiatArrivedAlertAfter,
 		fiatArrived:             make(map[uint]fiatArrivedState),
@@ -184,8 +177,8 @@ func (h *HealthChecker) WithRecoveryGracePeriod(d time.Duration) *HealthChecker 
 	return h
 }
 
-// WithBisqFiatEscalationDelay configures how long a Bisq fiat-sent signal must
-// remain unmatched before alerting the operator. Zero or negative disables it.
+// WithBisqFiatEscalationDelay configures how long a payment that the buyer marked as sent
+// may stay unseen before the operator is told. Zero or negative disables the alert.
 func (h *HealthChecker) WithBisqFiatEscalationDelay(d time.Duration) *HealthChecker {
 	h.bisqFiatEscalationDelay = d
 	return h
@@ -489,7 +482,10 @@ func (h *HealthChecker) bisqSale(ctx context.Context, tx *db.Transaction, id str
 	s := &sale{running: true, settling: trade.IsPaymentReceivedMessageSent, returned: h.refundBisq(tx, trade), followUp: func() error {
 		err := h.checkBisqDispute(ctx, tx, id, trade)
 		if taken {
-			err = errors.Join(err, h.captureStructuredPayment(ctx, tx), h.maybeEscalateBisqFiatSent(ctx, tx, id, trade))
+			err = errors.Join(err, h.captureStructuredPayment(ctx, tx))
+			if trade.FiatSent() {
+				err = errors.Join(err, h.alertUnseenPayment(ctx, tx, id, fmt.Sprintf("phase=%s state=%s", trade.Phase, trade.State)))
+			}
 		}
 		return err
 	}}
@@ -528,48 +524,28 @@ func (h *HealthChecker) captureStructuredPayment(ctx context.Context, tx *db.Tra
 	return h.repo.UpdateTransaction(tx)
 }
 
-func (h *HealthChecker) maybeEscalateBisqFiatSent(ctx context.Context, tx *db.Transaction, tradeID string, trade *bisq.Trade) error {
-	if h.bisqFiatEscalationDelay <= 0 || h.anomaly == nil || !trade.FiatSent() {
+// alertUnseenPayment alerts once if the buyer marked the payment as sent a while ago and
+// the program still saw no money. state is how the DEX words it.
+func (h *HealthChecker) alertUnseenPayment(ctx context.Context, tx *db.Transaction, id, state string) error {
+	if h.bisqFiatEscalationDelay <= 0 {
 		return nil
 	}
-	now := time.Now()
-	if h.now != nil {
-		now = h.now()
+	now := h.nowTime()
+	h.fiatSentMu.Lock()
+	first, seen := h.fiatSentSince[id]
+	if !seen {
+		if h.fiatSentSince == nil {
+			h.fiatSentSince = make(map[string]time.Time)
+		}
+		h.fiatSentSince[id] = now
 	}
-
-	h.bisqFiatEscalationMu.Lock()
-	if h.bisqFiatEscalations == nil {
-		h.bisqFiatEscalations = make(map[string]bisqFiatEscalationState)
-	}
-	state, observed := h.bisqFiatEscalations[tradeID]
-	if !observed {
-		h.bisqFiatEscalations[tradeID] = bisqFiatEscalationState{firstSeen: now}
-		h.bisqFiatEscalationMu.Unlock()
+	h.fiatSentMu.Unlock()
+	if !seen || now.Sub(first) < h.bisqFiatEscalationDelay {
 		return nil
 	}
-	if state.notified || state.notifying || now.Sub(state.firstSeen) < h.bisqFiatEscalationDelay || !h.anomaly.Enabled() {
-		h.bisqFiatEscalationMu.Unlock()
-		return nil
-	}
-	state.notifying = true
-	h.bisqFiatEscalations[tradeID] = state
-	h.bisqFiatEscalationMu.Unlock()
-
-	waiting := now.Sub(state.firstSeen).Round(time.Minute)
-	detail := fmt.Sprintf("phase=%s state=%s fiat=%.2f %s fiat_sent_observed_for=%s",
-		trade.Phase, trade.State, tx.FiatAmount, tx.FiatCurrency, waiting)
-	err := h.notifyAnomaly(ctx, string(tx.Dex), tradeID,
-		"buyer marked fiat sent but no bank notification matched; verify receipt manually before release", detail)
-
-	h.bisqFiatEscalationMu.Lock()
-	state = h.bisqFiatEscalations[tradeID]
-	state.notifying = false
-	if err == nil {
-		state.notified = true
-	}
-	h.bisqFiatEscalations[tradeID] = state
-	h.bisqFiatEscalationMu.Unlock()
-	return err
+	return h.notifyAnomalyOnce(ctx, tx, id, "fiat sent", "Your turn: the buyer says they paid, but no money was seen",
+		fmt.Sprintf("Check your bank account before you release the BTC. tx=%d %s fiat=%.2f %s waiting=%s",
+			tx.ID, state, tx.FiatAmount, tx.FiatCurrency, now.Sub(first).Round(time.Minute)))
 }
 
 func (h *HealthChecker) notifyBisqReleaseAnomalyOnce(ctx context.Context, tx *db.Transaction, tradeID, kind, reason, detail string) error {
@@ -1090,7 +1066,11 @@ func (h *HealthChecker) roboSatsSale(ctx context.Context, tx *db.Transaction, re
 		if !taken {
 			return nil
 		}
-		return errors.Join(chat(), h.checkRoboSatsEarlySettlement(ctx, tx, ref, pos), h.maybeEscalateRoboSatsFiatSent(ctx, tx, ref, pos))
+		err := errors.Join(chat(), h.checkRoboSatsEarlySettlement(ctx, tx, ref, pos))
+		if pos.Status == robosats.StatusFiatSent {
+			err = errors.Join(err, h.alertUnseenPayment(ctx, tx, ref, fmt.Sprintf("order_status=%d", pos.Status)))
+		}
+		return err
 	}}
 	switch pos.Status {
 	case robosats.StatusInDispute, robosats.StatusWaitDisputeResolution,
@@ -1117,51 +1097,6 @@ func (h *HealthChecker) checkRoboSatsEarlySettlement(ctx context.Context, tx *db
 		h.notifyAnomalyOnce(ctx, tx, ref, fmt.Sprintf("robosats_taken_status:%d", pos.Status),
 			"robosats order moved to settlement before recorded fiat arrival", strings.TrimSpace(detail)),
 	)
-}
-
-func (h *HealthChecker) maybeEscalateRoboSatsFiatSent(ctx context.Context, tx *db.Transaction, ref string, pos *robosats.Position) error {
-	if h.bisqFiatEscalationDelay <= 0 || h.anomaly == nil || pos.Status != robosats.StatusFiatSent {
-		return nil
-	}
-	now := time.Now()
-	if h.now != nil {
-		now = h.now()
-	}
-	key := "robosats:" + ref
-
-	h.bisqFiatEscalationMu.Lock()
-	if h.bisqFiatEscalations == nil {
-		h.bisqFiatEscalations = make(map[string]bisqFiatEscalationState)
-	}
-	state, observed := h.bisqFiatEscalations[key]
-	if !observed {
-		h.bisqFiatEscalations[key] = bisqFiatEscalationState{firstSeen: now}
-		h.bisqFiatEscalationMu.Unlock()
-		return nil
-	}
-	if state.notified || state.notifying || now.Sub(state.firstSeen) < h.bisqFiatEscalationDelay || !h.anomaly.Enabled() {
-		h.bisqFiatEscalationMu.Unlock()
-		return nil
-	}
-	state.notifying = true
-	h.bisqFiatEscalations[key] = state
-	h.bisqFiatEscalationMu.Unlock()
-
-	waiting := now.Sub(state.firstSeen).Round(time.Minute)
-	detail := fmt.Sprintf("tx=%d order_status=%d fiat=%.2f %s fiat_sent_observed_for=%s",
-		tx.ID, pos.Status, tx.FiatAmount, tx.FiatCurrency, waiting)
-	err := h.notifyAnomaly(ctx, string(tx.Dex), ref,
-		"buyer marked fiat sent on RoboSats but fiat receipt is not yet confirmed; verify receipt manually before release", detail)
-
-	h.bisqFiatEscalationMu.Lock()
-	state = h.bisqFiatEscalations[key]
-	state.notifying = false
-	if err == nil {
-		state.notified = true
-	}
-	h.bisqFiatEscalations[key] = state
-	h.bisqFiatEscalationMu.Unlock()
-	return err
 }
 
 // verifyRoboSatsPositionReleased completes the row once the coordinator reports

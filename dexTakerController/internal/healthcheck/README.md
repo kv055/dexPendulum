@@ -76,12 +76,12 @@ ways out, all through `POST /api/transactions/{id}/resolve-review`:
   reads the live DEX trade first, so a payout that already went out is adopted
   and not sent again.
 - **Retry refill** hands a hedgeless pool refill back to the refill worker, also
-  while the DEX sale is still running. The worker already retries for an hour by
-  itself when nothing was bought. The exchange must confirm that the earlier
-  order bought nothing, or report a complete fill, which is then withdrawn. The
-  price limit stays the one approved for the trade. If the market has moved
-  above it, or a refill order was only partly filled, buy the rest by hand and
-  close the trade after the DEX sale ends.
+  while the DEX sale is still running. The worker already tries for an hour by
+  itself to buy everything. If the result of its last order is unknown, the
+  exchange must now report what it bought, or confirm that it does not exist. The
+  worker then buys what is still missing. The price limit stays the one approved
+  for the trade. If the market has moved above it, buy the rest by hand and close
+  the trade after the DEX sale ends.
 - **Close** ends the row after the operator settled it by hand, and frees its
   reservations. `VerifyHedgeFlat` must first prove that no hedge position or
   hedge order is left. A running Bisq or RoboSats worker or an unsettled
@@ -102,12 +102,14 @@ logic.
 request. A row whose last result is still unknown is checked again without that
 grace period.
 
-### Bisq fiat-sent escalation
+### Payment marked as sent, but no money seen
 
 For a Bisq row that remains in `DexPositionTaken`, healthcheck makes one
 `GetPosition` call per tick and checks both protocol failures and whether the
 buyer marked fiat payment as sent. `Trade.FiatSent()` recognizes the daemon's
 explicit payment-started boolean and compatible phase/state fallbacks.
+
+RoboSats reports the same with its order status. Both use the same alert.
 
 The escalation timer starts when this process first observes the fiat-sent
 signal. If the row is still pending after `BISQ_FIAT_ESCALATION_AFTER`, an
@@ -209,7 +211,7 @@ useful for a manual or test-triggered reconciliation pass.
 | `ENABLE_AUTOMATED_TRADEFLOW_WORKERS` | `false` | Starts healthcheck, DEX relay, and automated hedgeless workers when `true`. |
 | `HEALTHCHECK_INTERVAL` | `30s` | Poll interval for incomplete transactions. |
 | `TRADEFLOW_RECOVERY_GRACE` | `3m` | Minimum row age before interrupted live tradeflow recovery. |
-| `BISQ_FIAT_ESCALATION_AFTER` | `2h` | Time from first observed Bisq fiat-sent signal to a manual-verification alert. Set to `0` or a negative duration to disable. |
+| `BISQ_FIAT_ESCALATION_AFTER` | `2h` | Time from first observed Bisq or RoboSats fiat-sent signal to a manual-verification alert. Set to `0` or a negative duration to disable. |
 | `DEX_FIAT_ARRIVED_ALERT_AFTER` | `30m` | Time a row may stay in `DexFiatHasArrived` before a stuck-release alert. Set to `0` or a negative duration to disable. |
 
 Bisq alerts also require a configured, enabled Telegram anomaly notifier. If

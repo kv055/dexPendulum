@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -21,6 +22,23 @@ import (
 	"testing"
 
 	"dexTakerController/internal/db"
+)
+
+// buyReply is what the simulated exchange does with one purchase.
+type buyReply int
+
+const (
+	buysAll       buyReply = iota
+	buysHalf               // closed after half was bought
+	buysHalfOddly          // the same, with the final status the exchange uses for a failed order
+	buysMost               // closed with less missing than the smallest transfer
+	buysAlmostAll          // closed with less missing than the smallest order
+	buysTooLittle          // closed after less than the smallest hedge was bought
+	buysNothing            // accepted, then closed without a fill
+	refusesBuy             // explicit rejection, e.g. not enough balance
+	buysNoReply            // all bought, but the connection drops before the reply
+	halfNoReply            // half bought, but the connection drops before the reply
+	losesBuy               // the connection drops and nothing was bought
 )
 
 // hedgeReply is what the simulated exchange does with one hedge order.
@@ -55,6 +73,7 @@ type simOrder struct {
 	quantity     float64
 	filled       float64
 	status       string // open, filled, cancelled
+	odd          bool   // uses the exchange's other final status
 	noAmount     bool
 	old          bool // closed more than a few seconds ago
 }
@@ -68,11 +87,12 @@ type simExchange struct {
 
 	mu sync.Mutex
 	// Purchase
-	buyShare     float64 // part of the order that is filled
-	buyOddStatus bool    // final status the exchange uses for a failed order
-	dropBuyReply bool
-	refuseBuy    bool
-	buy          *simOrder
+	buyReplies []buyReply // one per order; the last one repeats
+	buysSent   int        // purchases that reached the exchange
+	buys       []*simOrder
+	ask        float64 // price of one BTC
+	askLater   float64 // price after the first purchase, if it changes
+	refill     bool    // the BTC fills our wallet again, so there is no hedge and the rest may be bought later
 	// Hedge
 	replies  []hedgeReply // one per order; the last one repeats
 	sent     int          // hedge orders that reached the exchange
@@ -86,12 +106,35 @@ type simExchange struct {
 	positionFaults int  // failed position reads after the purchase
 	outage         bool // hedge lookups fail once a hedge order was sent
 	unlisted       bool // the exchange does not list the hedge yet
+	noPrices       bool // prices and trading rules are not readable
+	buyOutage      bool // purchase lookups fail
 	transferFaults int  // failed checks before the transfer is sent
 	hideTransfers  bool // the exchange does not list the transfer yet
+	// The DEX, for trades without a hedge
+	onTake     func()
+	dexProblem string // why the DEX ended the trade
+	dexSilent  bool   // the DEX does not answer
+}
+
+// taken runs when the DEX gets our BTC.
+func (x *simExchange) taken() {
+	if x.onTake != nil {
+		x.set(x.onTake)
+		x.onTake = nil
+	}
+}
+
+func (x *simExchange) sale() (problem string, err error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.dexSilent {
+		return "", errors.New("connection refused")
+	}
+	return x.dexProblem, nil
 }
 
 func newSimExchange(t *testing.T, name string) *simExchange {
-	x := &simExchange{t: t, name: name, buyShare: 1, replies: []hedgeReply{fills}, transferReplies: []transferReply{sends}}
+	x := &simExchange{t: t, name: name, ask: 49900, buyReplies: []buyReply{buysAll}, replies: []hedgeReply{fills}, transferReplies: []transferReply{sends}}
 	server := httptest.NewServer(x)
 	t.Cleanup(server.Close)
 	x.url = server.URL
@@ -121,24 +164,56 @@ func (x *simExchange) fillOpenOrders() {
 	}
 }
 
-func (x *simExchange) bought() float64 {
-	if x.buy == nil {
-		return 0
+func (x *simExchange) bought() (sum float64) {
+	for _, o := range x.buys {
+		sum += o.filled
 	}
-	return x.buy.filled
+	return sum
 }
 
-func (x *simExchange) placeBuy(clientID string, quantity float64) *simOrder {
-	if x.buy != nil {
+// placeBuy returns nil when the purchase is refused.
+func (x *simExchange) placeBuy(clientID string, quantity float64) (order *simOrder, dropped bool) {
+	reply := x.buyReplies[min(x.buysSent, len(x.buyReplies)-1)]
+	x.buysSent++
+	if len(x.buys) > 0 && !x.refill {
 		x.t.Errorf("BTC was bought twice")
 	}
-	filled := math.Round(quantity*x.buyShare*1e5) / 1e5
-	x.buy = &simOrder{id: "123", clientID: clientID, quantity: quantity, filled: filled, status: "filled"}
-	if filled < quantity {
-		x.buy.status = "cancelled"
+	for _, o := range x.buys {
+		if o.clientID == clientID {
+			x.t.Errorf("purchase ID %s was sent twice", clientID)
+		}
 	}
-	return x.buy
+	if x.askLater > 0 {
+		x.ask = x.askLater
+	}
+	switch reply {
+	case refusesBuy:
+		return nil, false
+	case losesBuy:
+		return nil, true
+	}
+	part := map[buyReply]float64{buysHalf: .5, buysHalfOddly: .5, halfNoReply: .5, buysTooLittle: .005, buysNothing: 0}
+	o := &simOrder{id: strconv.Itoa(123 + len(x.buys)), clientID: clientID, quantity: quantity, filled: quantity, status: "filled", odd: reply == buysHalfOddly}
+	if share, ok := part[reply]; ok {
+		o.status, o.filled = "cancelled", math.Round(quantity*share*1e5)/1e5
+	}
+	if missing, ok := map[buyReply]float64{buysMost: .0005, buysAlmostAll: .00005}[reply]; ok {
+		o.status, o.filled = "cancelled", math.Round((quantity-missing)*1e5)/1e5
+	}
+	x.buys = append(x.buys, o)
+	return o, reply == buysNoReply || reply == halfNoReply
 }
+
+func (x *simExchange) findBuy(id, clientID string) *simOrder {
+	for _, o := range x.buys {
+		if (id != "" && o.id == id) || (id == "" && o.clientID == clientID) {
+			return o
+		}
+	}
+	return nil
+}
+
+func (x *simExchange) price() string { return strconv.FormatFloat(x.ask, 'f', 1, 64) }
 
 // placeHedge returns nil when the order is refused. dropped means the caller
 // must close the connection instead of replying.
@@ -176,7 +251,7 @@ func (x *simExchange) placeHedge(clientID string, quantity float64) (order *simO
 func (x *simExchange) placeTransfer(clientID, amount string) (transfer *simTransfer, dropped bool) {
 	reply := x.transferReplies[min(x.transfersSent, len(x.transferReplies)-1)]
 	x.transfersSent++
-	if x.position < .01-1e-8 {
+	if !x.refill && x.position < .01-1e-8 {
 		x.t.Errorf("BTC was sent with only %.5f BTC hedged", x.position)
 	}
 	switch reply {
@@ -239,14 +314,22 @@ func (x *simExchange) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	positionRead := strings.HasSuffix(r.URL.Path, "/positionRisk") || strings.HasSuffix(r.URL.Path, "/openpositions") || strings.HasSuffix(r.URL.Path, "/positions")
 	hedgeLookup := positionRead || r.URL.Path == "/derivatives/api/v3/orders/status" || (r.Method == http.MethodGet && (r.URL.Path == "/fapi/v1/order" || strings.HasPrefix(r.URL.Path, "/api/v1/orders/")))
 	fault := x.outage && x.sent > 0 && hedgeLookup
-	if positionRead && x.buy != nil && x.positionFaults > 0 {
+	if positionRead && len(x.buys) > 0 && x.positionFaults > 0 {
 		x.positionFaults--
 		fault = true
 	}
 	beforeTransfer := r.URL.Path == "/sapi/v1/capital/config/getall" || r.URL.Path == "/0/private/WithdrawAddresses" || r.URL.Path == "/api/v3/brokerage/accounts"
-	if beforeTransfer && x.position > 0 && x.transferFaults > 0 {
+	if beforeTransfer && (x.position > 0 || x.refill && x.bought() > 0) && x.transferFaults > 0 {
 		x.transferFaults--
 		fault = true
+	}
+	switch path := r.URL.Path; {
+	case path == "/api/v3/exchangeInfo" || path == "/api/v3/ticker/bookTicker" || strings.HasPrefix(path, "/0/public/") ||
+		path == "/api/v3/brokerage/products/BTC-EUR" || path == "/api/v3/brokerage/best_bid_ask":
+		fault = fault || x.noPrices
+	case r.Method == http.MethodGet && (path == "/api/v3/order" || path == "/api/v3/myTrades") || strings.HasSuffix(path, "Orders") ||
+		strings.HasPrefix(path, "/api/v3/brokerage/orders/historical/"):
+		fault = fault || x.buyOutage
 	}
 	if fault {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -289,7 +372,7 @@ func (x *simExchange) binance(w http.ResponseWriter, r *http.Request, in url.Val
 			{"filterType": "PRICE_FILTER", "tickSize": "0.01"}, {"filterType": "NOTIONAL", "minNotional": "5"}}}}}
 	case "/sapi/v1/capital/config/getall":
 		return []obj{{"coin": "BTC", "withdrawAllEnable": true, "networkList": []obj{{"network": "BTC", "withdrawEnable": true, "busy": false,
-			"withdrawMin": "0.0001", "withdrawMax": "10", "withdrawIntegerMultiple": "0.00000001", "withdrawFee": "0.00001"}}}}
+			"withdrawMin": "0.001", "withdrawMax": "10", "withdrawIntegerMultiple": "0.00000001", "withdrawFee": "0.00001"}}}}
 	case "/sapi/v1/capital/withdraw/apply":
 		sent, dropped := x.placeTransfer(in.Get("withdrawOrderId"), in.Get("amount"))
 		if dropped {
@@ -311,37 +394,39 @@ func (x *simExchange) binance(w http.ResponseWriter, r *http.Request, in url.Val
 	case "/sapi/v1/localentity/questionnaire-requirements":
 		return obj{"questionnaireCountryCode": "NIL"}
 	case "/api/v3/ticker/bookTicker":
-		return obj{"symbol": "BTCEUR", "askPrice": "49900", "askQty": "2", "bidPrice": "49000", "bidQty": "1"}
+		return obj{"symbol": "BTCEUR", "askPrice": x.price(), "askQty": "2", "bidPrice": "49000", "bidQty": "1"}
 	case "/api/v3/account":
 		return obj{"uid": 4242, "canTrade": true, "canWithdraw": true, "canDeposit": true, "balances": []obj{{"asset": "EUR", "free": "10000", "locked": "0"}}}
 	case "/api/v3/order", "/api/v3/myTrades":
+		o := x.findBuy(in.Get("orderId"), in.Get("origClientOrderId"))
 		if r.Method == http.MethodPost {
-			if x.refuseBuy {
-				return fail(-2010, "Account has insufficient balance for requested action.")
-			}
 			quantity, _ := strconv.ParseFloat(in.Get("quantity"), 64)
-			x.placeBuy(in.Get("newClientOrderId"), quantity)
-			if x.dropBuyReply {
+			var dropped bool
+			if o, dropped = x.placeBuy(in.Get("newClientOrderId"), quantity); dropped {
 				drop(w)
 				return nil
 			}
+			if o == nil {
+				return fail(-2010, "Account has insufficient balance for requested action.")
+			}
 		}
-		if x.buy == nil {
+		if o == nil {
 			return fail(-2013, "Order does not exist.")
 		}
+		id, _ := strconv.Atoi(o.id)
 		trades := []obj{}
-		if x.buy.filled > 0 {
-			trades = append(trades, obj{"price": "49900.00", "qty": btc(x.buy.filled), "commission": "0", "commissionAsset": "EUR", "tradeId": 11, "isBuyer": true, "symbol": "BTCEUR", "orderId": 123, "id": 11})
+		if o.filled > 0 {
+			trades = append(trades, obj{"price": "49900.00", "qty": btc(o.filled), "commission": "0", "commissionAsset": "EUR", "tradeId": id, "isBuyer": true, "symbol": "BTCEUR", "orderId": id, "id": id})
 		}
 		if r.URL.Path == "/api/v3/myTrades" {
 			return trades
 		}
-		status := map[string]string{"filled": "FILLED", "cancelled": "EXPIRED"}[x.buy.status]
-		if x.buyOddStatus {
+		status := map[string]string{"filled": "FILLED", "cancelled": "EXPIRED"}[o.status]
+		if o.odd {
 			status = "EXPIRED_IN_MATCH"
 		}
-		return obj{"symbol": "BTCEUR", "orderId": 123, "clientOrderId": x.buy.clientID, "side": "BUY", "origQty": btc(x.buy.quantity), "status": status,
-			"executedQty": btc(x.buy.filled), "cummulativeQuoteQty": btc(x.buy.filled * 49900), "fills": trades}
+		return obj{"symbol": "BTCEUR", "orderId": id, "clientOrderId": o.clientID, "side": "BUY", "origQty": btc(o.quantity), "status": status,
+			"executedQty": btc(o.filled), "cummulativeQuoteQty": btc(o.filled * 49900), "fills": trades}
 	case "/fapi/v1/positionSide/dual":
 		return obj{"dualSidePosition": false}
 	case "/fapi/v1/multiAssetsMargin":
@@ -394,22 +479,26 @@ func (x *simExchange) binance(w http.ResponseWriter, r *http.Request, in url.Val
 
 func (x *simExchange) kraken(w http.ResponseWriter, r *http.Request, in url.Values) any {
 	ok := func(result any) any { return obj{"error": []string{}, "result": result} }
-	spot := func() obj {
-		if x.buy == nil {
-			return obj{}
+	spot := func(match func(*simOrder) bool) obj {
+		found := obj{}
+		for _, o := range x.buys {
+			if !match(o) {
+				continue
+			}
+			status := map[string]string{"filled": "closed", "cancelled": "canceled"}[o.status]
+			if o.odd {
+				status = "expired"
+			}
+			found["SPOT-"+o.id] = obj{"status": status, "vol": btc(o.quantity), "vol_exec": btc(o.filled), "cost": btc(o.filled * 49900),
+				"fee": "0", "price": map[bool]string{true: "49900.0", false: "0"}[o.filled > 0], "cl_ord_id": o.clientID, "oflags": "fciq"}
 		}
-		status := map[string]string{"filled": "closed", "cancelled": "canceled"}[x.buy.status]
-		if x.buyOddStatus {
-			status = "expired"
-		}
-		return obj{"SPOT-" + x.buy.id: obj{"status": status, "vol": btc(x.buy.quantity), "vol_exec": btc(x.buy.filled), "cost": btc(x.buy.filled * 49900),
-			"fee": "0", "price": map[bool]string{true: "49900.0", false: "0"}[x.buy.filled > 0], "cl_ord_id": x.buy.clientID, "oflags": "fciq"}}
+		return found
 	}
 	switch r.URL.Path {
 	case "/0/public/AssetPairs":
 		return ok(obj{"XXBTZEUR": obj{"status": "online", "lot_decimals": 5, "pair_decimals": 1, "ordermin": "0.0001", "costmin": "1.0"}})
 	case "/0/public/Ticker":
-		return ok(obj{"XXBTZEUR": obj{"a": []string{"49900.0", "1", "1.000"}}})
+		return ok(obj{"XXBTZEUR": obj{"a": []string{x.price(), "1", "1.000"}}})
 	case "/0/private/WithdrawAddresses":
 		return ok([]obj{{"address": "bc1qtest", "asset": "XBT", "method": "Bitcoin", "key": "lnd", "verified": true},
 			{"address": "bc1qbisqdesignated", "asset": "XBT", "method": "Bitcoin", "key": "bisq", "verified": true}})
@@ -424,22 +513,23 @@ func (x *simExchange) kraken(w http.ResponseWriter, r *http.Request, in url.Valu
 		}
 		return ok(obj{"refid": sent.id})
 	case "/0/private/AddOrder":
-		if x.refuseBuy {
-			return obj{"error": []string{"EOrder:Insufficient funds"}}
-		}
 		volume, _ := strconv.ParseFloat(in.Get("volume"), 64)
-		x.placeBuy(in.Get("cl_ord_id"), volume)
-		if x.dropBuyReply {
+		o, dropped := x.placeBuy(in.Get("cl_ord_id"), volume)
+		if dropped {
 			drop(w)
 			return nil
 		}
-		return ok(obj{"descr": obj{"order": "buy"}, "txid": []string{"SPOT-" + x.buy.id}})
+		if o == nil {
+			return obj{"error": []string{"EOrder:Insufficient funds"}}
+		}
+		return ok(obj{"descr": obj{"order": "buy"}, "txid": []string{"SPOT-" + o.id}})
 	case "/0/private/QueryOrders":
-		return ok(spot())
+		return ok(spot(func(o *simOrder) bool { return "SPOT-"+o.id == in.Get("txid") }))
 	case "/0/private/OpenOrders":
 		return ok(obj{"open": obj{}})
 	case "/0/private/ClosedOrders":
-		return ok(obj{"closed": spot(), "count": 1})
+		found := spot(func(o *simOrder) bool { return o.clientID == in.Get("cl_ord_id") })
+		return ok(obj{"closed": found, "count": len(found)})
 	case "/api/auth/v1/api-keys/v3/check":
 		return obj{"apiKey": "kk", "accountUid": "kraken-account", "permissions": obj{"general": "FULL_ACCESS", "transfer": "NO_ACCESS"}}
 	case "/derivatives/api/v3/instruments":
@@ -483,16 +573,13 @@ func (x *simExchange) kraken(w http.ResponseWriter, r *http.Request, in url.Valu
 }
 
 func (x *simExchange) coinbase(w http.ResponseWriter, r *http.Request, in url.Values, body obj) any {
-	spot := func() obj {
-		if x.buy == nil {
-			return obj{}
-		}
-		status := map[string]string{"filled": "FILLED", "cancelled": "CANCELLED"}[x.buy.status]
-		if x.buyOddStatus {
+	spot := func(o *simOrder) obj {
+		status := map[string]string{"filled": "FILLED", "cancelled": "CANCELLED"}[o.status]
+		if o.odd {
 			status = "FAILED"
 		}
-		return obj{"order_id": x.buy.id, "client_order_id": x.buy.clientID, "status": status, "filled_size": btc(x.buy.filled),
-			"average_filled_price": map[bool]string{true: "49900.00", false: "0"}[x.buy.filled > 0], "total_fees": "0"}
+		return obj{"order_id": o.id, "client_order_id": o.clientID, "status": status, "filled_size": btc(o.filled),
+			"average_filled_price": map[bool]string{true: "49900.00", false: "0"}[o.filled > 0], "total_fees": "0"}
 	}
 	hedge := func(o *simOrder) any {
 		if o == nil {
@@ -508,9 +595,9 @@ func (x *simExchange) coinbase(w http.ResponseWriter, r *http.Request, in url.Va
 	path := r.URL.Path
 	switch {
 	case path == "/api/v3/brokerage/products/BTC-EUR":
-		return obj{"product_id": "BTC-EUR", "status": "online", "base_increment": "0.00001", "quote_increment": "0.01", "base_min_size": "0.0001", "quote_min_size": "1.0", "price": "49900.00"}
+		return obj{"product_id": "BTC-EUR", "status": "online", "base_increment": "0.00001", "quote_increment": "0.01", "base_min_size": "0.0001", "quote_min_size": "1.0", "price": x.price()}
 	case path == "/api/v3/brokerage/best_bid_ask":
-		return obj{"pricebooks": []obj{{"product_id": "BTC-EUR", "asks": []obj{{"price": "49900.00"}}}}}
+		return obj{"pricebooks": []obj{{"product_id": "BTC-EUR", "asks": []obj{{"price": x.price()}}}}}
 	case path == "/api/v3/brokerage/accounts":
 		return obj{"accounts": []obj{{"uuid": "btc-account", "currency": "BTC", "active": true, "ready": true}}}
 	case path == "/v2/accounts/btc-account/transactions" && r.Method == http.MethodPost:
@@ -531,22 +618,31 @@ func (x *simExchange) coinbase(w http.ResponseWriter, r *http.Request, in url.Va
 		}
 		return obj{"data": rows}
 	case path == "/api/v3/brokerage/orders":
-		if x.refuseBuy {
-			return obj{"success": false, "error_response": obj{"error": "INSUFFICIENT_FUND", "message": "Insufficient balance in source account"}}
-		}
 		config, _ := body["order_configuration"].(map[string]any)
 		limit, _ := config["limit_limit_ioc"].(map[string]any)
 		size, _ := strconv.ParseFloat(fmt.Sprint(limit["base_size"]), 64)
-		x.placeBuy(in.Get("client_order_id"), size)
-		if x.dropBuyReply {
+		o, dropped := x.placeBuy(in.Get("client_order_id"), size)
+		if dropped {
 			drop(w)
 			return nil
 		}
-		return obj{"success": true, "success_response": obj{"order_id": x.buy.id, "product_id": "BTC-EUR", "side": "BUY"}}
+		if o == nil {
+			return obj{"success": false, "error_response": obj{"error": "INSUFFICIENT_FUND", "message": "Insufficient balance in source account"}}
+		}
+		return obj{"success": true, "success_response": obj{"order_id": o.id, "product_id": "BTC-EUR", "side": "BUY"}}
 	case path == "/api/v3/brokerage/orders/historical/batch":
-		return obj{"orders": []obj{spot()}}
+		rows := []obj{}
+		for _, o := range x.buys {
+			rows = append(rows, spot(o))
+		}
+		return obj{"orders": rows}
 	case strings.HasPrefix(path, "/api/v3/brokerage/orders/historical/"):
-		return obj{"order": spot()}
+		o := x.findBuy(strings.TrimPrefix(path, "/api/v3/brokerage/orders/historical/"), "")
+		if o == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return obj{"error": "NOT_FOUND"}
+		}
+		return obj{"order": spot(o)}
 	case path == "/api/v1/portfolios":
 		return []obj{{"portfolio_uuid": "uuid-1"}}
 	case path == "/api/v1/portfolios/uuid-1/summary":

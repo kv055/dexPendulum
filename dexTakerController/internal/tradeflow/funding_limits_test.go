@@ -47,27 +47,14 @@ func TestPendingRefillCannotBuyUnrelatedDeficit(t *testing.T) {
 	store := newFakeStore()
 	order := hedgelessOrder("hodlhodl")
 	order.PlannedSpot = &pretrade.SpotBudget{QuantityBTC: order.BTCAmount + .000003}
-	id, err := createHedgelessRow(store, order, 0.2, "pool")
-	if err != nil {
-		t.Fatal(err)
-	}
-	row := store.only(t)
-	meta, _ := db.ParseDexOfferCreation(row.DexOfferCreation)
-	meta.WalletFunding = &db.WalletFundingIntent{Address: "escrow", TxID: "spent", AmountSat: 2000000, FeeSat: 300}
-	row.DexOfferCreation, _ = db.MarshalDexOfferCreation(meta)
-	if err := store.UpdateTransaction(row); err != nil {
-		t.Fatal(err)
-	}
-	if err := recordHedgelessDEXTaken(store, id, order, &DEXFundingResult{AmountBTC: order.RequiredBTCLiquidity, TxID: "spent", Method: "onchain", FeeSat: 300, Destination: "escrow"}, map[string]any{"contract_id": "c"}); err != nil {
-		t.Fatal(err)
-	}
+	id := paidDEX(t, store, order)
 	tf := New(svc, store)
-	tx := *store.only(t)
-	if err := tf.advanceRefill(context.Background(), &tx); err != nil {
-		t.Fatal(err)
-	}
-	if err := tf.advanceRefill(context.Background(), &tx); err == nil {
-		t.Fatal("stale worker authorized a second purchase")
+	stale := *store.rows[id]
+	for range 2 {
+		tx := stale
+		if err := tf.advanceRefill(t.Context(), &tx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if len(svc.refillAmounts) != 1 || !sameBTC(svc.refillAmounts[0], order.BTCAmount+.000003) || svc.withdrawCallCount != 1 {
 		t.Fatalf("refill amounts %v", svc.refillAmounts)
@@ -81,18 +68,14 @@ func TestCommissionCurrencyIsRespectedDuringRefillAndRecovery(t *testing.T) {
 			svc.refillFees = []cexaccount.FeeLine{{Asset: currency, Amount: .00001}}
 			store := newFakeStore()
 			order := hedgelessOrder("hodlhodl")
-			id, err := createHedgelessRow(store, order, .1, "wallet")
-			if err != nil {
-				t.Fatal(err)
-			}
 			tf := New(svc, store)
-			_, _, err = tf.startRefill(context.Background(), id, order, pretrade.Params{}, "wallet", order.BTCAmount)
+			tf.startRefill(t.Context(), paidDEX(t, store, order))
 			if currency == "BTC" || currency == "btc" {
-				if err == nil || svc.withdrawCallCount != 0 || store.only(t).BTCPoolRefillStatus != refillNeedsReview {
-					t.Fatalf("BTC fee ignored: %v", err)
+				if svc.withdrawCallCount != 0 || store.only(t).BTCPoolRefillStatus != refillNeedsReview {
+					t.Fatal("BTC fee ignored")
 				}
-			} else if err != nil || svc.withdrawCallCount != 1 {
-				t.Fatalf("unrelated fee changed BTC availability: %v", err)
+			} else if svc.withdrawCallCount != 1 {
+				t.Fatal("unrelated fee changed BTC availability")
 			}
 		})
 	}

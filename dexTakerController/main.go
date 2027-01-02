@@ -720,6 +720,7 @@ func main() {
 		WithBisq(bq).
 		WithPeachFactory(peachFactory).
 		WithHedgeCloser(cexAccountService)
+	tradeFlow.WithSaleCheck(hc.SaleProblem)
 	bisqExec.OnTaken = hc.AfterTake
 	dexReleaseWorker.DeliverBisqEasy = dexRelayWorker.DeliverBisqEasy
 	hc.BisqEasyConfirmed, hc.BisqEasyState = b2.BitcoinConfirmed, b2.TradeState

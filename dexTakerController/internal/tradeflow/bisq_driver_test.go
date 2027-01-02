@@ -145,14 +145,6 @@ type fakeBisqCexService struct {
 	queriedHedge *cexaccount.HedgeOrderStatus
 	wdStatus     *cexaccount.WithdrawalStatus
 	wdSent       *cexaccount.WithdrawalStatus
-	refillErr    error
-}
-
-func (s *fakeBisqCexService) MarketBuyBTCForRefill(ctx context.Context, amount float64, p pretrade.Params) (*cexaccount.SpotOrderResult, error) {
-	if s.refillErr != nil {
-		return nil, s.refillErr
-	}
-	return s.hedgelessFakeService.MarketBuyBTCForRefill(ctx, amount, p)
 }
 
 func (s *fakeBisqCexService) QueryHedgeOrder(context.Context, string, string, string) (*cexaccount.HedgeOrderStatus, error) {
@@ -349,7 +341,7 @@ func TestProductionBisqDriverHedgefullFullCycleAndReconciliation(t *testing.T) {
 	}
 }
 
-func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T) {
+func TestProductionBisqDriverHedgelessHandoverAndPoolRelease(t *testing.T) {
 	store := &poolReleaseFakeStore{fakeStore: newFakeStore()}
 	plan := sampleBisqPlan()
 	plan.MaxFundingFeeSats = 2_500
@@ -388,7 +380,7 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 
 	baseSvc := hedgelessService()
 	baseSvc.balances = []float64{0.05, 0.05}
-	svc := &fakeBisqCexService{hedgelessFakeService: baseSvc, refillErr: errors.New("binance temporary 503")}
+	svc := &fakeBisqCexService{hedgelessFakeService: baseSvc}
 	wallet := &fakePreparedFundingWallet{leaseDuration: 10 * time.Minute, fakeLabeledWallet: fakeLabeledWallet{foundTxID: strings.Repeat("d", 64), found: true}}
 	chain := &fakeBisqChainSource{err: bitcoin.ErrFundingUnconfirmed}
 	daemon := &fakeBisqDaemon{
@@ -473,18 +465,27 @@ func TestProductionBisqDriverHedgelessRefillIsolationAndPoolRelease(t *testing.T
 	chain.err = nil
 	chain.confs = 1
 
-	// Refill fails on Binance -> MUST NOT error out bisqexec; instead isolate to BTCPoolRefillStatus,
-	// where the refill worker looks the unclear order up.
-	refillReceipt := runStep(bisqActionRefillPool)
-	if !strings.Contains(string(refillReceipt), `"status":"spot_buy_pending"`) {
-		t.Fatalf("refill receipt = %s", refillReceipt)
-	}
-	if step, err := tf.NextBisqStep(context.Background(), order, actions); err != nil || step != nil {
-		t.Fatalf("after refill_pool: step=%+v err=%v", step, err)
+	// The executor is done here. The refill worker buys the BTC back.
+	if step, err := tf.NextBisqStep(t.Context(), order, actions); err != nil || step != nil {
+		t.Fatalf("after the confirmed deposit: step=%+v err=%v", step, err)
 	}
 	got, _ := store.GetTransaction(tx.ID)
-	if got.BTCPoolRefillStatus != refillSpotBuyPending || got.CexBitcoinAmount != 0.01 {
-		t.Fatalf("hedgeless row after isolated refill error: refill=%q btc=%.8f", got.BTCPoolRefillStatus, got.CexBitcoinAmount)
+	if got.BTCPoolRefillStatus != refillPending || got.CexBitcoinAmount != 0.01 || baseSvc.refillCalls != 0 {
+		t.Fatalf("hedgeless row after the handover: refill=%q btc=%.8f buys=%d", got.BTCPoolRefillStatus, got.CexBitcoinAmount, baseSvc.refillCalls)
+	}
+
+	// It buys exactly what the executor checked before it moved any BTC.
+	taken := *got
+	takenMeta, err := db.ParseDexOfferCreation(got.DexOfferCreation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	takenMeta.BisqExecution.Stage = db.BisqStageTaken
+	if taken.DexOfferCreation, err = db.MarshalDexOfferCreation(takenMeta); err != nil {
+		t.Fatal(err)
+	}
+	if refill, err := tf.refillAmount(t.Context(), &taken, order); err != nil || !sameBTC(refill, preRec.PlannedBuyBTC) {
+		t.Fatalf("refill %.8f BTC, planned %.8f BTC, %v", refill, preRec.PlannedBuyBTC, err)
 	}
 
 	// Post-take BisqManaged rows must advance refill via RefillWorker and release the lnd-pool reservation when restored.

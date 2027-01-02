@@ -250,7 +250,6 @@ func TestVerifyBisqPositionTakenEscalatesAfterObservationDelayOnce(t *testing.T)
 		bisq:                    source,
 		anomaly:                 notifier,
 		bisqFiatEscalationDelay: 2 * time.Hour,
-		bisqFiatEscalations:     make(map[string]bisqFiatEscalationState),
 		now:                     func() time.Time { return now },
 	}
 	tx := bisqTakenTransaction(t)
@@ -328,7 +327,6 @@ func TestVerifyBisqPositionTakenWaitsForEnabledNotifierAndRetriesFailures(t *tes
 		bisq:                    source,
 		anomaly:                 notifier,
 		bisqFiatEscalationDelay: time.Hour,
-		bisqFiatEscalations:     make(map[string]bisqFiatEscalationState),
 		now:                     func() time.Time { return now },
 	}
 	tx := bisqTakenTransaction(t)

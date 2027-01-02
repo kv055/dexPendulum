@@ -510,7 +510,7 @@ func NormalizeOrderQty(qty float64, f SymbolFilter) (float64, error) {
 	}
 	normalized := cex.RoundUpToStep(qty, step)
 	if f.MinQty > 0 && normalized < f.MinQty {
-		return 0, fmt.Errorf("binance: quantity %.8f BTC is below %s minQty %.8f", normalized, f.Symbol, f.MinQty)
+		return 0, fmt.Errorf("%w: binance: quantity %.8f BTC is below %s minQty %.8f", cex.ErrBelowMinimum, normalized, f.Symbol, f.MinQty)
 	}
 	if f.MaxQty > 0 && normalized > f.MaxQty {
 		return 0, fmt.Errorf("binance: quantity %.8f BTC exceeds %s maxQty %.8f", normalized, f.Symbol, f.MaxQty)

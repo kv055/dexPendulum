@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"strconv"
@@ -21,7 +22,6 @@ import (
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
-	"dexTakerController/internal/exchangeconnectors/cex"
 	"dexTakerController/internal/exchangeconnectors/dex/robosats"
 	"dexTakerController/internal/metrics"
 	"dexTakerController/internal/pretrade"
@@ -313,13 +313,7 @@ func (tf *TradeFlow) buyHedgedSpot(ctx context.Context, order Order, amount floa
 	if err := guard(ctx); err != nil {
 		return nil, fmt.Errorf("%w: %w", cexaccount.ErrSpotNotSubmitted, err)
 	}
-	spot, err := tf.svc.MarketBuyBTC(cexaccount.WithSpotSubmissionGuard(ctx, guard), amount, p)
-	if err == nil {
-		err = spot.Unfilled()
-	} else if errors.Is(err, cex.ErrRefused) {
-		err = fmt.Errorf("%w: %w", cexaccount.ErrSpotRefused, err)
-	}
-	return spot, err
+	return tf.svc.MarketBuyBTC(cexaccount.WithSpotSubmissionGuard(ctx, guard), amount, p)
 }
 
 func (tf *TradeFlow) checkHedgeInstrument(ctx context.Context, venue, instrument string, size float64, account *db.HedgeAccountIdentity) error {
@@ -395,6 +389,7 @@ type TradeFlow struct {
 	anomaly               anomalyAlerter
 	alertMu               sync.Mutex
 	alerted               map[string]struct{}
+	saleCheck             SaleCheck
 }
 
 // WithAnomalyNotifier wires operator alerts whenever a tradeflow or recovery
@@ -430,14 +425,13 @@ func (tf *TradeFlow) notifyNeedsReview(txID uint, venue, status, reason, detail 
 	}
 }
 
-// rearmAlerts lets a trade raise the given alerts again after an operator
-// restarted the step they were about.
-func (tf *TradeFlow) rearmAlerts(txID uint, statuses ...string) {
+// rearmAlerts lets a trade raise the alerts whose key starts with prefix again, after an
+// operator restarted the step they were about.
+func (tf *TradeFlow) rearmAlerts(txID uint, prefix string) {
 	tf.alertMu.Lock()
 	defer tf.alertMu.Unlock()
-	for _, status := range statuses {
-		delete(tf.alerted, fmt.Sprintf("%d:%s", txID, status))
-	}
+	prefix = fmt.Sprintf("%d:%s", txID, prefix)
+	maps.DeleteFunc(tf.alerted, func(key string, _ struct{}) bool { return strings.HasPrefix(key, prefix) })
 }
 
 // WithLiquidityExecutor wires trade-triggered submarine swaps. It is invoked
@@ -1172,15 +1166,8 @@ func validate(o Order) error {
 		if o.FiatAmount <= 0 {
 			return RouteProblem("tradeflow: fiat_amount must be greater than zero in hedgeless mode")
 		}
-		switch strings.ToLower(strings.TrimSpace(o.Dex)) {
-		case "bisq", "hodlhodl", "robosats", "peachbitcoin":
-		default:
-			return ErrHedgelessDEX(o.Dex)
-		}
-		switch strings.ToLower(strings.TrimSpace(o.Provider)) {
-		case "binance", "kraken", "coinbase":
-		default:
-			return ErrHedgelessProvider(o.Provider, "Binance", "Kraken", "Coinbase")
+		if err := CheckHedgelessVenues(o.Dex, o.Provider); err != nil {
+			return err
 		}
 	} else {
 		if strings.TrimSpace(o.HedgeVenue) == "" {

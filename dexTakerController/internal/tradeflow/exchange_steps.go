@@ -20,8 +20,10 @@ import (
 )
 
 // This file is the only code that buys BTC on an exchange for a trade, hedges it and
-// sends it out. Every DEX uses it, on the first run and after a restart. The rules
-// are in docs/exchange-rules.md. TestExchangeRules and TestReturnedBTC check them.
+// sends it out. Every DEX uses it, on the first run and after a restart. A trade without
+// a hedge only buys and sends; refill.go has what else is different for it. The rules
+// are in docs/exchange-rules.md. TestExchangeRules, TestRefillRules and TestReturnedBTC
+// check them.
 
 const (
 	exchangeAttempts   = 3                // for a hedge or transfer that provably did nothing
@@ -42,7 +44,7 @@ type exchangeSteps struct {
 	tf        *TradeFlow
 	id        uint // 0 when the trade is not saved, which only tests do
 	order     Order
-	requested float64 // BTC that the purchase asks for
+	requested float64 // BTC that the purchase asks for. Without a hedge: the open order, else all of them
 	ephemeral string  // replaces id in the IDs of a trade that is not saved
 	returned  bool    // hedges BTC that came back from the DEX instead of the purchase
 
@@ -50,6 +52,7 @@ type exchangeSteps struct {
 	tx       *db.Transaction
 	meta     db.DexOfferMeta
 	receipts cexDetailsBundle
+	refill   *refillDetails // only for a trade without a hedge
 }
 
 func (tf *TradeFlow) exchangeSteps(id uint, order Order, requested float64) (*exchangeSteps, error) {
@@ -77,6 +80,20 @@ func (s *exchangeSteps) load(tx *db.Transaction) error {
 			return fmt.Errorf("read exchange receipts: %w", err)
 		}
 	}
+	if isHedgeless(tx) {
+		refill, err := decodeRefillDetails(tx.BTCPoolRefillDetails)
+		if err != nil {
+			return fmt.Errorf("read refill receipts: %w", err)
+		}
+		s.refill, s.requested = &refill, refill.RequestedBTC
+		if order := refill.open(); order != nil {
+			s.requested = order.RequestedBTC
+		}
+		receipts.Spot, receipts.Withdrawal = refill.bought(), refill.withdrawal()
+		if meta.Transfer == nil {
+			meta.Transfer = olderRefillTransfer(tx, &refill)
+		}
+	}
 	s.tx, s.meta, s.receipts = tx, meta, receipts
 	return nil
 }
@@ -100,12 +117,37 @@ func (s *exchangeSteps) save(change func(*db.Transaction, *db.DexOfferMeta) erro
 		return err
 	}
 	tx.DexOfferCreation = raw
+	if s.refill != nil {
+		if tx.BTCPoolRefillDetails, err = json.Marshal(s.refill); err != nil {
+			return err
+		}
+	}
 	if s.id != 0 {
 		if err := s.tf.store.UpdateTransaction(tx); err != nil {
 			return err
 		}
 	}
 	return s.load(tx)
+}
+
+// note saves what the operator should know about the current step. A trade without a
+// hedge keeps it apart from the status of its sale.
+func (s *exchangeSteps) note(tx *db.Transaction, text string) {
+	if s.refill != nil {
+		s.refill.LastError = text
+		return
+	}
+	tx.SetStatus(tx.Status, text)
+}
+
+func (s *exchangeSteps) noted() string {
+	switch {
+	case s.refill != nil:
+		return s.refill.LastError
+	case s.tx.StatusReason != nil:
+		return *s.tx.StatusReason
+	}
+	return ""
 }
 
 // stepError ends an exchange step that did not succeed. Its text is for the operator.
@@ -173,10 +215,10 @@ func (s *exchangeSteps) checking(e stepError, sent time.Time, limitReached strin
 		return &e
 	}
 	s.tf.notifyNeedsReview(s.id, e.venue, alert, e.title, e.detail)
-	if s.meta.CheckingSince == nil || s.tx.StatusReason == nil || *s.tx.StatusReason != e.detail {
+	if s.meta.CheckingSince == nil || s.noted() != e.detail {
 		if err := s.save(func(tx *db.Transaction, meta *db.DexOfferMeta) error {
 			meta.CheckingSince = &first
-			tx.SetStatus(tx.Status, e.detail)
+			s.note(tx, e.detail)
 			return nil
 		}); err != nil {
 			return fmt.Errorf("%s: save this: %w", e.detail, err)
@@ -185,11 +227,14 @@ func (s *exchangeSteps) checking(e stepError, sent time.Time, limitReached strin
 	return &e
 }
 
-// alertKey lets the operator hear about returned BTC even if the first hedge of the
-// same trade already raised the same alert.
+// alertKey lets the operator hear about returned BTC or a refill even if another part of
+// the same trade already raised the same alert.
 func (s *exchangeSteps) alertKey(key string) string {
-	if s.returned {
+	switch {
+	case s.returned:
 		return "returned BTC: " + key
+	case s.refill != nil:
+		return refillAlerts + key
 	}
 	return key
 }
@@ -197,8 +242,12 @@ func (s *exchangeSteps) alertKey(key string) string {
 // incomplete stops a trade whose saved data lacks an earlier step. That never happens
 // in normal operation.
 func (s *exchangeSteps) incomplete(leg, missing string) error {
+	where := s.order.Provider
+	if s.refill == nil {
+		where += " and " + s.order.HedgeVenue
+	}
 	return &stepError{stopped: true, leg: leg, venue: s.order.Provider, status: db.StatusCexTradeflowNeedsReview, title: "Your turn: saved trade is incomplete",
-		detail: fmt.Sprintf("The saved trade has %s, so nothing more was sent. Compare it with the order history on %s and %s", missing, s.order.Provider, s.order.HedgeVenue)}
+		detail: fmt.Sprintf("The saved trade has %s, so nothing more was sent. Compare it with the order history on %s", missing, where)}
 }
 
 func pause(ctx context.Context, d time.Duration) error {
@@ -236,10 +285,14 @@ func (s *exchangeSteps) lookup(ctx context.Context, ask func() (done bool, unkno
 
 // ---- Buy ----
 
-// buy sends the purchase once. An error that carries cexaccount.ErrNothingBought ends
-// the trade, because nothing is owed.
+// buy sends the purchase once. An error that carries cexaccount.ErrNothingBought is proof
+// that it bought nothing. That ends a trade with a hedge, because nothing is owed. Without
+// a hedge the BTC is already gone, so the caller buys again later.
 func (s *exchangeSteps) buy(ctx context.Context, send func(context.Context) (*cexaccount.SpotOrderResult, error)) (*cexaccount.SpotOrderResult, error) {
-	if err := s.save(func(_ *db.Transaction, meta *db.DexOfferMeta) error {
+	if err := s.save(func(tx *db.Transaction, meta *db.DexOfferMeta) error {
+		if s.refill != nil {
+			return s.noteAttempt(tx)
+		}
 		now := time.Now().UTC()
 		meta.PurchaseSentAt = &now
 		return nil
@@ -250,6 +303,11 @@ func (s *exchangeSteps) buy(ctx context.Context, send func(context.Context) (*ce
 	spot, err := send(ctx)
 	metrics.OrderDuration.WithLabelValues(s.order.Provider, "spot").Observe(time.Since(start).Seconds())
 	metrics.OrdersPlaced.WithLabelValues(s.order.Provider, "spot", metrics.Result(err)).Inc()
+	if err == nil {
+		err = spot.Unfilled()
+	} else if errors.Is(err, cex.ErrRefused) {
+		err = fmt.Errorf("%w: %w", cexaccount.ErrSpotRefused, err)
+	}
 	switch {
 	case errors.Is(err, cexaccount.ErrNothingBought):
 		return nil, err
@@ -270,8 +328,18 @@ func (s *exchangeSteps) purchase(ctx context.Context) (*cexaccount.SpotOrderResu
 	return s.findPurchase(ctx, nil)
 }
 
+func (s *exchangeSteps) purchaseID() string {
+	if s.refill == nil {
+		return spotClientOrderID(s.id)
+	}
+	if order := s.refill.open(); order != nil {
+		return refillSpotClientOrderID(s.id, order.Attempt)
+	}
+	return ""
+}
+
 func (s *exchangeSteps) findPurchase(ctx context.Context, cause error) (*cexaccount.SpotOrderResult, error) {
-	orderID := spotClientOrderID(s.id)
+	orderID := s.purchaseID()
 	querier, ok := s.tf.svc.(spotOrderQuerier)
 	if s.id != 0 && ok {
 		var spot *cexaccount.SpotOrderResult
@@ -304,12 +372,16 @@ func (s *exchangeSteps) findPurchase(ctx context.Context, cause error) (*cexacco
 		cause = errors.New("the order cannot be looked up")
 	}
 	provider := s.order.Provider
+	next, todo := "hedges whatever was bought", fmt.Sprintf("No hedge was opened. Check the order on %s, sell or hedge any BTC it bought, then close this trade", provider)
+	if s.refill != nil {
+		next, todo = "continues with whatever was bought", fmt.Sprintf("Check the order on %s, then retry the refill in the Transactions panel. Any BTC it bought is still on %s", provider, provider)
+	}
 	return nil, s.checking(stepError{leg: LegSpot, venue: provider, status: db.StatusCexTradeflowNeedsReview, cause: cause,
 		title: "purchase result unknown",
-		detail: fmt.Sprintf("The result of BTC purchase %s on %s is not known yet (%s). Nothing is bought again. The program looks it up for %s and hedges whatever was bought",
-			orderID, provider, explain(cause), minutes(exchangeCheckLimit)),
-	}, time.Time{}, fmt.Sprintf("The result of BTC purchase %s on %s is still unknown after %s (%s). No hedge was opened. Check the order on %s, sell or hedge any BTC it bought, then close this trade",
-		orderID, provider, minutes(exchangeCheckLimit), explain(cause), provider))
+		detail: fmt.Sprintf("The result of BTC purchase %s on %s is not known yet (%s). Nothing is bought again. The program looks it up for %s and %s",
+			orderID, provider, explain(cause), minutes(exchangeCheckLimit), next),
+	}, time.Time{}, fmt.Sprintf("The result of BTC purchase %s on %s is still unknown after %s (%s). %s",
+		orderID, provider, minutes(exchangeCheckLimit), explain(cause), todo))
 }
 
 func minutes(d time.Duration) string { return fmt.Sprintf("%.0f minutes", d.Minutes()) }
@@ -319,14 +391,17 @@ func (s *exchangeSteps) ownsPurchase(spot *cexaccount.SpotOrderResult) bool {
 	if spot == nil || spot.Execution == nil || !strings.EqualFold(spot.Provider, s.order.Provider) {
 		return false
 	}
-	return !strings.EqualFold(s.order.Provider, "binance") || (spot.ClientOrderID == spotClientOrderID(s.id) && strings.EqualFold(spot.Side, "buy") &&
+	return !strings.EqualFold(s.order.Provider, "binance") || (spot.ClientOrderID == s.purchaseID() && strings.EqualFold(spot.Side, "buy") &&
 		strings.EqualFold(spot.Pair, "BTC"+s.order.FiatCurrency) && sameBTC(spot.RequestedBTC, s.requested))
 }
 
 func (s *exchangeSteps) savePurchase(spot *cexaccount.SpotOrderResult) (*cexaccount.SpotOrderResult, error) {
 	err := s.save(func(tx *db.Transaction, meta *db.DexOfferMeta) error {
 		meta.CheckingSince = nil
-		tx.SetStatus(tx.Status, "")
+		s.note(tx, "")
+		if s.refill != nil {
+			return s.applyRefillPurchase(tx, meta, spot)
+		}
 		return applyPurchase(tx, meta, spot)
 	})
 	if err != nil {
@@ -646,12 +721,16 @@ func (s *exchangeSteps) saveHedge(hedge *cexaccount.HedgeOpenResult, status db.T
 
 // transfer sends the BTC to target, or finds the transfer that was already sent.
 func (s *exchangeSteps) transfer(ctx context.Context, target, settlement string) (*WithdrawalResult, error) {
-	spot, hedge, provider := s.receipts.Spot, s.receipts.Hedge, s.order.Provider
+	spot, provider := s.receipts.Spot, s.order.Provider
 	if s.receipts.Withdrawal != nil {
 		return s.receipts.Withdrawal, nil
 	}
-	if spot == nil || hedge == nil || s.tx.Status != db.StatusCexTradeSuccessful || strings.TrimSpace(target) == "" {
-		return nil, s.incomplete(LegWithdrawal, "no confirmed hedge or no destination")
+	ready := s.receipts.Hedge != nil && s.tx.Status == db.StatusCexTradeSuccessful
+	if s.refill != nil {
+		ready = s.tx.BTCPoolRefillStatus == refillSpotBought
+	}
+	if spot == nil || !ready || strings.TrimSpace(target) == "" {
+		return nil, s.incomplete(LegWithdrawal, "no confirmed purchase, no confirmed hedge or no destination")
 	}
 	amount, err := checkSpotFill(spot, s.order, s.requested)
 	if err != nil {
@@ -672,7 +751,7 @@ func (s *exchangeSteps) transfer(ctx context.Context, target, settlement string)
 			}
 			return nil, s.transferStopped(amount, fmt.Sprintf("%s refused the transfer %d times (%s)", provider, n, explain(refusal)), refusal)
 		}
-		if deadline := s.transferDeadline(); time.Now().After(deadline) {
+		if deadline := s.transferDeadline(); !deadline.IsZero() && time.Now().After(deadline) {
 			return nil, s.transferStopped(amount, fmt.Sprintf("The transfer was not sent before its time limit at %s UTC", deadline.UTC().Format("15:04")), refusal)
 		}
 		if n > 0 {
@@ -736,15 +815,39 @@ func (s *exchangeSteps) findTransfer(ctx context.Context, a db.TransferAttempt, 
 		}
 		return result, s.saveTransfer(result, target, settlement)
 	}
+	meanwhile := " The hedge stays open."
+	if s.refill != nil {
+		meanwhile = ""
+	}
 	return nil, s.checking(stepError{leg: LegWithdrawal, venue: provider, status: db.StatusCexTradeflowNeedsReview, cause: unknown,
 		title: "transfer result unknown",
-		detail: fmt.Sprintf("The result of transfer %s of %.8f BTC from %s is not known yet (%s). It is not sent again. The hedge stays open. The program looks the transfer up for %s",
-			a.RequestID, amount, provider, explain(unknown), minutes(exchangeCheckLimit)),
-	}, a.At, fmt.Sprintf("The result of transfer %s of %.8f BTC from %s is still unknown after %s (%s). The hedge of %.8f BTC on %s is still open. Check the withdrawal history on %s. If nothing was sent, sell the BTC and close the short together",
-		a.RequestID, amount, provider, minutes(exchangeCheckLimit), explain(unknown), s.receipts.Hedge.BTCNotional, s.order.HedgeVenue, provider))
+		detail: fmt.Sprintf("The result of transfer %s of %.8f BTC from %s is not known yet (%s). It is not sent again.%s The program looks the transfer up for %s",
+			a.RequestID, amount, provider, explain(unknown), meanwhile, minutes(exchangeCheckLimit)),
+	}, a.At, fmt.Sprintf("The result of transfer %s of %.8f BTC from %s is still unknown after %s (%s).%s Check the withdrawal history on %s. If nothing was sent, %s",
+		a.RequestID, amount, provider, minutes(exchangeCheckLimit), explain(unknown), s.openHedgeNote(), provider, s.leftoverAdvice()))
 }
 
+// openHedgeNote reminds the operator of the hedge, if the trade has one.
+func (s *exchangeSteps) openHedgeNote() string {
+	if s.receipts.Hedge == nil {
+		return ""
+	}
+	return fmt.Sprintf(" The hedge of %.8f BTC on %s is still open.", s.receipts.Hedge.BTCNotional, s.order.HedgeVenue)
+}
+
+// leftoverAdvice is what the operator does with BTC that stays on the exchange.
+func (s *exchangeSteps) leftoverAdvice() string {
+	if s.refill != nil {
+		return "send the BTC to your wallet yourself. New trades stay blocked until then"
+	}
+	return "sell the BTC and close the short together, then close this trade"
+}
+
+// transferDeadline is zero if there is none, because the BTC goes to our own wallet.
 func (s *exchangeSteps) transferDeadline() time.Time {
+	if s.refill != nil {
+		return time.Time{}
+	}
 	deadline := s.tx.CexTransactionTimestamp.Add(transferWindow)
 	if plan := s.order.BisqPlan; plan != nil && !plan.DeadlineAt.IsZero() && plan.DeadlineAt.Before(deadline) {
 		return plan.DeadlineAt
@@ -753,6 +856,9 @@ func (s *exchangeSteps) transferDeadline() time.Time {
 }
 
 func (s *exchangeSteps) transferID(attempt int) string {
+	if s.refill != nil {
+		return refillTransferID(s.id, attempt)
+	}
 	id := fmt.Sprintf("tradeflow-%d", s.id)
 	if s.id == 0 {
 		id = "tradeflow-" + s.ephemeral
@@ -776,10 +882,13 @@ func (s *exchangeSteps) noteTransfer(a db.TransferAttempt) error {
 }
 
 func (s *exchangeSteps) transferUnsent(amount float64, cause error) error {
-	provider := s.order.Provider
+	provider, done := s.order.Provider, "bought and hedged"
+	if s.refill != nil {
+		done = "bought"
+	}
 	return s.checking(stepError{leg: LegWithdrawal, venue: provider, status: db.StatusCexTradeflowNeedsReview, cause: cause,
 		title:  "BTC not sent yet",
-		detail: fmt.Sprintf("%.8f BTC is bought and hedged, but the transfer from %s could not be sent yet (%s). The program keeps trying for %s", amount, provider, explain(cause), minutes(exchangeCheckLimit)),
+		detail: fmt.Sprintf("%.8f BTC is %s, but the transfer from %s could not be sent yet (%s). The program keeps trying for %s", amount, done, provider, explain(cause), minutes(exchangeCheckLimit)),
 	}, time.Time{}, s.leftOnExchange(amount, fmt.Sprintf("The transfer from %s could not be sent for %s (%s)", provider, minutes(exchangeCheckLimit), explain(cause))))
 }
 
@@ -790,15 +899,20 @@ func (s *exchangeSteps) transferStopped(amount float64, reason string, cause err
 
 func (s *exchangeSteps) leftOnExchange(amount float64, reason string) string {
 	if s.meta.Transfer == nil {
-		return fmt.Sprintf("%s. Check the withdrawal history on %s. The hedge of %.8f BTC on %s is still open", reason, s.order.Provider, s.receipts.Hedge.BTCNotional, s.order.HedgeVenue)
+		return fmt.Sprintf("%s. Check the withdrawal history on %s.%s", reason, s.order.Provider, s.openHedgeNote())
 	}
-	return fmt.Sprintf("%s. The BTC (%.8f) is still on %s and the hedge of %.8f BTC on %s is still open. Sell the BTC and close the short together, then close this trade",
-		reason, amount, s.order.Provider, s.receipts.Hedge.BTCNotional, s.order.HedgeVenue)
+	advice := s.leftoverAdvice()
+	return fmt.Sprintf("%s. The BTC (%.8f) is still on %s.%s %s", reason, amount, s.order.Provider, s.openHedgeNote(), strings.ToUpper(advice[:1])+advice[1:])
 }
 
 func (s *exchangeSteps) saveTransfer(result *WithdrawalResult, target, settlement string) error {
 	err := s.save(func(tx *db.Transaction, meta *db.DexOfferMeta) error {
 		meta.CheckingSince = nil
+		if s.refill != nil {
+			s.refill.Attempts[len(s.refill.Attempts)-1].Withdrawal, s.refill.LastError = result, ""
+			tx.BTCPoolRefillStatus = refillWithdrawalInitiated
+			return nil
+		}
 		return applyTransfer(tx, meta, s.order, s.receipts, result, target, settlement)
 	})
 	if err != nil {
@@ -889,19 +1003,27 @@ func (s *exchangeSteps) finish(ctx context.Context, target, settlement string) (
 }
 
 // end saves a stopped trade for review, with anything else that must be saved at the
-// same time. The operator is told first, so a restart in between can repeat the alert
-// but never lose it.
+// same time. Without a hedge only the refill stops, and the sale goes on. The operator is
+// told first, so a restart in between can repeat the alert but never lose it.
 func (s *exchangeSteps) end(err error, also ...func(*db.DexOfferMeta)) error {
 	var step *stepError
 	if !errors.As(err, &step) || !step.stopped || s.id == 0 {
 		return err
 	}
 	slog.Error("exchange steps: trade needs review", "transaction_id", s.id, "leg", step.leg, "err", step.detail)
-	s.tf.notifyNeedsReview(s.id, step.venue, s.alertKey(string(step.status)), step.title, step.detail)
+	key := string(step.status)
+	if s.refill != nil {
+		key = refillNeedsReview
+	}
+	s.tf.notifyNeedsReview(s.id, step.venue, s.alertKey(key), step.title, step.detail)
 	if saveErr := s.save(func(tx *db.Transaction, meta *db.DexOfferMeta) error {
 		meta.CheckingSince = nil
 		for _, change := range also {
 			change(meta)
+		}
+		if s.refill != nil {
+			s.refill.LastError, tx.BTCPoolRefillStatus = step.detail, refillNeedsReview
+			return nil
 		}
 		tx.SetStatus(step.status, step.detail)
 		return nil

@@ -283,10 +283,10 @@ func replayResultFromRow(tx *db.Transaction) *Result {
 			}
 		}
 	}
-	if details := decodeRefillDetails(tx.BTCPoolRefillDetails); len(details.Attempts) > 0 {
+	if details, err := decodeRefillDetails(tx.BTCPoolRefillDetails); err == nil && len(details.Attempts) > 0 {
 		last := details.Attempts[len(details.Attempts)-1]
 		if res.SpotBuy == nil {
-			res.SpotBuy = last.Spot
+			res.SpotBuy = details.bought()
 		}
 		if res.Withdrawal == nil {
 			res.Withdrawal = last.Withdrawal

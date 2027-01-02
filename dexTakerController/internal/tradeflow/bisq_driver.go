@@ -28,7 +28,6 @@ const (
 	bisqActionCexWithdraw   = "cex_withdraw"
 	bisqActionLNDFundBisq   = "lnd_fund_bisq"
 	bisqActionTake          = "take"
-	bisqActionRefillPool    = "refill_pool"
 )
 
 // BisqDaemonAdapter is the guarded Bisq v1 daemon surface required by the
@@ -112,13 +111,6 @@ type bisqLNDFundReceipt struct {
 	AmountSat   uint64 `json:"amount_sat"`
 	Label       string `json:"label"`
 	SatPerVByte int64  `json:"sat_per_vbyte,omitempty"`
-}
-
-type bisqRefillReceipt struct {
-	Status       string `json:"status"`
-	SpotOrderID  string `json:"spot_order_id,omitempty"`
-	WithdrawalID string `json:"withdrawal_id,omitempty"`
-	Error        string `json:"error,omitempty"`
 }
 
 func (d *ProductionBisqStepDriver) Ready(ctx context.Context, order Order) error {
@@ -246,47 +238,39 @@ func (d *ProductionBisqStepDriver) nextHedgeless(ctx context.Context, order Orde
 		return d.bisqTakeStep(order, plan, true)
 	}
 
-	_, refillConfirmed := confirmedAction(byKind, bisqActionRefillPool)
-	if !refillConfirmed {
-		// A persisted take may predate these checks or have failed since the
-		// last worker pass. Recheck before a new buy, never before reconciling
-		// a refill that may already have spent funds.
-		if _, started := byKind[bisqActionRefillPool]; !started {
-			var receipt struct {
-				TradeID     string `json:"trade_id"`
-				DepositTxID string `json:"deposit_tx_id"`
-			}
-			if err := json.Unmarshal(take.Receipt, &receipt); err != nil || receipt.TradeID == "" || receipt.DepositTxID == "" {
-				return nil, errors.New("bisq: missing funded take receipt")
-			}
-			active, err := d.Bisq.FindTradeByOfferID(ctx, order.OfferID)
-			if err != nil {
-				return nil, err
-			}
-			if active == nil || active.TradeID != receipt.TradeID || active.DepositTxID != receipt.DepositTxID {
-				return nil, errors.New("bisq: open trade no longer matches take receipt")
-			}
-			if _, err := validateBisqTake(order, plan, active); err != nil {
-				return nil, err
-			}
-			confirmations, err := d.TF.chainSource.TransactionConfirmations(ctx, active.DepositTxID)
-			if err != nil || !db.WithdrawalConfirmationsMet(confirmations) {
-				// The deadline bounds the take. The confirmed receipt still
-				// owns this trade while deposit evidence is unavailable.
-				if err != nil {
-					slog.Warn("bisq: cannot verify escrow deposit", "transaction_id", order.TransactionID, "error", err)
-				}
-				if !plan.DeadlineAt.IsZero() && !time.Now().Before(plan.DeadlineAt) {
-					d.TF.notifyNeedsReview(order.TransactionID, "bisq", "deposit_pending",
-						"Bisq escrow deposit confirmation overdue",
-						fmt.Sprintf("Trade %s has been taken. Check deposit %s. Monitoring continues and the refill is blocked.", receipt.TradeID, receipt.DepositTxID))
-				}
-				return nil, ErrBisqWaiting
-			}
-		}
-		return d.hedgelessRefillStep(order, pre)
+	// The run ends here and hands the trade to the refill worker. A saved take may
+	// predate these checks or have failed since the last pass, so check it first.
+	var receipt struct {
+		TradeID     string `json:"trade_id"`
+		DepositTxID string `json:"deposit_tx_id"`
 	}
-
+	if err := json.Unmarshal(take.Receipt, &receipt); err != nil || receipt.TradeID == "" || receipt.DepositTxID == "" {
+		return nil, errors.New("bisq: missing funded take receipt")
+	}
+	active, err := d.Bisq.FindTradeByOfferID(ctx, order.OfferID)
+	if err != nil {
+		return nil, err
+	}
+	if active == nil || active.TradeID != receipt.TradeID || active.DepositTxID != receipt.DepositTxID {
+		return nil, errors.New("bisq: open trade no longer matches take receipt")
+	}
+	if _, err := validateBisqTake(order, plan, active); err != nil {
+		return nil, err
+	}
+	confirmations, err := d.TF.chainSource.TransactionConfirmations(ctx, active.DepositTxID)
+	if err != nil || !db.WithdrawalConfirmationsMet(confirmations) {
+		// The deadline bounds the take. The confirmed receipt still
+		// owns this trade while deposit evidence is unavailable.
+		if err != nil {
+			slog.Warn("bisq: cannot verify escrow deposit", "transaction_id", order.TransactionID, "error", err)
+		}
+		if !plan.DeadlineAt.IsZero() && !time.Now().Before(plan.DeadlineAt) {
+			d.TF.notifyNeedsReview(order.TransactionID, "bisq", "deposit_pending",
+				"Bisq escrow deposit confirmation overdue",
+				fmt.Sprintf("Trade %s has been taken. Check deposit %s. Monitoring continues and the refill is blocked.", receipt.TradeID, receipt.DepositTxID))
+		}
+		return nil, ErrBisqWaiting
+	}
 	return nil, nil
 }
 
@@ -1050,82 +1034,6 @@ func (d *ProductionBisqStepDriver) bisqTakeStep(order Order, plan *db.BisqExecut
 				return nil, fmt.Errorf("bisq: offer %s not found in daemon trades; reconcile manually before retrying", order.OfferID)
 			}
 			return buildReceipt(ctx, trade)
-		},
-	}, nil
-}
-
-func (d *ProductionBisqStepDriver) hedgelessRefillStep(order Order, pre bisqPreTradeReceipt) (*BisqStep, error) {
-	req, err := json.Marshal(map[string]any{
-		"provider":             order.Provider,
-		"lnd_withdraw_address": pre.LNDWithdrawAddress,
-		"planned_buy_btc":      pre.PlannedBuyBTC,
-	})
-	if err != nil {
-		return nil, err
-	}
-	parkRefillOnly := func(cause error) (json.RawMessage, error) {
-		slog.Error("bisq: hedgeless pool refill failed after Bisq take; keeping live Bisq trade active and parking refill for review",
-			"transaction_id", order.TransactionID, "provider", order.Provider, "err", cause)
-		if markErr := markHedgelessNeedsReview(d.TF.store, order.TransactionID, false); markErr != nil {
-			slog.Error("bisq: failed to park refill status after refill error", "transaction_id", order.TransactionID, "err", markErr)
-		}
-		d.TF.notifyNeedsReview(order.TransactionID, order.Provider, "refill:"+refillNeedsReview,
-			"Hedgeless BTC pool refill failed after Bisq trade",
-			fmt.Sprintf("Bisq trade succeeded, but replacement spot/withdrawal on %s failed: %v", order.Provider, cause))
-		return json.Marshal(bisqRefillReceipt{
-			Status: refillNeedsReview,
-			Error:  cause.Error(),
-		})
-	}
-	return &BisqStep{
-		Kind:    bisqActionRefillPool,
-		Request: req,
-		Perform: func(ctx context.Context, _ string) (json.RawMessage, error) {
-			preParams := pretrade.Params{
-				Provider:             order.Provider,
-				FiatCurrency:         order.FiatCurrency,
-				RequiredCapital:      order.RequiredCapital,
-				PaymentMethod:        order.PaymentMethod,
-				Dex:                  "bisq",
-				MarketSide:           normalizeMarketSide(order.MarketSide),
-				Settlement:           "onchain_direct",
-				TradeMode:            order.TradeMode,
-				QuotedReferencePrice: quotedReferencePrice(order),
-			}
-			spot, wd, err := d.TF.startRefill(ctx, order.TransactionID, order, preParams, pre.LNDWithdrawAddress, pre.PlannedBuyBTC)
-			if err != nil {
-				// Never block FinishBisqRun / StatusDexPositionTaken for a live
-				// funded Bisq trade: isolate the refill failure to BTCPoolRefillStatus.
-				// The refill worker continues from the saved state or parks it.
-				status := d.TF.refillStatus(order.TransactionID)
-				slog.Error("bisq: hedgeless pool refill did not finish after Bisq take; keeping live Bisq trade active",
-					"transaction_id", order.TransactionID, "provider", order.Provider, "refill_status", status, "err", err)
-				return json.Marshal(bisqRefillReceipt{Status: status, Error: err.Error()})
-			}
-			rec := bisqRefillReceipt{Status: refillWithdrawalInitiated}
-			if spot != nil {
-				rec.SpotOrderID = spot.OrderID
-			}
-			if wd != nil {
-				rec.WithdrawalID = wd.WithdrawalID
-			}
-			return json.Marshal(rec)
-		},
-		Reconcile: func(ctx context.Context, _ db.BisqAction) (json.RawMessage, error) {
-			tx, err := d.TF.store.GetTransaction(order.TransactionID)
-			if err != nil {
-				return nil, err
-			}
-			switch tx.BTCPoolRefillStatus {
-			case refillSpotBuyPending, refillSpotBought, refillWithdrawalInitiated, refillAwaitingDeposit, refillRestored, refillNeedsReview:
-				// The refill worker continues from the recorded attempt.
-				return json.Marshal(bisqRefillReceipt{Status: tx.BTCPoolRefillStatus})
-			default:
-				if len(decodeRefillDetails(tx.BTCPoolRefillDetails).Attempts) > 0 {
-					return json.Marshal(bisqRefillReceipt{Status: tx.BTCPoolRefillStatus})
-				}
-				return parkRefillOnly(fmt.Errorf("hedgeless refill interrupted in state %q; reconcile replacement buy/withdrawal manually", tx.BTCPoolRefillStatus))
-			}
 		},
 	}, nil
 }

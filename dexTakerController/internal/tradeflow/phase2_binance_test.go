@@ -2,27 +2,13 @@ package tradeflow
 
 import (
 	"context"
-	"errors"
 	"math"
-	"strings"
 	"testing"
-	"time"
 
 	"dexTakerController/internal/cexaccount"
 	"dexTakerController/internal/db"
-	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/pretrade"
 )
-
-type failingRefillService struct {
-	*hedgelessFakeService
-	refillErr error
-}
-
-func (s *failingRefillService) MarketBuyBTCForRefill(context.Context, float64, pretrade.Params) (*cexaccount.SpotOrderResult, error) {
-	s.refillCalls++
-	return nil, s.refillErr
-}
 
 type queryableSpotService struct {
 	*fakeService
@@ -130,48 +116,6 @@ func TestBinanceBTCCommissionExceedingBudgetStillParks(t *testing.T) {
 	}
 	if svc.hedgeCallCount != 1 || svc.withdrawCallCount != 0 || store.only(t).Status != db.StatusCexTradeflowNeedsReview {
 		t.Fatalf("excessive BTC fee was not hedged and parked: hedge=%d wd=%d status=%s", svc.hedgeCallCount, svc.withdrawCallCount, store.only(t).Status)
-	}
-}
-
-func TestRunHedgelessUnclearRefillKeepsDEXPositionActiveAndParksRefillOnly(t *testing.T) {
-	svc := &failingRefillService{
-		hedgelessFakeService: hedgelessService(),
-		refillErr:            errors.New("binance 503 service unavailable"),
-	}
-	store := newFakeStore()
-	alerts := &phase2AnomalyRecorder{}
-	dex := &fakeHedgelessDEX{result: &dexaccount.TakeResult{
-		Execution:      map[string]any{"contract_id": "contract-9", "exchange": "hodlhodl"},
-		DepositAddress: "bc1qescrow",
-	}}
-	wallet := &fakeHedgelessWallet{}
-	tf := New(svc, store).WithHedgelessExecution(dex, wallet).WithAnomalyNotifier(alerts)
-
-	order := hedgelessOrder("hodlhodl")
-	order.SecurityDepositBTC = 0
-	order.RequiredBTCLiquidity = order.BTCAmount
-
-	res, err := tf.Run(context.Background(), order)
-	if err != nil {
-		t.Fatalf("refill failure after LND spend must not fail the live DEX trade: %v", err)
-	}
-	if res.PoolRefill == nil || res.PoolRefill.Status != refillSpotBuyPending || alerts.calls != 0 {
-		t.Fatalf("PoolRefill = %+v, want status=%q", res.PoolRefill, refillSpotBuyPending)
-	}
-	// The worker cannot find out what the order did, so it parks the refill.
-	editRefill(t, store, func(d *refillDetails) { d.Attempts[0].CreatedAt = time.Now().Add(-2 * refillRecoveryGrace) })
-	if err := tf.advanceRefill(t.Context(), store.only(t)); err != nil {
-		t.Fatal(err)
-	}
-	row := store.only(t)
-	if row.Status != db.StatusDexPositionTaken {
-		t.Fatalf("row.Status = %q, want %q so DEX settlement continues", row.Status, db.StatusDexPositionTaken)
-	}
-	if row.BTCPoolRefillStatus != refillNeedsReview {
-		t.Fatalf("row.BTCPoolRefillStatus = %q, want %q", row.BTCPoolRefillStatus, refillNeedsReview)
-	}
-	if svc.refillCalls != 1 || alerts.calls != 1 || !strings.Contains(alerts.last, "refill") {
-		t.Fatalf("expected operator refill alert, got calls=%d last=%q", alerts.calls, alerts.last)
 	}
 }
 

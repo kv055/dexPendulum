@@ -934,7 +934,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			return nil, fmt.Errorf("kraken spot live ask (%s): %w", pair, err)
 		}
 		if filter.CostMin > 0 && qty*ask+1e-6 < filter.CostMin {
-			return nil, fmt.Errorf("kraken spot notional %.2f %s on %s is below minimum cost %.2f %s", qty*ask, quoteAsset, pair, filter.CostMin, quoteAsset)
+			return nil, fmt.Errorf("%w: kraken spot notional %.2f %s on %s is below minimum cost %.2f %s", cex.ErrBelowMinimum, qty*ask, quoteAsset, pair, filter.CostMin, quoteAsset)
 		}
 		maxLimitPrice, err := spotLimitPrice(provider, pair, qty, ask, p, func(ceiling float64) (float64, error) {
 			return kraken.NormalizeLimitPrice(ceiling, filter)
@@ -977,7 +977,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			return nil, fmt.Errorf("normalized btc_amount %.8f exceeds the configured per-order cap of %.8f BTC", qty, cap)
 		}
 		// A refill or resumed Bisq buy can run long after the original plan.
-		if err := s.CheckBinanceWithdrawal(ctx, qty, p.SpotBudget.MaxCommissionBTC, p.SpotBudget.MaxNetworkFeeBTC); err != nil {
+		if err := s.CheckBinanceWithdrawal(ctx, max(qty, p.SpotBudget.WithdrawBTC), p.SpotBudget.MaxCommissionBTC, p.SpotBudget.MaxNetworkFeeBTC); err != nil {
 			return nil, err
 		}
 		ask, err := client.BookTickerAsk(ctx, pair)
@@ -985,7 +985,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			return nil, fmt.Errorf("binance spot live ask (%s): %w", pair, err)
 		}
 		if filter.MinNotional > 0 && qty*ask+1e-6 < filter.MinNotional {
-			return nil, fmt.Errorf("binance spot notional %.2f %s on %s is below minimum notional %.2f %s", qty*ask, quoteAsset, pair, filter.MinNotional, quoteAsset)
+			return nil, fmt.Errorf("%w: binance spot notional %.2f %s on %s is below minimum notional %.2f %s", cex.ErrBelowMinimum, qty*ask, quoteAsset, pair, filter.MinNotional, quoteAsset)
 		}
 		if !(filter.TickSize > 0) {
 			return nil, fmt.Errorf("binance spot price tick unavailable for %s", pair)
@@ -1039,7 +1039,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			}
 		}
 		if filter.QuoteMinSize > 0 && qty*ask+1e-6 < filter.QuoteMinSize {
-			return nil, fmt.Errorf("coinbase spot notional %.2f %s on %s is below minimum notional %.2f %s", qty*ask, quoteAsset, pair, filter.QuoteMinSize, quoteAsset)
+			return nil, fmt.Errorf("%w: coinbase spot notional %.2f %s on %s is below minimum notional %.2f %s", cex.ErrBelowMinimum, qty*ask, quoteAsset, pair, filter.QuoteMinSize, quoteAsset)
 		}
 		if !(filter.QuoteIncrement > 0) {
 			return nil, fmt.Errorf("coinbase spot price increment unavailable for %s", pair)

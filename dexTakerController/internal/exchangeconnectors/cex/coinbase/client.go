@@ -495,7 +495,7 @@ func NormalizeOrderQty(qty float64, f ProductFilter) (float64, error) {
 	}
 	normalized := cex.RoundUpToStep(qty, step)
 	if f.BaseMinSize > 0 && normalized < f.BaseMinSize {
-		return 0, fmt.Errorf("coinbase: quantity %.8f BTC is below %s base_min_size %.8f", normalized, f.ProductID, f.BaseMinSize)
+		return 0, fmt.Errorf("%w: coinbase: quantity %.8f BTC is below %s base_min_size %.8f", cex.ErrBelowMinimum, normalized, f.ProductID, f.BaseMinSize)
 	}
 	if f.BaseMaxSize > 0 && normalized > f.BaseMaxSize {
 		return 0, fmt.Errorf("coinbase: quantity %.8f BTC exceeds %s base_max_size %.8f", normalized, f.ProductID, f.BaseMaxSize)

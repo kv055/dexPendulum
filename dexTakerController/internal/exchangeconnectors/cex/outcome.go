@@ -15,6 +15,8 @@ var (
 	ErrNotSent = errors.New("nothing was sent to the exchange")
 	// ErrRefused proves that the exchange turned the request down.
 	ErrRefused = errors.New("refused by the exchange")
+	// ErrBelowMinimum means that the order is smaller than the exchange accepts.
+	ErrBelowMinimum = errors.New("below the smallest order")
 )
 
 // NotSent marks a failure that happened before the request was sent.

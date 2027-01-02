@@ -18,7 +18,7 @@ import (
 // taken. The rule is in docs/exchange-rules.md, and TestEndedSale checks it for every
 // DEX. A DEX only answers how its trade stands and whether the BTC came back.
 
-// refundFeeSats is how much smaller than the hedge a refund may be, for the mining fee.
+// refundFeeSats is how much smaller than the sale a refund may be, for the mining fee.
 const refundFeeSats = 10_000
 
 // sale is how a trade stands on the DEX after its offer was taken.
@@ -39,6 +39,10 @@ type sale struct {
 type returnedBTC struct {
 	sats  int64 // 0 while there is no proof
 	proof string
+}
+
+func (b returnedBTC) covers(btc float64) bool {
+	return b.sats > 0 && float64(b.sats+refundFeeSats) >= math.Round(btc*1e8)
 }
 
 // WalletSource reads our own Bitcoin and Lightning wallet.
@@ -90,38 +94,33 @@ func (h *HealthChecker) readSale(ctx context.Context, tx *db.Transaction, id str
 	}
 }
 
+// SaleProblem is why the DEX ended a trade, or "" while its sale goes on. It changes
+// nothing. A refill asks before it buys BTC for the trade.
+func (h *HealthChecker) SaleProblem(ctx context.Context, tx *db.Transaction) (string, error) {
+	id, err := dexContractID(tx)
+	if err != nil {
+		return "", err
+	}
+	s, err := h.readSale(ctx, tx, id)
+	switch {
+	case err != nil:
+		return "", err
+	case s.settling || saleSettling(tx):
+		return "", nil
+	case s.problem == "" && !s.running && s.returned == nil:
+		return "", fmt.Errorf("%s is not connected", tx.Dex)
+	}
+	return s.problem, nil
+}
+
 func (h *HealthChecker) saleStopped(ctx context.Context, tx *db.Transaction, id string, s *sale) error {
 	tell := func(kind, text string) error {
 		detail := strings.TrimSpace(fmt.Sprintf("tx=%d fiat=%.2f %s %s", tx.ID, tx.FiatAmount, tx.FiatCurrency, s.detail))
 		return errors.Join(h.flagForReview(ctx, tx, s.problem),
 			h.notifyAnomalyOnce(ctx, tx, id, kind+": "+s.problem, "Your turn: "+s.problem, text+"\n"+detail))
 	}
-
-	leg, err := hedgeOpenLegOf(tx)
-	switch {
-	case err != nil:
-		return tell("hedge unreadable", fmt.Sprintf("The saved hedge cannot be read (%v). Check the futures account and settle the trade on the DEX", err))
-	case leg == nil:
-		return tell("no hedge", "The trade has no hedge. Settle it on the DEX")
-	case s.settling || saleSettling(tx):
-		return tell("settling", "The buyer's payment has arrived, so the program does not change the hedge. Settle the trade on the DEX")
-	}
-	closed, err := h.hedgeClosed(ctx, tx, false)
-	if err != nil {
-		return errors.Join(err, tell("hedge unknown", fmt.Sprintf("It is not known yet whether the hedge is closed (%v). The program keeps checking", err)))
-	}
-
-	back, err := s.returned(ctx)
-	enough := back.sats > 0 && float64(back.sats+refundFeeSats) >= math.Round(leg.sizeBTC*1e8)
-	switch {
-	case enough && closed:
-		if err := h.hedgeReturnedBTC(ctx, tx, back.proof); err != nil {
-			return errors.Join(err, tell("new hedge failed", fmt.Sprintf("UNHEDGED: %.8f BTC came back, but the new hedge could not be started (%v). The program keeps trying", leg.sizeBTC, err)))
-		}
-		return nil // The new hedge tells the operator how it went.
-	case enough:
-		text := fmt.Sprintf("%.8f BTC came back, and its hedge on %s is still open. Sell the BTC and close the hedge together, then close this trade", leg.sizeBTC, leg.venue)
-		if err := tell("back", text); err != nil {
+	stop := func(kind, text string) error {
+		if err := tell(kind, text); err != nil {
 			return err
 		}
 		next := *tx
@@ -131,6 +130,45 @@ func (h *HealthChecker) saleStopped(ctx context.Context, tx *db.Transaction, id 
 		}
 		*tx = next
 		return nil
+	}
+
+	leg, err := hedgeOpenLegOf(tx)
+	switch {
+	case err != nil:
+		return tell("hedge unreadable", fmt.Sprintf("The saved hedge cannot be read (%v). Check the futures account and settle the trade on the DEX", err))
+	case leg == nil && tx.TradeMode != "hedgeless_double_collateral":
+		return tell("no hedge", "The trade has no hedge. Settle it on the DEX")
+	case leg == nil && (s.settling || saleSettling(tx)):
+		return tell("settling", "The buyer's payment has arrived. Settle the trade on the DEX")
+	case leg == nil:
+		back, err := s.returned(ctx)
+		refill, done := refillNote(tx)
+		switch {
+		case err != nil || !back.covers(tx.CexBitcoinAmount):
+			return errors.Join(err, tell("not back", "The BTC is not back. The program keeps checking. Settle the trade on the DEX. "+refill))
+		case !done:
+			return tell("back, refill running", "The BTC came back. "+refill)
+		}
+		return stop("back", fmt.Sprintf("The BTC came back. %s. Then close this trade", refill))
+	case s.settling || saleSettling(tx):
+		return tell("settling", "The buyer's payment has arrived, so the program does not change the hedge. Settle the trade on the DEX")
+	}
+	closed, err := h.hedgeClosed(ctx, tx, false)
+	if err != nil {
+		return errors.Join(err, tell("hedge unknown", fmt.Sprintf("It is not known yet whether the hedge is closed (%v). The program keeps checking", err)))
+	}
+
+	back, err := s.returned(ctx)
+	enough := back.covers(leg.sizeBTC)
+	switch {
+	case enough && closed:
+		if err := h.hedgeReturnedBTC(ctx, tx, back.proof); err != nil {
+			return errors.Join(err, tell("new hedge failed", fmt.Sprintf("UNHEDGED: %.8f BTC came back, but the new hedge could not be started (%v). The program keeps trying", leg.sizeBTC, err)))
+		}
+		return nil // The new hedge tells the operator how it went.
+	case enough:
+		text := fmt.Sprintf("%.8f BTC came back, and its hedge on %s is still open. Sell the BTC and close the hedge together, then close this trade", leg.sizeBTC, leg.venue)
+		return stop("back", text)
 	}
 
 	kind, text := "not back", "The BTC is not back"
@@ -147,6 +185,18 @@ func (h *HealthChecker) saleStopped(ctx context.Context, tx *db.Transaction, id 
 		text += ". Its hedge stays open"
 	}
 	return errors.Join(err, tell(kind, text+". The program keeps checking. Settle the trade on the DEX"))
+}
+
+// refillNote is what the operator should know about the BTC that the program buys back
+// for a trade without a hedge. done means that it buys and sends nothing more.
+func refillNote(tx *db.Transaction) (note string, done bool) {
+	switch tx.BTCPoolRefillStatus {
+	case "pending", "spot_buy_pending", "spot_bought", "withdrawal_initiated":
+		return "The program is still busy with the BTC that it buys back for this trade", false
+	case "awaiting_security_deposit", "restored":
+		return fmt.Sprintf("The program already bought %.8f BTC back for this trade, so you have that much too much once the DEX returns its BTC. Sell it if you don't want to keep it", tx.CexBitcoinAmount), true
+	}
+	return "The program stopped buying the BTC back. Check how much of it was bought and sell that if you don't want to keep it", true
 }
 
 // hedgeReturnedBTC starts or continues the new hedge.

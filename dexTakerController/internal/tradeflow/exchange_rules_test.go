@@ -79,6 +79,7 @@ type ruleCase struct {
 var unhedged, alerted = []string{"unhedged"}, []string{""}
 
 func ruleCases() []ruleCase {
+	buys := func(r ...buyReply) func(*simExchange) { return func(x *simExchange) { x.buyReplies = r } }
 	hedges := func(r ...hedgeReply) func(*simExchange) { return func(x *simExchange) { x.replies = r } }
 	transfers := func(r ...transferReply) func(*simExchange) {
 		return func(x *simExchange) { x.transferReplies = r }
@@ -98,13 +99,13 @@ func ruleCases() []ruleCase {
 	return []ruleCase{
 		{rule: "worked", name: "bought, hedged and sent", want: done},
 
-		{rule: "partial", name: "half bought", setup: func(x *simExchange) { x.buyShare = .5 }, want: partHedged},
-		{rule: "partial", name: "half bought, unusual final status", setup: func(x *simExchange) { x.buyShare, x.buyOddStatus = .5, true }, want: partHedged},
-		{rule: "partial", name: "bought less than the smallest hedge", setup: func(x *simExchange) { x.buyShare = .005 }, want: want{result: stopped, alert: unhedged}},
+		{rule: "partial", name: "half bought", setup: buys(buysHalf), want: partHedged},
+		{rule: "partial", name: "half bought, unusual final status", setup: buys(buysHalfOddly), want: partHedged},
+		{rule: "partial", name: "bought less than the smallest hedge", setup: buys(buysTooLittle), want: want{result: stopped, alert: unhedged}},
 		{rule: "partial", name: "40 percent hedged", setup: hedges(fillsPartly), want: want{result: stopped, hedges: 1, saved: fortyPct, alert: []string{"0.00400000", "unhedged"}}},
 
-		{rule: "nothing", name: "nothing bought", setup: func(x *simExchange) { x.buyShare = 0 }, want: want{result: ended}},
-		{rule: "nothing", name: "purchase refused", setup: func(x *simExchange) { x.refuseBuy = true }, want: want{result: ended}},
+		{rule: "nothing", name: "nothing bought", setup: buys(buysNothing), want: want{result: ended}},
+		{rule: "nothing", name: "purchase refused", setup: buys(refusesBuy), want: want{result: ended}},
 		{rule: "nothing", name: "hedge closed empty once", setup: hedges(closesEmpty, fills), want: secondHedge},
 		{rule: "nothing", name: "hedge closed empty once, reply lost", setup: hedges(emptyNoReply, fills), want: secondHedge},
 		{rule: "nothing", name: "hedge always closed empty", setup: hedges(closesEmpty), want: noHedge},
@@ -123,7 +124,7 @@ func ruleCases() []ruleCase {
 		{rule: "not sent", name: "exchange unreachable before the transfer for 30 minutes", setup: func(x *simExchange) { x.transferFaults = 1000 },
 			waits: limit, want: want{result: stopped, hedges: 1, saved: everything, alert: []string{"your turn", "still on"}}},
 
-		{rule: "unknown", name: "purchase reply lost", setup: func(x *simExchange) { x.dropBuyReply = true }, want: done},
+		{rule: "unknown", name: "purchase reply lost", setup: buys(buysNoReply), want: done},
 		{rule: "unknown", name: "hedged amount missing", setup: hedges(hidesAmount), want: hedgeUnknown},
 		{rule: "unknown", name: "hedge fills slowly", setup: hedges(staysOpen), later: (*simExchange).fillOpenOrders, want: doneAlerted},
 		{rule: "unknown", name: "hedge reply lost, order found", setup: hedges(fillsNoReply), want: done},
@@ -142,7 +143,7 @@ func ruleCases() []ruleCase {
 
 		{rule: "restart", name: string(beforeBuy), crash: beforeBuy, want: want{result: checking, alert: []string{"checking"}}},
 		{rule: "restart", name: string(afterBuy), crash: afterBuy, want: done},
-		{rule: "restart", name: "nothing bought, result not saved", crash: afterBuy, setup: func(x *simExchange) { x.buyShare = 0 }, want: want{result: ended}},
+		{rule: "restart", name: "nothing bought, result not saved", crash: afterBuy, setup: buys(buysNothing), want: want{result: ended}},
 		{rule: "restart", name: string(afterBuySaved), crash: afterBuySaved, want: done},
 		{rule: "restart", name: string(beforeAttempt), crash: beforeAttempt, want: done},
 		{rule: "restart", name: string(beforeSend), crash: beforeSend, want: want{result: checking, alert: []string{"checking"}}},
@@ -163,8 +164,9 @@ type crashed struct{}
 // the transfer are replaced.
 type simService struct {
 	*cexaccount.Service
-	x     *simExchange
-	crash crashPoint
+	x       *simExchange
+	crash   crashPoint
+	arrived bool // the transfer
 }
 
 func (s *simService) stop(at crashPoint) {
@@ -184,8 +186,20 @@ func (*simService) PreTradeCheck(context.Context, pretrade.Params) (*pretrade.Re
 	return &pretrade.Report{OK: true, LNDWithdrawAddress: "bc1qtest", ResolvedPaymentMethod: "SEPA"}, nil
 }
 
-func (*simService) GetWithdrawalStatus(context.Context, string, string, string) (*cexaccount.WithdrawalStatus, error) {
-	return nil, errors.New("withdrawal is still pending")
+func (s *simService) GetWithdrawalStatus(_ context.Context, provider, id, _ string) (*cexaccount.WithdrawalStatus, error) {
+	if !s.arrived {
+		return nil, errors.New("withdrawal is still pending")
+	}
+	return &cexaccount.WithdrawalStatus{Provider: provider, WithdrawalID: id, CexStatus: "completed", TxHash: "transfer"}, nil
+}
+
+func (*simService) LNDPoolBalanceBTC(context.Context, string) (float64, error) { return .1, nil }
+
+func (s *simService) MarketBuyBTCForRefill(ctx context.Context, amount float64, p pretrade.Params) (*cexaccount.SpotOrderResult, error) {
+	s.stop(beforeBuy)
+	spot, err := s.Service.MarketBuyBTCForRefill(ctx, amount, p)
+	s.stop(afterBuy)
+	return spot, err
 }
 
 func (s *simService) MarketBuyBTC(ctx context.Context, amount float64, p pretrade.Params) (*cexaccount.SpotOrderResult, error) {
@@ -273,8 +287,13 @@ func startRoboSats(t *testing.T, order tradeflow.Order, svc *simService, a *aler
 func startBisq(t *testing.T, order tradeflow.Order, svc *simService, a *alerts) trade {
 	t.Helper()
 	order = tradeflow.ExchangeTestBisqOrder(order)
+	return bisqTrade(t, order, svc, a, db.Transaction{Status: db.StatusCexTradeflowStarted}, tradeflow.WithExchangeTestBisq)
+}
+
+func bisqTrade(t *testing.T, order tradeflow.Order, svc *simService, a *alerts, row db.Transaction, connect func(*tradeflow.TradeFlow, tradeflow.Order) *tradeflow.TradeFlow) trade {
+	t.Helper()
 	store := &bisqStore{ExchangeTestStore: tradeflow.NewExchangeTestStore()}
-	tf := tradeflow.WithExchangeTestBisq(newTradeFlow(svc, store.ExchangeTestStore, a), order)
+	tf := connect(newTradeFlow(svc, store.ExchangeTestStore, a), order)
 	if err := tf.BindBisqOrder(t.Context(), &order); err != nil {
 		t.Fatal(err)
 	}
@@ -283,11 +302,11 @@ func startBisq(t *testing.T, order tradeflow.Order, svc *simService, a *alerts) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	meta, err := db.MarshalDexOfferCreation(db.DexOfferMeta{ResolvedRoute: order.ResolvedRoute, TradeflowOrder: snapshot, BisqExecution: order.BisqPlan})
-	if err != nil {
+	if row.DexOfferCreation, err = db.MarshalDexOfferCreation(db.DexOfferMeta{ResolvedRoute: order.ResolvedRoute, TradeflowOrder: snapshot, BisqExecution: order.BisqPlan}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CreateTransaction(&db.Transaction{Dex: db.DexBisq, FiatCurrency: "EUR", Status: db.StatusCexTradeflowStarted, DexOfferCreation: meta}); err != nil {
+	row.Dex, row.FiatCurrency = db.DexBisq, "EUR"
+	if err := store.CreateTransaction(&row); err != nil {
 		t.Fatal(err)
 	}
 	store.run = db.BisqExecutionRun{TransactionID: 1, Version: db.BisqExecutionVersion, Stage: db.BisqStageAccepted, DeadlineAt: time.Now().Add(4 * time.Hour)}
@@ -374,7 +393,24 @@ func (s *bisqStore) AbortUnspentBisqSpot(ctx context.Context, l db.BisqLease, re
 	row.TransactionComplete = true
 	return s.UpdateTransaction(row)
 }
-func (s *bisqStore) FinishBisqRun(context.Context, db.BisqLease) error { return nil }
+func (s *bisqStore) FinishBisqRun(_ context.Context, l db.BisqLease) error {
+	s.run.Stage = db.BisqStageTaken
+	row, err := s.GetTransaction(l.TransactionID)
+	if err != nil {
+		return err
+	}
+	meta, err := db.ParseDexOfferCreation(row.DexOfferCreation)
+	if err != nil {
+		return err
+	}
+	meta.BisqExecution.Stage = db.BisqStageTaken
+	if row.DexOfferCreation, err = db.MarshalDexOfferCreation(meta); err != nil {
+		return err
+	}
+	row.SetStatus(db.StatusDexPositionTaken, "")
+	row.DexOfferTaken = time.Now()
+	return s.UpdateTransaction(row)
+}
 
 // runUntilCrash reports whether the simulated process stopped.
 func runUntilCrash(ctx context.Context, pass func(context.Context)) (stopped bool) {
@@ -492,6 +528,9 @@ func TestExchangeRules(t *testing.T) {
 						check()
 					}
 
+					// A dropped connection can still be open on the simulated exchange.
+					x.mu.Lock()
+					defer x.mu.Unlock()
 					w := tc.want
 					if exchange == "kraken" && tc.kraken != nil {
 						w = *tc.kraken

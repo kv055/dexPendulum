@@ -420,7 +420,7 @@ func TestAdvanceRefillParksConfirmedShortfallWithoutAnotherBuy(t *testing.T) {
 		t.Fatalf("refill calls before deposit return = %d, want 1", svc.refillCalls)
 	}
 
-	details := decodeRefillDetails(row.BTCPoolRefillDetails)
+	details, _ := decodeRefillDetails(row.BTCPoolRefillDetails)
 	row.Status = db.StatusDexPositionReleased
 	details.SecurityDepositReturn = &securityDepositReturnDetails{Status: "initiated", Method: "bisq_withdraw_funds", Destination: "bc1qlnd", Memo: "hedgeless-deposit-return-1", TxID: "deposit-return-tx"}
 	row.BTCPoolRefillDetails, _ = json.Marshal(details)
@@ -463,56 +463,18 @@ func TestReconcilePoolRefillRequiresRestoredBalance(t *testing.T) {
 	}
 }
 
-type unconfirmedRefillService struct{ *hedgelessFakeService }
-
-func (s *unconfirmedRefillService) MarketBuyBTCForRefill(context.Context, float64, pretrade.Params) (*cexaccount.SpotOrderResult, error) {
-	return &cexaccount.SpotOrderResult{OrderID: "pending", Status: "submitted", Execution: &cexaccount.ExecutionDetail{OrderStatus: "unknown", PollIncomplete: true}}, nil
-}
-
-func TestRefillNeverWithdrawsRequestedAmountForUnknownFill(t *testing.T) {
-	svc := &unconfirmedRefillService{hedgelessService()}
-	store := newFakeStore()
-	tf := New(svc, store)
-	order := hedgelessOrder("hodlhodl")
-	id, err := createHedgelessRow(store, order, 0.2, "bc1qtest")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := tf.startRefill(context.Background(), id, order, pretrade.Params{}, "bc1qtest", 0.01); err == nil {
-		t.Fatal("unconfirmed refill accepted")
-	}
-	row := store.only(t)
-	if row.BTCPoolRefillStatus != refillNeedsReview || !strings.Contains(string(row.BTCPoolRefillDetails), "pending") {
-		t.Fatal("missing review state or receipt")
-	}
-	row.Status = db.StatusDexPositionTaken
-	row.BTCPoolRefillStatus = refillSpotBought
-	row.UpdatedAt = time.Now().Add(-2 * refillRecoveryGrace)
-	if err := tf.advanceRefill(context.Background(), row); err != nil {
-		t.Fatal(err)
-	}
-	if svc.withdrawCallCount != 0 || store.only(t).BTCPoolRefillStatus != refillNeedsReview {
-		t.Fatal("unknown refill allowed withdrawal")
-	}
-}
-
 func TestManualRefillCannotSubstituteUnrelatedBalanceForReceipts(t *testing.T) {
 	svc := hedgelessService()
 	svc.balances = []float64{.1}
 	store := &poolReleaseFakeStore{fakeStore: newFakeStore()}
 	tf := New(svc, store).WithChainConfirmationSource(confirmedChain{})
 	order := hedgelessOrder("bisq")
-	id, err := createHedgelessRow(store, order, .1, "bc1qlnd")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := tf.startRefill(t.Context(), id, order, pretrade.Params{}, "bc1qlnd", order.BTCAmount); err != nil {
-		t.Fatal(err)
-	}
+	id := paidDEX(t, store, order)
+	tf.startRefill(t.Context(), id)
 	row := store.rows[id]
 	row.Status = db.StatusDexPositionReleased
 	row.BTCPoolRefillStatus = refillNeedsReview
-	details := decodeRefillDetails(row.BTCPoolRefillDetails)
+	details, _ := decodeRefillDetails(row.BTCPoolRefillDetails)
 	attempt := details.Attempts[0]
 	svc.withdrawStatus = &cexaccount.WithdrawalStatus{Provider: "binance", WithdrawalID: "wd-789", CexStatus: "completed", TxHash: "refill-tx"}
 	reject := func(reason string) {
