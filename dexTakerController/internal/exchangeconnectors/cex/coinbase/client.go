@@ -133,14 +133,14 @@ type SendMoneyRequest struct {
 func (c *Client) SendMoney(ctx context.Context, input SendMoneyRequest) (*Transaction, error) {
 	accountID, err := c.resolveBTCAccountID(ctx)
 	if err != nil {
-		return nil, err
+		return nil, cex.NotSent(err)
 	}
 	if strings.TrimSpace(accountID) == "" {
-		return nil, fmt.Errorf("coinbase: BTC account not found")
+		return nil, cex.NotSent(fmt.Errorf("coinbase: BTC account not found"))
 	}
 	idem := strings.TrimSpace(input.IdempotencyKey)
 	if _, err := uuid.Parse(idem); err != nil {
-		return nil, fmt.Errorf("coinbase: idempotency key must be a UUID: %w", err)
+		return nil, cex.NotSent(fmt.Errorf("coinbase: idempotency key must be a UUID: %w", err))
 	}
 	payload := map[string]any{
 		"type": "send", "to": strings.TrimSpace(input.To), "amount": input.AmountBTC,
@@ -495,7 +495,7 @@ func NormalizeOrderQty(qty float64, f ProductFilter) (float64, error) {
 	}
 	normalized := cex.RoundUpToStep(qty, step)
 	if f.BaseMinSize > 0 && normalized < f.BaseMinSize {
-		return 0, fmt.Errorf("coinbase: quantity %.8f BTC is below %s base_min_size %.8f", normalized, f.ProductID, f.BaseMinSize)
+		return 0, fmt.Errorf("%w: coinbase: quantity %.8f BTC is below %s base_min_size %.8f", cex.ErrBelowMinimum, normalized, f.ProductID, f.BaseMinSize)
 	}
 	if f.BaseMaxSize > 0 && normalized > f.BaseMaxSize {
 		return 0, fmt.Errorf("coinbase: quantity %.8f BTC exceeds %s base_max_size %.8f", normalized, f.ProductID, f.BaseMaxSize)
@@ -602,7 +602,8 @@ func (c *Client) BuyWithOptions(ctx context.Context, productID string, baseSizeB
 		if reason == "" {
 			reason = "order rejected"
 		}
-		return &resp, fmt.Errorf("coinbase: buy rejected: %s", reason)
+		// Coinbase documents success=false as "the order was not created".
+		return &resp, cex.Refused(fmt.Errorf("coinbase: buy rejected: %s", strings.TrimSpace(reason+" "+resp.ErrorResponse.Error)))
 	}
 	return &resp, nil
 }
@@ -692,7 +693,11 @@ func (c *Client) getJSON(ctx context.Context, method, path string, body io.Reade
 		return fmt.Errorf("coinbase: reading response body: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("coinbase: %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		err := fmt.Errorf("coinbase: %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		if method == http.MethodPost && cex.RefusedStatus(resp.StatusCode) {
+			err = cex.Refused(err)
+		}
+		return err
 	}
 	if dest == nil {
 		return nil

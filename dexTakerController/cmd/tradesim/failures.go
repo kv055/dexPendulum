@@ -26,7 +26,7 @@ var failures = []string{
 	"crash-after-fill", "spot-timeout", "partial-fill", "hedge-failed", "hedge-timeout",
 	"withdraw-timeout", "withdraw-unknown", "withdraw-stuck", "offer-gone", "fiat-missing",
 	"release-timeout", "release-unknown", "close-failed", "close-timeout", "deposit-missing",
-	"database-offline", "restart-before-release", "spot-no-fill", "refill-no-fill",
+	"database-offline", "restart-before-release", "spot-no-fill", "refill-no-fill", "dex-cancelled",
 }
 
 // Only the external account snapshot crosses the crash boundary. The fresh
@@ -105,7 +105,14 @@ func (v *venue) accounted() error {
 	if v.fault == "refill-no-fill" {
 		buys = 2 // The first order closed empty.
 	}
-	if c.Buy != buys || c.Open > 1 || c.Withdraw > 1 || c.Take > 1 || c.Fund > 1 || c.Release > 1 || c.Close > 1 || c.Refund > 1 {
+	opens := 1
+	if v.fault == "hedge-failed" {
+		opens = 3 // Every order was refused.
+	}
+	if v.refunded {
+		opens = 2 // The BTC came back after its hedge was closed.
+	}
+	if c.Buy != buys || c.Open > opens || c.Withdraw > 1 || c.Take > 1 || c.Fund > 1 || c.Release > 1 || c.Close > 1 || c.Refund > 1 {
 		return fmt.Errorf("unexpected financial calls %+v", c)
 	}
 	owned := b.SpotSat + b.PendingSat + b.PoolSat + b.ReserveSat + b.EscrowSat + b.DepositSat + b.ReturningSat
@@ -179,7 +186,7 @@ func runFailure(conn *gorm.DB, repo *db.TransactionRepository, fault string) err
 func (s *simulation) exercise(ctx context.Context, conn *gorm.DB, fault string) error {
 	v := s.Venue
 	switch fault {
-	case "crash-after-fill", "spot-timeout", "partial-fill", "hedge-failed", "withdraw-timeout", "withdraw-unknown":
+	case "crash-after-fill", "spot-timeout", "partial-fill", "hedge-failed", "withdraw-unknown":
 		if fault == "crash-after-fill" {
 			if err := s.crashAtFill(ctx); err != nil {
 				return err
@@ -207,31 +214,28 @@ func (s *simulation) exercise(ctx context.Context, conn *gorm.DB, fault string) 
 			return err
 		}
 		switch fault {
-		case "withdraw-timeout", "withdraw-unknown":
+		case "withdraw-unknown":
 			if v.Balances.PendingSat != tradesim.PrincipalSat || v.Balances.ShortSat != tradesim.PrincipalSat || v.Calls.Take != 0 {
 				return errors.New("incorrect pending withdrawal exposure")
 			}
-			if fault == "withdraw-unknown" {
-				return s.blocked(ctx, db.StatusCexTradeflowNeedsReview, "", true)
-			}
-			if err := s.read(db.StatusCexCryptoWithdrawalInitiated, ""); err != nil {
-				return err
-			}
-			s.Next = "confirm"
+			// Never sent again; the program keeps looking the transfer up.
+			return s.blocked(ctx, db.StatusCexTradeSuccessful, "", true)
 		case "hedge-failed":
-			if v.Calls.Open != 1 || v.Balances.SpotSat != grossSat || v.Balances.ShortSat != 0 || v.Calls.Withdraw != 0 {
+			if v.Calls.Open != 3 || v.Balances.SpotSat != grossSat || v.Balances.ShortSat != 0 || v.Calls.Withdraw != 0 {
 				return errors.New("unexpected exposure after hedge failure")
 			}
 			return s.blocked(ctx, db.StatusHedgeFailedNeedsReview, "", true)
-		default:
-			expected := int64(grossSat)
-			if fault == "partial-fill" {
-				expected = 500000
-			}
-			if v.Balances.SpotSat != expected || v.Calls.Open != 0 || v.Calls.Withdraw != 0 {
-				return errors.New("unverified spot fill advanced")
+		case "partial-fill":
+			if v.Calls.Open != 1 || v.Balances.SpotSat != partialSat || v.Balances.ShortSat != partialSat || v.Calls.Withdraw != 0 {
+				return errors.New("a partial purchase was not hedged and kept")
 			}
 			return s.blocked(ctx, db.StatusCexTradeflowNeedsReview, "", true)
+		default:
+			if v.Balances.SpotSat != grossSat || v.Calls.Open != 0 || v.Calls.Withdraw != 0 {
+				return errors.New("unverified spot fill advanced")
+			}
+			// Never bought again; the program keeps looking the purchase up.
+			return s.blocked(ctx, db.StatusCexTradeflowStarted, "", true)
 		}
 	case "spot-no-fill":
 		if err := s.start(ctx); err == nil || !strings.Contains(err.Error(), "returned 409:") {
@@ -307,6 +311,27 @@ func (s *simulation) exercise(ctx context.Context, conn *gorm.DB, fault string) 
 			return errors.New("unpaid escrow released")
 		}
 		return nil
+	case "dex-cancelled":
+		if err := s.until(ctx, "receive"); err != nil {
+			return err
+		}
+		v.cancelled = true
+		if err := s.blocked(ctx, db.StatusDexPositionTaken, "", true); err != nil {
+			return err
+		}
+		if v.Calls.Open != 1 || v.Calls.Close != 1 || v.Balances.ShortSat != 0 {
+			return errors.New("a cancelled trade was hedged again before its BTC was back")
+		}
+		v.returnEscrow()
+		_, fresh := connect()
+		s.wire(fresh)
+		if err := s.blocked(ctx, db.StatusTransactionNeedsReview, "", true); err != nil {
+			return err
+		}
+		if v.Calls.Open != 2 || v.Calls.Close != 1 || v.Calls.Release != 0 || v.Balances.ShortSat != tradesim.PrincipalSat {
+			return errors.New("returned BTC needs exactly one new hedge")
+		}
+		return nil
 	case "release-unknown":
 		if err := s.until(ctx, "release"); err != nil {
 			return err
@@ -364,7 +389,7 @@ func (s *simulation) exercise(ctx context.Context, conn *gorm.DB, fault string) 
 			return errors.New("new queue unexpectedly populated")
 		}
 		s.release.SimulationSweep(ctx)
-	case "hedge-timeout", "release-timeout", "close-timeout":
+	case "hedge-timeout", "withdraw-timeout", "release-timeout", "close-timeout":
 	default:
 		return errors.New("unhandled failure")
 	}

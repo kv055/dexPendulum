@@ -278,3 +278,55 @@ func TestReleaseHodlHodlMarksOnlyFailuresBeforeSubmit(t *testing.T) {
 		t.Fatalf("failed submit: err=%v submits=%d, want an unmarked error", err, submits)
 	}
 }
+
+// HodlHodl completes a contract and reports the released amount before it knows the
+// transaction id (documented example). That is a payout. A contract that completed
+// without releasing BTC to the buyer, as after a settled dispute, is not.
+func TestHodlReleaseWithoutTransactionID(t *testing.T) {
+	secrets, script, address := testHodlEscrow(t, 7)
+	unsignedTx, funding := testHodlRelease(t, script, address)
+	for _, tc := range []struct {
+		name, released, txID string
+		paid                 bool
+	}{
+		{"no id yet", "0.00100000", "", true},
+		{"with id", "0.00100000", "payout", true},
+		{"nothing released", "0.00000000", "", false},
+		{"amount missing", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contract := hodlhodl.Contract{ID: "C1", YourRole: "seller", Status: hodlhodl.ContractPaid}
+			contract.Escrow.Index, contract.Escrow.WitnessScript = 7, script
+			submits := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/release_transaction"):
+					_, _ = fmt.Fprintf(w, `{"status":"success","transaction":{"hex":%q,"in_amounts":[100000],"goes_to_buyer":"0.00098000"}}`, unsignedTx)
+					return
+				case req.Method == http.MethodPost:
+					submits++
+					contract.Status = hodlhodl.ContractCompleted
+					contract.Escrow.AmountReleased, contract.Escrow.ReleaseTransactionID = tc.released, tc.txID
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "contract": contract})
+			}))
+			defer srv.Close()
+			r := NewReleaser(nil, nil, hodlhodl.NewClient(srv.URL, "key").WithSignatureKey("signature"), nil, secrets).
+				WithRawTxFetcher(fakeRawTxFetcher{hexByTxID: funding})
+			in := ReleaseInput{Exchange: "hodlhodl", ContractID: "C1", Execution: map[string]any{"escrow_address": address}}
+			if got, err := r.ReconcileRelease(t.Context(), in); err == nil || got != nil {
+				t.Fatalf("payout before the release: %+v", got)
+			}
+			// Submit, then look the same payout up, then release again after a restart.
+			for step, call := range []func(context.Context, ReleaseInput) (*ReleaseResult, error){r.Release, r.ReconcileRelease, r.Release} {
+				got, err := call(t.Context(), in)
+				if (err == nil) != tc.paid || got.HasVerifiedPayout() != tc.paid || (tc.paid && got.ReleaseTxID != tc.txID) {
+					t.Fatalf("step %d: result=%+v err=%v, want paid=%v", step, got, err, tc.paid)
+				}
+			}
+			if submits != 1 {
+				t.Fatalf("submitted %d times, want once", submits)
+			}
+		})
+	}
+}

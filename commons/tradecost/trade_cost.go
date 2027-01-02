@@ -236,8 +236,16 @@ func (e *TradeCostEstimator) RunDexTakerFeeRefreshLoop(ctx context.Context) {
 	}
 }
 
-// fetchMostroTakerFee reads kind-38385 instance-info events and returns the
-// highest advertised fee (conservative when several Mostro nodes are live).
+// mostroMaxNodeFee is the highest node fee the taker accepts (see preflight in
+// dexTakerController's mostro package). Nodes above it are never traded with.
+const mostroMaxNodeFee = 0.05
+
+// mostroInfoMaxAge matches the taker's preflight. Live nodes republish their
+// info every few minutes; relays keep the info of dead nodes for much longer.
+const mostroInfoMaxAge = time.Hour
+
+// fetchMostroTakerFee reads kind-38385 instance-info events and returns our
+// share of the highest fee among the nodes the taker could trade with.
 func fetchMostroTakerFee() (float64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -249,32 +257,33 @@ func fetchMostroTakerFee() (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	fee, ok := parseMostroInfoFee(events)
+	fee, ok := parseMostroInfoFee(events, time.Now())
 	if !ok {
 		return 0, fmt.Errorf("no mostro fee on kind 38385 events")
 	}
 	return fee, nil
 }
 
-func parseMostroInfoFee(events []nostrreq.Event) (float64, bool) {
+// parseMostroInfoFee skips dead, test-network and joke nodes: anyone can publish
+// an info event, and one with a 99% fee would make every offer look like a loss.
+// A node splits its published fee evenly between buyer and seller, so the
+// returned fraction is half of it. Zero is a valid fee.
+func parseMostroInfoFee(events []nostrreq.Event, now time.Time) (float64, bool) {
 	maxFee := 0.0
 	found := false
 	for _, event := range events {
-		for _, tag := range event.Tags {
-			if len(tag) < 2 || tag[0] != "fee" {
-				continue
-			}
-			v, err := strconv.ParseFloat(strings.TrimSpace(tag[1]), 64)
-			if err != nil || v <= 0 {
-				continue
-			}
-			found = true
-			if v > maxFee {
-				maxFee = v
-			}
+		age := now.Sub(time.Unix(event.CreatedAt, 0))
+		if age > mostroInfoMaxAge || age < -time.Minute || event.TagValue("lnd_networks") != "mainnet" {
+			continue
 		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(event.TagValue("fee")), 64)
+		if err != nil || !(v >= 0 && v <= mostroMaxNodeFee) {
+			continue
+		}
+		found = true
+		maxFee = math.Max(maxFee, v)
 	}
-	return maxFee, found
+	return maxFee / 2, found
 }
 
 // ---------------------------------------------------------------------------

@@ -4,11 +4,13 @@ import (
 	"commons/apierror"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
+	"dexTakerController/internal/exchangeconnectors/cex"
 )
 
 // durableFakeStore extends fakeStore with the idempotency + quote-binding
@@ -154,33 +156,38 @@ func TestRun_ReplayedTransactionIDReplaysResult(t *testing.T) {
 	}
 }
 
-func TestRun_ParkedTransactionIDIsConflict(t *testing.T) {
-	svc := happyFake()
-	svc.hedgeErr = errors.New("futures API error")
-	svc.livePositions = nil
-	store := newDurableFakeStore()
-	tf := New(svc, store)
+func TestRun_UnfinishedTransactionIDIsConflict(t *testing.T) {
+	for want, hedgeErr := range map[db.TransactionStatus]error{
+		db.StatusHedgeFailedNeedsReview: fmt.Errorf("%w: margin", cex.ErrRefused),
+		db.StatusCexTradeflowStarted:    errors.New("reply lost"),
+	} {
+		svc := happyFake()
+		svc.hedgeErr = hedgeErr
+		svc.livePositions = nil
+		store := newDurableFakeStore()
+		tf := New(svc, store)
 
-	order := persistOrder()
-	order.IdempotencyKey = "key-parked"
-	if _, err := tf.Run(context.Background(), order); err == nil {
-		t.Fatal("expected hedge failure")
-	}
-	row := store.only(t)
-	if row.Status != db.StatusHedgeFailedNeedsReview {
-		t.Fatalf("status = %s, want %s", row.Status, db.StatusHedgeFailedNeedsReview)
-	}
-	spotCalls, hedgeCalls, withdrawCalls := svc.spotCallCount, svc.hedgeCallCount, svc.withdrawCallCount
+		order := persistOrder()
+		order.IdempotencyKey = "key-parked"
+		if _, err := tf.Run(context.Background(), order); err == nil {
+			t.Fatal("expected hedge failure")
+		}
+		row := store.only(t)
+		if row.Status != want {
+			t.Fatalf("status = %s, want %s", row.Status, want)
+		}
+		spotCalls, hedgeCalls, withdrawCalls := svc.spotCallCount, svc.hedgeCallCount, svc.withdrawCallCount
 
-	resume := persistOrder()
-	resume.TransactionID = row.ID
-	_, err := tf.Run(context.Background(), resume)
-	var conflict *IdempotencyConflict
-	if !errors.As(err, &conflict) || conflict.TransactionID != row.ID {
-		t.Fatalf("error = %v, want IdempotencyConflict for transaction %d", err, row.ID)
-	}
-	if svc.spotCallCount != spotCalls || svc.hedgeCallCount != hedgeCalls || svc.withdrawCallCount != withdrawCalls {
-		t.Fatal("resuming a parked transaction must not trade again")
+		resume := persistOrder()
+		resume.TransactionID = row.ID
+		_, err := tf.Run(context.Background(), resume)
+		var conflict *IdempotencyConflict
+		if !errors.As(err, &conflict) || conflict.TransactionID != row.ID {
+			t.Fatalf("%s: error = %v, want IdempotencyConflict for transaction %d", want, err, row.ID)
+		}
+		if svc.spotCallCount != spotCalls || svc.hedgeCallCount != hedgeCalls || svc.withdrawCallCount != withdrawCalls {
+			t.Fatalf("%s: starting the same transaction again must not trade", want)
+		}
 	}
 }
 

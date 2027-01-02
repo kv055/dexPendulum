@@ -90,15 +90,30 @@ func ErrHedgelessAskSide() error {
 		WithStatus(http.StatusBadRequest)
 }
 
-// ErrHedgelessDEX explains that hedgeless mode does not support a venue.
-func ErrHedgelessDEX(dex string) error {
+// CheckHedgelessVenues has the only list of DEXes and exchanges that can trade without a
+// hedge. TestRefillRules checks every combination.
+func CheckHedgelessVenues(dex, provider string) error {
+	switch strings.ToLower(strings.TrimSpace(dex)) {
+	case "bisq", "hodlhodl", "robosats", "peachbitcoin":
+	default:
+		return errHedgelessDEX(dex)
+	}
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "binance", "kraken", "coinbase":
+		return nil
+	}
+	return errHedgelessProvider(provider)
+}
+
+// errHedgelessDEX explains that hedgeless mode does not support a venue.
+func errHedgelessDEX(dex string) error {
 	return apierror.Newf(CodeUnsupportedRoute, "Hedgeless mode can't take %s offers; it supports Bisq, HodlHodl, Peach and RoboSats. Switch the liquidity target to hedgefull mode to take this offer.", displayVenue(dex)).
 		WithStatus(http.StatusBadRequest)
 }
 
-// ErrHedgelessProvider explains that hedgeless mode cannot refill the pool from an exchange.
-func ErrHedgelessProvider(provider string, supported ...string) error {
-	return apierror.Newf(CodeUnsupportedRoute, "Hedgeless mode can't refill the liquidity pool from %s; it supports %s. Pick one of those exchanges for this trade.", displayVenue(provider), strings.Join(supported, " and ")).
+// errHedgelessProvider explains that hedgeless mode cannot refill the pool from an exchange.
+func errHedgelessProvider(provider string) error {
+	return apierror.Newf(CodeUnsupportedRoute, "Hedgeless mode can't refill the liquidity pool from %s; it supports Binance, Kraken and Coinbase. Pick one of those exchanges for this trade.", displayVenue(provider)).
 		WithStatus(http.StatusBadRequest)
 }
 
@@ -140,6 +155,10 @@ func explain(err error) string {
 func spotBuyFailed(provider string, technical, cause error) error {
 	if errors.Is(cause, cexaccount.ErrSpotNotSubmitted) {
 		return apierror.Wrapf(technical, CodeSpotBuyFailed, "No spot order was submitted to %s. %s", provider, explain(cause)).
+			WithStatus(http.StatusConflict).WithLeg(LegSpot)
+	}
+	if errors.Is(cause, cexaccount.ErrSpotRefused) {
+		return apierror.Wrapf(technical, CodeSpotBuyFailed, "%s refused the spot order, so nothing was bought and no funds moved. Reason: %s", provider, explain(cause)).
 			WithStatus(http.StatusConflict).WithLeg(LegSpot)
 	}
 	if errors.Is(cause, cexaccount.ErrSpotNotFilled) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 )
@@ -107,13 +108,90 @@ func TestReviewSurvivesDelayedAcceptanceAndPolling(t *testing.T) {
 func TestReleasedSessionCannotRegress(t *testing.T) {
 	m, _, _, _, _ := fixture(t, false)
 	s := &Session{State: "released", Released: true}
-	for _, action := range []string{"pay-invoice", "pay-bond-invoice", "waiting-buyer-invoice", "hold-invoice-payment-accepted"} {
+	for _, action := range []string{"pay-invoice", "pay-bond-invoice", "waiting-buyer-invoice", "hold-invoice-payment-accepted", "buyer-took-order"} {
 		if err := m.apply(context.Background(), s, MessageKind{Action: action}); err != nil {
 			t.Fatal(err)
 		}
 		if s.State != "released" || !s.Released || len(s.Payments) != 0 {
 			t.Fatal("settled session reopened")
 		}
+	}
+}
+
+// tookOrderPayload is the order mostrod sends the seller with buyer-took-order.
+func tookOrderPayload(buyer any) json.RawMessage {
+	return encodePayload(map[string]any{"order": map[string]any{
+		"id": "308e1272-d5f4-47e6-bd97-3504baea9c23", "kind": "buy", "status": "active", "amount": 10000, "fiat_code": "EUR",
+		"fiat_amount": 50, "payment_method": "SEPA", "premium": 0, "buyer_trade_pubkey": buyer, "seller_trade_pubkey": strings.Repeat("c", 64),
+	}})
+}
+
+// A buyer who attached a payout invoice up front never triggers
+// waiting-buyer-invoice; buyer-took-order is then the only confirmation.
+func TestTakeAcceptsBuyerTookOrderAsFunding(t *testing.T) {
+	m, store, n, w, req := fixture(t, false)
+	buyer := strings.Repeat("d", 64)
+	var recipient string
+	n.onPublish = func(e nostr.Event) {
+		recipient = e.PubKey
+		n.send(t, recipient, req, "pay-invoice", invoicePayload("escrow"))
+	}
+	w.onPay = func(string) { n.send(t, recipient, req, "buyer-took-order", tookOrderPayload(buyer)) }
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	result, err := m.Take(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.LoadMostroSession(ctx, req.RequestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Funded || s.PeerPubkey != buyer {
+		t.Fatalf("funded=%v buyer key=%q", result.Funded, s.PeerPubkey)
+	}
+}
+
+// The bank details go to the buyer over chat, before fiat-sent-ok names them.
+func TestChatOpensOnceBuyerTookOrder(t *testing.T) {
+	m, store, n, _, req := fixture(t, false)
+	s := savedSession(t, m, store, n, req)
+	if err := m.apply(context.Background(), s, MessageKind{Action: "pay-invoice", Payload: invoicePayload("escrow")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveMostroSession(context.Background(), s, nil); err != nil {
+		t.Fatal(err)
+	}
+	addHistory(t, n, s, "waiting-buyer-invoice", json.RawMessage("null"))
+	if _, _, err := m.chatSession(context.Background(), s.TradeRef()); err == nil {
+		t.Fatal("chat opened without a buyer key")
+	}
+	buyer := strings.Repeat("d", 64)
+	addHistory(t, n, s, "buyer-took-order", tookOrderPayload(buyer))
+	got, unlock, err := m.chatSession(context.Background(), s.TradeRef())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if got.PeerPubkey != buyer || !got.Funded {
+		t.Fatalf("session after buyer-took-order: %+v", got)
+	}
+	if err := m.apply(context.Background(), got, MessageKind{Action: "fiat-sent-ok", Payload: encodePayload(map[string]any{"peer": map[string]any{"pubkey": buyer}})}); err != nil || !got.FiatSent {
+		t.Fatalf("same buyer refused: %v", err)
+	}
+	if err := m.apply(context.Background(), got, MessageKind{Action: "buyer-took-order", Payload: tookOrderPayload(strings.Repeat("e", 64))}); err == nil {
+		t.Fatal("node swapped the buyer unnoticed")
+	}
+}
+
+func TestBuyerTookOrderWithoutKeyStillFunds(t *testing.T) {
+	m, _, _, _, _ := fixture(t, false)
+	s := &Session{Payments: map[string]*Payment{"escrow": {Purpose: "escrow"}}}
+	if err := m.apply(context.Background(), s, MessageKind{Action: "buyer-took-order", Payload: tookOrderPayload(nil)}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Funded || s.PeerPubkey != "" {
+		t.Fatalf("session: %+v", s)
 	}
 }
 func setTag(e *nostr.Event, key string, values ...string) {
@@ -183,15 +261,18 @@ func TestPreflightChecksSignedEconomicsBeforeAllocating(t *testing.T) {
 }
 func TestReconcileRequiresDaemonAndWalletSettlementWithoutCommands(t *testing.T) {
 	for _, tc := range []struct {
-		name, escrow, bond          string
-		released, complete, wantErr bool
+		name, escrow, bond         string
+		node                       string // the node's last message
+		complete, wantErr, stopped bool
 	}{
-		{"still funded", "IN_FLIGHT", "IN_FLIGHT", false, false, false},
-		{"daemon only", "IN_FLIGHT", "IN_FLIGHT", true, false, true},
-		{"wallet only", "SUCCEEDED", "FAILED", false, false, true},
-		{"bond still locked", "SUCCEEDED", "IN_FLIGHT", true, false, true},
-		{"bond slashed", "SUCCEEDED", "SUCCEEDED", true, false, true},
-		{"complete", "SUCCEEDED", "FAILED", true, true, false},
+		{"still funded", "IN_FLIGHT", "IN_FLIGHT", "", false, false, false},
+		{"daemon only", "IN_FLIGHT", "IN_FLIGHT", "released", false, true, false},
+		{"wallet only", "SUCCEEDED", "FAILED", "", false, true, false},
+		{"bond still locked", "SUCCEEDED", "IN_FLIGHT", "released", false, true, false},
+		{"bond slashed", "SUCCEEDED", "SUCCEEDED", "released", false, true, false},
+		{"complete", "SUCCEEDED", "FAILED", "released", true, false, false},
+		{"cancelled", "IN_FLIGHT", "IN_FLIGHT", "canceled", false, true, true},
+		{"locked payment came back", "FAILED", "IN_FLIGHT", "", false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, store, n, w, req := fixture(t, true)
@@ -210,14 +291,19 @@ func TestReconcileRequiresDaemonAndWalletSettlementWithoutCommands(t *testing.T)
 			if err := store.SaveMostroSession(context.Background(), s, nil); err != nil {
 				t.Fatal(err)
 			}
-			if tc.released {
-				addHistory(t, n, s, "released", json.RawMessage("null"))
+			if tc.node != "" {
+				addHistory(t, n, s, tc.node, json.RawMessage("null"))
 			}
 			w.statuses[strings.Repeat("a", 64)] = tc.escrow
 			w.statuses[strings.Repeat("b", 64)] = tc.bond
 			complete, err := m.Reconcile(context.Background(), req.RequestID, s.TradeRef())
-			if complete != tc.complete || (err != nil) != tc.wantErr {
+			if complete != tc.complete || (err != nil) != tc.wantErr || errors.Is(err, ErrNeedsReview) != tc.stopped {
 				t.Fatalf("complete=%v err=%v", complete, err)
+			}
+			if tc.stopped {
+				if _, err := m.Reconcile(context.Background(), req.RequestID, s.TradeRef()); !errors.Is(err, ErrNeedsReview) {
+					t.Fatalf("the next check sees another result: %v", err)
+				}
 			}
 			if len(n.publishIDs) != 0 || len(w.calls) != 0 {
 				t.Fatal("read-only reconciliation issued commands")

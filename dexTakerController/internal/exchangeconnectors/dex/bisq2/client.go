@@ -527,20 +527,28 @@ func (t TradeChat) Messages(ctx context.Context, orderID string) ([]telegram.Mes
 // BitcoinConfirmed requires the terminal protocol state from the trade
 // subscription. Seller notification alone does not establish buyer receipt.
 func (c *Client) BitcoinConfirmed(ctx context.Context, id string) (bool, error) {
+	state, ended, err := c.TradeState(ctx, id)
+	if err == nil && ended {
+		err = fmt.Errorf("bisq2: trade %s ended in %s", id, state)
+	}
+	return err == nil && state == "BTC_CONFIRMED", err
+}
+
+// TradeState returns the last state that Bisq 2 reported, or "" while none is known.
+// ended means that the trade stopped before the BTC was delivered.
+func (c *Client) TradeState(ctx context.Context, id string) (state string, ended bool, err error) {
 	if strings.TrimSpace(id) == "" {
-		return false, errors.New("bisq2: missing trade ID")
+		return "", false, errors.New("bisq2: missing trade ID")
 	}
 	if err := c.ensureWebSocket(ctx); err != nil {
-		return false, err
+		return "", false, err
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	switch c.tradeState[id] {
-	case "BTC_CONFIRMED":
-		return true, nil
+	state = c.tradeState[id]
+	switch state {
 	case "CANCELLED", "PEER_CANCELLED", "FAILED", "FAILED_AT_PEER", "REJECTED", "PEER_REJECTED":
-		return false, fmt.Errorf("bisq2: trade %s ended in %s", id, c.tradeState[id])
-	default:
-		return false, nil
+		ended = true
 	}
+	return state, ended, nil
 }

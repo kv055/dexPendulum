@@ -116,3 +116,37 @@ func TestRelayNeedsUniqueLabeledExternalOutput(t *testing.T) {
 		})
 	}
 }
+
+func TestFindRefundNeedsConfirmedSpendOfTheDeposit(t *testing.T) {
+	deposit := strings.Repeat("ab", 32)
+	spend := func(outpoint string, ours bool) []*lnrpc.PreviousOutPoint {
+		return []*lnrpc.PreviousOutPoint{{Outpoint: outpoint, IsOurOutput: ours}}
+	}
+	received := []*lnrpc.OutputDetail{{Amount: 990_000, IsOurAddress: true}, {Amount: 5_000}}
+	for _, tc := range []struct {
+		name string
+		tx   *lnrpc.Transaction
+		want int64
+	}{
+		{"refund", &lnrpc.Transaction{NumConfirmations: 1, PreviousOutpoints: spend(deposit+":1", false), OutputDetails: received}, 990_000},
+		{"unconfirmed", &lnrpc.Transaction{PreviousOutpoints: spend(deposit+":1", false), OutputDetails: received}, 0},
+		{"another deposit", &lnrpc.Transaction{NumConfirmations: 1, PreviousOutpoints: spend(strings.Repeat("cd", 32)+":1", false), OutputDetails: received}, 0},
+		{"our own change of the deposit", &lnrpc.Transaction{NumConfirmations: 1, PreviousOutpoints: spend(deposit+":0", true), OutputDetails: received}, 0},
+		{"paid to somebody else", &lnrpc.Transaction{NumConfirmations: 1, PreviousOutpoints: spend(deposit+":1", false), OutputDetails: []*lnrpc.OutputDetail{{Amount: 990_000}}}, 0},
+	} {
+		tc.tx.TxHash = "refund"
+		client := fakeServer{unary: func(_ context.Context, method string, _ any) (any, error) {
+			if method != "GetTransactions" {
+				return nil, unexpected(t, method)
+			}
+			return &lnrpc.TransactionDetails{Transactions: []*lnrpc.Transaction{{TxHash: deposit, NumConfirmations: 9}, tc.tx}}, nil
+		}}.client(t)
+		txid, sats, err := client.FindRefund(t.Context(), strings.ToUpper(deposit))
+		if err != nil || sats != tc.want || (txid == "refund") != (tc.want > 0) {
+			t.Errorf("%s: got (%q, %d, %v), want %d", tc.name, txid, sats, err, tc.want)
+		}
+	}
+	if _, _, err := (&Client{}).FindRefund(t.Context(), " "); err == nil {
+		t.Error("an empty deposit must fail")
+	}
+}

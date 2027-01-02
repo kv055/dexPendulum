@@ -194,14 +194,8 @@ func (s *Server) handleCexTradeflow(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, tradeflow.ErrHedgelessAskSide())
 			return
 		}
-		switch strings.ToLower(strings.TrimSpace(req.Dex)) {
-		case "bisq", "hodlhodl", "robosats", "peachbitcoin":
-		default:
-			writeError(w, http.StatusBadRequest, tradeflow.ErrHedgelessDEX(req.Dex))
-			return
-		}
-		if canonical != "Binance" && canonical != "Kraken" {
-			writeError(w, http.StatusBadRequest, tradeflow.ErrHedgelessProvider(provider, "Binance", "Kraken"))
+		if err := tradeflow.CheckHedgelessVenues(req.Dex, canonical); err != nil {
+			writeError(w, http.StatusBadRequest, err)
 			return
 		}
 	} else {

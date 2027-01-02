@@ -429,10 +429,14 @@ func (s *Service) HedgePositions(ctx context.Context, rawProvider string) (*Hedg
 			continue
 		}
 		position := hedgePositionFromTransaction(tx)
-		if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.RefundHedge != nil && !tx.TransactionComplete {
+		if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.RefundHedge != nil && !tx.TransactionComplete &&
+			(!meta.RefundHedge.Done || meta.RefundHedge.OpenBTC > 0) {
 			r := meta.RefundHedge
 			replacement := position
 			replacement.SizeBTC, replacement.Fee = r.SizeBTC, 0
+			if r.Done {
+				replacement.SizeBTC = r.OpenBTC
+			}
 			replacement.OpenedAt = r.StartedAt.UTC().Format(time.RFC3339)
 			replacement.OpenDetails, _ = json.Marshal(r)
 			replacement.ClosedAt, replacement.CloseDetails = "", nil
@@ -829,6 +833,8 @@ var (
 	ErrNothingBought = errors.New("no BTC was bought")
 	// ErrSpotNotSubmitted is positive proof of rejection before any order request.
 	ErrSpotNotSubmitted = fmt.Errorf("spot order not submitted, %w", ErrNothingBought)
+	// ErrSpotRefused is the exchange's proof that it turned the order down.
+	ErrSpotRefused = fmt.Errorf("spot order refused, %w", ErrNothingBought)
 	// ErrSpotNotFilled is the exchange's proof that it closed the order empty.
 	// Orders are price-limited, so this is a normal outcome in a moving market.
 	ErrSpotNotFilled = fmt.Errorf("spot order closed without a fill, %w", ErrNothingBought)
@@ -928,7 +934,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			return nil, fmt.Errorf("kraken spot live ask (%s): %w", pair, err)
 		}
 		if filter.CostMin > 0 && qty*ask+1e-6 < filter.CostMin {
-			return nil, fmt.Errorf("kraken spot notional %.2f %s on %s is below minimum cost %.2f %s", qty*ask, quoteAsset, pair, filter.CostMin, quoteAsset)
+			return nil, fmt.Errorf("%w: kraken spot notional %.2f %s on %s is below minimum cost %.2f %s", cex.ErrBelowMinimum, qty*ask, quoteAsset, pair, filter.CostMin, quoteAsset)
 		}
 		maxLimitPrice, err := spotLimitPrice(provider, pair, qty, ask, p, func(ceiling float64) (float64, error) {
 			return kraken.NormalizeLimitPrice(ceiling, filter)
@@ -971,7 +977,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			return nil, fmt.Errorf("normalized btc_amount %.8f exceeds the configured per-order cap of %.8f BTC", qty, cap)
 		}
 		// A refill or resumed Bisq buy can run long after the original plan.
-		if err := s.CheckBinanceWithdrawal(ctx, qty, p.SpotBudget.MaxCommissionBTC, p.SpotBudget.MaxNetworkFeeBTC); err != nil {
+		if err := s.CheckBinanceWithdrawal(ctx, max(qty, p.SpotBudget.WithdrawBTC), p.SpotBudget.MaxCommissionBTC, p.SpotBudget.MaxNetworkFeeBTC); err != nil {
 			return nil, err
 		}
 		ask, err := client.BookTickerAsk(ctx, pair)
@@ -979,7 +985,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			return nil, fmt.Errorf("binance spot live ask (%s): %w", pair, err)
 		}
 		if filter.MinNotional > 0 && qty*ask+1e-6 < filter.MinNotional {
-			return nil, fmt.Errorf("binance spot notional %.2f %s on %s is below minimum notional %.2f %s", qty*ask, quoteAsset, pair, filter.MinNotional, quoteAsset)
+			return nil, fmt.Errorf("%w: binance spot notional %.2f %s on %s is below minimum notional %.2f %s", cex.ErrBelowMinimum, qty*ask, quoteAsset, pair, filter.MinNotional, quoteAsset)
 		}
 		if !(filter.TickSize > 0) {
 			return nil, fmt.Errorf("binance spot price tick unavailable for %s", pair)
@@ -1033,7 +1039,7 @@ func (s *Service) marketBuyBTC(ctx context.Context, btcAmount float64, p PreTrad
 			}
 		}
 		if filter.QuoteMinSize > 0 && qty*ask+1e-6 < filter.QuoteMinSize {
-			return nil, fmt.Errorf("coinbase spot notional %.2f %s on %s is below minimum notional %.2f %s", qty*ask, quoteAsset, pair, filter.QuoteMinSize, quoteAsset)
+			return nil, fmt.Errorf("%w: coinbase spot notional %.2f %s on %s is below minimum notional %.2f %s", cex.ErrBelowMinimum, qty*ask, quoteAsset, pair, filter.QuoteMinSize, quoteAsset)
 		}
 		if !(filter.QuoteIncrement > 0) {
 			return nil, fmt.Errorf("coinbase spot price increment unavailable for %s", pair)
@@ -1204,9 +1210,9 @@ func normalizeOrderStatus(raw string) string {
 		return "partially_filled"
 	case "OPEN", "PENDING", "NEW":
 		return "open"
-	case "CANCELED", "CANCELLED":
+	case "CANCELED", "CANCELLED", "FAILED": // FAILED is Coinbase's final state for an order that stopped.
 		return "canceled"
-	case "EXPIRED":
+	case "EXPIRED", "EXPIRED_IN_MATCH": // Binance stopped the order against one of our own.
 		return "expired"
 	default:
 		return "unknown"
@@ -1217,6 +1223,9 @@ func normalizeOrderStatus(raw string) string {
 // the common ExecutionDetail schema. quoteAsset labels the fee line, since Kraken's
 // fee field is always in the pair's quote currency but doesn't carry an asset code.
 func executionFromKraken(order kraken.OrderInfo, quoteAsset string) (ExecutionDetail, error) {
+	if strings.TrimSpace(order.VolExec) == "" {
+		return ExecutionDetail{}, fmt.Errorf("kraken: missing executed volume") // Not an empty fill.
+	}
 	volExec, err := parseKrakenFloat(order.VolExec)
 	if err != nil {
 		return ExecutionDetail{}, err
@@ -1343,6 +1352,9 @@ func executionFromBinance(order binance.OrderResponse) (ExecutionDetail, error) 
 // is recomputed from rate*size rather than read from the version-dependent filled_value
 // field.
 func executionFromCoinbase(order coinbase.Order, quoteAsset string) (ExecutionDetail, error) {
+	if strings.TrimSpace(order.FilledSize) == "" {
+		return ExecutionDetail{}, fmt.Errorf("coinbase: missing filled size") // Not an empty fill.
+	}
 	avgRate, err := parseCoinbaseFloat(order.AverageFilledPrice)
 	if err != nil {
 		return ExecutionDetail{}, err
@@ -1726,7 +1738,16 @@ func (s *Service) OpenHedgeInstrument(ctx context.Context, venue, instrument, si
 // instrument and exchange account (or resolves and pins the preferred futures
 // account when account is nil). The returned HedgeOpenResult always records
 // the pinned account identity used to place the order.
-func (s *Service) OpenHedgeForAccount(ctx context.Context, venue, instrument, side string, btcNotional, leverage float64, clientOrderID string, account *db.HedgeAccountIdentity) (*HedgeOpenResult, error) {
+//
+// An error leaves the result unknown unless it carries cex.ErrNotSent or
+// cex.ErrRefused.
+func (s *Service) OpenHedgeForAccount(ctx context.Context, venue, instrument, side string, btcNotional, leverage float64, clientOrderID string, account *db.HedgeAccountIdentity) (_ *HedgeOpenResult, err error) {
+	submitted := false
+	defer func() {
+		if err != nil && !submitted {
+			err = cex.NotSent(err)
+		}
+	}()
 	venue = strings.ToLower(strings.TrimSpace(venue))
 	side = strings.ToLower(strings.TrimSpace(side))
 	clientOrderID = strings.TrimSpace(clientOrderID)
@@ -1764,6 +1785,7 @@ func (s *Service) OpenHedgeForAccount(ctx context.Context, venue, instrument, si
 	switch venue {
 	case "kraken_futures":
 		client := kraken.NewFuturesClientWithBaseURL(s.cfg.KrakenFuturesBaseURL, key.APIKey, key.APISecret).WithInstrument(resolvedInstrument)
+		submitted = true
 		order, err := client.PlaceOrder(ctx, resolvedInstrument, side, btcNotional, clientOrderID)
 		if err != nil {
 			return nil, err
@@ -1775,6 +1797,7 @@ func (s *Service) OpenHedgeForAccount(ctx context.Context, venue, instrument, si
 
 	case "coinbase_futures":
 		client := coinbase.NewFuturesClientWithBaseURL(s.cfg.CoinbaseINTXBaseURL, key.APIKey, key.APISecret, key.Passphrase)
+		submitted = true
 		order, err := client.PlaceOrder(ctx, resolvedInstrument, side, btcNotional, clientOrderID)
 		if err != nil {
 			return nil, err
@@ -1793,6 +1816,7 @@ func (s *Service) OpenHedgeForAccount(ctx context.Context, venue, instrument, si
 			return nil, err
 		}
 		lev := int(clampHedgeLeverage(leverage))
+		submitted = true
 		order, err := client.PlaceOrder(ctx, resolvedInstrument, side, btcNotional, lev, clientOrderID)
 		if err != nil {
 			return nil, err
@@ -2689,7 +2713,16 @@ func (s *Service) WhitelistedLNDWithdrawAddress(ctx context.Context, rawProvider
 // LND wallet address. lndAddress must already be on the CEX's withdrawal whitelist —
 // use WhitelistedLNDWithdrawAddress to obtain it. amountBTC is the net BTC to
 // withdraw (typically SpotOrderResult.Execution.FilledBTC).
-func (s *Service) WithdrawSpotToLND(ctx context.Context, rawProvider string, amountBTC float64, lndAddress, clientRequestID string) (*lnd.WithdrawFromExchangeResult, error) {
+//
+// An error leaves the result unknown unless it carries cex.ErrNotSent or
+// cex.ErrRefused.
+func (s *Service) WithdrawSpotToLND(ctx context.Context, rawProvider string, amountBTC float64, lndAddress, clientRequestID string) (_ *lnd.WithdrawFromExchangeResult, err error) {
+	submitted := false
+	defer func() {
+		if err != nil && !submitted {
+			err = cex.NotSent(err)
+		}
+	}()
 	if amountBTC <= 0 {
 		return nil, fmt.Errorf("withdraw amount must be greater than zero")
 	}
@@ -2730,6 +2763,7 @@ func (s *Service) WithdrawSpotToLND(ctx context.Context, rawProvider string, amo
 			return nil, err
 		}
 		bridge := lnd.NewWalletExchangeBridge(s.lnd, lnd.NewBinanceBridge(client))
+		submitted = true
 		return bridge.WithdrawFromExchangeToLND(ctx, lnd.WithdrawFromExchangeRequest{
 			Coin:            "BTC",
 			Network:         "BTC",
@@ -2754,6 +2788,7 @@ func (s *Service) WithdrawSpotToLND(ctx context.Context, rawProvider string, amo
 			nil,
 			nil,
 		))
+		submitted = true
 		return bridge.WithdrawFromExchangeToLND(ctx, lnd.WithdrawFromExchangeRequest{
 			Coin:            "XBT",
 			Network:         "Bitcoin",
@@ -2769,6 +2804,7 @@ func (s *Service) WithdrawSpotToLND(ctx context.Context, rawProvider string, amo
 		}
 		idem := coinbase.StableIdempotencyKey(clientRequestID)
 		client := coinbase.NewClient(s.cfg.CoinbaseBaseURL, key.APIKey, key.APISecret)
+		submitted = true
 		tx, err := client.SendMoney(ctx, coinbase.SendMoneyRequest{
 			To: lndAddress, AmountBTC: amount, IdempotencyKey: idem,
 			BeneficiaryName: beneficiaryName, BeneficiaryCountry: beneficiaryCountry,

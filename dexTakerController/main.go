@@ -720,9 +720,16 @@ func main() {
 		WithBisq(bq).
 		WithPeachFactory(peachFactory).
 		WithHedgeCloser(cexAccountService)
+	tradeFlow.WithSaleCheck(hc.SaleProblem)
 	bisqExec.OnTaken = hc.AfterTake
 	dexReleaseWorker.DeliverBisqEasy = dexRelayWorker.DeliverBisqEasy
-	hc.BisqEasyConfirmed = b2.BitcoinConfirmed
+	hc.BisqEasyConfirmed, hc.BisqEasyState = b2.BitcoinConfirmed, b2.TradeState
+	hc.Wallet = func() healthcheck.WalletSource {
+		if client := liveLNDClient.Load(); client != nil {
+			return client
+		}
+		return nil
+	}
 	dexRelayWorker.OnTaken = hc.AfterTake
 	if limits.WorkersEnabled {
 		apiServer = apiServer.WithDexRelease(dexReleaseWorker, dexReleaseToken)

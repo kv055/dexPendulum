@@ -414,7 +414,7 @@ func (c *Client) ApplyWithdraw(ctx context.Context, req WithdrawRequest) (*Withd
 	}
 	resp, err := call.Execute()
 	if err != nil {
-		return nil, sharedbinance.WrapError("withdraw", true, err)
+		return nil, markRefusal(sharedbinance.WrapError("withdraw", true, err))
 	}
 	return &WithdrawResponse{ID: resp.Data.GetId()}, nil
 }
@@ -510,7 +510,7 @@ func NormalizeOrderQty(qty float64, f SymbolFilter) (float64, error) {
 	}
 	normalized := cex.RoundUpToStep(qty, step)
 	if f.MinQty > 0 && normalized < f.MinQty {
-		return 0, fmt.Errorf("binance: quantity %.8f BTC is below %s minQty %.8f", normalized, f.Symbol, f.MinQty)
+		return 0, fmt.Errorf("%w: binance: quantity %.8f BTC is below %s minQty %.8f", cex.ErrBelowMinimum, normalized, f.Symbol, f.MinQty)
 	}
 	if f.MaxQty > 0 && normalized > f.MaxQty {
 		return 0, fmt.Errorf("binance: quantity %.8f BTC exceeds %s maxQty %.8f", normalized, f.Symbol, f.MaxQty)
@@ -604,7 +604,7 @@ func (c *Client) LimitIOCBuyWithClientID(ctx context.Context, symbol string, qua
 	}
 	resp, err := call.Execute()
 	if err != nil {
-		return nil, sharedbinance.WrapError("limit ioc buy", true, err)
+		return nil, markRefusal(sharedbinance.WrapError("limit ioc buy", true, err))
 	}
 	return checkedBuyResponse(resp.Data, symbol, clientOrderID, quantityBTC)
 }

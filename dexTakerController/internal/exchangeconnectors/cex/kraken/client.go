@@ -530,7 +530,7 @@ func NormalizeOrderQty(qty float64, f PairFilter) (float64, error) {
 	}
 	normalized := cex.RoundUpToStep(qty, math.Pow10(-decimals))
 	if f.OrderMin > 0 && normalized < f.OrderMin {
-		return 0, fmt.Errorf("kraken: quantity %.8f BTC is below %s ordermin %.8f", normalized, f.Pair, f.OrderMin)
+		return 0, fmt.Errorf("%w: kraken: quantity %.8f BTC is below %s ordermin %.8f", cex.ErrBelowMinimum, normalized, f.Pair, f.OrderMin)
 	}
 	return normalized, nil
 }
@@ -607,11 +607,11 @@ func (c *Client) BuyWithOptions(ctx context.Context, pair string, volumeBTC, max
 	}
 
 	resp, err := c.sdk.REST(ctx).AddOrder(req)
+	if resp != nil && resp.GetError() != nil {
+		return nil, markRefusal(fmt.Errorf("kraken: AddOrder: %w", resp.GetError()), resp.Error)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("kraken: AddOrder: %w", err)
-	}
-	if apiErr := resp.GetError(); apiErr != nil {
-		return nil, fmt.Errorf("kraken: AddOrder: %w", apiErr)
 	}
 	out := &AddOrderResult{TxID: resp.Result.ID}
 	out.Descr.Order = resp.Result.Descr.Order
@@ -753,12 +753,32 @@ func (c *Client) privateRequest(ctx context.Context, path string, form url.Value
 		Error []string `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &probe); err == nil && len(probe.Error) > 0 {
-		return fmt.Errorf("kraken: %s: %s", path, strings.Join(probe.Error, ", "))
+		return markRefusal(fmt.Errorf("kraken: %s: %s", path, strings.Join(probe.Error, ", ")), probe.Error)
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return fmt.Errorf("kraken: decode response: %w", err)
 	}
 	return krakenAPIError(path, out)
+}
+
+// markRefusal marks err when every error that Kraken returned means it did not
+// carry out the order or withdrawal. A service error can still have done so.
+func markRefusal[E any](err error, replies []E) error {
+	for _, reply := range replies {
+		if !refusedReply(fmt.Sprint(reply)) {
+			return err
+		}
+	}
+	return cex.Refused(err)
+}
+
+func refusedReply(reply string) bool {
+	for _, prefix := range []string{"EAPI:", "EOrder:", "EFunding:", "EAccount:", "ETrade:", "EGeneral:Permission denied", "EGeneral:Invalid arguments"} {
+		if strings.HasPrefix(reply, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func krakenAPIError(path string, out any) error {

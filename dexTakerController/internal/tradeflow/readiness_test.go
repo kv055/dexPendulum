@@ -2,6 +2,7 @@ package tradeflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -135,7 +136,8 @@ func TestReadinessRefillCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = tf.advanceRefill(ctx, tx)
-	attempts := decodeRefillDetails(store.only(t).BTCPoolRefillDetails).Attempts
+	details, _ := decodeRefillDetails(store.only(t).BTCPoolRefillDetails)
+	attempts := details.Attempts
 	if len(attempts) == 0 {
 		t.Fatalf("no refill attempt, state=%s, err=%v", store.only(t).BTCPoolRefillStatus, err)
 	}
@@ -212,51 +214,46 @@ func TestReadinessMargin(t *testing.T) {
 	}
 }
 
+// The RoboSats chat saves the same trade. That must not restart the time limit of an
+// unknown purchase.
 func TestReadinessChatRecovery(t *testing.T) {
-	for _, phase := range []string{refillSpotBuyPending, refillSpotBought} {
-		t.Run(phase, func(t *testing.T) {
-			o := hedgelessOrder("robosats")
-			o.QuoteID = "q"
-			o.SelectedOffer = []byte(`{"exchange":"robosats","quote_id":"q","venue_coordinator_id":"lake","offer_id":"offer-1"}`)
-			store := &roboMemory{fakeStore: newFakeStore(), session: &robosats.Session{Funded: true, Phase: robosats.PhaseChatSent}}
-			id, err := createHedgelessRow(store, o, .1, "bc1qtest")
-			if err != nil {
-				t.Fatal(err)
-			}
-			store.job = db.RoboSatsJob{TransactionID: id, State: "running", OrderData: []byte(`{"Dex":"robosats","QuoteID":"q"}`)}
-			err = recordHedgelessDEXTaken(store, id, o, &DEXFundingResult{Exchange: "robosats", Method: "lightning", AmountBTC: .018, PaymentHash: "escrow"}, map[string]any{"exchange": "robosats", "robosats_funded": true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			old := time.Now().Add(-time.Hour)
-			svc := hedgelessService()
-			attempt := refillAttempt{Attempt: 1, RequestedBTC: .018, CreatedAt: old}
-			if phase == refillSpotBought {
-				attempt.Spot = svc.spotResult
-				attempt.Spot.Execution.FilledBTC = .018
-				attempt.SpotBoughtAt = old
-			}
-			if err := replaceLastRefillAttempt(store, id, "bc1qtest", attempt, phase); err != nil {
-				t.Fatal(err)
-			}
-			chatCalls := 0
-			tf := New(svc, store).WithRoboSats(&robosats.Coordinator{Store: store}, true, nil, func(_ context.Context, tx *db.Transaction) error {
-				// Model the chat callback in main and the timestamp update in TransactionRepository.
-				chatCalls++
-				tx.CounterpartyPaymentInfo = []byte(`{"source":"chat"}`)
-				tx.UpdatedAt = time.Now()
-				return store.UpdateTransaction(tx)
-			})
-			for i := 0; i < 2; i++ {
-				store.only(t).UpdatedAt = old
-				if err := tf.runRoboSatsJob(t.Context(), store, store.job); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if chatCalls < 1 || svc.withdrawCallCount != 0 || (phase == refillSpotBought && svc.alreadySentCallCount != 1) || store.only(t).BTCPoolRefillStatus != refillNeedsReview {
-				t.Fatalf("hour-old ambiguous refill remains %s after %d chat writes", store.only(t).BTCPoolRefillStatus, chatCalls)
-			}
-		})
+	o := hedgelessOrder("robosats")
+	o.QuoteID = "q"
+	o.SelectedOffer = []byte(`{"exchange":"robosats","quote_id":"q","venue_coordinator_id":"lake","offer_id":"offer-1"}`)
+	store := &roboMemory{fakeStore: newFakeStore(), session: &robosats.Session{Funded: true, Phase: robosats.PhaseChatSent}}
+	id, err := createHedgelessRow(store, o, .1, "bc1qtest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.job = db.RoboSatsJob{TransactionID: id, State: "running", OrderData: []byte(`{"Dex":"robosats","QuoteID":"q"}`)}
+	err = recordHedgelessDEXTaken(store, id, o, &DEXFundingResult{Exchange: "robosats", Method: "lightning", AmountBTC: .018, PaymentHash: "escrow"}, map[string]any{"exchange": "robosats", "robosats_funded": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	row := store.only(t)
+	meta, _ := db.ParseDexOfferCreation(row.DexOfferCreation)
+	meta.CheckingSince = &old
+	row.DexOfferCreation, _ = db.MarshalDexOfferCreation(meta)
+	row.BTCPoolRefillStatus = refillSpotBuyPending
+	row.BTCPoolRefillDetails, _ = json.Marshal(refillDetails{RequestedBTC: .018, LNDAddress: "bc1qtest", Attempts: []refillAttempt{{Attempt: 1, RequestedBTC: .018, CreatedAt: old}}})
+	chatCalls := 0
+	svc := hedgelessService()
+	tf := New(svc, store).WithRoboSats(&robosats.Coordinator{Store: store}, true, nil, func(_ context.Context, tx *db.Transaction) error {
+		// Model the chat callback in main and the timestamp update in TransactionRepository.
+		chatCalls++
+		tx.CounterpartyPaymentInfo = []byte(`{"source":"chat"}`)
+		tx.UpdatedAt = time.Now()
+		return store.UpdateTransaction(tx)
+	})
+	if err := tf.runRoboSatsJob(t.Context(), store, store.job); err != nil {
+		t.Fatal(err)
+	}
+	if err := tf.advanceRefill(t.Context(), store.only(t)); err != nil {
+		t.Fatal(err)
+	}
+	if row := store.only(t); chatCalls < 1 || svc.withdrawCallCount != 0 || row.BTCPoolRefillStatus != refillNeedsReview || row.Status != db.StatusDexPositionTaken {
+		t.Fatalf("hour-old unknown purchase is %s after %d chat writes", row.BTCPoolRefillStatus, chatCalls)
 	}
 }
 

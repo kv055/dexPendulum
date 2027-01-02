@@ -37,7 +37,7 @@ func (tf *TradeFlow) InspectRecovery(ctx context.Context, tx *db.Transaction) []
 			for _, a := range actions {
 				add("Bisq %s · %s · %s", a.Kind, a.State, a.ExternalKey)
 				if a.Kind == bisqActionCexWithdraw {
-					withdrawalKey = a.ExternalKey
+					withdrawalKey = a.ExternalKey // Used before transfers were logged.
 				}
 				if a.Kind == bisqActionPreTradeCheck && a.State == "confirmed" {
 					var pre bisqPreTradeReceipt
@@ -49,6 +49,9 @@ func (tf *TradeFlow) InspectRecovery(ctx context.Context, tx *db.Transaction) []
 			}
 		}
 	}
+	if meta.Transfer != nil && len(meta.Transfer.Attempts) > 0 {
+		withdrawalKey = meta.Transfer.Attempts[len(meta.Transfer.Attempts)-1].RequestID
+	}
 	if tx.BTCPoolRefillStatus != "" {
 		add("Pool target %.8f BTC · %s", tx.BTCPoolTargetBTC, tx.BTCPoolRefillStatus)
 		if wallet, ok := tf.svc.(hedgelessCEX); ok {
@@ -59,7 +62,7 @@ func (tf *TradeFlow) InspectRecovery(ctx context.Context, tx *db.Transaction) []
 			}
 		}
 	}
-	if details := decodeRefillDetails(tx.BTCPoolRefillDetails); tx.BTCPoolRefillStatus == refillPending && !details.RetryUntil.IsZero() {
+	if details, _ := decodeRefillDetails(tx.BTCPoolRefillDetails); tx.BTCPoolRefillStatus == refillPending && !details.RetryUntil.IsZero() {
 		add("The refill worker tries the purchase again until %s UTC. Last result. %s", details.RetryUntil.Format("2006-01-02 15:04"), details.LastError)
 	}
 	attempts := append([]db.HedgeAttemptMeta{}, meta.HedgeAttempts...)
@@ -111,8 +114,8 @@ func (tf *TradeFlow) InspectRecovery(ctx context.Context, tx *db.Transaction) []
 	}
 	spotKey := spotClientOrderID(tx.ID)
 	spot, wd, target := rc.bundle.Spot, rc.bundle.Withdrawal, rc.lndAddr
-	if tx.TradeMode == cexaccount.TradeModeHedgelessDoubleCollateral {
-		details := decodeRefillDetails(tx.BTCPoolRefillDetails)
+	if isHedgeless(tx) {
+		details, _ := decodeRefillDetails(tx.BTCPoolRefillDetails)
 		if len(details.Attempts) == 0 {
 			add("No replacement purchase recorded. Verify wallet funding and any pending swap.")
 			return lines
@@ -123,7 +126,9 @@ func (tf *TradeFlow) InspectRecovery(ctx context.Context, tx *db.Transaction) []
 			return lines
 		}
 		spotKey = refillSpotClientOrderID(tx.ID, last.Attempt)
-		withdrawalKey = fmt.Sprintf("pool-refill-%d-%d", tx.ID, last.Attempt)
+		if meta.Transfer == nil {
+			withdrawalKey = refillTransferID(tx.ID, last.Attempt) // Used before transfers were logged.
+		}
 		spot, wd, target = last.Spot, last.Withdrawal, details.LNDAddress
 	}
 	if q, ok := tf.svc.(spotOrderQuerier); ok {

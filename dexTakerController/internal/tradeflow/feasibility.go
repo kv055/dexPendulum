@@ -28,35 +28,39 @@ func swapOverheadSat(report *pretrade.Report) int64 {
 // Use the same sizing calculation for confirmation, the initial buy, and
 // the pre-funded wallet's replacement purchase. No hedge is rounded up.
 func (tf *TradeFlow) normalizedSpot(ctx context.Context, order Order, report *pretrade.Report) (float64, error) {
+	if order.TradeMode == pretrade.TradeModeHedgelessDoubleCollateral {
+		return tf.normalizedRefill(ctx, order, swapOverheadSat(report))
+	}
 	amount := order.BTCAmount
-	hedgeless := order.TradeMode == pretrade.TradeModeHedgelessDoubleCollateral
-	if hedgeless {
-		amount = math.Max(amount, order.RequiredBTCLiquidity-order.SecurityDepositBTC)
-		if order.BisqPlan == nil {
-			amount += dexaccount.SatsToBTC(order.ResolvedRoute.HubFundingFeeSats())
-		}
-		if strings.EqualFold(order.Dex, "robosats") {
-			return tf.normalizedRoboRefill(ctx, order, dexaccount.BTCToSats(amount), order.RoutingFeeAllowanceSat, swapOverheadSat(report))
-		}
-		if plan := order.BisqPlan; plan != nil {
-			// Reserve the LND send and the return of the seller deposit.
-			amount += float64(plan.MaxFundingFeeSats) / 1e8
-			if plan.SecurityDepositSats > 0 {
-				amount += float64(max(plan.MiningFeeSats, plan.MaxFundingFeeSats)) / 1e8
-			}
-		}
-	} else if plan := order.BisqPlan; plan != nil && plan.TotalToPaySats > 0 {
+	if plan := order.BisqPlan; plan != nil && plan.TotalToPaySats > 0 {
 		amount = float64(plan.TotalToPaySats) / 1e8
 	} else if order.ResolvedRoute != nil && order.ResolvedRoute.UsesLightning() {
 		amount = math.Max(amount, order.RequiredBTCLiquidity)
 	}
 	if report != nil && report.SwapRequired {
-		amount += float64(swapOverheadSat(report)) / 1e8
-		if !hedgeless {
-			amount += order.SwapSafetyHeadroomBTC
-		}
+		amount += float64(swapOverheadSat(report))/1e8 + order.SwapSafetyHeadroomBTC
 	}
 	return tf.normalizedPurchase(ctx, order, amount)
+}
+
+// normalizedRefill is what a trade without a hedge buys back at most: the sale and every
+// fee on the way, without collateral that the DEX returns.
+func (tf *TradeFlow) normalizedRefill(ctx context.Context, order Order, swapOverhead int64) (float64, error) {
+	amount := math.Max(order.BTCAmount, order.RequiredBTCLiquidity-order.SecurityDepositBTC)
+	if order.BisqPlan == nil {
+		amount += dexaccount.SatsToBTC(order.ResolvedRoute.HubFundingFeeSats())
+	}
+	if strings.EqualFold(order.Dex, "robosats") {
+		return tf.normalizedRoboRefill(ctx, order, dexaccount.BTCToSats(amount), order.RoutingFeeAllowanceSat, swapOverhead)
+	}
+	if plan := order.BisqPlan; plan != nil {
+		// Reserve the LND send and the return of the seller deposit.
+		amount += float64(plan.MaxFundingFeeSats) / 1e8
+		if plan.SecurityDepositSats > 0 {
+			amount += float64(max(plan.MiningFeeSats, plan.MaxFundingFeeSats)) / 1e8
+		}
+	}
+	return tf.normalizedPurchase(ctx, order, amount+float64(swapOverhead)/1e8)
 }
 
 // Use the same satoshi sum before commission and lot rounding in preview

@@ -23,17 +23,15 @@ one row is logged without blocking the remaining rows.
 | Status | Healthcheck behavior |
 |---|---|
 | `FiatToCexInitiated`, `FiatToCexArrived` | No-op; bank-transfer progression is external. |
-| `CexTradeflowStarted` | After the recovery grace period, resume after a recorded spot fill or park an ambiguous fill for review. |
-| `HedgeFailedNeedsReview` | Re-query the hedge venue and advance only if the hedge is actually open. |
-| `CexTradeflowNeedsReview` | No-op; the row remains parked for an operator. |
+| `CexTradeflowStarted`, `CexTradeSuccessful` | After the recovery grace period, continue the purchase, hedge or transfer. |
+| `CexTradeflowNeedsReview`, `HedgeFailedNeedsReview` | No-op; the row remains parked for an operator. |
 | Hedgeless funding/refill states | No-op; owned by the refill worker. |
-| `CexTradeSuccessful` | After the grace period, retry the withdrawal through the idempotent tradeflow recovery path. |
 | CEX withdrawal states | No-op; owned by `dexrelay`. |
 | `DexPositionOpen` | Check venue-specific take/chat state. Bisq failures are reported as anomalies. |
-| `DexPositionTaken` | Check the venue and unwind the short on a funded sale. Inspect failures and disputes before closing. |
+| `DexPositionTaken` | Check the venue and unwind the short on a funded sale. Leave the short alone if the trade stopped. |
 | `DexFiatHasArrived` | Retry an outstanding unwind, monitor disputes and alert on a stalled release. The release worker owns payout. |
 | `DexPositionReleased` | Resolve any outstanding hedge before waiting for DEX settlement. A Bisq trade still needs a visible payout transaction and RoboSats needs status 14. |
-| `TransactionNeedsReview` with `refund_hedge` | Read the replacement order and live position. Leave the trade open for operator reconciliation. |
+| `TransactionNeedsReview` with `refund_hedge` | Continue the new hedge for returned BTC until it is open or given up. |
 
 ### Hedge lifecycle
 
@@ -43,8 +41,7 @@ directional and liquidation risk.
 
 After saving the take, the Bisq executor and DEX relay call `AfterTake` while
 holding the financial lock. The periodic worker resumes after a crash or
-timeout. On Bisq and RoboSats a failed or disputed sale stops the normal
-unwind. The worker checks for a refund and alerts the operator.
+timeout.
 
 Each reduce-only close has a durable client order ID. A working order blocks
 another close. A verified flat position retires the leg permanently, even
@@ -57,24 +54,18 @@ two explicit missing-order responses at least 15 seconds apart, and a live
 position matching the expected residual on both checks. Other venues and
 unresolved discrepancies require review. Alerts repeat every 15 minutes.
 
-### Returned BTC
+### Trades that the DEX ends early
 
-A cancellation alone cannot authorize a new short. Bisq requires a confirmed
-spend of the deposit to the taker payout address and a confirmed wallet
-balance covering the returned BTC. RoboSats requires LND to report
-`FAILED` for the exact previously locked escrow payment. Missing payment
-history is inconclusive.
+A DEX can cancel a trade or put it in dispute after the hedge was closed.
+[The rule](../../docs/exchange-rules.md#when-the-dex-ends-a-trade-early) is the
+same for every DEX, and `ended_sale.go` applies it. Each DEX only has a function
+that reads its trade: does it still run, why did it stop, and is there proof that
+the BTC came back.
 
-A replacement is limited to the original short on a pinned Binance Futures
-account. It requires sufficient returned BTC, a verified prior close, no
-pending close orders, no fiat or release evidence, a flat account, and fresh
-instrument and margin checks. The worker saves `refund_hedge` and enters
-`TransactionNeedsReview` before sending one order. Even a timeout or restart
-only triggers order and position lookups.
-
-Check the recorded client order ID, the live futures position and the returned
-BTC together before resolving the row. A verified replacement still requires
-operator action. An unresolved row blocks new trade admission.
+If the BTC is back and its hedge was closed, `TradeFlow.HedgeReturnedBTC` opens one
+new hedge with the same code as the first one. It saves `refund_hedge` and enters
+`TransactionNeedsReview` before it sends anything. The operator then sells the BTC
+and closes the short together. An unresolved row blocks new trades.
 
 ### Resolve a parked trade
 
@@ -85,12 +76,12 @@ ways out, all through `POST /api/transactions/{id}/resolve-review`:
   reads the live DEX trade first, so a payout that already went out is adopted
   and not sent again.
 - **Retry refill** hands a hedgeless pool refill back to the refill worker, also
-  while the DEX sale is still running. The worker already retries for an hour by
-  itself when nothing was bought. The exchange must confirm that the earlier
-  order bought nothing, or report a complete fill, which is then withdrawn. The
-  price limit stays the one approved for the trade. If the market has moved
-  above it, or a refill order was only partly filled, buy the rest by hand and
-  close the trade after the DEX sale ends.
+  while the DEX sale is still running. The worker already tries for an hour by
+  itself to buy everything. If the result of its last order is unknown, the
+  exchange must now report what it bought, or confirm that it does not exist. The
+  worker then buys what is still missing. The price limit stays the one approved
+  for the trade. If the market has moved above it, buy the rest by hand and close
+  the trade after the DEX sale ends.
 - **Close** ends the row after the operator settled it by hand, and frees its
   reservations. `VerifyHedgeFlat` must first prove that no hedge position or
   hedge order is left. A running Bisq or RoboSats worker or an unsettled
@@ -108,16 +99,17 @@ logic.
 
 `CexTradeflowStarted` and `CexTradeSuccessful` rows must be older than
 `TRADEFLOW_RECOVERY_GRACE` before recovery acts. This avoids racing a live
-request. The recovery methods add deeper venue checks and idempotency guards.
-`HedgeFailedNeedsReview` is already outside the live request and is checked
-without that grace period.
+request. A row whose last result is still unknown is checked again without that
+grace period.
 
-### Bisq fiat-sent escalation
+### Payment marked as sent, but no money seen
 
 For a Bisq row that remains in `DexPositionTaken`, healthcheck makes one
 `GetPosition` call per tick and checks both protocol failures and whether the
 buyer marked fiat payment as sent. `Trade.FiatSent()` recognizes the daemon's
 explicit payment-started boolean and compatible phase/state fallbacks.
+
+RoboSats reports the same with its order status. Both use the same alert.
 
 The escalation timer starts when this process first observes the fiat-sent
 signal. If the row is still pending after `BISQ_FIAT_ESCALATION_AFTER`, an
@@ -136,8 +128,7 @@ For Bisq rows in `DexPositionTaken` or `DexFiatHasArrived`, healthcheck reads
 the trade's `dispute_state` (exposed by
 `dexUnifiedApi/bisq-patches/trade-dispute-state.patch`; stock daemons do not
 send it) and `trade_period_state`. A dispute or an expired trade period
-flags the row for attention. A hedged sale in dispute follows the refund
-checks above. The release worker independently refuses disputed trades.
+flags the row for attention. The release worker independently refuses disputed trades.
 
 ### Stuck release
 
@@ -220,7 +211,7 @@ useful for a manual or test-triggered reconciliation pass.
 | `ENABLE_AUTOMATED_TRADEFLOW_WORKERS` | `false` | Starts healthcheck, DEX relay, and automated hedgeless workers when `true`. |
 | `HEALTHCHECK_INTERVAL` | `30s` | Poll interval for incomplete transactions. |
 | `TRADEFLOW_RECOVERY_GRACE` | `3m` | Minimum row age before interrupted live tradeflow recovery. |
-| `BISQ_FIAT_ESCALATION_AFTER` | `2h` | Time from first observed Bisq fiat-sent signal to a manual-verification alert. Set to `0` or a negative duration to disable. |
+| `BISQ_FIAT_ESCALATION_AFTER` | `2h` | Time from first observed Bisq or RoboSats fiat-sent signal to a manual-verification alert. Set to `0` or a negative duration to disable. |
 | `DEX_FIAT_ARRIVED_ALERT_AFTER` | `30m` | Time a row may stay in `DexFiatHasArrived` before a stuck-release alert. Set to `0` or a negative duration to disable. |
 
 Bisq alerts also require a configured, enabled Telegram anomaly notifier. If

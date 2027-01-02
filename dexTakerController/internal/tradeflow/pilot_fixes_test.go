@@ -2,12 +2,10 @@ package tradeflow
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 
 	"dexTakerController/internal/cexaccount"
-	"dexTakerController/internal/db"
 	"dexTakerController/internal/pretrade"
 )
 
@@ -45,54 +43,6 @@ func TestRunBidPreviewsSpotBeforeCreatingTransactionRow(t *testing.T) {
 	}
 	if len(store.rows) != 0 {
 		t.Fatalf("created %d transaction rows on pre-submission preview failure, want 0", len(store.rows))
-	}
-}
-
-type bisqHedgeQueryService struct {
-	*fakeService
-	status *cexaccount.HedgeOrderStatus
-}
-
-func (s *bisqHedgeQueryService) QueryHedgeOrder(_ context.Context, _, _, _ string) (*cexaccount.HedgeOrderStatus, error) {
-	return s.status, nil
-}
-
-func TestBisqOpenHedgeReconcileWaitsWhileWorkingAndParksOnDeadOrder(t *testing.T) {
-	base := happyFake()
-	svc := &bisqHedgeQueryService{
-		fakeService: base,
-		status: &cexaccount.HedgeOrderStatus{
-			Venue: "binance_futures", Instrument: "BTCUSDT",
-			OrderID: "H-1", ClientOrderID: "tf-42-h1",
-			Side: "short", Status: "partially_filled", FilledBTC: 0.005,
-		},
-	}
-	tf := New(svc, newFakeStore())
-	driver := &ProductionBisqStepDriver{TF: tf}
-	order := Order{
-		TransactionID:    42,
-		HedgeVenue:       "binance_futures",
-		HedgeInstrument:  "BTCUSDT",
-		HedgeSide:        "short",
-		HedgeNotionalBTC: 0.01,
-		Leverage:         5,
-	}
-	step, err := driver.openHedgeStep(order, bisqSpotReceipt{})
-	if err != nil {
-		t.Fatalf("openHedgeStep: %v", err)
-	}
-	action := db.BisqAction{Request: json.RawMessage(`{"instrument":"BTCUSDT"}`)}
-
-	// Working order returns ErrBisqWaiting instead of parking immediately.
-	if _, err := step.Reconcile(context.Background(), action); !errors.Is(err, ErrBisqWaiting) {
-		t.Fatalf("Reconcile(partially_filled) err = %v, want ErrBisqWaiting", err)
-	}
-
-	// Terminal dead order returns a real error so bisqexec parks it.
-	svc.status.Status = "rejected"
-	svc.status.FilledBTC = 0
-	if _, err := step.Reconcile(context.Background(), action); err == nil || errors.Is(err, ErrBisqWaiting) {
-		t.Fatalf("Reconcile(rejected) err = %v, want non-waiting fatal error", err)
 	}
 }
 

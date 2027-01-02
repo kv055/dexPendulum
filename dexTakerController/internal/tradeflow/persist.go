@@ -129,19 +129,6 @@ func mutateRow(store transactionStore, id uint, mutate func(*db.Transaction)) er
 	return store.UpdateTransaction(existing)
 }
 
-// Keep any exchange receipt for the operator, without promoting a provisional
-// amount to the trade's confirmed BTC balance.
-func parkUnconfirmedSpot(store transactionStore, id uint, spot *cexaccount.SpotOrderResult) error {
-	details, err := bundleCexDetails(spot, nil, nil)
-	if err != nil {
-		return err
-	}
-	return mutateRow(store, id, func(tx *db.Transaction) {
-		tx.CexTransactionDetails = details
-		tx.SetStatus(db.StatusCexTradeflowNeedsReview, "spot order has no confirmed final fill; reconcile before continuing")
-	})
-}
-
 // retireUnspentRow ends a trade whose spot buy provably bought nothing. Nothing
 // is owed or held, so it needs neither a review nor a settlement statement.
 func retireUnspentRow(store transactionStore, id uint, cause error) error {
@@ -151,36 +138,24 @@ func retireUnspentRow(store transactionStore, id uint, cause error) error {
 	})
 }
 
-// recordSpotBuy persists the spot fill immediately after it succeeds.
-func recordSpotBuy(store transactionStore, id uint, spot *cexaccount.SpotOrderResult, filledBTC float64) error {
+// applyPurchase records the BTC that was bought.
+func applyPurchase(tx *db.Transaction, meta *db.DexOfferMeta, spot *cexaccount.SpotOrderResult) error {
 	details, err := bundleCexDetails(spot, nil, nil)
 	if err != nil {
 		return err
 	}
-	return mutateRow(store, id, func(tx *db.Transaction) {
-		tx.CexTransactionDetails = details
-		tx.CexBitcoinAmount = filledBTC
-		tx.CexTransactionTimestamp = time.Now().UTC()
-		tx.CexTransactionFee = spot.FeeInCurrency(tx.FiatCurrency)
-	})
-}
-
-// recordHedge persists the hedge immediately after it opens, advancing the row to
-// StatusCexTradeSuccessful (spot + hedge done, withdrawal not yet sent).
-func recordHedge(store transactionStore, id uint, order Order, spot *cexaccount.SpotOrderResult, hedge *cexaccount.HedgeOpenResult) error {
-	return saveHedge(store, id, order, spot, hedge, db.StatusCexTradeSuccessful, "")
-}
-
-// recordReviewHedge keeps the open hedge on a trade whose spot fill cannot be
-// used. The review status stops recovery from continuing to the withdrawal.
-func recordReviewHedge(store transactionStore, id uint, order Order, spot *cexaccount.SpotOrderResult, hedge *cexaccount.HedgeOpenResult, reason string) error {
-	return saveHedge(store, id, order, spot, hedge, db.StatusCexTradeflowNeedsReview, reason)
-}
-
-func saveHedge(store transactionStore, id uint, order Order, spot *cexaccount.SpotOrderResult, hedge *cexaccount.HedgeOpenResult, status db.TransactionStatus, reason string) error {
-	if hedge == nil {
-		return fmt.Errorf("record hedge: no hedge result to persist")
+	tx.CexTransactionDetails = details
+	tx.CexBitcoinAmount = spot.Execution.FilledBTC
+	tx.CexTransactionTimestamp = time.Now().UTC()
+	if meta.PurchaseSentAt != nil {
+		tx.CexTransactionTimestamp = *meta.PurchaseSentAt
 	}
+	tx.CexTransactionFee = spot.FeeInCurrency(tx.FiatCurrency)
+	return nil
+}
+
+// applyHedge records the open hedge. Only StatusCexTradeSuccessful allows the transfer.
+func applyHedge(tx *db.Transaction, meta *db.DexOfferMeta, order Order, spot *cexaccount.SpotOrderResult, hedge *cexaccount.HedgeOpenResult, status db.TransactionStatus, reason string) error {
 	details, err := bundleCexDetails(spot, hedge, nil)
 	if err != nil {
 		return err
@@ -189,161 +164,43 @@ func saveHedge(store transactionStore, id uint, order Order, spot *cexaccount.Sp
 	if err != nil {
 		return fmt.Errorf("marshal hedge open details: %w", err)
 	}
-	return mutateRow(store, id, func(tx *db.Transaction) {
-		tx.SetStatus(status, reason)
-		tx.CexHedgingPosition = db.CexExchangeFromProvider(hedgeVenueToCex(order.HedgeVenue))
-		tx.CexTransactionDetails = details
-		tx.CexCounterPositionOpenDetails = hedgeOpen
-	})
+	if status == db.StatusCexTradeSuccessful && meta.Transfer == nil {
+		meta.Transfer = &db.TransferLog{}
+	}
+	tx.SetStatus(status, reason)
+	tx.CexHedgingPosition = db.CexExchangeFromProvider(hedgeVenueToCex(order.HedgeVenue))
+	tx.CexTransactionDetails = details
+	tx.CexCounterPositionOpenDetails = hedgeOpen
+	return nil
 }
 
-// recordHedgeAttempt durably logs one hedge placement attempt on the row BEFORE
-// the order is sent (or attaches the venue's order id to an already-logged
-// attempt when orderID is set). The log is what lets recovery reconcile by
-// order id; without it a timed-out placement is unattributable, so callers
-// must park the trade when this write fails.
-func recordHedgeAttempt(store transactionStore, id uint, attempt db.HedgeAttemptMeta) error {
-	if strings.TrimSpace(attempt.ClientOrderID) == "" {
-		return fmt.Errorf("record hedge attempt: client order id is required")
-	}
-	if strings.TrimSpace(attempt.At) == "" {
-		attempt.At = time.Now().UTC().Format(time.RFC3339)
-	}
-	tx, err := store.GetTransaction(id)
+// applyTransfer records the transfer as the last exchange step, so the worker of the
+// DEX can take over.
+func applyTransfer(tx *db.Transaction, meta *db.DexOfferMeta, order Order, receipts cexDetailsBundle, transfer *WithdrawalResult, target, settlement string) error {
+	details, err := bundleCexDetails(receipts.Spot, receipts.Hedge, transfer)
 	if err != nil {
 		return err
 	}
-	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
-	if err != nil {
-		return err
-	}
-	updated := false
-	for i := range meta.HedgeAttempts {
-		if strings.EqualFold(strings.TrimSpace(meta.HedgeAttempts[i].ClientOrderID), strings.TrimSpace(attempt.ClientOrderID)) {
-			if strings.TrimSpace(attempt.OrderID) != "" {
-				meta.HedgeAttempts[i].OrderID = strings.TrimSpace(attempt.OrderID)
-			}
-			if strings.TrimSpace(attempt.Venue) != "" {
-				meta.HedgeAttempts[i].Venue = strings.TrimSpace(attempt.Venue)
-			}
-			if strings.TrimSpace(attempt.Instrument) != "" {
-				meta.HedgeAttempts[i].Instrument = strings.TrimSpace(attempt.Instrument)
-			}
-			if attempt.Account != nil && attempt.Account.IsPinned() {
-				meta.HedgeAttempts[i].Account = attempt.Account
-			}
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		meta.HedgeAttempts = append(meta.HedgeAttempts, attempt)
-	}
-	tx.DexOfferCreation, err = db.MarshalDexOfferCreation(meta)
-	if err != nil {
-		return err
-	}
-	return store.UpdateTransaction(tx)
-}
-
-// hedgeAttempts loads the durable hedge attempt log from a row.
-func hedgeAttempts(tx *db.Transaction) []db.HedgeAttemptMeta {
-	if tx == nil {
-		return nil
-	}
-	meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation)
-	if err != nil {
-		return nil
-	}
-	return meta.HedgeAttempts
-}
-
-// markHedgeFailed records that the spot filled but the hedge could not be opened or
-// confirmed after retries — the account holds unhedged BTC and needs manual review.
-func markHedgeFailed(store transactionStore, id uint, spot *cexaccount.SpotOrderResult, cause error) error {
-	details, err := bundleCexDetails(spot, nil, nil)
-	if err != nil {
-		return err
-	}
-	return mutateRow(store, id, func(tx *db.Transaction) {
-		reason := "counter-hedge could not be opened or confirmed"
-		if cause != nil {
-			reason = cause.Error()
-		}
-		tx.SetStatus(db.StatusHedgeFailedNeedsReview, reason)
-		tx.CexTransactionDetails = details
-	})
-}
-
-// recordWithdrawal persists the withdrawal as the final tradeflow step, advancing
-// the row to StatusCexCryptoWithdrawalInitiated and writing offer linkage so the
-// downstream dexrelay worker can take over.
-func recordWithdrawal(store transactionStore, id uint, order Order, spot *cexaccount.SpotOrderResult, hedge *cexaccount.HedgeOpenResult, result *Result, target string, settlement string) error {
-	if result == nil || result.Withdrawal == nil {
-		return fmt.Errorf("withdrawal result is required")
-	}
-	offerID := strings.TrimSpace(order.OfferID)
-	dexSlug := strings.TrimSpace(order.Dex)
-
-	selectedOffer := order.SelectedOffer
-	if len(selectedOffer) == 0 {
-		selectedOffer, _ = json.Marshal(map[string]any{
-			"offer_id": offerID,
-			"exchange": dexSlug,
-		})
-	}
-	now := time.Now().UTC()
-	orderSnapshot, err := json.Marshal(order)
-	if err != nil {
+	if meta.TradeflowOrder, err = json.Marshal(order); err != nil {
 		return fmt.Errorf("marshal tradeflow order snapshot: %w", err)
 	}
-	addr := strings.TrimSpace(target)
-	if addr == "" {
-		addr = strings.TrimSpace(result.Withdrawal.WalletAddress)
+	now := time.Now().UTC()
+	meta.TradeflowAt = &now
+	meta.CexWithdrawal = &db.CexWithdrawalMeta{WithdrawalID: transfer.WithdrawalID, ClientRequestID: transfer.ClientRequestID, Provider: transfer.Provider}
+	if meta.BisqExecution == nil {
+		meta.BisqExecution = order.BisqPlan
 	}
-
-	details, err := bundleCexDetails(spot, hedge, result.Withdrawal)
-	if err != nil {
-		return err
+	if meta.BisqExecution != nil {
+		meta.BisqExecution.Stage = db.BisqStageFundingInitiated
 	}
-
-	return mutateRow(store, id, func(tx *db.Transaction) {
-		existingMeta, _ := db.ParseDexOfferCreation(tx.DexOfferCreation)
-		meta := db.DexOfferMeta{
-			SelectedOffer: selectedOffer,
-			ResolvedRoute: order.ResolvedRoute,
-			CexWithdrawal: &db.CexWithdrawalMeta{
-				WithdrawalID:    result.Withdrawal.WithdrawalID,
-				ClientRequestID: result.Withdrawal.ClientRequestID,
-				Provider:        result.Withdrawal.Provider,
-			},
-			TradeflowAt:    &now,
-			TradeflowOrder: orderSnapshot,
-			BisqExecution:  existingMeta.BisqExecution,
-			HedgeAttempts:  existingMeta.HedgeAttempts,
-		}
-		if meta.BisqExecution == nil {
-			meta.BisqExecution = order.BisqPlan
-		}
-		if meta.BisqExecution != nil {
-			meta.BisqExecution.Stage = db.BisqStageFundingInitiated
-		}
-		if settlement == "onchain_hub" || settlement == "onchain_swap" {
-			meta.LNDReceiveAddress = addr
-		}
-		dexOfferJSON, marshalErr := db.MarshalDexOfferCreation(meta)
-		if marshalErr != nil {
-			return
-		}
-		tx.SetStatus(db.StatusCexCryptoWithdrawalInitiated, "")
-		tx.CexTransactionDetails = details
-		tx.CexBitcoinAmount = result.Withdrawal.AmountBTC
-		tx.DexOfferCreation = dexOfferJSON
-		if tx.DexOfferID == "" {
-			tx.DexOfferID = offerID
-		}
-		applyWithdrawTarget(tx, &meta, addr, settlement)
-	})
+	tx.SetStatus(db.StatusCexCryptoWithdrawalInitiated, "")
+	tx.CexTransactionDetails = details
+	tx.CexBitcoinAmount = transfer.AmountBTC
+	if tx.DexOfferID == "" {
+		tx.DexOfferID = strings.TrimSpace(order.OfferID)
+	}
+	applyWithdrawTarget(tx, meta, target, settlement)
+	return nil
 }
 
 func hasFinancialReceipt(tx *db.Transaction) bool {
@@ -426,10 +283,10 @@ func replayResultFromRow(tx *db.Transaction) *Result {
 			}
 		}
 	}
-	if details := decodeRefillDetails(tx.BTCPoolRefillDetails); len(details.Attempts) > 0 {
+	if details, err := decodeRefillDetails(tx.BTCPoolRefillDetails); err == nil && len(details.Attempts) > 0 {
 		last := details.Attempts[len(details.Attempts)-1]
 		if res.SpotBuy == nil {
-			res.SpotBuy = last.Spot
+			res.SpotBuy = details.bought()
 		}
 		if res.Withdrawal == nil {
 			res.Withdrawal = last.Withdrawal

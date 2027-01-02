@@ -291,8 +291,17 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 		return complete()
 	}
 
-	if meta, err := db.ParseDexOfferCreation(tx.DexOfferCreation); err == nil && meta.RefundHedge != nil {
-		return nil // Healthcheck monitors the replacement hedge under operator review.
+	if tx.Status == db.StatusTransactionNeedsReview && db.HasRelayCompleted(tx.CexToDexWithdrawalTxDetails) && len(tx.DexFiatArrival) == 0 {
+		// RoboSats ended the trade, and the healthcheck handed it to the operator, who
+		// can close it only once this job has stopped.
+		if job.State == "needs_review" {
+			return nil
+		}
+		reason := "RoboSats ended the trade"
+		if tx.StatusReason != nil && *tx.StatusReason != "" {
+			reason = *tx.StatusReason
+		}
+		return repo.SetRoboSatsJob(ctx, tx.ID, "needs_review", reason)
 	}
 
 	var stepErr error
@@ -326,15 +335,28 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				parked = true
 				return nil
 			}
-			if job.State == "queued" {
-				// Only this first execution can prove a rejection preceded
-				// all external actions. Never infer absence on recovery.
-				abort := func(cause error) error {
-					parked = true
-					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					defer cancel()
-					return repo.AbortUnspentRoboSats(cleanup, tx.ID, cause.Error())
+			// abort needs proof that nothing was spent.
+			abort := func(cause error) error {
+				parked = true
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				return repo.AbortUnspentRoboSats(cleanup, tx.ID, cause.Error())
+			}
+			// stopped hands over a trade that the exchange steps saved for review.
+			// They already told the operator.
+			stopped := func() error {
+				row, err := tf.store.GetTransaction(tx.ID)
+				if err != nil {
+					return err
 				}
+				reason := "exchange step needs review"
+				if row.StatusReason != nil && *row.StatusReason != "" {
+					reason = *row.StatusReason
+				}
+				parked = true
+				return repo.SetRoboSatsJob(ctx, tx.ID, "needs_review", reason)
+			}
+			if job.State == "queued" {
 				q, loadErr := repo.LoadExecutionQuote(ctx, order.QuoteID)
 				if loadErr != nil {
 					return loadErr
@@ -363,6 +385,9 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 				}
 				if errors.Is(stepErr, errRoboQuoteExpired) || errors.Is(stepErr, errRoboPreparationUnspent) || (order.TradeMode != cexaccount.TradeModeHedgelessDoubleCollateral && errors.Is(stepErr, cexaccount.ErrNothingBought)) {
 					return abort(stepErr)
+				}
+				if _, stop := NeedsOperator(stepErr); stop {
+					return stopped()
 				}
 				if stepErr != nil {
 					fresh, err := tf.store.GetTransaction(tx.ID)
@@ -396,15 +421,16 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 					if errors.Is(stepErr, errRoboPreparedQuote) {
 						return park(stepErr.Error())
 					}
-				case db.StatusCexTradeflowStarted, db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview, db.StatusCexTradeSuccessful:
-					// A CEX call may have succeeded without a local receipt. Existing
-					// cross-venue recovery cannot prove absence of a delayed fill. Do not
-					// re-buy, re-hedge or re-withdraw automatically in this ambiguity.
-					reason := "CEX operation lacks a complete receipt; reconcile with exchange before resuming"
-					if tx.StatusReason != nil && strings.TrimSpace(*tx.StatusReason) != "" {
-						reason = *tx.StatusReason // Names the exposure left on the exchange.
+				case db.StatusCexTradeflowStarted, db.StatusCexTradeSuccessful:
+					stepErr = tf.resumeExchangeSteps(ctx, tx)
+					if errors.Is(stepErr, cexaccount.ErrNothingBought) {
+						return abort(stepErr)
 					}
-					return park(reason)
+					if _, stop := NeedsOperator(stepErr); stop {
+						return stopped()
+					}
+				case db.StatusCexTradeflowNeedsReview, db.StatusHedgeFailedNeedsReview:
+					return stopped()
 				case db.StatusCexCryptoWithdrawalInitiated, db.StatusCexCryptoWithdrawalArrived:
 					if tf.roboRelay == nil {
 						return fmt.Errorf("RoboSats relay unavailable")
@@ -460,23 +486,6 @@ func (tf *TradeFlow) runRoboSatsJob(ctx context.Context, repo roboJobStore, job 
 		if tf.roboChat != nil && ctx.Err() == nil {
 			if e = tf.roboChat(ctx, fresh); e != nil {
 				slog.Warn("RoboSats chat pending", "transaction_id", tx.ID, "err", e)
-			}
-		}
-		if fresh.TradeMode == cexaccount.TradeModeHedgelessDoubleCollateral &&
-			fresh.BTCPoolRefillStatus != refillRestored &&
-			fresh.BTCPoolRefillStatus != refillNeedsReview &&
-			ctx.Err() == nil {
-			if e = tf.withExecutionLock(ctx, func() error {
-				reloaded, getErr := tf.store.GetTransaction(tx.ID)
-				if getErr != nil {
-					return getErr
-				}
-				if reloaded.BTCPoolRefillStatus == refillRestored || reloaded.BTCPoolRefillStatus == refillNeedsReview {
-					return nil
-				}
-				return tf.advanceRefill(ctx, reloaded)
-			}); e != nil {
-				return e
 			}
 		}
 	}
@@ -568,13 +577,7 @@ func (tf *TradeFlow) resumeRoboSatsHedgeless(ctx context.Context, id uint, order
 	if err := recordHedgelessDEXTaken(tf.store, id, order, funding, taken.Execution); err != nil {
 		return nil, err
 	}
-	tx, err := tf.store.GetTransaction(id)
-	if err != nil {
-		return nil, err
-	}
-	if err := tf.advanceRefill(ctx, tx); err != nil {
-		return nil, err
-	}
+	tf.startRefill(ctx, id)
 	return &Result{TradeMode: order.TradeMode, TransactionID: id, DEXFunding: funding}, nil
 }
 
@@ -583,17 +586,8 @@ func isRoboOrder(order Order) bool {
 }
 
 func (tf *TradeFlow) completeRoboSats(ctx context.Context, tx *db.Transaction) error {
-	if tx.TradeMode == cexaccount.TradeModeHedgelessDoubleCollateral && tx.BTCPoolRefillStatus != refillRestored {
-		return tf.withExecutionLock(ctx, func() error {
-			fresh, err := tf.store.GetTransaction(tx.ID)
-			if err != nil {
-				return err
-			}
-			if fresh.BTCPoolRefillStatus == refillRestored {
-				return nil
-			}
-			return tf.advanceRefill(ctx, fresh)
-		})
+	if isHedgeless(tx) && tx.BTCPoolRefillStatus != refillRestored {
+		return nil // The refill worker is not done.
 	}
 	// Perform read-only Tor and LND checks outside LockExecution so slow onion
 	// round-trips never starve release, healthcheck, or wallet endpoints.

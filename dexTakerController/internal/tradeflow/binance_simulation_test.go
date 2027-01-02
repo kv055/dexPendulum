@@ -329,14 +329,14 @@ func TestBinanceSimulationBisq(t *testing.T) {
 					t.Fatalf("next %s: %v", kind, err)
 				}
 				receipt, err := step.Perform(ctx, kind)
-				if kind == bisqActionSpotBuy {
-					if lost != (err != nil) {
-						t.Fatalf("lost response=%t error=%v", lost, err)
-					}
-					receipt, err = step.Reconcile(ctx, db.BisqAction{Kind: kind, Request: step.Request})
-				}
 				if err != nil {
 					t.Fatalf("%s: %v", kind, err)
+				}
+				// A crash before the step was confirmed repeats the lookup, never the request.
+				if kind != bisqActionPreTradeCheck {
+					if receipt, err = step.Reconcile(ctx, db.BisqAction{Kind: kind, Request: step.Request}); err != nil {
+						t.Fatalf("%s again: %v", kind, err)
+					}
 				}
 				actions = append(actions, db.BisqAction{Kind: kind, Receipt: receipt, State: "confirmed"})
 			}

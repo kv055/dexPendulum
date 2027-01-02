@@ -18,7 +18,7 @@ terminal audit row and is complete because no funds were proven to have moved.
 | --- | --- |
 | `TransactionNeedsReview` | A legacy or otherwise unclassifiable row that needs operator reconciliation. |
 | `CexTradeflowStarted` | The hedgefull CEX flow has a durable intent row and may be resumed after the recovery grace period. |
-| `HedgeFailedNeedsReview` | The CEX trade succeeded, but hedge placement or confirmation is ambiguous. |
+| `HedgeFailedNeedsReview` | BTC was bought, but no hedge is confirmed. Final: the operator decides (see [the rules](../../exchange-rules.md)). |
 | `CexTradeflowNeedsReview` | A broader hedgefull recovery ambiguity that must be reconciled manually. |
 | `HedgelessTradeStarted` | The hedgeless BTC-pool reservation exists; no durable DEX funding receipt has been recorded yet. |
 | `HedgelessPreparationFailed` | Terminal pre-funding failure with no evidence that money moved. The pool reservation is restored and the row is complete. |

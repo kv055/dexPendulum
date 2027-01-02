@@ -301,14 +301,12 @@ func TestBisqPoolReservationReleaseAndDepositReturnSweepPostgres(t *testing.T) {
 	if err := repo.CompleteBisqAction(ctx, *lease, "take", json.RawMessage(`{"trade_id":"t-hl","fiat_amount":550}`)); err != nil {
 		t.Fatal(err)
 	}
-	// Post-take refill_pool must still be allowed after DeadlineAt expires.
+	// The deadline limits the take, so a taken offer still finishes after it. A run of
+	// an older version can also have a purchase in its log.
 	if err := database.Exec("UPDATE bisq_execution_runs SET deadline_at=clock_timestamp()-interval '1 minute' WHERE transaction_id=?", row.ID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if created, err := repo.BeginBisqAction(ctx, *lease, BisqAction{Kind: "refill_pool", ExternalKey: "refill-1", Request: json.RawMessage(`{}`)}); err != nil || !created {
-		t.Fatalf("post-take refill_pool blocked after deadline: created=%v err=%v", created, err)
-	}
-	if err := repo.CompleteBisqAction(ctx, *lease, "refill_pool", json.RawMessage(`{"status":"withdrawal_initiated"}`)); err != nil {
+	if err := database.Create(&BisqAction{TransactionID: row.ID, Kind: "refill_pool", ExternalKey: "refill-1", Request: json.RawMessage(`{}`), State: "intent"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.FinishBisqRun(ctx, *lease); err != nil {

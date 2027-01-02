@@ -9,8 +9,10 @@ import (
 
 var ErrBisqWaiting = errors.New("Bisq action is awaiting external confirmation")
 
-// BisqStep has no side effects until Perform. Reconcile must be read-only and
-// must never infer that an absent receipt authorizes a fresh financial request.
+// BisqStep has no side effects until Perform. Reconcile finds out what an earlier
+// Perform did. It must never infer that an absent receipt authorizes a fresh
+// financial request. Only the exchange steps may send again, because they save every
+// request before it leaves.
 type BisqStep struct {
 	Kind      string
 	Request   json.RawMessage

@@ -711,3 +711,64 @@ func TestHedgeCloseRequiresValidBinanceSnapshotBeforePersistingProof(t *testing.
 		t.Fatalf("valid empty response failed to settle: %v", err)
 	}
 }
+
+func TestPostTakeRetiresLiveFlatLegPermanently(t *testing.T) {
+	tx := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "t1"})
+	tx.Status = db.StatusDexPositionTaken
+	store := &fakeTransactionStore{transactions: []db.Transaction{*tx}}
+	closer := &fakeHedgeCloser{liveSeq: []*cexaccount.HedgeSnapshot{{Side: "flat"}, {Side: "short", SizeBTC: .01}}}
+	h := &HealthChecker{repo: store, hedge: closer, bisq: &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "t1"}}}
+	h.AfterTake(context.Background(), tx.ID)
+	if !hedgeCloseVerified(store.updated) {
+		t.Fatal("post-take did not persist flat proof")
+	}
+	tx = store.updated
+	proof := closeProof(t, tx)
+	if proof.Proof != "live_flat" || proof.ResidualBTC != 0 || proof.ClosedBTC != 0 {
+		t.Fatalf("incorrect live proof %+v", proof)
+	}
+	for _, residual := range []float64{0, .01} {
+		proof.ResidualBTC = residual // Includes a record written by the old worker.
+		tx.CexCounterPositionCloseDetails, _ = json.Marshal(proof)
+		if err := h.verify(context.Background(), tx); err != nil || len(closer.closes) != 0 || !hedgeCloseVerified(tx) {
+			t.Fatalf("retired leg consumed a later short: %v %+v", err, closer.closes)
+		}
+	}
+}
+
+func TestBisqReleaseBeforeFirstTickClosesWithoutWaitingForPayout(t *testing.T) {
+	tx := hedgeReleaseTx(t, db.DexBisq, map[string]any{"exchange": "bisq", "trade_id": "t1"})
+	closer := &fakeHedgeCloser{orders: map[string]*cexaccount.HedgeOrderStatus{"tf-42-c1": filledCloseOrder("CLOSE-42-c1", "tf-42-c1", .01)}, liveSeq: []*cexaccount.HedgeSnapshot{{Side: "short", SizeBTC: .01}, {Side: "flat"}}}
+	h := &HealthChecker{repo: &fakeTransactionStore{}, hedge: closer, bisq: &fakeBisqPositionSource{trade: &bisq.Trade{TradeID: "t1"}}}
+	if err := h.verify(context.Background(), tx); err != nil || !hedgeCloseVerified(tx) || tx.TransactionComplete || len(closer.closes) != 1 {
+		t.Fatalf("waiting for payout: err=%v closed=%v complete=%v", err, hedgeCloseVerified(tx), tx.TransactionComplete)
+	}
+}
+
+func TestNoBinanceRetryAfterWindowOrOnUnresolvedOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		age   time.Duration
+		state string
+		ack   string
+	}{
+		{"old", 24 * time.Hour, "", ""}, {"acknowledged", time.Minute, "", "12345"}, {"working", time.Hour, "open", "12345"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := hedgeReleaseTx(t, db.DexBisq, nil)
+			now := time.Now().UTC()
+			tx.DexOfferCreation, _ = db.MarshalDexOfferCreation(db.DexOfferMeta{HedgeCloseAttempts: []db.HedgeAttemptMeta{{Attempt: 1, ClientOrderID: "tf-42-c1", OrderID: tc.ack, Venue: "binance_futures", At: now.Add(-tc.age).Format(time.RFC3339)}}})
+			closer := &fakeHedgeCloser{live: &cexaccount.HedgeSnapshot{Side: "short", SizeBTC: .01}}
+			if tc.state != "" {
+				closer.orders = map[string]*cexaccount.HedgeOrderStatus{"tf-42-c1": {ClientOrderID: "tf-42-c1", OrderID: tc.ack, Status: tc.state}}
+			} else {
+				closer.orderErr = map[string]error{"tf-42-c1": cexaccount.ErrHedgeOrderNotFound}
+			}
+			reviews := &fakeReviewFlagger{}
+			h := &HealthChecker{repo: &fakeTransactionStore{}, hedge: closer, reviews: reviews, now: func() time.Time { return now }}
+			if closed, err := h.ensureHedgeClosed(context.Background(), tx); err != nil || closed || len(closer.closes) != 0 || len(reviews.calls) != 1 {
+				t.Fatalf("closed=%t err=%v closes=%d reviews=%d", closed, err, len(closer.closes), len(reviews.calls))
+			}
+		})
+	}
+}

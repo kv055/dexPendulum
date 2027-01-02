@@ -54,7 +54,6 @@ Fields:
 
 - `Login` `string`: Login is the login value for the trader.
 - `TradesCount` `int`: TradesCount is the count associated with the trader.
-- `Rating` `float64`: Rating is the rating value for the trader.
 - `VolumeTradedBTC` `string`: VolumeTradedBTC is a BTC-denominated volume traded btc value.
 - `OnlineStatus` `string`: OnlineStatus is the current status of the trader.
 - `LastOnlineAt` `string`: LastOnlineAt records the relevant time for the trader.

@@ -25,6 +25,8 @@ type SpotBudget struct {
 	MaxDebitFiat     float64
 	MaxCommissionBTC float64
 	MaxNetworkFeeBTC float64
+	// WithdrawBTC is what leaves the exchange in the end, if this order buys only a part.
+	WithdrawBTC float64
 }
 
 // Params is the complete input to a pre-trade policy evaluation. MarketSide is

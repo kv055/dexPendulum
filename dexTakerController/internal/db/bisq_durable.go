@@ -227,26 +227,16 @@ func (r *TransactionRepository) BeginBisqAction(ctx context.Context, l BisqLease
 			return ErrBisqConflict
 		}
 		var allowed bool
-		if action.Kind == "refill_pool" {
-			// Post-take hedgeless pool refill runs after the offer-take deadline
-			// only when the Bisq take itself is already confirmed.
-			var taken int64
-			if err := tx.Model(&BisqAction{}).Where("transaction_id=? AND kind='take' AND state='confirmed'", l.TransactionID).Count(&taken).Error; err != nil {
+		if err := tx.Raw("SELECT ?::timestamptz > clock_timestamp()", run.DeadlineAt).Scan(&allowed).Error; err != nil {
+			return err
+		}
+		if !allowed && action.Kind == "open_hedge" {
+			// Protects BTC that was already bought, so it may start late.
+			var bought int64
+			if err := tx.Model(&BisqAction{}).Where("transaction_id=? AND kind='spot_buy' AND state='confirmed'", l.TransactionID).Count(&bought).Error; err != nil {
 				return err
 			}
-			allowed = taken == 1
-		} else {
-			if err := tx.Raw("SELECT ?::timestamptz > clock_timestamp()", run.DeadlineAt).Scan(&allowed).Error; err != nil {
-				return err
-			}
-			if !allowed && action.Kind == "open_hedge" {
-				// Protects BTC that was already bought, so it may start late.
-				var bought int64
-				if err := tx.Model(&BisqAction{}).Where("transaction_id=? AND kind='spot_buy' AND state='confirmed'", l.TransactionID).Count(&bought).Error; err != nil {
-					return err
-				}
-				allowed = bought == 1
-			}
+			allowed = bought == 1
 		}
 		if !allowed {
 			return ErrBisqExpired

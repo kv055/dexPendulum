@@ -54,7 +54,7 @@ var (
 	TradeflowRecoveries = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "dex_tradeflow_recoveries_total",
-			Help: "Tradeflow recovery resumptions by path (tradeflow_started/hedge/withdrawal) and result.",
+			Help: "Tradeflow recovery resumptions by path (exchange: from purchase to transfer) and result.",
 		},
 		[]string{"path", "result"},
 	)

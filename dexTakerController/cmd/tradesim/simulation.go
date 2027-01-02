@@ -287,6 +287,7 @@ func (s *simulation) wire(repo *db.TransactionRepository) {
 	s.relay = dexrelay.NewSimulationWorker(repo, v)
 	s.release = dexrelease.NewWorker(repo, v)
 	s.health = healthcheck.NewSimulationChecker(repo, s.flow, v)
+	s.flow.WithSaleCheck(s.health.SaleProblem)
 	s.relay.OnTaken = s.health.AfterTake
 	s.controller = api.NewServer("", repo).
 		WithTradeFlow(s.flow).
