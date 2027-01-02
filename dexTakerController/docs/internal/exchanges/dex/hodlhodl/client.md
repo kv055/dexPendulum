@@ -123,14 +123,22 @@ methods (bank accounts, etc.) that can be used when accepting offers.
 
 Signature: `func (c *Client) GetMyPaymentMethodInstructions(ctx context.Context) ([]PaymentMethodInstruction, error)`
 
-### `(*Client).TakeOffer`
+### `(*Client).CreateContractForOffer`
 
-TakeOffer accepts an offer by ID with a fiat amount and returns the escrow
-bitcoin address to deposit BTC into. It fetches the offer version, looks up
-the first payment method instruction from your account, creates the contract,
-and polls until HodlHodl provisions the escrow address.
+CreateContractForOffer checks the live offer and the chosen payment instruction
+and creates the contract. It neither confirms the contract nor waits for the
+buyer. The caller saves the contract first; `dexaccount.Taker.ResolveDeposit` then
+confirms it once, asks HodlHodl at most once a minute and returns the escrow
+address when the buyer has confirmed too. After 10 minutes it returns an error, so
+that the trade is parked and the operator is told.
 
-Signature: `func (c *Client) TakeOffer(ctx context.Context, offerID string, fiatAmount string) (escrowAddress string, contract *Contract, err error)`
+Signature: `func (c *Client) CreateContractForOffer(ctx context.Context, offerID, fiatAmount, instructionID string) (*Contract, error)`
+
+### `ErrUnavailable`
+
+Marks a request without a usable answer: a lost connection, a rate limit (HTTP
+429), a server error or a page that is not JSON. Only then may a lookup be
+repeated. Any other error, such as a different contract ID, is final.
 
 ### `(*Client).IsOfferLive`
 

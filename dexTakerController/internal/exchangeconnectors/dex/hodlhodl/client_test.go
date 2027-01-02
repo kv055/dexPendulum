@@ -2,7 +2,11 @@ package hodlhodl
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -295,7 +299,7 @@ func TestCreateContract(t *testing.T) {
 	}
 }
 
-func TestTakeOffer(t *testing.T) {
+func TestCreateContractForOffer(t *testing.T) {
 	mux := http.NewServeMux()
 	// Offer detail endpoint.
 	offerBody, _ := json.Marshal(map[string]any{
@@ -340,22 +344,14 @@ func TestTakeOffer(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(contractBody)
 	})
-	// GetContract poll endpoint (escrow address already present so no polling needed).
-	mux.HandleFunc("/api/v1/contracts/ct1", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(contractBody)
-	})
 
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	c := NewClient(srv.URL, "test-key")
 
-	escrowAddr, contract, err := c.TakeOffer(context.Background(), "o1", "1000", "pmi-42")
+	contract, err := c.CreateContractForOffer(context.Background(), "o1", "1000", "pmi-42")
 	if err != nil {
-		t.Fatalf("TakeOffer: %v", err)
-	}
-	if escrowAddr != "2N7e9vRXjiy1UyUcpZjjKbhQP7iEC2QB31t" {
-		t.Errorf("got escrow address=%q, want 2N7e9vRXjiy1UyUcpZjjKbhQP7iEC2QB31t", escrowAddr)
+		t.Fatalf("CreateContractForOffer: %v", err)
 	}
 	if contract.ID != "ct1" {
 		t.Errorf("got contract ID=%q, want ct1", contract.ID)
@@ -371,7 +367,7 @@ func TestTakeOffer(t *testing.T) {
 	}
 }
 
-func TestTakeOfferRejectsUnsafeInstruction(t *testing.T) {
+func TestCreateContractForOfferRejectsUnsafeInstruction(t *testing.T) {
 	var posted bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/offers/o1", func(w http.ResponseWriter, r *http.Request) {
@@ -390,8 +386,8 @@ func TestTakeOfferRejectsUnsafeInstruction(t *testing.T) {
 	c := NewClient(srv.URL, "test-key")
 
 	for name, id := range map[string]string{"empty": "", "missing": "pmi-gone", "wrong method": "pmi-sepa"} {
-		if _, _, err := c.TakeOffer(context.Background(), "o1", "1000", id); err == nil {
-			t.Errorf("%s instruction: TakeOffer succeeded, want error", name)
+		if _, err := c.CreateContractForOffer(context.Background(), "o1", "1000", id); err == nil {
+			t.Errorf("%s instruction: contract created, want error", name)
 		}
 	}
 	if posted {
@@ -441,5 +437,90 @@ func TestCreatePaymentMethodInstruction(t *testing.T) {
 	body := got["payment_method_instruction"]
 	if body["payment_method_id"] != float64(52) || body["name"] != "Payouts" || body["details"] != "Revolut @me" {
 		t.Fatalf("posted %+v", body)
+	}
+}
+
+// Live offers carry the trader's rating as text or null. Decoding it as a number
+// once made every HodlHodl offer unreadable, so no offer could be taken.
+func TestGetOfferReadsLiveTraderShape(t *testing.T) {
+	for _, rating := range []string{`"0.93"`, `null`, `1.0`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"status":"success","offer":{"id":"o1","version":"4ueq","side":"buy","title":null,"description":null,
+				"currency_code":"GBP","price":"29394.14","min_amount":"12.00","max_amount":"64.00",
+				"payment_methods":[{"id":"52","type":"Online payment system","name":"Revolut"}],
+				"trader":{"login":"x","rating":`+rating+`,"trades_count":20,"average_payment_time_minutes":33,"average_release_time_minutes":null}}}`)
+		}))
+		offer, err := NewClient(srv.URL, "").GetOffer(t.Context(), "o1")
+		srv.Close()
+		if err != nil || offer.Version != "4ueq" || offer.Price != "29394.14" || offer.Trader.TradesCount != 20 {
+			t.Fatalf("rating %s: offer=%+v err=%v", rating, offer, err)
+		}
+	}
+}
+
+// HodlHodl checks a signature against the API key that sends the request. After a
+// key change both must be the new key, or releases fail until a restart.
+func TestSignedRequestsUseTheCurrentKey(t *testing.T) {
+	signed := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			return
+		}
+		var body struct{ Nonce, HMAC string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mac := hmac.New(sha256.New, []byte("new-signature"))
+		_, _ = mac.Write([]byte("new-key:" + body.Nonce))
+		if r.Header.Get("Authorization") != "Bearer new-key" || body.HMAC != hex.EncodeToString(mac.Sum(nil)) {
+			t.Errorf("%s: authorization=%q hmac=%q do not both use the new key", r.URL.Path, r.Header.Get("Authorization"), body.HMAC)
+		}
+		signed++
+		_, _ = io.WriteString(w, `{"status":"success","contract":{"id":"c1"}}`)
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "old-key").WithSignatureKey("old-signature").WithCredentialLoader(
+		func(context.Context) (string, string, error) { return "new-key", "new-signature", nil })
+	if _, err := c.ConfirmContract(t.Context(), "c1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SubmitReleaseTransaction(t.Context(), "c1", "00"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.VerifySignatureKey(t.Context(), "new-signature"); err != nil {
+		t.Fatal(err)
+	}
+	if signed != 3 {
+		t.Fatalf("signed requests = %d, want 3", signed)
+	}
+}
+
+// Only answers that say nothing about the contract may be asked for again.
+func TestErrUnavailableMarksOnlyUnansweredRequests(t *testing.T) {
+	status, body := 0, ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	c := NewClient(srv.URL, "key")
+	for _, tc := range []struct {
+		status      int
+		body        string
+		unavailable bool
+	}{
+		{429, `{"status":"error","error_code":"rate_limit_exceeded"}`, true},
+		{503, `{"status":"error","error_code":"not_available"}`, true},
+		{200, `<html>maintenance</html>`, true},
+		{200, `{"status":"success","contract":{"id":"another"}}`, false},
+		{200, `{"status":"error","error_code":"x"}`, false},
+		{401, ``, false},
+		{404, `{"status":"error","error_code":"not_found"}`, false},
+	} {
+		status, body = tc.status, tc.body
+		if _, err := c.GetContract(t.Context(), "c1"); err == nil || errors.Is(err, ErrUnavailable) != tc.unavailable {
+			t.Errorf("HTTP %d %s: err=%v, want unavailable=%v", tc.status, tc.body, err, tc.unavailable)
+		}
+	}
+	srv.Close()
+	if _, err := c.GetContract(t.Context(), "c1"); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("no connection: err=%v, want ErrUnavailable", err)
 	}
 }

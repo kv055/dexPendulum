@@ -61,14 +61,14 @@ type Offer struct {
 	PaymentMethods []json.RawMessage `json:"payment_methods"`
 }
 
-// Trader is the nested trader info inside an Offer.
+// Trader is the nested trader info inside an Offer. HodlHodl also sends a rating,
+// as text or null. Nothing here needs it, so it is not decoded: a field of the
+// wrong type would make every offer unreadable.
 type Trader struct {
 	// Login is the login value for the trader.
 	Login string `json:"login"`
 	// TradesCount is the count associated with the trader.
 	TradesCount int `json:"trades_count"`
-	// Rating is the rating value for the trader.
-	Rating float64 `json:"rating"`
 	// VolumeTradedBTC is a BTC-denominated volume traded btc value.
 	VolumeTradedBTC string `json:"volume_traded_btc"`
 	// OnlineStatus is the current status of the trader.
@@ -123,7 +123,10 @@ type Contract struct {
 		Index uint32 `json:"index"`
 		// WitnessScript is the hex P2WSH multisig redeem/witness script of the escrow
 		// output, needed for the BIP143 sighash. HodlHodl leaves it null at first.
-		WitnessScript        string `json:"witness_script"`
+		WitnessScript string `json:"witness_script"`
+		// YouConfirmed reports that our own confirmation was recorded. The contract
+		// stays pending until the buyer has confirmed too.
+		YouConfirmed         bool   `json:"you_confirmed"`
 		AmountDeposited      string `json:"amount_deposited"`
 		AmountReleased       string `json:"amount_released"`
 		DepositTransactionID string `json:"deposit_transaction_id"`

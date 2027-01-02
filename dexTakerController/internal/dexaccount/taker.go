@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"commons/peach"
@@ -25,7 +26,14 @@ import (
 const (
 	depositPollInterval = 3 * time.Second
 	depositPollTimeout  = 2 * time.Minute
-	defaultSatPerVbyte  = 2
+
+	// DepositRecheckInterval is how long to wait after ErrDepositPending. HodlHodl
+	// asks for one contract lookup every 1-3 minutes and limits faster callers.
+	DepositRecheckInterval = time.Minute
+	// hodlConfirmWindow is how long the buyer may take to confirm a new contract.
+	// The sale price is fixed by then, so the trade must not wait forever.
+	hodlConfirmWindow  = 10 * time.Minute
+	defaultSatPerVbyte = 2
 )
 
 // LNDRelay sends on-chain BTC, pays a lightning invoice, and reads the confirmed
@@ -50,6 +58,9 @@ type Taker struct {
 	peachPayout     PeachPayoutInfoLoader
 	peachReturnAddr PeachReturnAddressFunc
 	hhEscrow        HodlHodlEscrowConfig
+
+	hodlReadMu sync.Mutex
+	hodlReads  map[string]time.Time // last deposit lookup per HodlHodl contract
 }
 
 type MostroTaker interface {
@@ -279,9 +290,10 @@ func (t *Taker) ResolveDeposit(ctx context.Context, exchange string, execution m
 	return "", "", fmt.Errorf("dexaccount: deposit destination not available for %s after %s", exchange, depositPollTimeout)
 }
 
-// ErrDepositPending indicates a venue contract exists (e.g. HodlHodl pending
-// maker payment password) and its deposit address is not provisioned yet;
-// callers should retry on a future pass instead of parking the trade.
+// ErrDepositPending indicates a venue contract exists (e.g. a HodlHodl contract
+// the buyer has not confirmed) and may not be funded yet; callers should ask
+// again after DepositRecheckInterval instead of parking the trade. The venue
+// returns a different error once waiting no longer makes sense.
 var ErrDepositPending = errors.New("dexaccount: deposit destination pending venue provisioning")
 
 // Seller-side trades may improve in price. Never increase a signed-off
@@ -302,7 +314,7 @@ func validateHodlContract(in OfferInput, contract *hodlhodl.Contract) error {
 		(contract.Status != hodlhodl.ContractPending && contract.Status != hodlhodl.ContractDepositing) ||
 		btcErr != nil || fiatErr != nil || !(btc > 0 && fiat > 0 && in.FiatAmount > 0 && in.BTCAmount > 0) || math.IsInf(fiat, 0) || math.IsInf(btc, 0) ||
 		math.Abs(fiat-in.FiatAmount) > 1e-9 || math.Abs(btc*1e8-float64(volume)) > 1e-6 || !validHodlVolume(volume, BTCToSats(in.BTCAmount)) {
-		return fmt.Errorf("hodlhodl: contract %s does not match the confirmed sale. Check the contract before funding", contract.ID)
+		return fmt.Errorf("hodlhodl: contract %s (status %s) does not match the confirmed sale. Check the contract before funding", contract.ID, contract.Status)
 	}
 	return nil
 }
@@ -315,19 +327,31 @@ func (t *Taker) pollHodlHodlDeposit(ctx context.Context, execution map[string]an
 	if contractID == "" {
 		return "", "", fmt.Errorf("hodlhodl: contract_id missing from execution")
 	}
-	contract, err := t.hodlhodl.GetContract(ctx, contractID)
-	if err != nil {
-		return "", "", fmt.Errorf("hodlhodl: get contract %s: %w", contractID, err)
-	}
-	if contract == nil {
-		return "", "", fmt.Errorf("hodlhodl: contract %s not found", contractID)
-	}
 	var in OfferInput
 	raw, err := json.Marshal(execution["hodl_sale"])
 	if err != nil || json.Unmarshal(raw, &in) != nil || in.OfferID == "" || in.OfferID != StringField(execution, "offer_id") {
 		return "", "", fmt.Errorf("hodlhodl: missing approved sale")
 	}
-	contract, err = t.fundableHodlContract(ctx, in, contractID, contract)
+	if !t.hodlReadDue(contractID) {
+		return "", "", ErrDepositPending
+	}
+	contract, err := t.hodlhodl.GetContract(ctx, contractID)
+	switch {
+	case errors.Is(err, hodlhodl.ErrUnavailable):
+		log.Printf("hodlhodl: contract %s: %v; asking again later", contractID, err)
+		err = ErrDepositPending
+	case err != nil:
+		err = fmt.Errorf("hodlhodl: get contract %s: %w", contractID, err)
+	default:
+		contract, err = t.fundableHodlContract(ctx, in, contractID, contract)
+	}
+	if errors.Is(err, ErrDepositPending) {
+		// Without a readable start the wait would have no end, so stop then too.
+		takenAt, timeErr := time.Parse(time.RFC3339, StringField(execution, "taken_at"))
+		if timeErr != nil || time.Since(takenAt) >= hodlConfirmWindow {
+			return "", "", fmt.Errorf("hodlhodl: contract %s was not ready for the deposit within %s, usually because the buyer did not confirm it. Nothing was deposited. Cancel the contract on HodlHodl or finish it there", contractID, hodlConfirmWindow)
+		}
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -343,6 +367,22 @@ func (t *Taker) pollHodlHodlDeposit(ctx context.Context, execution map[string]an
 	return contract.Escrow.Address, "", nil
 }
 
+// hodlReadDue reports whether a contract may be looked up again, and if so counts
+// the lookup. It leaves some slack, so that a caller who waits exactly
+// DepositRecheckInterval is never turned away.
+func (t *Taker) hodlReadDue(contractID string) bool {
+	t.hodlReadMu.Lock()
+	defer t.hodlReadMu.Unlock()
+	if time.Since(t.hodlReads[contractID]) < DepositRecheckInterval-5*time.Second {
+		return false
+	}
+	if t.hodlReads == nil {
+		t.hodlReads = map[string]time.Time{}
+	}
+	t.hodlReads[contractID] = time.Now()
+	return true
+}
+
 // Never derive a payment from an unconfirmed or changed contract.
 func (t *Taker) fundableHodlContract(ctx context.Context, in OfferInput, id string, c *hodlhodl.Contract) (*hodlhodl.Contract, error) {
 	if err := validateHodlContract(in, c); err != nil {
@@ -354,13 +394,22 @@ func (t *Taker) fundableHodlContract(ctx context.Context, in OfferInput, id stri
 	if strings.TrimSpace(c.Escrow.Address) == "" {
 		return nil, ErrDepositPending
 	}
-	if c.Status == hodlhodl.ContractPending {
+	// Both sides confirm. After ours the contract stays pending until the buyer
+	// has confirmed too, which can take minutes. Never confirm a second time.
+	if c.Status == hodlhodl.ContractPending && !c.Escrow.YouConfirmed {
 		confirmed, err := t.hodlhodl.ConfirmContract(ctx, id)
 		if err != nil {
 			// A lost response can hide a successful confirmation. Read
 			// the original contract once and never trust the pending address.
 			current, lookupErr := t.hodlhodl.GetContract(ctx, id)
-			if lookupErr != nil || current == nil || current.Status != hodlhodl.ContractDepositing {
+			if errors.Is(lookupErr, hodlhodl.ErrUnavailable) {
+				return nil, ErrDepositPending
+			}
+			if lookupErr != nil {
+				return nil, fmt.Errorf("hodlhodl: confirm contract %s: %w; lookup: %w", id, err, lookupErr)
+			}
+			recorded := current.Status != hodlhodl.ContractPending || current.Escrow.YouConfirmed
+			if !recorded && !errors.Is(err, hodlhodl.ErrUnavailable) {
 				return nil, fmt.Errorf("hodlhodl: confirm contract %s: %w", id, err)
 			}
 			confirmed = current
@@ -440,32 +489,22 @@ func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, e
 		}
 	}
 	fiatStr := strconv.FormatFloat(fiatAmount, 'f', 2, 64)
-	escrowAddress, contract, err := t.hodlhodl.TakeOffer(ctx, offerID, fiatStr, mapping.HodlHodlInstructionID)
+	contract, err := t.hodlhodl.CreateContractForOffer(ctx, offerID, fiatStr, mapping.HodlHodlInstructionID)
 	if err != nil {
 		return nil, err
 	}
 	if err := validateHodlContract(in, contract); err != nil {
 		return nil, err
 	}
-	if escrowAddress != "" {
-		fundable, err := t.fundableHodlContract(ctx, in, contract.ID, contract)
-		switch {
-		case errors.Is(err, ErrDepositPending):
-			// The contract exists. Record it without an address, so that
-			// ResolveDeposit asks again instead of losing track of it.
-			escrowAddress = ""
-		case err != nil:
-			return nil, err
-		default:
-			contract, escrowAddress = fundable, fundable.Escrow.Address
-		}
-	}
+	// Return the contract unconfirmed and without a deposit address. The caller
+	// saves it first; ResolveDeposit then confirms it and waits for the buyer. A
+	// failure in between can no longer lose track of the contract.
 	exec := map[string]any{
 		"exchange":                      "hodlhodl",
 		"contract_id":                   contract.ID,
 		"offer_id":                      offerID,
 		"fiat_amount":                   fiatStr,
-		"escrow_address":                escrowAddress,
+		"taken_at":                      time.Now().UTC().Format(time.RFC3339),
 		"payment_method_instruction_id": mapping.HodlHodlInstructionID,
 		"hodl_sale":                     OfferInput{OfferID: offerID, BTCAmount: in.BTCAmount, FiatAmount: in.FiatAmount, FiatCurrency: in.FiatCurrency},
 		"status":                        string(contract.Status),
@@ -476,10 +515,7 @@ func (t *Taker) takeHodlHodl(ctx context.Context, in OfferInput) (*TakeResult, e
 	if vol, err := strconv.ParseFloat(contract.Volume, 64); err == nil && vol > 0 {
 		exec["volume_sat"] = BTCToSats(vol)
 	}
-	return &TakeResult{
-		Execution:      exec,
-		DepositAddress: escrowAddress,
-	}, nil
+	return &TakeResult{Execution: exec}, nil
 }
 
 func (t *Taker) takeBisq2(ctx context.Context, in OfferInput) (*TakeResult, error) {
