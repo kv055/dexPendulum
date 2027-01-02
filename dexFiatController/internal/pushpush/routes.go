@@ -20,7 +20,23 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		mux.HandleFunc("/{path...}", s.handleCapture)
 		return
 	}
-	publicapi.RegisterLegacyStrictHandler(legacyMux, mux)
+	publicapi.RegisterLegacyStrictHandler(legacyMux, rawNotifyMux{ServeMux: mux, notify: s.handleNotify})
+}
+
+// rawNotifyMux serves POST /notify straight from handleNotify, skipping the
+// generated JSON binding. Phones paste bank text into the JSON template without
+// escaping it, so a line break or quote makes the body invalid JSON; the binding
+// answered 400 and the payment was never seen. handleNotify copes with that.
+type rawNotifyMux struct {
+	*http.ServeMux
+	notify http.HandlerFunc
+}
+
+func (m rawNotifyMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
+	if pattern == "POST /notify" {
+		handler = m.notify
+	}
+	m.ServeMux.HandleFunc(pattern, handler)
 }
 
 // registerLegacyRoutes preserves response behavior while the generated strict

@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"commons/peach"
+	"dexTakerController/internal/releaseerr"
+
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcutil"
@@ -32,7 +34,7 @@ type fakePeachPayoutLoader struct {
 	info *peach.AccountPayoutInfo
 }
 
-func (f fakePeachPayoutLoader) GetPeachAccountPayoutInfo(context.Context, string) (*peach.AccountPayoutInfo, error) {
+func (f fakePeachPayoutLoader) GetPeachAccountPayoutInfo(context.Context, string, string) (*peach.AccountPayoutInfo, error) {
 	return f.info, nil
 }
 
@@ -42,6 +44,19 @@ type fakeRawTxFetcher struct {
 
 func (f fakeRawTxFetcher) FetchTransactionHex(_ context.Context, txid string) (string, error) {
 	return f.hexByTxID[txid], nil
+}
+
+// fakePeachNonceGuard counts successful claims.
+type fakePeachNonceGuard struct {
+	err    error
+	claims int
+}
+
+func (g *fakePeachNonceGuard) ClaimNonceSession(peach.NonceSession) error {
+	if g.err == nil {
+		g.claims++
+	}
+	return g.err
 }
 
 func testPeachIdentity(t *testing.T, mnemonic string) *peach.Identity {
@@ -260,7 +275,8 @@ func TestPeachTakeReleaseChatAndCounterpartyLifecycle(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := peach.NewClient(seller, peach.ClientConfig{BaseURL: srv.URL, HTTPClient: srv.Client()})
+	guard := &fakePeachNonceGuard{}
+	client := peach.NewClient(seller, peach.ClientConfig{BaseURL: srv.URL, HTTPClient: srv.Client(), NonceGuard: guard})
 
 	// 1. Take Peach Buy Offer (instant trade -> Escrow V4 P2TR deposit address).
 	taker := NewTaker(nil, nil, nil, nil, nil).
@@ -343,7 +359,8 @@ func TestPeachTakeReleaseChatAndCounterpartyLifecycle(t *testing.T) {
 	releaser := NewReleaser(nil, nil, nil, nil, HodlHodlEscrowConfig{}).
 		WithPeach(client).
 		WithRawTxFetcher(fakeRawTxFetcher{hexByTxID: map[string]string{funding.TxIDs[0]: fundingTxHex}})
-	if _, err := releaser.Release(context.Background(), ReleaseInput{Exchange: "peachbitcoin", ContractID: contractID}); !errors.Is(err, ErrPeachAwaitingBuyerPaymentMade) {
+	in := ReleaseInput{Exchange: "peachbitcoin", ContractID: contractID, Execution: restored}
+	if _, err := releaser.Release(context.Background(), in); !errors.Is(err, ErrPeachAwaitingBuyerPaymentMade) {
 		t.Fatalf("expected ErrPeachAwaitingBuyerPaymentMade before buyer signs, got %v", err)
 	}
 
@@ -362,10 +379,43 @@ func TestPeachTakeReleaseChatAndCounterpartyLifecycle(t *testing.T) {
 		SellerSecretNonceSealed:         contract.ReleaseTransaction,
 	}
 
+	// A contract that no longer matches the approved, funded sale needs an operator.
+	unchanged := *contract
+	for name, change := range map[string]func(){
+		"escrow":   func() { contract.Escrow = "elsewhere" },
+		"amount":   func() { contract.Amount++ },
+		"price":    func() { contract.Price = 50 },
+		"currency": func() { contract.Currency = "CHF" },
+		"method":   func() { contract.PaymentMethod = "other" },
+		"buyer":    func() { contract.Buyer.ID = "someone else" },
+	} {
+		change()
+		_, err := releaser.Release(context.Background(), in)
+		*contract = unchanged
+		if !errors.Is(err, releaseerr.Refused) || !errors.Is(err, releaseerr.NotSent) {
+			t.Fatalf("changed %s: err=%v, want Refused", name, err)
+		}
+	}
+	if _, err := releaser.Release(context.Background(), ReleaseInput{Exchange: "peachbitcoin", ContractID: contractID}); !errors.Is(err, releaseerr.Refused) {
+		t.Fatalf("no record of the sale: err=%v, want Refused", err)
+	}
+	// Without a claim nothing may be signed, but the next attempt can succeed.
+	guard.err = peach.ErrNonceClaimUnavailable
+	if _, err := releaser.Release(context.Background(), in); !errors.Is(err, releaseerr.NotSent) || errors.Is(err, releaseerr.Refused) {
+		t.Fatalf("nonce store down: err=%v, want NotSent without a refusal", err)
+	}
+	guard.err = nil
+	if confirmedPartial != "" || guard.claims != 0 {
+		t.Fatalf("confirmed %q with %d claims before the release was allowed", confirmedPartial, guard.claims)
+	}
+
 	// 5. Releaser signs seller MuSig2 partial sig and submits ConfirmPaymentSeller!
-	relRes, err := releaser.Release(context.Background(), ReleaseInput{Exchange: "peachbitcoin", ContractID: contractID})
+	relRes, err := releaser.Release(context.Background(), in)
 	if err != nil {
 		t.Fatalf("Release(peachbitcoin): %v", err)
+	}
+	if guard.claims != 1 {
+		t.Fatalf("nonce claims = %d, want 1", guard.claims)
 	}
 	if relRes.ReleaseTxID != "deadbeefrelease123" || len(confirmedPartial) != 64 {
 		t.Fatalf("release result = %+v, partialSigLen=%d", relRes, len(confirmedPartial))

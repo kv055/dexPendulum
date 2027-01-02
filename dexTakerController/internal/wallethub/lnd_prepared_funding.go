@@ -6,37 +6,28 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
+	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 )
 
-type FundingLease struct {
-	ID       string `json:"id"`
-	Outpoint struct {
-		TxID      string `json:"txid_str"`
-		TxIDBytes string `json:"txid_bytes,omitempty"`
-		Index     uint32 `json:"output_index"`
-	} `json:"outpoint"`
-	Expiration string `json:"expiration"`
-}
+// FundingLease reserves one wallet input for a prepared transaction.
+type FundingLease = walletrpc.UtxoLease
 
 // PreparedFunding is a signed, not broadcast transaction. Persist it durably
 // before PublishPreparedFunding. Never recreate it after an ambiguous publish.
 type PreparedFunding struct {
-	TxID       string         `json:"txid"`
-	RawTx      string         `json:"raw_tx"`
-	Address    string         `json:"address"`
-	AmountSats uint64         `json:"amount_sats"`
-	FeeSats    uint64         `json:"fee_sats"`
-	Leases     []FundingLease `json:"leases"`
+	TxID       string
+	RawTx      string // base64
+	Address    string
+	AmountSats uint64
+	FeeSats    uint64
+	Leases     []*FundingLease
 }
 
 // PrepareFunding uses WalletKit available in our pinned LND 0.18.4. In
@@ -46,23 +37,20 @@ func (c *Client) PrepareFunding(ctx context.Context, address string, amount, max
 	if amount == 0 || amount > 21_000_000*100_000_000 || maxFee == 0 || maxFee > 21_000_000*100_000_000 || satPerVByte == 0 || !time.Now().Before(deadline) {
 		return nil, errors.New("invalid funding amount, fee cap, or deadline")
 	}
-	a, err := btcutil.DecodeAddress(address, &chaincfg.MainNetParams)
-	if err != nil || !a.IsForNet(&chaincfg.MainNetParams) {
-		return nil, errors.New("invalid mainnet funding address")
+	a, err := btcutil.DecodeAddress(address, c.chain)
+	if err != nil || !a.IsForNet(c.chain) {
+		return nil, fmt.Errorf("invalid %s funding address", c.chain.Name)
 	}
 	script, err := txscript.PayToAddrScript(a)
 	if err != nil {
 		return nil, err
 	}
-	var funded struct {
-		PSBT   string         `json:"funded_psbt"`
-		Change int            `json:"change_output_index"`
-		Leases []FundingLease `json:"locked_utxos"`
-	}
-	err = c.post(ctx, "/v2/wallet/psbt/fund", map[string]any{
-		"raw":           map[string]any{"outputs": map[string]string{address: strconv.FormatUint(amount, 10)}},
-		"sat_per_vbyte": strconv.FormatUint(satPerVByte, 10), "min_confs": 1, "spend_unconfirmed": false,
-	}, &funded)
+	funded, err := c.wallet.FundPsbt(ctx, &walletrpc.FundPsbtRequest{
+		Template:         &walletrpc.FundPsbtRequest_Raw{Raw: &walletrpc.TxTemplate{Outputs: map[string]uint64{address: amount}}},
+		Fees:             &walletrpc.FundPsbtRequest_SatPerVbyte{SatPerVbyte: satPerVByte},
+		MinConfs:         1,
+		SpendUnconfirmed: false,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -70,40 +58,33 @@ func (c *Client) PrepareFunding(ctx context.Context, address string, amount, max
 		if err == nil {
 			return
 		}
-		c.ReleasePreparedFunding(ctx, PreparedFunding{Leases: funded.Leases})
+		c.ReleasePreparedFunding(ctx, PreparedFunding{Leases: funded.LockedUtxos})
 	}()
-	packet, err := psbt.NewFromRawBytes(bytes.NewBufferString(funded.PSBT), true)
+	packet, err := psbt.NewFromRawBytes(bytes.NewReader(funded.FundedPsbt), false)
 	if err != nil {
 		return nil, fmt.Errorf("funded PSBT: %w", err)
 	}
-	fee, err := validateFundedPSBT(packet, script, amount, maxFee, funded.Change)
+	fee, err := validateFundedPSBT(packet, script, amount, maxFee, int(funded.ChangeOutputIndex))
 	if err != nil {
 		return nil, err
 	}
-	if len(funded.Leases) != len(packet.UnsignedTx.TxIn) {
+	if len(funded.LockedUtxos) != len(packet.UnsignedTx.TxIn) {
 		return nil, errors.New("funding inputs are not all leased")
 	}
-	for _, lease := range funded.Leases {
-		expires, parseErr := strconv.ParseInt(lease.Expiration, 10, 64)
-		if parseErr != nil || expires <= deadline.Unix() {
+	for _, lease := range funded.LockedUtxos {
+		if int64(lease.Expiration) <= deadline.Unix() {
 			return nil, errors.New("funding input lease does not cover execution deadline")
 		}
 	}
 	if !time.Now().Before(deadline) {
 		return nil, errors.New("funding deadline expired before signing")
 	}
-	var finalized struct {
-		RawTx string `json:"raw_final_tx"`
-	}
-	if err := c.post(ctx, "/v2/wallet/psbt/finalize", map[string]string{"funded_psbt": funded.PSBT}, &finalized); err != nil {
-		return nil, err
-	}
-	raw, err := base64.StdEncoding.DecodeString(finalized.RawTx)
+	finalized, err := c.wallet.FinalizePsbt(ctx, &walletrpc.FinalizePsbtRequest{FundedPsbt: funded.FundedPsbt})
 	if err != nil {
 		return nil, err
 	}
 	var signed wire.MsgTx
-	reader := bytes.NewReader(raw)
+	reader := bytes.NewReader(finalized.RawFinalTx)
 	if err := signed.Deserialize(reader); err != nil {
 		return nil, err
 	}
@@ -127,7 +108,7 @@ func (c *Client) PrepareFunding(ctx context.Context, address string, amount, max
 	if !bytes.Equal(actual.Bytes(), expected.Bytes()) {
 		return nil, errors.New("finalization changed the checked transaction")
 	}
-	return &PreparedFunding{TxID: signed.TxHash().String(), RawTx: finalized.RawTx, Address: address, AmountSats: amount, FeeSats: fee, Leases: funded.Leases}, nil
+	return &PreparedFunding{TxID: signed.TxHash().String(), RawTx: base64.StdEncoding.EncodeToString(finalized.RawFinalTx), Address: address, AmountSats: amount, FeeSats: fee, Leases: funded.LockedUtxos}, nil
 }
 
 // ReleasePreparedFunding unlocks the inputs of a discarded, unpublished transaction.
@@ -136,9 +117,8 @@ func (c *Client) ReleasePreparedFunding(ctx context.Context, p PreparedFunding) 
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	for _, lease := range p.Leases {
-		var reply struct{}
 		// Only release this preparation's leases, never another action's.
-		_ = c.post(cleanup, "/v2/wallet/utxos/release", map[string]any{"id": lease.ID, "outpoint": lease.Outpoint}, &reply)
+		_, _ = c.wallet.ReleaseOutput(cleanup, &walletrpc.ReleaseOutputRequest{Id: lease.Id, Outpoint: lease.Outpoint})
 	}
 }
 
@@ -209,10 +189,8 @@ func (c *Client) PublishPreparedFundingWithLabel(ctx context.Context, p Prepared
 	if label == "" {
 		label = "bisq-funding"
 	}
-	var reply struct {
-		PublishError string `json:"publish_error"`
-	}
-	if err := c.post(ctx, "/v2/wallet/tx", map[string]string{"tx_hex": p.RawTx, "label": label}, &reply); err != nil {
+	reply, err := c.wallet.PublishTransaction(ctx, &walletrpc.Transaction{TxHex: raw, Label: label})
+	if err != nil {
 		return err
 	}
 	if reply.PublishError != "" {
@@ -223,10 +201,8 @@ func (c *Client) PublishPreparedFundingWithLabel(ctx context.Context, p Prepared
 
 // PreparedFundingPublished only queries the saved hash; it never sends coins.
 func (c *Client) PreparedFundingPublished(ctx context.Context, p PreparedFunding) (bool, error) {
-	var reply struct {
-		TxHash string `json:"tx_hash"`
-	}
-	if err := c.get(ctx, "/v2/wallet/tx?txid="+url.QueryEscape(p.TxID), &reply); err != nil {
+	reply, err := c.wallet.GetTransaction(ctx, &walletrpc.GetTransactionRequest{Txid: p.TxID})
+	if err != nil {
 		return false, err
 	}
 	if reply.TxHash != p.TxID {

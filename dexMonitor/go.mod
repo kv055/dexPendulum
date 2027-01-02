@@ -1,12 +1,13 @@
 module dexmonitor
 
-go 1.27.4
+go 1.27.5
 
 require (
 	commons v0.0.0
 	github.com/cenkalti/backoff/v5 v5.0.3
 	github.com/coder/websocket v1.8.17
 	github.com/getkin/kin-openapi v0.154.0
+	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/oapi-codegen/runtime v1.10.0
 	golang.org/x/crypto v0.62.0

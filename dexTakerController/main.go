@@ -55,6 +55,7 @@ import (
 	"commons/telegram"
 	"commons/tracing"
 	boltzlib "github.com/BoltzExchange/boltz-client/v2/pkg/boltz"
+	"github.com/cenkalti/backoff/v5"
 
 	"gorm.io/gorm"
 )
@@ -331,8 +332,9 @@ func main() {
 	if mostroManager != nil {
 		mostroTaker = mostroManager
 	}
-	dexTaker := dexaccount.NewTaker(repo, bq, hh, rs, mostroTaker).WithBisq2(b2)
-	peachCache := newPeachClientCache(repo, peachBaseURL, peachNetwork, peachMnemonic)
+	hhEscrow := dexaccount.HodlHodlEscrowConfig{EncryptedSeed: hhEscrowSeed, PaymentPassword: hhEscrowPaymentPassword}
+	dexTaker := dexaccount.NewTaker(repo, bq, hh, rs, mostroTaker).WithBisq2(b2).WithHodlHodlEscrow(hhEscrow)
+	peachCache := newPeachClientCache(repo, db.NewPeachNonceGuard(database), peachBaseURL, peachNetwork, peachMnemonic)
 	peachFactory := peachCache.Client
 	var liveLNDClient atomic.Pointer[lnd.Client]
 	peachReturnAddrFn := func(addrCtx context.Context) (string, error) {
@@ -407,10 +409,7 @@ func main() {
 	})
 	// dexReleaser performs Stage-6 BTC release; dexReleaseWorker drains the webhook-fed
 	// queue and runs the (idempotent) releases in the background.
-	dexReleaser := dexaccount.NewReleaser(repo, bq, hh, robosatsCoord, dexaccount.HodlHodlEscrowConfig{
-		EncryptedSeed:   hhEscrowSeed,
-		PaymentPassword: hhEscrowPaymentPassword,
-	})
+	dexReleaser := dexaccount.NewReleaser(repo, bq, hh, robosatsCoord, hhEscrow)
 	dexReleaser.WithMostro(mostroManager).WithBisq2(b2).WithPeachFactory(peachFactory).WithRawTxFetcher(btc)
 	if mostroManager != nil {
 		dexPaymentResolver.WithMostro(mostroManager)
@@ -542,8 +541,8 @@ func main() {
 					PaymentTag: acct.PaymentTag,
 				}, nil
 			},
-			BankFn: func(ctx context.Context, accountID int64) (*cexaccount.BankAccountSnapshot, error) {
-				row, err := repo.GetBankAccountForAccount(ctx, accountID)
+			BankFn: func(ctx context.Context, accountID int64, currency string) (*cexaccount.BankAccountSnapshot, error) {
+				row, err := repo.GetBankAccountForAccount(ctx, accountID, currency)
 				if err != nil || row == nil {
 					return nil, err
 				}
@@ -849,7 +848,7 @@ func main() {
 			cfg.ChannelBackupRestore, cfg.ChannelBackupRestoreCount = loadLNDChannelBackupRestoreInfo(reqCtx, repo, int64(lndAccount.ID))
 		}
 		cfg.CoreReadyURL = envOr("LND_BITCOIND_READY_URL", "")
-		// Persist any newly generated aezeed into Postgres BEFORE /v1/initwallet
+		// Persist any newly generated aezeed into Postgres BEFORE InitWallet
 		// creates wallet.db on disk.
 		cfg.PersistGeneratedSeed = func(seedCtx context.Context, mnemonic string) error {
 			if err := repo.EnsureLNDSeed(seedCtx, int64(lndAccount.ID), mnemonic); err != nil {
@@ -862,6 +861,13 @@ func main() {
 		primaryAddress, lndClient, err := ensurePrimaryDepositAddress(
 			reqCtx, repo, lndHost, lndTLSCertPath, lndMacaroonPath, password, cfg,
 		)
+		// A failed attempt is retried with a new client, so drop this connection.
+		installed := false
+		defer func() {
+			if !installed {
+				_ = lndClient.Close()
+			}
+		}()
 		if err != nil {
 			return api.LNDInitResult{}, err
 		}
@@ -878,6 +884,7 @@ func main() {
 			return api.LNDInitResult{}, fmt.Errorf("persist LND channel backup: %w", err)
 		}
 
+		installed = true
 		apiServer.WithLNDWallet(lndClient).WithLNDChannelBackupHook(func(hookCtx context.Context) {
 			if err := lndClient.ExportChannelBackup(hookCtx); err != nil {
 				log.Printf("warning: post-channel-change SCB export failed: %v", err)
@@ -906,14 +913,7 @@ func main() {
 			if err != nil {
 				return 0, err
 			}
-			if bal == nil {
-				return 0, fmt.Errorf("empty LND on-chain balance response")
-			}
-			sats, err := bal.SpendableConfirmedSat()
-			if err != nil {
-				return 0, fmt.Errorf("parse LND confirmed balance: %w", err)
-			}
-			return float64(sats) / 1e8, nil
+			return float64(lnd.SpendableConfirmedSat(bal)) / 1e8, nil
 		}))
 		preTradeChecker.SetLightningBalance(pretrade.LightningBalanceSourceFuncs{
 			OutboundFn: func(ctx context.Context) (float64, error) {
@@ -1014,8 +1014,8 @@ func main() {
 				if !status.LSPHealthy {
 					return fmt.Errorf("registered LSP channel unavailable: %s", status.Reason)
 				}
-				if status.LSPInboundSat < quote.LightningOutputSat {
-					return fmt.Errorf("registered LSP inbound liquidity changed: available %d sats, required %d sats", status.LSPInboundSat, quote.LightningOutputSat)
+				if err := status.CheckSwapLiquidity(quote.LightningOutputSat); err != nil {
+					return err
 				}
 				if err := quote.Validate(time.Now(), cfg.MaxSwapFeeSat, cfg.MaxSwapFeePPM); err != nil {
 					return err
@@ -1024,7 +1024,7 @@ func main() {
 				if balanceErr != nil {
 					return balanceErr
 				}
-				if confirmedSat := int64(balanceBTC * 1e8); confirmedSat < quote.LockupAmountSat+quote.FundingTxFeeSat {
+				if confirmedSat := dexaccount.BTCToSats(balanceBTC); confirmedSat < quote.LockupAmountSat+quote.FundingTxFeeSat {
 					return fmt.Errorf("confirmed LND on-chain balance changed: available %d sats, required %d sats", confirmedSat, quote.LockupAmountSat+quote.FundingTxFeeSat)
 				}
 				return nil
@@ -1172,13 +1172,6 @@ func waitForWorkers(wg *sync.WaitGroup, timeout time.Duration) {
 // here (not in metrics) because metrics must not import wallethub — wallethub pulls in
 // the CEX connectors, which already record into metrics.
 func lndStatsFetcher(client *lnd.Client) takermetrics.LNDStatsFunc {
-	parseSat := func(raw string) float64 {
-		v, err := strconv.ParseFloat(raw, 64)
-		if err != nil {
-			return 0
-		}
-		return v
-	}
 	return func(ctx context.Context) takermetrics.LNDStats {
 		var s takermetrics.LNDStats
 		if err := client.HealthCheck(ctx); err != nil {
@@ -1199,13 +1192,13 @@ func lndStatsFetcher(client *lnd.Client) takermetrics.LNDStatsFunc {
 				}
 			}
 		}
-		if bal, err := client.OnChainBalance(ctx); err == nil && bal != nil {
-			s.ConfirmedSat = parseSat(bal.ConfirmedBalance)
-			s.UnconfirmedSat = parseSat(bal.UnconfirmedBalance)
+		if bal, err := client.OnChainBalance(ctx); err == nil {
+			s.ConfirmedSat = float64(bal.ConfirmedBalance)
+			s.UnconfirmedSat = float64(bal.UnconfirmedBalance)
 		}
-		if bal, err := client.ChannelBalance(ctx); err == nil && bal != nil {
-			s.LocalSat = parseSat(bal.LocalBalance.Sat)
-			s.RemoteSat = parseSat(bal.RemoteBalance.Sat)
+		if bal, err := client.ChannelBalance(ctx); err == nil {
+			s.LocalSat = float64(bal.GetLocalBalance().GetSat())
+			s.RemoteSat = float64(bal.GetRemoteBalance().GetSat())
 		}
 		return s
 	}
@@ -1257,34 +1250,33 @@ func firstNonEmpty(values ...string) string {
 // turning them into controller restart loops. Local configuration/auth failures
 // are still returned immediately because waiting cannot repair them.
 func connectDatabaseWithRetry(ctx context.Context, databaseURL string, state *api.StartupState) (*gorm.DB, error) {
-	delay := time.Second
-	for {
+	return retryUntilReady(ctx, "database unavailable", time.Second, func() (*gorm.DB, error) {
 		database, err := db.InitDB(databaseURL)
 		if err == nil {
-			state.SetDatabaseReady(true, "database_ready", nil)
+			// Publish readiness only after the repository and services are installed.
+			state.SetDatabaseReady(false, "configuring_services", nil)
 			log.Println("database dependency is ready")
 			return database, nil
 		}
 		if nonRetryableDatabaseError(err) {
 			state.SetDatabaseReady(false, "database_configuration_error", err)
-			return nil, err
+			return nil, backoff.Permanent(err)
 		}
 		state.SetDatabaseReady(false, "waiting_for_database", err)
-		log.Printf("database unavailable: %v; retrying in %s", err, delay)
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
-		if delay < 30*time.Second {
-			delay *= 2
-			if delay > 30*time.Second {
-				delay = 30 * time.Second
-			}
-		}
-	}
+		return nil, err
+	})
+}
+
+// retryUntilReady repeats op until it succeeds, returns a backoff.Permanent
+// error or ctx ends. The wait doubles from initial up to 30 seconds.
+func retryUntilReady[T any](ctx context.Context, failure string, initial time.Duration, op backoff.Operation[T]) (T, error) {
+	return backoff.Retry(ctx, op,
+		backoff.WithBackOff(&backoff.ExponentialBackOff{InitialInterval: initial, Multiplier: 2, MaxInterval: 30 * time.Second}),
+		backoff.WithMaxElapsedTime(0),
+		backoff.WithNotify(func(err error, wait time.Duration) {
+			log.Printf("%s: %v; retrying in %s", failure, err, wait)
+		}),
+	)
 }
 
 func nonRetryableDatabaseError(err error) bool {
@@ -1299,35 +1291,21 @@ func nonRetryableDatabaseError(err error) bool {
 // backoff; permanent misconfigurations stop the loop and surface through the
 // startup state until the operator fixes them.
 func retryLNDInitialization(ctx context.Context, server *api.Server, state *api.StartupState) {
-	delay := time.Second
-	for {
+	_, _ = retryUntilReady(ctx, "LND wallet bootstrap failed", time.Second, func() (struct{}, error) {
 		state.SetLNDReady(false, "lnd_bootstrap", nil)
 		result, err := server.InitializeLND(ctx)
 		if err == nil {
 			log.Printf("LND wallet bootstrap complete (primary address %s)", result.PrimaryAddress)
-			return
+			return struct{}{}, nil
 		}
 		if isPermanentLNDInitError(err) {
 			state.SetLNDReady(false, "lnd_bootstrap_failed", err)
 			log.Printf("LND wallet bootstrap stopped: %s (fix the configuration and restart)", describePermanentLNDInitError(err))
-			return
+			return struct{}{}, backoff.Permanent(err)
 		}
 		state.SetLNDReady(false, "waiting_for_lnd", err)
-		log.Printf("LND wallet bootstrap failed: %v; retrying in %s", err, delay)
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-		if delay < 30*time.Second {
-			delay *= 2
-			if delay > 30*time.Second {
-				delay = 30 * time.Second
-			}
-		}
-	}
+		return struct{}{}, err
+	})
 }
 
 // resolveDatabaseURL picks the Postgres connection string.
@@ -1402,6 +1380,7 @@ type peachCredRepo interface {
 
 type peachClientCache struct {
 	repo        peachCredRepo
+	nonceGuard  peach.NonceUseGuard
 	baseURL     string
 	network     string
 	envMnemonic string
@@ -1411,9 +1390,10 @@ type peachClientCache struct {
 	client      *peach.Client
 }
 
-func newPeachClientCache(repo peachCredRepo, baseURL, network, envMnemonic string) *peachClientCache {
+func newPeachClientCache(repo peachCredRepo, nonceGuard peach.NonceUseGuard, baseURL, network, envMnemonic string) *peachClientCache {
 	return &peachClientCache{
 		repo:        repo,
+		nonceGuard:  nonceGuard,
 		baseURL:     strings.TrimSpace(baseURL),
 		network:     strings.TrimSpace(network),
 		envMnemonic: strings.TrimSpace(envMnemonic),
@@ -1464,7 +1444,7 @@ func (p *peachClientCache) Client(ctx context.Context) (*peach.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("initialize Peach identity: %w", err)
 	}
-	p.client = peach.NewClient(id, peach.ClientConfig{BaseURL: p.baseURL})
+	p.client = peach.NewClient(id, peach.ClientConfig{BaseURL: p.baseURL, NonceGuard: p.nonceGuard})
 	p.fingerprint = fp
 	return p.client, nil
 }
@@ -1642,31 +1622,25 @@ func startBisqWalletDecryption(ctx context.Context, startWorker func(func()), pa
 		return
 	}
 	startWorker(func() {
-		const attempts = 60
-		const interval = 15 * time.Second
-		for i := 1; ; i++ {
+		removed, err := backoff.Retry(ctx, func() (bool, error) {
 			removed, err := remove(ctx, password)
-			switch {
-			case err == nil && removed:
-				log.Printf("bisq wallet: removed wallet encryption at operator request")
-				return
-			case err == nil:
-				log.Printf("bisq wallet: verified unencrypted")
-				return
-			case strings.Contains(err.Error(), "wallet is not yet available") || strings.Contains(err.Error(), "not yet initialized"):
-				if i == attempts {
-					log.Printf("warning: bisq wallet encryption check gave up after %d attempts: daemon wallet never became available", attempts)
-					return
-				}
-			default:
-				log.Printf("warning: requested Bisq wallet encryption removal failed: %v", err)
-				return
+			if err != nil && !strings.Contains(err.Error(), "wallet is not yet available") && !strings.Contains(err.Error(), "not yet initialized") {
+				err = backoff.Permanent(err)
 			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(interval):
-			}
+			return removed, err
+		},
+			backoff.WithBackOff(backoff.NewConstantBackOff(15*time.Second)),
+			backoff.WithMaxTries(60),
+			backoff.WithMaxElapsedTime(0),
+		)
+		switch {
+		case ctx.Err() != nil:
+		case err != nil:
+			log.Printf("warning: requested Bisq wallet encryption removal failed: %v", err)
+		case removed:
+			log.Printf("bisq wallet: removed wallet encryption at operator request")
+		default:
+			log.Printf("bisq wallet: verified unencrypted")
 		}
 	})
 }

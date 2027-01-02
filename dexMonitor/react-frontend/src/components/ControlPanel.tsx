@@ -1,4 +1,5 @@
-import { useState, useRef, useEffect, useMemo, type ReactNode, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, type ReactNode } from 'react';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { useFilters } from '../hooks/useFilters';
 import { useLiveFiatRawPremiumCounts } from '../hooks/useLiveOffers';
 import type { Offer, PremiumFilterMode, TradeMode } from '../types';
@@ -23,32 +24,7 @@ import {
 
 const labelCls = 'text-[0.65rem] font-semibold uppercase tracking-wide text-muted';
 const controlCls = 'w-full rounded border border-border bg-bg/60 px-2 py-1.5 text-[0.75rem] font-medium text-text outline-none transition-colors hover:border-accent/50 focus:border-accent';
-const menuCls = 'absolute left-0 top-full z-50 mt-1 w-full min-w-44 overflow-hidden rounded-md border border-border bg-surface shadow-lg';
-
-function menuItemCls(active: boolean, disabled = false): string {
-  const base = 'flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs transition-colors';
-  if (disabled) return `${base} cursor-not-allowed text-muted/45`;
-  return `${base} ${active ? 'bg-accent/15 text-accent hover:bg-accent/20' : 'text-text hover:bg-bg'}`;
-}
-
-/** Closes a popover on outside click or Escape. */
-function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, close: () => void) {
-  useEffect(() => {
-    if (!open) return;
-    const onMouseDown = (event: MouseEvent) => {
-      if (ref.current && !ref.current.contains(event.target as Node)) close();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') close();
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onMouseDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [ref, open, close]);
-}
+const menuItemCls = 'flex w-full cursor-default select-none items-center gap-2 px-2.5 py-1.5 text-left text-xs text-text outline-none transition-colors data-highlighted:bg-bg data-disabled:cursor-not-allowed data-disabled:text-muted/45 data-[state=checked]:bg-accent/15 data-[state=checked]:text-accent data-[state=checked]:data-highlighted:bg-accent/20';
 
 export function FilterLabel({ children, title }: { children: ReactNode; title?: string }) {
   return <span className={labelCls} title={title}>{children}</span>;
@@ -69,6 +45,40 @@ export interface FilterSelectOption {
   countTestId?: string;
 }
 
+/** A labelled filter button that opens a menu. */
+function FilterMenu({ label, description, value, minWidth = 'min-w-44', children }: {
+  label: string;
+  description: string;
+  value: string;
+  minWidth?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-1">
+      <FilterLabel>{label}</FilterLabel>
+      <DropdownMenu.Root modal={false}>
+        <DropdownMenu.Trigger title={description} className={`${controlCls} flex items-center gap-1.5 text-left`}>
+          <span className="truncate">{value}</span>
+          <span className="ml-auto text-[0.65rem] text-muted">▾</span>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            align="start"
+            sideOffset={4}
+            className={`z-50 w-(--radix-dropdown-menu-trigger-width) ${minWidth} overflow-hidden rounded-md border border-border bg-surface shadow-lg`}
+          >
+            {children}
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+    </div>
+  );
+}
+
+function CheckMark() {
+  return <span aria-hidden="true" className="w-3 text-center"><DropdownMenu.ItemIndicator>✓</DropdownMenu.ItemIndicator></span>;
+}
+
 export function FilterSelect({
   label,
   description,
@@ -82,68 +92,40 @@ export function FilterSelect({
   selected: string;
   onChange: (value: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  const close = useMemo(() => () => setOpen(false), []);
-  useDismiss(ref, open, close);
   const activeOption = options.find(option => option.value === selected) ?? options[0];
 
   return (
-    <div ref={ref} className="relative flex flex-col gap-1">
-      <FilterLabel>{label}</FilterLabel>
-      <button
-        type="button"
-        title={description}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => setOpen(value => !value)}
-        className={`${controlCls} flex items-center gap-1.5 text-left`}
-      >
-        <span className="truncate">{activeOption?.label ?? selected}</span>
-        <span className="ml-auto text-[0.65rem] text-muted">▾</span>
-      </button>
-      {open && (
-        <div className={menuCls} role="menu">
-          {options.map(option => {
-            const active = option.value === selected;
-            return (
-              <button
-                key={option.value}
-                type="button"
-                role="menuitemradio"
-                aria-checked={active}
-                aria-label={option.label}
-                disabled={option.disabled}
-                title={option.title}
-                className={`${menuItemCls(active, option.disabled)} ${option.separated ? 'border-t border-border/60' : ''}`}
-                onClick={() => {
-                  if (option.disabled) return;
-                  onChange(option.value);
-                  setOpen(false);
-                }}
+    <FilterMenu label={label} description={description} value={activeOption?.label ?? selected}>
+      <DropdownMenu.RadioGroup value={selected} onValueChange={onChange}>
+        {options.map(option => (
+          <DropdownMenu.RadioItem
+            key={option.value}
+            value={option.value}
+            aria-label={option.label}
+            disabled={option.disabled}
+            title={option.title}
+            className={`${menuItemCls} ${option.separated ? 'border-t border-border/60' : ''}`}
+          >
+            <CheckMark />
+            <span className="min-w-0 flex-1 truncate">{option.label}</span>
+            {option.count != null && (
+              <span
+                data-testid={option.countTestId}
+                aria-hidden="true"
+                title={option.countTitle}
+                className={`rounded-full border px-1.5 py-0.5 text-[0.62rem] font-semibold tabular-nums mono-nums ${
+                  option.count > 0
+                    ? 'border-accent/40 bg-accent/10 text-accent'
+                    : 'border-border bg-bg/40 text-muted'
+                }`}
               >
-                <span aria-hidden="true" className="w-3 text-center">{active ? '✓' : ''}</span>
-                <span className="min-w-0 flex-1 truncate">{option.label}</span>
-                {option.count != null && (
-                  <span
-                    data-testid={option.countTestId}
-                    aria-hidden="true"
-                    title={option.countTitle}
-                    className={`rounded-full border px-1.5 py-0.5 text-[0.62rem] font-semibold tabular-nums mono-nums ${
-                      option.count > 0
-                        ? 'border-accent/40 bg-accent/10 text-accent'
-                        : 'border-border bg-bg/40 text-muted'
-                    }`}
-                  >
-                    {option.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
+                {option.count}
+              </span>
+            )}
+          </DropdownMenu.RadioItem>
+        ))}
+      </DropdownMenu.RadioGroup>
+    </FilterMenu>
   );
 }
 
@@ -558,14 +540,11 @@ export function ReferenceSourceSelect() {
   );
 }
 
+const keepMenuOpen = (event: Event) => event.preventDefault();
+
 /** Payment-scope control shared by Live and Past mode. */
 export function PaymentMethodScopeDropdown() {
   const { filters, setFilters, linkedPaymentMethodOptions } = useFilters();
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  const close = useMemo(() => () => setOpen(false), []);
-  useDismiss(ref, open, close);
-
   const selected = new Set(filters.selectedLinkedPaymentMethods);
   const selectedLabel = selected.size === 0
     ? 'Linked methods'
@@ -596,72 +575,56 @@ export function PaymentMethodScopeDropdown() {
   const linkedActive = filters.paymentScope === 'linked' && selected.size === 0;
 
   return (
-    <div ref={ref} className="relative flex flex-col gap-1">
-      <FilterLabel>Payment methods</FilterLabel>
-      <button
-        type="button"
-        className={`${controlCls} flex items-center gap-1.5 text-left`}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        title="Show all methods, linked methods, or selected linked methods"
-        onClick={() => setOpen(value => !value)}
+    <FilterMenu
+      label="Payment methods"
+      description="Show all methods, linked methods, or selected linked methods"
+      value={allActive ? 'All methods' : selectedLabel}
+      minWidth="min-w-52"
+    >
+      <DropdownMenu.RadioGroup
+        value={allActive ? 'all' : linkedActive ? 'linked' : ''}
+        onValueChange={scope => setFilters({ paymentScope: scope as 'all' | 'linked', selectedLinkedPaymentMethods: [] })}
       >
-        <span className="truncate">{allActive ? 'All methods' : selectedLabel}</span>
-        <span className="ml-auto text-[0.65rem] text-muted">▾</span>
-      </button>
-      {open && (
-        <div className={`${menuCls} min-w-52`} role="menu">
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={allActive}
-            className={menuItemCls(allActive)}
-            onClick={() => { setFilters({ paymentScope: 'all', selectedLinkedPaymentMethods: [] }); setOpen(false); }}
-          >
-            <span aria-hidden="true" className="w-3 text-center">{allActive ? '✓' : ''}</span>
-            All methods
-          </button>
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={linkedActive}
-            className={menuItemCls(linkedActive)}
-            // Stays open: the linked-method checkboxes below are picked next.
-            onClick={() => setFilters({ paymentScope: 'linked', selectedLinkedPaymentMethods: [] })}
-          >
-            <span aria-hidden="true" className="w-3 text-center">{linkedActive ? '✓' : ''}</span>
-            Linked methods
-          </button>
-          {filters.paymentScope === 'linked' && (
-            <div className="border-t border-border px-2.5 py-1.5">
-              <p className="mb-1 text-[0.6rem] uppercase tracking-wide text-muted">Linked payment methods</p>
-              {linkedPaymentMethodOptions == null ? (
-                <p className="text-[0.68rem] text-muted">Loading linked methods…</p>
-              ) : linkedMethodsByCategory.length === 0 ? (
-                <p className="text-[0.68rem] text-muted">No linked methods.</p>
-              ) : (
-                <div className="flex max-h-52 flex-col overflow-y-auto">
-                  {linkedMethodsByCategory.map(({ category, methods }, index) => (
-                    <div key={category} className={`py-1 ${index > 0 ? 'mt-1 border-t border-border/70 pt-2' : 'pt-0'}`}>
-                      <p className="px-1 pb-1 text-[0.68rem] font-semibold uppercase tracking-wide text-muted">{category}</p>
-                      {methods.map(method => (
-                        <label key={method.name} className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-xs text-text hover:bg-bg">
-                          <input
-                            type="checkbox"
-                            checked={selected.has(method.name)}
-                            onChange={() => toggleMethod(method.name)}
-                          />
-                          <span className="truncate">{method.name}</span>
-                        </label>
-                      ))}
-                    </div>
+        <DropdownMenu.RadioItem value="all" className={menuItemCls}>
+          <CheckMark />
+          All methods
+        </DropdownMenu.RadioItem>
+        {/* Stays open: the linked-method checkboxes below are picked next. */}
+        <DropdownMenu.RadioItem value="linked" className={menuItemCls} onSelect={keepMenuOpen}>
+          <CheckMark />
+          Linked methods
+        </DropdownMenu.RadioItem>
+      </DropdownMenu.RadioGroup>
+      {filters.paymentScope === 'linked' && (
+        <div className="border-t border-border px-2.5 py-1.5">
+          <p className="mb-1 text-[0.6rem] uppercase tracking-wide text-muted">Linked payment methods</p>
+          {linkedPaymentMethodOptions == null ? (
+            <p className="text-[0.68rem] text-muted">Loading linked methods…</p>
+          ) : linkedMethodsByCategory.length === 0 ? (
+            <p className="text-[0.68rem] text-muted">No linked methods.</p>
+          ) : (
+            <div className="flex max-h-52 flex-col overflow-y-auto">
+              {linkedMethodsByCategory.map(({ category, methods }, index) => (
+                <DropdownMenu.Group key={category} className={`py-1 ${index > 0 ? 'mt-1 border-t border-border/70 pt-2' : 'pt-0'}`}>
+                  <DropdownMenu.Label className="px-1 pb-1 text-[0.68rem] font-semibold uppercase tracking-wide text-muted">{category}</DropdownMenu.Label>
+                  {methods.map(method => (
+                    <DropdownMenu.CheckboxItem
+                      key={method.name}
+                      checked={selected.has(method.name)}
+                      onCheckedChange={() => toggleMethod(method.name)}
+                      onSelect={keepMenuOpen}
+                      className="flex cursor-pointer items-center gap-2 rounded px-1 py-1 text-xs text-text outline-none data-highlighted:bg-bg"
+                    >
+                      <input type="checkbox" className="pointer-events-none" aria-hidden="true" tabIndex={-1} readOnly checked={selected.has(method.name)} />
+                      <span className="truncate">{method.name}</span>
+                    </DropdownMenu.CheckboxItem>
                   ))}
-                </div>
-              )}
+                </DropdownMenu.Group>
+              ))}
             </div>
           )}
         </div>
       )}
-    </div>
+    </FilterMenu>
   );
 }

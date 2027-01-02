@@ -156,7 +156,7 @@ func TestForwardJSONForwardsIdempotencyKeyAndTimeoutOverride(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	proxy := New(srv.URL)
-	proxy.Client = &http.Client{Timeout: 40 * time.Millisecond}
+	proxy.Timeout = 40 * time.Millisecond
 
 	req := httptest.NewRequest(http.MethodPost, "/api/taker-controller/cex/tradeflow", strings.NewReader(`{}`))
 	req.Header.Set("Idempotency-Key", "idem-abc-123")

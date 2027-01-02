@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,16 +15,18 @@ import (
 	"dexTakerController/internal/exchangeconnectors/cex"
 	"dexTakerController/internal/metrics"
 	"github.com/cenkalti/backoff/v5"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 )
 
 const (
-	hedgeSymbol          = "BTCUSDT"
-	listenKeyKeepAlive   = 30 * time.Minute
-	streamHealthInterval = time.Second
+	hedgeSymbol        = "BTCUSDT"
+	listenKeyKeepAlive = 30 * time.Minute
+	markPriceTimeout   = 15 * time.Second
 )
 
 // StreamPositions creates a Binance USDⓈ-M Futures user-data stream (for live
-// position/PnL via ACCOUNT_UPDATE) combined with the public btcusdt@markPrice
+// position/PnL via ACCOUNT_UPDATE) alongside the selected symbol’s mark-price
 // stream (for live mark price + funding rate), and emits a normalized
 // cex.HedgePositionUpdate on every update. It owns its own reconnect/backoff and
 // listenKey keep-alive, running until ctx is cancelled; the returned channel is
@@ -72,90 +76,118 @@ func (c *FuturesClient) streamSession(ctx context.Context, out chan<- cex.HedgeP
 		return fmt.Errorf("binance futures: create listenKey: %w", err)
 	}
 
-	// Keep the listenKey alive for the lifetime of this session.
-	sessionCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	streams, err := sharedbinance.NewFuturesCombinedStreams(c.options)
+	// POST returns the existing account-wide key when one is active. DELETE
+	// would also disconnect another listener (e.g. during an instrument
+	// switch). Stop refreshing it when done and let Binance expire it.
+	marketURL, privateURL := sharedbinance.FuturesStreamURLs(c.options, sym, listenKey)
+	private, err := dialFuturesFeed(ctx, "private", privateURL)
 	if err != nil {
 		return err
 	}
-	markStream := strings.ToLower(sym) + "@markPrice@1s"
-	streamNames := []string{listenKey, markStream}
-	if err := streams.Connect("binance-futures-connector", streamNames); err != nil {
+	defer private.CloseNow()
+	market, err := dialFuturesFeed(ctx, "market", marketURL)
+	if err != nil {
 		return err
 	}
-	defer streams.CloseWebSocketStreamConnection()
-	defer func() {
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer closeCancel()
-		if _, err := c.client.RestApi.UserDataStreamsAPI.CloseUserDataStream(closeCtx).Execute(); err != nil {
-			log.Printf("binance futures: close listen key failed: %v", err)
-		}
-	}()
+	defer market.CloseNow()
 
-	var snap snapshot
-	var snapMu sync.Mutex
-	streamErr := make(chan error, 1)
-	keepAliveErr := make(chan error, 1)
-	go func() { keepAliveErr <- c.keepListenKeyAlive(sessionCtx) }()
-	if err := streams.On(listenKey, func(frame map[string]interface{}) {
-		data, _ := frame["data"].(map[string]interface{})
-		if data == nil {
-			data = frame
-		}
-		if err := binanceUserStreamError(data); err != nil {
-			signalStreamError(streamErr, err)
-			return
-		}
-		snapMu.Lock()
-		changed := applyAccountUpdateForSymbol(sym, data, &snap)
-		update := updateFromSnapshotForSymbol(sym, snap)
-		snapMu.Unlock()
-		if changed {
-			select {
-			case out <- update:
-			case <-sessionCtx.Done():
-			}
-		}
-	}); err != nil {
-		return err
+	// Subscribe before fetching the snapshot so changes during the REST
+	// request are queued on the private connection. Never publish a mark
+	// price with an assumed flat position.
+	initial, err := c.CurrentPosition(ctx)
+	if err != nil {
+		return fmt.Errorf("binance futures: initial position: %w", err)
 	}
-	if err := streams.On(markStream, func(frame map[string]interface{}) {
-		data, _ := frame["data"].(map[string]interface{})
-		if data == nil {
-			data = frame
-		}
-		snapMu.Lock()
-		applyMarkPriceForSymbol(sym, data, &snap)
-		update := updateFromSnapshotForSymbol(sym, snap)
-		snapMu.Unlock()
-		select {
-		case out <- update:
-		case <-sessionCtx.Done():
-		}
-	}); err != nil {
-		return err
+	snap := snapshot{
+		sizeBTC: initial.SizeBTC, side: initial.Side, entryPrice: initial.EntryPrice,
+		markPrice: initial.MarkPrice, unrealized: initial.UnrealizedPnL, margin: initial.Margin,
 	}
-	connection := streams.WsCommon.Connections[0]
-	healthTicker := time.NewTicker(streamHealthInterval)
-	defer healthTicker.Stop()
+	sessionCtx, cancel := context.WithCancel(ctx)
+	var readers sync.WaitGroup
+	defer func() {
+		cancel()
+		readers.Wait()
+	}()
+	positions, prices := make(chan map[string]any), make(chan map[string]any)
+	failures := make(chan error, 2)
+	readers.Go(func() { readFuturesFeed(sessionCtx, private, "private", positions, failures) })
+	readers.Go(func() { readFuturesFeed(sessionCtx, market, "market", prices, failures) })
+
+	keepAlive := time.NewTicker(listenKeyKeepAlive)
+	defer keepAlive.Stop()
+	markDeadline := time.NewTimer(markPriceTimeout)
+	defer markDeadline.Stop()
+	select {
+	case out <- initial:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	for {
 		select {
-		case <-sessionCtx.Done():
-			return sessionCtx.Err()
-		case err := <-connection.ErrorChan:
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-failures:
 			return err
-		case err := <-streamErr:
-			return err
-		case err := <-keepAliveErr:
-			if err != nil {
+		case <-markDeadline.C:
+			return fmt.Errorf("binance futures: mark price feed stalled")
+		case <-keepAlive.C:
+			if _, err := c.client.RestApi.UserDataStreamsAPI.KeepaliveUserDataStream(ctx).Execute(); err != nil {
+				return fmt.Errorf("binance futures listen-key keepalive: %w", err)
+			}
+			continue
+		case data := <-positions:
+			if err := binanceUserStreamError(data); err != nil {
 				return err
 			}
-		case <-healthTicker.C:
-			if !connection.IsHealthy() {
-				return fmt.Errorf("binance futures websocket closed")
+			if data["e"] != "ACCOUNT_UPDATE" || !applyAccountUpdateForSymbol(sym, data, &snap) {
+				continue
 			}
+		case data := <-prices:
+			if data["e"] != "markPriceUpdate" || !applyMarkPriceForSymbol(sym, data, &snap) {
+				continue
+			}
+			markDeadline.Reset(markPriceTimeout)
+		}
+		select {
+		case out <- updateFromSnapshotForSymbol(sym, snap):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func dialFuturesFeed(ctx context.Context, feed, endpoint string) (*websocket.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	conn, resp, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
+		HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	})
+	if err != nil {
+		// Dial errors can contain the private URL, including its listen key.
+		if resp != nil {
+			return nil, fmt.Errorf("binance futures: %s websocket handshake failed (HTTP %d)", feed, resp.StatusCode)
+		}
+		return nil, fmt.Errorf("binance futures: %s websocket connection failed", feed)
+	}
+	conn.SetReadLimit(1 << 20)
+	return conn, nil
+}
+
+func readFuturesFeed(ctx context.Context, conn *websocket.Conn, feed string, frames chan<- map[string]any, failures chan<- error) {
+	for {
+		var data map[string]any
+		if err := wsjson.Read(ctx, conn, &data); err != nil {
+			failures <- fmt.Errorf("binance futures: %s websocket read failed", feed)
+			return
+		}
+		if _, failed := data["code"]; failed {
+			failures <- fmt.Errorf("binance futures: %s websocket request rejected", feed)
+			return
+		}
+		select {
+		case frames <- data:
+		case <-ctx.Done():
+			return
 		}
 	}
 }
@@ -170,7 +202,6 @@ type snapshot struct {
 	unrealized  float64
 	margin      float64
 	fundingRate float64
-	seenPos     bool
 }
 
 func (c *FuturesClient) createListenKey(ctx context.Context) (string, error) {
@@ -185,37 +216,12 @@ func (c *FuturesClient) createListenKey(ctx context.Context) (string, error) {
 	return listenKey, nil
 }
 
-func (c *FuturesClient) keepListenKeyAlive(ctx context.Context) error {
-	ticker := time.NewTicker(listenKeyKeepAlive)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-			if _, err := c.client.RestApi.UserDataStreamsAPI.KeepaliveUserDataStream(ctx).Execute(); err != nil {
-				return fmt.Errorf("binance futures listen-key keepalive: %w", err)
-			}
-		}
-	}
-}
-
 func binanceUserStreamError(data map[string]any) error {
 	event, _ := data["e"].(string)
 	if event != "listenKeyExpired" {
 		return nil
 	}
 	return fmt.Errorf("binance futures listen key expired")
-}
-
-func signalStreamError(ch chan<- error, err error) {
-	if err == nil {
-		return
-	}
-	select {
-	case ch <- err:
-	default:
-	}
 }
 
 // applyAccountUpdate merges an ACCOUNT_UPDATE event's default BTCUSDT position into snap.
@@ -277,7 +283,6 @@ func applyAccountUpdateForSymbol(symbol string, data map[string]any, snap *snaps
 	snap.entryPrice = entryPrice
 	snap.unrealized = unrealized
 	snap.margin = margin
-	snap.seenPos = true
 	return true
 }
 
@@ -286,12 +291,25 @@ func applyMarkPrice(data map[string]any, snap *snapshot) {
 	applyMarkPriceForSymbol(hedgeSymbol, data, snap)
 }
 
-func applyMarkPriceForSymbol(symbol string, data map[string]any, snap *snapshot) {
+func applyMarkPriceForSymbol(symbol string, data map[string]any, snap *snapshot) bool {
 	if sym, _ := data["s"].(string); !strings.EqualFold(sym, symbol) {
-		return
+		return false
 	}
-	snap.markPrice = parseStringFloat(data["p"])
+	mark := parseStringFloat(data["p"])
+	if mark <= 0 {
+		return false
+	}
+	snap.markPrice = mark
 	snap.fundingRate = parseStringFloat(data["r"])
+	// ACCOUNT_UPDATE fires on position changes, not price changes. These
+	// USDⓈ-M contracts are linear, with size expressed in BTC.
+	if snap.entryPrice > 0 {
+		snap.unrealized = (mark - snap.entryPrice) * snap.sizeBTC
+		if snap.side == "short" {
+			snap.unrealized = -snap.unrealized
+		}
+	}
+	return true
 }
 
 func updateFromSnapshot(snap snapshot) cex.HedgePositionUpdate {
@@ -329,7 +347,7 @@ func parseStringFloatStrict(v any) (float64, bool) {
 		return 0, false
 	}
 	f, err := strconv.ParseFloat(raw, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
 		return 0, false
 	}
 	return f, true

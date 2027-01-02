@@ -89,6 +89,29 @@ func TestAfterFundedSendsTemplateAndRegisters(t *testing.T) {
 	}
 }
 
+type currencyTemplates struct {
+	fakeTemplates
+	currency string
+}
+
+func (f *currencyTemplates) GetChatTemplateVariables(_ context.Context, _, currency string) (map[string]string, error) {
+	f.currency = currency
+	return map[string]string{"details_encrypted": "IBAN-" + currency}, nil
+}
+
+func TestAfterFundedSendsAccountForTradeCurrency(t *testing.T) {
+	chat := &fakeChat{}
+	templates := &currencyTemplates{fakeTemplates: fakeTemplates{text: "Pay to {{details_encrypted}}"}}
+	tx := tradeTx(t, "robosats")
+	tx.FiatCurrency = "CHF"
+	if err := New(fakeFactory{chat: chat}, templates, &fakeRelay{}).AfterFunded(context.Background(), tx); err != nil {
+		t.Fatal(err)
+	}
+	if templates.currency != "CHF" || len(chat.sent) != 1 || !strings.Contains(chat.sent[0], "IBAN-CHF") {
+		t.Fatalf("asked for %q, sent %v", templates.currency, chat.sent)
+	}
+}
+
 func TestAfterFundedHodlHodlRegistersOnly(t *testing.T) {
 	chat := &fakeChat{}
 	templates := &fakeTemplates{}

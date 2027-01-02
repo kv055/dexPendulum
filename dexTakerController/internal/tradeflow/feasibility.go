@@ -32,7 +32,9 @@ func (tf *TradeFlow) normalizedSpot(ctx context.Context, order Order, report *pr
 	hedgeless := order.TradeMode == pretrade.TradeModeHedgelessDoubleCollateral
 	if hedgeless {
 		amount = math.Max(amount, order.RequiredBTCLiquidity-order.SecurityDepositBTC)
-		amount += dexaccount.SatsToBTC(order.ResolvedRoute.HubFundingFeeSats())
+		if order.BisqPlan == nil {
+			amount += dexaccount.SatsToBTC(order.ResolvedRoute.HubFundingFeeSats())
+		}
 		if strings.EqualFold(order.Dex, "robosats") {
 			return tf.normalizedRoboRefill(ctx, order, dexaccount.BTCToSats(amount), order.RoutingFeeAllowanceSat, swapOverheadSat(report))
 		}

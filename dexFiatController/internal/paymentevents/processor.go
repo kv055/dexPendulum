@@ -7,6 +7,8 @@ import (
 	"log"
 	"strings"
 	"time"
+
+	"github.com/cenkalti/backoff/v5"
 )
 
 type Releaser interface {
@@ -15,7 +17,8 @@ type Releaser interface {
 
 const (
 	defaultReleaseAttempts = 3
-	defaultReleaseBackoff  = time.Second
+	// Long enough for a full taker queue (503) to drain between attempts.
+	defaultReleaseBackoff = 3 * time.Second
 )
 
 // Processor is the source-neutral entry point shared by push and email
@@ -27,17 +30,14 @@ type Processor struct {
 	matcher  *Matcher
 	releaser Releaser
 
-	// releaseAttempts and releaseBackoff bound the release request retry; the
-	// backoff doubles after each failed attempt. The taker's release sweep is the
-	// backstop if every attempt fails.
-	releaseAttempts int
-	releaseBackoff  time.Duration
+	// releaseBackoff doubles after each failed release attempt. The taker's
+	// release sweep is the backstop if every attempt fails.
+	releaseBackoff time.Duration
 }
 
 func NewProcessor(store *EventStore, releaser ...Releaser) *Processor {
 	processor := &Processor{
-		store: store, matcher: NewMatcher(),
-		releaseAttempts: defaultReleaseAttempts, releaseBackoff: defaultReleaseBackoff,
+		store: store, matcher: NewMatcher(), releaseBackoff: defaultReleaseBackoff,
 	}
 	if len(releaser) > 0 {
 		processor.releaser = releaser[0]
@@ -137,28 +137,22 @@ func (p *Processor) complete(ctx context.Context, event PaymentEvent, eventID in
 // exponential backoff. The taker webhook is idempotent, so a retry after an
 // ambiguous failure cannot release twice.
 func (p *Processor) releaseWithRetry(ctx context.Context, txID uint) error {
-	attempts := p.releaseAttempts
-	if attempts < 1 {
-		attempts = 1
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		return struct{}{}, p.releaser.Release(ctx, txID)
+	},
+		backoff.WithBackOff(&backoff.ExponentialBackOff{
+			InitialInterval: p.releaseBackoff, Multiplier: 2, MaxInterval: backoff.DefaultMaxInterval,
+		}),
+		backoff.WithMaxTries(defaultReleaseAttempts),
+		backoff.WithMaxElapsedTime(0),
+		backoff.WithNotify(func(err error, wait time.Duration) {
+			log.Printf("payment events: release tx %d failed: %v; retrying in %s", txID, err, wait)
+		}),
+	)
+	if err != nil {
+		return fmt.Errorf("release tx %d: %w", txID, err)
 	}
-	backoff := p.releaseBackoff
-	var err error
-	for attempt := 1; attempt <= attempts; attempt++ {
-		if err = p.releaser.Release(ctx, txID); err == nil {
-			return nil
-		}
-		if attempt == attempts {
-			break
-		}
-		log.Printf("payment events: release tx %d attempt %d/%d failed: %v", txID, attempt, attempts, err)
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("%w (retry aborted: %v)", err, ctx.Err())
-		case <-time.After(backoff):
-		}
-		backoff *= 2
-	}
-	return fmt.Errorf("release failed after %d attempts: %w", attempts, err)
+	return nil
 }
 
 func (p *Processor) MarkConfirmationDelivered(ctx context.Context, requestID int64, chatID string, messageID int64) error {

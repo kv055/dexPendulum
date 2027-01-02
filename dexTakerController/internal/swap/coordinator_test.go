@@ -185,3 +185,51 @@ func TestSwapUncertainFundingNeverBroadcastsOrReleases(t *testing.T) {
 		})
 	}
 }
+
+// shutdownWallet cancels the caller while the lockup is being published.
+type shutdownWallet struct {
+	*fakeWallet
+	cancel context.CancelFunc
+}
+
+func (w shutdownWallet) PublishPreparedFundingWithLabel(ctx context.Context, f lnd.PreparedFunding, label string, expires time.Time) error {
+	w.cancel()
+	return w.fakeWallet.PublishPreparedFundingWithLabel(ctx, f, label, expires)
+}
+
+// contextStore refuses writes on a finished context, as a database does.
+type contextStore struct{ *fakeStore }
+
+func (s contextStore) MarkFunded(ctx context.Context, id, tx string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, bounded := ctx.Deadline(); !bounded {
+		return errors.New("receipt write has no deadline")
+	}
+	return s.fakeStore.MarkFunded(ctx, id, tx)
+}
+
+func (s contextStore) SetState(ctx context.Context, id, state string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.fakeStore.SetState(ctx, id, state)
+}
+
+func TestShutdownDuringLockupStillRecordsIt(t *testing.T) {
+	for _, publishErr := range []error{nil, errors.New("connection lost")} {
+		ctx, cancel := context.WithCancel(t.Context())
+		s := &fakeStore{}
+		w := shutdownWallet{&fakeWallet{publishErr: publishErr}, cancel}
+		c := Coordinator{Provider: &fakeProvider{}, Wallet: w, Store: contextStore{s}, Sealer: fakeSealer{}, MaxFeeSat: 100, MaxFeePPM: 50000, PollInterval: time.Millisecond, timeOut: time.Second}
+		_, _ = c.Execute(ctx, "r1", 2, 1000, 2000, 1000, 2000, 2000)
+		cancel()
+		if publishErr == nil && (s.funded != 1 || s.rows["swap-1"].LockupTxID != "tx-1") {
+			t.Fatalf("published lockup was not recorded: %+v", s.rows)
+		}
+		if publishErr != nil && s.rows["swap-1"].State != StateNeedsReview {
+			t.Fatalf("uncertain lockup was not parked for review: %+v", s.rows)
+		}
+	}
+}

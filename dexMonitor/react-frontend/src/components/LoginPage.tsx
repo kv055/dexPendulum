@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import { usePreferences } from '../hooks/usePreferences';
 import { useAuth } from '../hooks/useAuth';
+import { errorMessage } from '../api/client';
+import { useAction } from '../shared/queryClient';
 
 export function LoginPage() {
   const { theme } = usePreferences();
@@ -8,8 +10,7 @@ export function LoginPage() {
   const [mode, setMode] = useState<'login' | 'register'>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
+  const { run, busy: submitting, error, reset } = useAction();
 
   // Registration is only ever offered while it is available (first user).
   const isRegister = mode === 'register' && registrationAvailable;
@@ -17,22 +18,11 @@ export function LoginPage() {
   const markSrc = theme === 'dark' ? '/brand/mark-dark.svg' : '/brand/mark-light.svg';
   const wordmarkSrc = theme === 'dark' ? '/brand/wordmark-dark.svg' : '/brand/wordmark-light.svg';
 
-  const onSubmit = async (e: FormEvent) => {
+  // On success the AuthProvider flips status → the dashboard mounts and
+  // unmounts this page; no need to reset local state.
+  const onSubmit = (e: FormEvent) => {
     e.preventDefault();
-    setError(null);
-    setSubmitting(true);
-    try {
-      if (isRegister) {
-        await register(username, password);
-      } else {
-        await login(username, password);
-      }
-      // On success the AuthProvider flips status → the dashboard mounts and
-      // unmounts this page; no need to reset local state.
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Something went wrong');
-      setSubmitting(false);
-    }
+    run(() => (isRegister ? register(username, password) : login(username, password)));
   };
 
   const inputClass =
@@ -71,7 +61,7 @@ export function LoginPage() {
             />
           </label>
 
-          {error && <p className="text-red text-sm">{error}</p>}
+          {error && <p className="text-red text-sm">{errorMessage(error)}</p>}
 
           <button
             type="submit"
@@ -86,7 +76,7 @@ export function LoginPage() {
           <button
             type="button"
             onClick={() => {
-              setError(null);
+              reset();
               setMode(m => (m === 'login' ? 'register' : 'login'));
             }}
             className="text-xs text-muted hover:text-text cursor-pointer bg-transparent border-none"

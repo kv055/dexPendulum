@@ -1,5 +1,6 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { render } from '../test/render';
 import { afterEach, expect, it, vi } from 'vitest';
 
 const rows = vi.hoisted(() => {
@@ -24,14 +25,13 @@ vi.mock('../api/client', () => ({
     const row = rows.find(r => path.endsWith(`/${r.id}`));
     return Promise.resolve(row ?? { transactions: rows, total: rows.length, limit: 20, offset: 0 });
   }),
-  apiPost: vi.fn(),
   errorMessage: () => 'Unavailable',
 }));
-vi.mock('../utils/api', () => ({ confirmFiatReceived: vi.fn() }));
+vi.mock('../utils/api', () => ({ confirmFiatReceived: vi.fn(), resolveTransactionReview: vi.fn() }));
 vi.mock('../hooks/useTimezone', () => ({ useTimezone: () => ({ timezone: 'UTC' }) }));
 
-import { apiPost } from '../api/client';
 import { PreferencesProvider } from '../context/PreferencesContext';
+import { resolveTransactionReview } from '../utils/api';
 import { MmTransactionsLog } from './MmTransactionsLog';
 
 afterEach(cleanup);
@@ -51,9 +51,9 @@ it('offers parked trades a way out and leaves running trades alone', async () =>
 });
 
 it('shows the closed trade after the decision', async () => {
-  vi.mocked(apiPost).mockResolvedValue({
+  vi.mocked(resolveTransactionReview).mockResolvedValue({
     status: 'CexTradeflowNeedsReview', transaction_complete: true, message: 'Trade closed.',
-  });
+  } as Awaited<ReturnType<typeof resolveTransactionReview>>);
   const user = userEvent.setup();
   render(<PreferencesProvider><MmTransactionsLog /></PreferencesProvider>);
   await user.click(await screen.findByText('#52'));

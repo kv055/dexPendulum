@@ -1,6 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '../api/client';
-import { useAppQueryClient } from '../shared/queryClient';
 import type { PaymentMethodGroup } from '../types';
 
 // While the server-side cache is still empty (it self-populates a few seconds
@@ -9,29 +8,12 @@ import type { PaymentMethodGroup } from '../types';
 const EMPTY_POLL_MS = 10_000;
 const EMPTY_GROUPS: PaymentMethodGroup[] = [];
 
-export function usePaymentMethodGroups(): { groups: PaymentMethodGroup[]; loading: boolean } {
-  const queryClient = useAppQueryClient();
-  const query = useQuery<PaymentMethodGroup[]>(
-    {
-      queryKey: ['payment-method-groups'],
-      queryFn: async () => {
-        try {
-          const data = await apiFetch<{ groups: PaymentMethodGroup[] }>('/api/payment_method_groups');
-          return data.groups ?? [];
-        } catch (err) {
-          console.error('Failed to load payment method groups:', err);
-          throw err;
-        }
-      },
-      refetchInterval: q => ((q.state.data?.length ?? 0) === 0 ? EMPTY_POLL_MS : false),
-      retry: false,
-      refetchOnWindowFocus: false,
-    },
-    queryClient,
-  );
-
-  return {
-    groups: query.data ?? EMPTY_GROUPS,
-    loading: query.isPending,
-  };
+export function usePaymentMethodGroups(): PaymentMethodGroup[] {
+  const { data } = useQuery({
+    queryKey: ['payment-method-groups'],
+    queryFn: async () => (await apiFetch<{ groups?: PaymentMethodGroup[] }>('/api/payment_method_groups')).groups ?? [],
+    refetchInterval: q => ((q.state.data?.length ?? 0) === 0 ? EMPTY_POLL_MS : false),
+    refetchIntervalInBackground: false,
+  });
+  return data ?? EMPTY_GROUPS;
 }

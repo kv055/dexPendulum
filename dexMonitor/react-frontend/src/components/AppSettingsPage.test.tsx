@@ -1,5 +1,6 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { render } from '../test/render';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AppSettingsPage } from './AppSettingsPage';
 import { appSettingDescriptions } from '../utils/appSettingDescriptions';
@@ -155,6 +156,7 @@ describe('AppSettingsPage', () => {
 
     // Moving the pointer away closes it again.
     await userEvent.unhover(icon);
+    await userEvent.pointer({ target: document.body, coords: { clientX: 600, clientY: 600 } });
     expect(screen.queryByRole('tooltip')).toBeNull();
 
     // Clicking opens (pins) the tooltip …

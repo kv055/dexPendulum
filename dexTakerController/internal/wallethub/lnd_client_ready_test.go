@@ -2,81 +2,70 @@ package lnd
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lightningnetwork/lnd/lnrpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
-// fakeLND simulates LND's WalletUnlocker state machine over REST.
+// fakeLND simulates LND's WalletUnlocker state machine.
 type fakeLND struct {
 	mu       sync.Mutex
 	password string
-	state    string
+	state    lnrpc.WalletState
 	// restartAfterUnlock: on the first successful unlock the node reports
 	// UNLOCKED for one poll, then "restarts" and comes back LOCKED.
 	restartAfterUnlock bool
-	// unlockErr forces /v1/unlockwallet to fail with this LND message.
-	unlockErr     string
-	unlocks       int
-	unlockedPolls int
-	restarted     bool
+	// unlockErr forces UnlockWallet to fail with this LND message.
+	unlockErr string
+	unlocks   int
+	restarted bool
 }
 
-func (f *fakeLND) handler(t *testing.T) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func (f *fakeLND) server(t *testing.T) fakeServer {
+	return fakeServer{unary: func(_ context.Context, method string, req any) (any, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/state":
-			if f.state == "UNLOCKED" {
-				f.unlockedPolls++
+		switch method {
+		case "GetState":
+			if f.state == lnrpc.WalletState_UNLOCKED {
 				if f.restartAfterUnlock && !f.restarted {
 					f.restarted = true
-					f.state = "LOCKED"
-				} else if f.unlockedPolls > 0 {
-					f.state = "RPC_ACTIVE"
+					f.state = lnrpc.WalletState_LOCKED
+				} else {
+					f.state = lnrpc.WalletState_RPC_ACTIVE
 				}
 			}
-			_ = json.NewEncoder(w).Encode(stateResponse{State: f.state})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/unlockwallet":
+			return &lnrpc.GetStateResponse{State: f.state}, nil
+		case "UnlockWallet":
 			f.unlocks++
-			var req unlockRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			pw, _ := base64.StdEncoding.DecodeString(req.WalletPassword)
 			if f.unlockErr != "" {
-				w.WriteHeader(http.StatusInternalServerError)
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": 2, "message": f.unlockErr})
-				return
+				return nil, errors.New(f.unlockErr)
 			}
-			if string(pw) != f.password {
-				w.WriteHeader(http.StatusInternalServerError)
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": 2, "message": "invalid passphrase for master public key"})
-				return
+			if string(req.(*lnrpc.UnlockWalletRequest).WalletPassword) != f.password {
+				return nil, errors.New("invalid passphrase for master public key")
 			}
-			if f.state != "LOCKED" {
-				w.WriteHeader(http.StatusInternalServerError)
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": 12, "message": "wallet already unlocked"})
-				return
+			if f.state != lnrpc.WalletState_LOCKED {
+				return nil, status.Error(codes.Unimplemented, "wallet already unlocked")
 			}
-			f.state = "UNLOCKED"
-			_, _ = w.Write([]byte("{}"))
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/channels/backup":
-			_ = json.NewEncoder(w).Encode(ChanBackupSnapshot{})
-		default:
-			t.Errorf("unexpected LND call %s %s", r.Method, r.URL.Path)
-			http.NotFound(w, r)
+			f.state = lnrpc.WalletState_UNLOCKED
+			return &lnrpc.UnlockWalletResponse{}, nil
+		case "ExportAllChannelBackups":
+			return &lnrpc.ChanBackupSnapshot{}, nil
 		}
-	})
+		return nil, unexpected(t, method)
+	}}
 }
 
 func (f *fakeLND) unlockCount() int {
@@ -104,30 +93,20 @@ func fastReadyTiming(t *testing.T) {
 
 func TestNewReunlocksWhenLNDRestartsLockedDuringStartup(t *testing.T) {
 	fastReadyTiming(t)
-	fake := &fakeLND{password: "correct horse", state: "LOCKED", restartAfterUnlock: true}
-	server := httptest.NewTLSServer(fake.handler(t))
-	defer server.Close()
-
-	dir := t.TempDir()
-	certPath := filepath.Join(dir, "tls.cert")
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
-	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	macPath := filepath.Join(dir, "admin.macaroon")
+	fake := &fakeLND{password: "correct horse", state: lnrpc.WalletState_LOCKED, restartAfterUnlock: true}
+	addr, certPath, _ := fake.server(t).start(t)
+	macPath := filepath.Join(t.TempDir(), "admin.macaroon")
 	if err := os.WriteFile(macPath, []byte("mac"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	client, err := New(ctx, server.URL, certPath, macPath, "correct horse", InitConfig{})
+	client, err := New(ctx, addr, certPath, macPath, "correct horse", InitConfig{})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	if client == nil {
-		t.Fatal("New() returned nil client")
-	}
+	defer client.Close()
 	if got := fake.unlockCount(); got != 2 {
 		t.Fatalf("unlock calls = %d, want 2 (initial + re-unlock after restart)", got)
 	}
@@ -147,13 +126,13 @@ func TestWalletWaitsForCoreBeforeUnlockAndRecovers(t *testing.T) {
 		}
 	}))
 	defer probe.Close()
-	fake := &fakeLND{password: "pw", state: "LOCKED"}
-	server := httptest.NewTLSServer(fake.handler(t))
-	defer server.Close()
-	client := &Client{host: server.URL, httpClient: server.Client(), macaroon: "private", coreReadyURL: probe.URL + "/readyz"}
+	fake := &fakeLND{password: "pw", state: lnrpc.WalletState_LOCKED}
+	client := fake.server(t).client(t)
+	client.macaroon.hex = "private"
+	client.coreReadyURL = probe.URL + "/readyz"
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if err := client.handleWalletState(ctx, "", "pw", InitConfig{}); !errors.Is(err, errCoreUnavailable) {
+	if err := client.handleWalletState(ctx, "pw", InitConfig{}); !errors.Is(err, errCoreUnavailable) {
 		t.Fatalf("initial unlock: %v", err)
 	}
 	if err := client.waitReadyReunlocking(ctx, "pw"); !errors.Is(err, errCoreUnavailable) {
@@ -166,14 +145,14 @@ func TestWalletWaitsForCoreBeforeUnlockAndRecovers(t *testing.T) {
 		t.Fatal("sent a wallet password while Core was offline")
 	}
 	ready.Store(true)
-	if err := client.handleWalletState(ctx, "", "pw", InitConfig{}); err != nil {
+	if err := client.handleWalletState(ctx, "pw", InitConfig{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := client.waitReadyReunlocking(ctx, "pw"); err != nil || fake.unlockCount() != 1 {
 		t.Fatalf("recovery: unlocks=%d err=%v", fake.unlockCount(), err)
 	}
 	ready.Store(false)
-	if err := client.handleWalletState(ctx, "", "pw", InitConfig{}); err != nil {
+	if err := client.handleWalletState(ctx, "pw", InitConfig{}); err != nil {
 		t.Fatalf("an active wallet should remain accessible: %v", err)
 	}
 }
@@ -181,11 +160,10 @@ func TestWalletWaitsForCoreBeforeUnlockAndRecovers(t *testing.T) {
 func TestWalletDoesNotGenerateSeedWhenCoreProbeUnreachable(t *testing.T) {
 	probe := httptest.NewServer(http.NotFoundHandler())
 	probe.Close()
-	fake := &fakeLND{state: "NON_EXISTING"}
-	server := httptest.NewTLSServer(fake.handler(t))
-	defer server.Close()
-	client := &Client{host: server.URL, httpClient: server.Client(), coreReadyURL: probe.URL + "/readyz"}
-	if err := client.handleWalletState(t.Context(), "", "pw", InitConfig{}); !errors.Is(err, errCoreUnavailable) {
+	fake := &fakeLND{state: lnrpc.WalletState_NON_EXISTING}
+	client := fake.server(t).client(t)
+	client.coreReadyURL = probe.URL + "/readyz"
+	if err := client.handleWalletState(t.Context(), "pw", InitConfig{}); !errors.Is(err, errCoreUnavailable) {
 		t.Fatalf("wallet creation: %v", err)
 	}
 }
@@ -193,10 +171,8 @@ func TestWalletDoesNotGenerateSeedWhenCoreProbeUnreachable(t *testing.T) {
 func TestWaitReadyReunlockingWrongPasswordFailsFast(t *testing.T) {
 	fastReadyTiming(t)
 	reunlockBaseBackoff = 0
-	fake := &fakeLND{password: "right", state: "LOCKED"}
-	server := httptest.NewTLSServer(fake.handler(t))
-	defer server.Close()
-	client := &Client{host: server.URL, httpClient: server.Client()}
+	fake := &fakeLND{password: "right", state: lnrpc.WalletState_LOCKED}
+	client := fake.server(t).client(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -219,10 +195,8 @@ func TestWaitReadyReunlockingCapsAttemptsPerWindow(t *testing.T) {
 	fastReadyTiming(t)
 	reunlockBaseBackoff = 0
 	reunlockMaxBackoff = 0
-	fake := &fakeLND{password: "pw", state: "LOCKED", unlockErr: "transient backend error"}
-	server := httptest.NewTLSServer(fake.handler(t))
-	defer server.Close()
-	client := &Client{host: server.URL, httpClient: server.Client()}
+	fake := &fakeLND{password: "pw", state: lnrpc.WalletState_LOCKED, unlockErr: "transient backend error"}
+	client := fake.server(t).client(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -235,12 +209,63 @@ func TestWaitReadyReunlockingCapsAttemptsPerWindow(t *testing.T) {
 	}
 }
 
+// Real LND answers InitWallet a moment before it leaves NON_EXISTING.
+func TestNewWalletIsNotMistakenForAMissingOne(t *testing.T) {
+	fastReadyTiming(t)
+	var calls []string
+	polls := 0
+	server := fakeServer{unary: func(_ context.Context, method string, _ any) (any, error) {
+		if method != "GetState" {
+			calls = append(calls, method)
+		}
+		switch method {
+		case "GetState":
+			if slices.Contains(calls, "InitWallet") {
+				polls++
+			}
+			if polls > 3 {
+				return &lnrpc.GetStateResponse{State: lnrpc.WalletState_SERVER_ACTIVE}, nil
+			}
+			return &lnrpc.GetStateResponse{State: lnrpc.WalletState_NON_EXISTING}, nil
+		case "InitWallet":
+			return &lnrpc.InitWalletResponse{}, nil
+		case "RestoreChannelBackups":
+			return &lnrpc.RestoreBackupResponse{NumRestored: 1}, nil
+		case "ExportAllChannelBackups":
+			return &lnrpc.ChanBackupSnapshot{}, nil
+		}
+		return nil, unexpected(t, method)
+	}}
+	addr, certPath, _ := server.start(t)
+	macPath := filepath.Join(t.TempDir(), "admin.macaroon")
+	if err := os.WriteFile(macPath, []byte("mac"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(t.Context(), addr, certPath, macPath, "pw", InitConfig{
+		CipherSeedMnemonic: slices.Repeat([]string{"word"}, 24), ChannelBackupRestore: []byte("scb"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if got := strings.Join(calls, ","); got != "InitWallet,RestoreChannelBackups,ExportAllChannelBackups" {
+		t.Fatalf("calls = %s", got)
+	}
+
+	// A wallet that stays missing is still reported.
+	newWalletGrace = 0
+	t.Cleanup(func() { newWalletGrace = 30 * time.Second })
+	missing := (&fakeLND{state: lnrpc.WalletState_NON_EXISTING}).server(t).client(t)
+	missing.walletJustInitialized = true
+	if err := missing.waitReadyReunlocking(t.Context(), "pw"); !errors.Is(err, ErrLNDWalletMissing) {
+		t.Fatalf("err = %v, want ErrLNDWalletMissing", err)
+	}
+}
+
 func TestWaitReadyReunlockingNonExistingReturnsError(t *testing.T) {
 	fastReadyTiming(t)
-	fake := &fakeLND{state: "NON_EXISTING"}
-	server := httptest.NewTLSServer(fake.handler(t))
-	defer server.Close()
-	client := &Client{host: server.URL, httpClient: server.Client()}
+	fake := &fakeLND{state: lnrpc.WalletState_NON_EXISTING}
+	client := fake.server(t).client(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

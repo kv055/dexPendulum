@@ -1,18 +1,23 @@
 package dbutil
 
 import (
-	"database/sql"
+	"context"
 	"embed"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
 	"path"
-	"sort"
+	"regexp"
+	"slices"
 	"strings"
+	"testing/fstest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/database"
+	"github.com/pressly/goose/v3/lock"
 )
 
 //go:embed schema/*.sql migrations/*.sql
@@ -51,150 +56,193 @@ var baselineMigrationFiles = []string{
 // Additional recorded migrations are allowed so an older binary can roll back
 // onto a database with newer, backward-compatible migrations.
 func CheckUnifiedSchema(db *DB) error {
-	for _, dir := range []string{"schema", "migrations"} {
-		table := "schema_migrations"
-		if dir == "migrations" {
-			table = "migration_migrations"
-		}
-		applied, err := appliedFiles(db, table)
-		if err != nil {
-			return err
-		}
-		entries, err := schemaFiles.ReadDir(dir)
-		if err != nil {
-			return fmt.Errorf("read %s directory: %w", dir, err)
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".sql") && !applied[entry.Name()] {
-				return fmt.Errorf("unapplied database file: %s/%s", dir, entry.Name())
-			}
+	applied, err := appliedFiles(context.Background(), db.DB)
+	if err != nil {
+		return err
+	}
+	for _, file := range sqlFiles(schemaFiles) {
+		if !applied[file] {
+			return fmt.Errorf("unapplied database file: %s", file)
 		}
 	}
 	return nil
 }
 
-// EnsureUnifiedSchema applies the base schema and initialized forward-only
-// migrations at most once.
+// EnsureUnifiedSchema applies the base schema and the forward-only migrations
+// at most once.
 func EnsureUnifiedSchema(db *DB) error {
-	if _, err := db.DB.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
-		filename   TEXT PRIMARY KEY,
-		applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-	)`); err != nil {
-		return fmt.Errorf("ensure schema_migrations table: %w", err)
-	}
-
-	applied, err := appliedSchemaFiles(db)
-	if err != nil {
-		return err
-	}
-
-	if err := applyDir(db, schemaFiles, "schema", "schema_migrations", applied, defaultMigrationLockRetry); err != nil {
-		return err
-	}
-	return ensureUnifiedMigrations(db)
+	return applyFiles(db, schemaFiles, defaultMigrationLockRetry)
 }
 
-// ensureUnifiedMigrations initializes and applies forward-only migrations from
-// db/migrations. The historical files predate this runner and are recorded as
-// a baseline because their effects are already represented in db/schema.
-func ensureUnifiedMigrations(db *DB) error {
-	if _, err := db.DB.Exec(`CREATE TABLE IF NOT EXISTS migration_migrations (
-		filename   TEXT PRIMARY KEY,
-		applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-	)`); err != nil {
-		return fmt.Errorf("ensure migration_migrations table: %w", err)
-	}
-	for _, filename := range baselineMigrationFiles {
-		if _, err := db.DB.Exec(`INSERT INTO migration_migrations (filename) VALUES ($1) ON CONFLICT DO NOTHING`, filename); err != nil {
-			return fmt.Errorf("initialize migration baseline %s: %w", filename, err)
-		}
-	}
-
-	applied, err := appliedMigrationFiles(db)
-	if err != nil {
-		return err
-	}
-	return applyDir(db, schemaFiles, "migrations", "migration_migrations", applied, defaultMigrationLockRetry)
-}
-
-// applyDir reads .sql files from an embedded directory, sorts them, and applies
-// any that haven't been recorded in its migration tracking table yet.
-func applyDir(db *DB, fsys fs.FS, dir, migrationTable string, applied map[string]bool, retry migrationLockRetry) error {
-	entries, err := fs.ReadDir(fsys, dir)
-	if err != nil {
-		return fmt.Errorf("read %s directory: %w", dir, err)
-	}
-
-	var filenames []string
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+// applyFiles runs every file that is not in the history yet through goose, each
+// in its own transaction together with its history row.
+func applyFiles(db *DB, fsys fs.FS, retry migrationLockRetry) error {
+	var files history
+	sources := fstest.MapFS{} // plain in-memory files; nothing test-specific
+	for _, file := range sqlFiles(fsys) {
+		if slices.Contains(baselineMigrationFiles, strings.TrimPrefix(file, "migrations/")) {
 			continue
 		}
-		filenames = append(filenames, entry.Name())
+		sqlText, err := fs.ReadFile(fsys, file)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", file, err)
+		}
+		files = append(files, file)
+		sources[fmt.Sprintf("%d_%s", len(files), path.Base(file))] = &fstest.MapFile{
+			Data: []byte(gooseSource(file, string(sqlText), retry.timeout)),
+		}
 	}
-	sort.Strings(filenames)
+	// Wait up to 5 minutes for another migrator. The deploy script stops this
+	// command after 15, so a stuck lock is reported and not just cut off.
+	locker, err := lock.NewPostgresSessionLocker(lock.WithLockTimeout(1, 300))
+	if err != nil {
+		return fmt.Errorf("create migration lock: %w", err)
+	}
+	provider, err := goose.NewProvider(goose.DialectCustom, db.DB, sources,
+		goose.WithStore(files), goose.WithSessionLocker(locker), goose.WithAllowOutofOrder(true))
+	if err != nil {
+		return fmt.Errorf("load database files: %w", err)
+	}
 
-	for _, filename := range filenames {
-		if applied[filename] {
-			continue
-		}
-
-		sqlBytes, err := fs.ReadFile(fsys, path.Join(dir, filename))
-		if err != nil {
-			return fmt.Errorf("read %s/%s: %w", dir, filename, err)
-		}
-
-		for attempt := 1; ; attempt++ {
-			err = applyFile(db, dir, migrationTable, filename, string(sqlBytes), retry.timeout)
-			if err == nil || attempt >= retry.attempts || !isLockConflict(err) {
-				break
-			}
-			slog.Warn("database migration lock conflict; retrying",
-				"file", dir+"/"+filename, "attempt", attempt, "attempts", retry.attempts, "err", err)
-			time.Sleep(retry.delay)
-		}
-		if err != nil {
+	for attempt := 1; ; attempt++ {
+		_, err := provider.Up(context.Background())
+		var partial *goose.PartialError
+		if !errors.As(err, &partial) {
 			return err
 		}
-
-		applied[filename] = true
+		if len(partial.Applied) > 0 {
+			attempt = 1 // an earlier file used the previous attempts
+		}
+		file := files[partial.Failed.Source.Version-1]
+		if attempt >= retry.attempts || !isLockConflict(partial.Err) {
+			return fmt.Errorf("apply %s: %w", file, partial.Err)
+		}
+		slog.Warn("database migration lock conflict; retrying",
+			"file", file, "attempt", attempt, "attempts", retry.attempts, "err", partial.Err)
+		time.Sleep(retry.delay)
 	}
+}
 
+// sqlFiles lists the SQL files in the order they run: the whole schema, then
+// the migrations, each sorted by name. Glob fails only on a malformed pattern.
+func sqlFiles(fsys fs.FS) []string {
+	schema, _ := fs.Glob(fsys, "schema/*.sql")
+	migrations, _ := fs.Glob(fsys, "migrations/*.sql")
+	return append(schema, migrations...)
+}
+
+var noTransaction = regexp.MustCompile(`(?im)^--\s*\+goose\s+NO TRANSACTION\s*$`)
+
+// gooseSource adds the goose annotations that the SQL files do not have, so
+// that goose runs each file as one unit. A NO TRANSACTION file brings its own
+// annotations and is passed on unchanged.
+func gooseSource(file, sqlText string, lockTimeout time.Duration) string {
+	if noTransaction.MatchString(sqlText) {
+		return sqlText
+	}
+	if file == legacyVarcharEnumRepairFile {
+		sqlText = prepareLegacyVarcharEnumRepair + sqlText + finalizeLegacyVarcharEnumRepair
+	}
+	return fmt.Sprintf("-- +goose Up\n-- +goose StatementBegin\nSET LOCAL lock_timeout = '%dms';\n%s\n-- +goose StatementEnd\n",
+		lockTimeout.Milliseconds(), sqlText)
+}
+
+// history is a goose store on schema_migrations and migration_migrations, the
+// tables that every earlier release reads and writes. They stay the only record
+// of applied files, so an existing database needs no conversion and an older
+// binary keeps working after a rollback. Both tables are keyed by file name;
+// goose version v is just files[v-1] of this run and is never stored.
+type history []string
+
+func (history) Tablename() string { return "migration_migrations" }
+
+// CreateVersionTable runs once per applyFiles call because GetMigration never
+// finds version 0. The historical migrations predate the runner and are only
+// recorded, because db/schema already contains their effects.
+func (history) CreateVersionTable(ctx context.Context, db database.DBTxConn) error {
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			filename   TEXT PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		);
+		CREATE TABLE IF NOT EXISTS migration_migrations (
+			filename   TEXT PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+		)`); err != nil {
+		return fmt.Errorf("ensure migration history tables: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO migration_migrations (filename)
+		SELECT unnest($1::text[]) ON CONFLICT DO NOTHING`, baselineMigrationFiles); err != nil {
+		return fmt.Errorf("initialize migration baseline: %w", err)
+	}
 	return nil
 }
 
-// applyFile applies one SQL file and records it in the same transaction, so a
-// failed attempt leaves neither schema changes nor a tracking row behind.
-func applyFile(db *DB, dir, migrationTable, filename, sqlText string, lockTimeout time.Duration) error {
-	tx, err := db.DB.Begin()
-	if err != nil {
-		return fmt.Errorf("begin %s/%s: %w", dir, filename, err)
+func (files history) Insert(ctx context.Context, db database.DBTxConn, req database.InsertRequest) error {
+	if req.Version == 0 {
+		return nil // goose's marker for a new version table
 	}
-	defer func() { _ = tx.Rollback() }()
+	dir, name := path.Split(files[req.Version-1])
+	table := "migration_migrations"
+	if dir == "schema/" {
+		table = "schema_migrations"
+	}
+	_, err := db.ExecContext(ctx, `INSERT INTO `+table+` (filename) VALUES ($1)`, name)
+	return err
+}
 
-	if _, err := tx.Exec(fmt.Sprintf(`SET LOCAL lock_timeout = '%dms'`, lockTimeout.Milliseconds())); err != nil {
-		return fmt.Errorf("set lock timeout for %s/%s: %w", dir, filename, err)
+func (files history) ListMigrations(ctx context.Context, db database.DBTxConn) ([]*database.ListMigrationsResult, error) {
+	applied, err := appliedFiles(ctx, db)
+	if err != nil {
+		return nil, err
 	}
-	if dir == "migrations" && filename == legacyVarcharEnumRepairFile {
-		if err := prepareLegacyVarcharEnumRepair(tx); err != nil {
-			return fmt.Errorf("prepare %s/%s: %w", dir, filename, err)
+	results := []*database.ListMigrationsResult{{Version: 0, IsApplied: true}}
+	for i, file := range files {
+		if applied[file] {
+			results = append(results, &database.ListMigrationsResult{Version: int64(i + 1), IsApplied: true})
 		}
 	}
-	if _, err := tx.Exec(sqlText); err != nil {
-		return fmt.Errorf("apply %s/%s: %w", dir, filename, err)
+	slices.Reverse(results) // goose expects the latest version first
+	return results, nil
+}
+
+func (files history) GetLatestVersion(ctx context.Context, db database.DBTxConn) (int64, error) {
+	results, err := files.ListMigrations(ctx, db)
+	if err != nil {
+		return 0, err
 	}
-	if dir == "migrations" && filename == legacyVarcharEnumRepairFile {
-		if err := finalizeLegacyVarcharEnumRepair(tx); err != nil {
-			return fmt.Errorf("finalize %s/%s: %w", dir, filename, err)
+	return results[0].Version, nil
+}
+
+func (history) GetMigration(context.Context, database.DBTxConn, int64) (*database.GetMigrationResult, error) {
+	return nil, database.ErrVersionNotFound
+}
+
+// Delete belongs to down migrations, which do not exist here.
+func (history) Delete(context.Context, database.DBTxConn, int64) error {
+	return database.ErrNotImplemented
+}
+
+func appliedFiles(ctx context.Context, db database.DBTxConn) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT 'schema/' || filename FROM schema_migrations
+		UNION ALL SELECT 'migrations/' || filename FROM migration_migrations`)
+	if err != nil {
+		return nil, fmt.Errorf("read migration history: %w", err)
+	}
+	defer rows.Close()
+
+	applied := make(map[string]bool)
+	for rows.Next() {
+		var file string
+		if err := rows.Scan(&file); err != nil {
+			return nil, fmt.Errorf("scan migration history: %w", err)
 		}
+		applied[file] = true
 	}
-	if _, err := tx.Exec(`INSERT INTO `+migrationTable+` (filename) VALUES ($1)`, filename); err != nil {
-		return fmt.Errorf("record %s/%s: %w", dir, filename, err)
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate migration history: %w", err)
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit %s/%s: %w", dir, filename, err)
-	}
-	return nil
+	return applied, nil
 }
 
 // isLockConflict reports a lock_timeout expiry or a deadlock abort. PostgreSQL
@@ -204,27 +252,22 @@ func isLockConflict(err error) bool {
 	return errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01")
 }
 
-const legacyVarcharEnumRepairFile = "20260830153000_repair_legacy_varchar_enums.sql"
+const legacyVarcharEnumRepairFile = "migrations/20260830153000_repair_legacy_varchar_enums.sql"
 
 // prepareLegacyVarcharEnumRepair runs in the same transaction as the immutable
 // varchar-to-enum repair. Prod still stores display-case leftovers such as
 // RoboSats; the SQL file only accepts exact enum labels, so fold case-only
 // aliases onto those labels first. Also drop the bpchar EUR default on ohlc
 // that PostgreSQL cannot coerce during the type change.
-func prepareLegacyVarcharEnumRepair(tx *sql.Tx) error {
-	if _, err := tx.Exec(`ALTER TABLE IF EXISTS ohlc ALTER COLUMN fiat_currency DROP DEFAULT`); err != nil {
-		return err
-	}
-	// Legacy installations constrained this text column to display labels
-	// (RoboSats/Bisq2). Remove that constraint before folding the values to
-	// canonical enum labels; it is restored after the type conversion below.
-	if _, err := tx.Exec(`
+const prepareLegacyVarcharEnumRepair = `
+ALTER TABLE IF EXISTS ohlc ALTER COLUMN fiat_currency DROP DEFAULT;
+
+-- Legacy installations constrained this text column to display labels
+-- (RoboSats/Bisq2). Remove that constraint before folding the values to
+-- canonical enum labels; it is restored after the type conversion below.
 ALTER TABLE IF EXISTS payment_method_chat_templates
-    DROP CONSTRAINT IF EXISTS payment_method_chat_templates_exchange_allowed_check
-`); err != nil {
-		return err
-	}
-	_, err := tx.Exec(`
+    DROP CONSTRAINT IF EXISTS payment_method_chat_templates_exchange_allowed_check;
+
 DO $$
 DECLARE
     rec RECORD;
@@ -308,49 +351,12 @@ BEGIN
         );
     END LOOP;
 END $$;
-`)
-	return err
-}
+`
 
-func finalizeLegacyVarcharEnumRepair(tx *sql.Tx) error {
-	if _, err := tx.Exec(`ALTER TABLE IF EXISTS ohlc ALTER COLUMN fiat_currency SET DEFAULT 'EUR'::fiat_currency`); err != nil {
-		return err
-	}
-	_, err := tx.Exec(`
+const finalizeLegacyVarcharEnumRepair = `
+ALTER TABLE IF EXISTS ohlc ALTER COLUMN fiat_currency SET DEFAULT 'EUR'::fiat_currency;
+
 ALTER TABLE IF EXISTS payment_method_chat_templates
     ADD CONSTRAINT payment_method_chat_templates_exchange_allowed_check
-    CHECK (exchange IN ('robosats', 'bisq2'))
-`)
-	return err
-}
-
-// appliedSchemaFiles returns the set of schema filenames already recorded in
-// the schema_migrations tracking table.
-func appliedSchemaFiles(db *DB) (map[string]bool, error) {
-	return appliedFiles(db, "schema_migrations")
-}
-
-func appliedMigrationFiles(db *DB) (map[string]bool, error) {
-	return appliedFiles(db, "migration_migrations")
-}
-
-func appliedFiles(db *DB, table string) (map[string]bool, error) {
-	rows, err := db.DB.Query(`SELECT filename FROM ` + table)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", table, err)
-	}
-	defer rows.Close()
-
-	applied := make(map[string]bool)
-	for rows.Next() {
-		var filename string
-		if err := rows.Scan(&filename); err != nil {
-			return nil, fmt.Errorf("scan schema_migrations row: %w", err)
-		}
-		applied[filename] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate schema_migrations: %w", err)
-	}
-	return applied, nil
-}
+    CHECK (exchange IN ('robosats', 'bisq2'));
+`

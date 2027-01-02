@@ -1,22 +1,17 @@
-import { test, expect, gotoAndWaitForData, waitForChartReady, controlPanel, openControlPanel, closeControlPanel, offersPanel, depthPanel, jsClick, jsFill } from '../fixtures/base-fixture';
+import { test, expect, gotoAndWaitForData, waitForChartReady, controlPanel, openControlPanel, closeControlPanel, offersPanel, depthPanel, openMenu, jsClick, jsFill } from '../fixtures/base-fixture';
 
 const offerRows = (panel: import('@playwright/test').Locator) => panel.getByTestId('live-offers-row');
 const offerCells = (panel: import('@playwright/test').Locator, index: number) =>
   offerRows(panel).locator(`:scope > span > span:nth-child(${index + 1})`);
 
-/**
- * Open a dropdown via jsClick, wait for the popup menu to appear, and click an option.
- * The popup is an absolute-positioned div with button children.
- */
+/** Open a dropdown and click one of its options. */
 async function selectDropdownOption(
   page: import('@playwright/test').Page,
   trigger: import('@playwright/test').Locator,
   optionText: string | RegExp,
 ) {
-  await jsClick(trigger);
-  const option = page.locator('.absolute button').filter({ hasText: optionText }).first();
-  await option.waitFor({ state: 'visible' });
-  await option.click();
+  await openMenu(trigger);
+  await page.getByRole('menuitemradio', { name: optionText }).click();
 }
 
 /** Disable every exchange pill, then re-enable only the given one. */
@@ -105,8 +100,8 @@ test.describe('Filter Flow — Cross-component integration', () => {
     const cp = controlPanel(page);
     const paymentScope = cp.getByTitle('Show all methods, linked methods, or selected linked methods');
     await selectDropdownOption(page, paymentScope, 'Linked methods');
-    const revolut = cp.getByRole('checkbox', { name: 'Revolut', exact: true });
-    await revolut.check();
+    const revolut = page.getByRole('menuitemcheckbox', { name: 'Revolut', exact: true });
+    await revolut.click();
     await expect(revolut).toBeChecked();
     await closeControlPanel(page);
     await page.waitForTimeout(200);

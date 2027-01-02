@@ -249,14 +249,19 @@ func (c *Coordinator) ExecuteWithinBudget(ctx context.Context, reservationID str
 	rec.LockupTxID = funding.TxID
 	publishAttempted = true
 	err = c.Wallet.PublishPreparedFundingWithLabel(ctx, *funding, "boltz-lockup", quote.ExpiresAt)
+	// The wallet may already have published. Finish recording its result even during shutdown.
+	receiptCtx, cancelReceipt := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelReceipt()
 	if err != nil {
 		rec.State = StateNeedsReview
-		if saveErr := c.Store.SetState(context.WithoutCancel(ctx), prepared.ID, StateNeedsReview); saveErr != nil {
+		if saveErr := c.Store.SetState(receiptCtx, prepared.ID, StateNeedsReview); saveErr != nil {
 			err = errors.Join(err, saveErr)
 		}
 		return rec, &ExecutionError{Stage: "lockup_broadcast", FundsMayHaveMoved: true, Err: fmt.Errorf("fund Boltz lockup: %w", err)}
 	}
-	if err = c.Store.MarkFunded(ctx, prepared.ID, funding.TxID); err != nil {
+	err = c.Store.MarkFunded(receiptCtx, prepared.ID, funding.TxID)
+	cancelReceipt()
+	if err != nil {
 		return rec, &ExecutionError{Stage: "funding_receipt", FundsMayHaveMoved: true, Err: err}
 	}
 	rec.State = StateFunded

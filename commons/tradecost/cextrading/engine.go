@@ -4,10 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"strings"
-	"sync"
 	"time"
 
 	"commons/hedge"
+	"github.com/hashicorp/golang-lru/v2/expirable"
 )
 
 // persistedFeeSnapshotCacheTTL bounds staleness of in-memory CEX fee
@@ -18,42 +18,30 @@ import (
 // into one read per CEX per TTL window.
 const persistedFeeSnapshotCacheTTL = time.Minute
 
-type cachedFeeSnapshot struct {
-	fees      PersistedFees
-	fetchedAt time.Time
-}
+// maxCachedVenues is far above the number of supported exchanges.
+const maxCachedVenues = 64
 
 // persistedFeeSnapshotCache coalesces snapshot reads for one CEX.
 type persistedFeeSnapshotCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	entries map[string]cachedFeeSnapshot
+	entries *expirable.LRU[string, PersistedFees]
 }
 
 func newPersistedFeeSnapshotCache(ttl time.Duration) *persistedFeeSnapshotCache {
-	return &persistedFeeSnapshotCache{ttl: ttl, entries: make(map[string]cachedFeeSnapshot)}
+	return &persistedFeeSnapshotCache{entries: expirable.NewLRU[string, PersistedFees](maxCachedVenues, nil, ttl)}
 }
 
 // get returns the cached snapshot for cex, loading it once per TTL window.
 // Load errors are not cached, so a failing database is retried on the next
 // access instead of serving a stale error.
 func (c *persistedFeeSnapshotCache) get(cex string, load func() (PersistedFees, error)) (PersistedFees, error) {
-	now := time.Now()
-	c.mu.Lock()
-	if e, ok := c.entries[cex]; ok && now.Sub(e.fetchedAt) < c.ttl {
-		fees := e.fees
-		c.mu.Unlock()
+	if fees, ok := c.entries.Get(cex); ok {
 		return fees, nil
 	}
-	c.mu.Unlock()
 	fees, err := load()
-	if err != nil {
-		return fees, err
+	if err == nil {
+		c.entries.Add(cex, fees)
 	}
-	c.mu.Lock()
-	c.entries[cex] = cachedFeeSnapshot{fees: fees, fetchedAt: now}
-	c.mu.Unlock()
-	return fees, nil
+	return fees, err
 }
 
 // Input carries everything the CEX-combo optimizer needs to price and rank the

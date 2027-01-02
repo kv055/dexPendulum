@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"dexTakerController/internal/cexaccount"
+	"dexTakerController/internal/db"
 	"dexTakerController/internal/pretrade"
 )
 
@@ -26,6 +27,31 @@ func quotedSpotFeeRate(order Order) float64 {
 		basis = bisqQuotedSpotBTC(order)
 	}
 	return order.ResolvedRoute.CostInputs.SpotTakerFeeBTC / basis
+}
+
+// quotedProfit is the quoted net profit in fiat for the given fiat proceeds.
+func quotedProfit(r *db.ResolvedRoute, btc, proceeds float64) float64 {
+	ref := r.CostInputs.ReferencePrice
+	return math.Min(btc*ref*r.NetPremiumPercent/100, proceeds-(btc+r.TotalCostBTC)*ref)
+}
+
+// DefaultBisqCexSpend is the exchange spending limit when the user set none.
+// The quoted capital alone would refuse any price at or above the quote, so add
+// the spot commission reserve and the price rise that the slippage setting and
+// the quoted profit both allow. spotBudget still protects the minimum profit.
+func DefaultBisqCexSpend(r *db.ResolvedRoute) float64 {
+	rise := r.RequiredCapital * cexaccount.SpotMaxSlippagePct(r.Provider) / 100
+	rise = math.Max(0, math.Min(rise, quotedProfit(r, r.BTCAmount, r.FiatAmount)))
+	return r.RequiredCapital + r.CostInputs.SpotTakerFeeBTC*r.CostInputs.ReferencePrice + rise
+}
+
+// bisqCapitalNeeded is the exchange balance to require before a Bisq trade
+// commits anything: the most its buy may cost, not only the quoted cost.
+func bisqCapitalNeeded(order Order) float64 {
+	if order.ResolvedRoute == nil || order.BisqPlan == nil {
+		return order.RequiredCapital
+	}
+	return math.Max(order.RequiredCapital, math.Min(order.BisqPlan.MaxCexFiatSpend, DefaultBisqCexSpend(order.ResolvedRoute)))
 }
 
 func positiveFinite(v float64) bool { return v > 0 && !math.IsInf(v, 0) }
@@ -55,7 +81,7 @@ func spotBudget(order Order, gross float64) (pretrade.SpotBudget, error) {
 	if order.BisqPlan != nil && order.BisqPlan.MinFiatProceeds > 0 {
 		proceeds = math.Min(proceeds, order.BisqPlan.MinFiatProceeds)
 	}
-	profit := math.Min(order.BTCAmount*ref*r.NetPremiumPercent/100, proceeds-(order.BTCAmount+r.TotalCostBTC)*ref)
+	profit := quotedProfit(r, order.BTCAmount, proceeds)
 	minimum := float64(max(1, order.MinProfitMinor)) / 100
 	if !positiveFinite(profit) || profit < minimum {
 		return b, fmt.Errorf("net profit is below %.2f after quoted costs", minimum)

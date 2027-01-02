@@ -27,7 +27,6 @@ export const PROVIDER_DEFINITIONS: ProviderDefinition[] = [
 
 const CREATABLE_PROVIDER_CATEGORIES = ['Fiat Transmitter', 'DEX', 'CEX', 'Bank', 'Wallet addresses'] as const;
 const PAYMENT_CATEGORIES = ['Fiat Transmitter', 'Bank', 'Wallet addresses'] as const;
-const CATEGORY_ORDER = ['Fiat Transmitter', 'Bank', 'Wallet addresses', 'DEX', 'CEX', 'Internal Infrastructure', 'Uncategorized'];
 
 export const TRADING_CATEGORIES = ['DEX', 'CEX', 'Internal Infrastructure', 'Uncategorized'] as const;
 
@@ -142,9 +141,4 @@ export function showDexIdentitySections(provider: string): boolean {
     && providerCategoryFor(provider) !== 'CEX'
     && !isRobosatsProvider(provider)
     && !isHodlHodlProvider(provider);
-}
-
-export function categoryRank(category: string): number {
-  const index = CATEGORY_ORDER.indexOf(category);
-  return index === -1 ? CATEGORY_ORDER.length : index;
 }

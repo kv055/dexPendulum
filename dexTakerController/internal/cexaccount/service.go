@@ -22,6 +22,7 @@ import (
 	"dexTakerController/internal/exchangeconnectors/cex/kraken"
 	"dexTakerController/internal/pretrade"
 	lnd "dexTakerController/internal/wallethub"
+	"github.com/cenkalti/backoff/v5"
 )
 
 // Repository loads account credentials for CEX operations.
@@ -414,7 +415,7 @@ func (s *Service) HedgePositions(ctx context.Context, rawProvider string) (*Hedg
 	if err != nil {
 		return nil, err
 	}
-	transactions, err := s.repo.GetTransactionsByCEX(provider)
+	transactions, err := s.repo.GetTransactionsByCEX(strings.ToLower(provider))
 	if err != nil {
 		return nil, err
 	}
@@ -488,6 +489,9 @@ func (s *Service) CheckSpotSize(amount float64) error {
 }
 
 const defaultSpotMaxSlippagePct = 1.5
+
+// SpotMaxSlippagePct is how far above the quoted price a spot buy may go.
+func SpotMaxSlippagePct(provider string) float64 { return spotMaxSlippagePct(provider) }
 
 func spotMaxSlippagePct(provider string) float64 {
 	var keys []string
@@ -1076,14 +1080,7 @@ func (s *Service) ConfirmedLNDOnChainBTC(ctx context.Context) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if bal == nil {
-		return 0, nil
-	}
-	sats, err := bal.SpendableConfirmedSat()
-	if err != nil {
-		return 0, fmt.Errorf("parse LND confirmed balance: %w", err)
-	}
-	return float64(sats) / 1e8, nil
+	return float64(lnd.SpendableConfirmedSat(bal)) / 1e8, nil
 }
 
 // LNDPoolBalanceBTC returns the balance whose pre-spend target must be restored.
@@ -1098,14 +1095,7 @@ func (s *Service) LNDPoolBalanceBTC(ctx context.Context, dex string) (float64, e
 	if err != nil {
 		return 0, err
 	}
-	if bal == nil || strings.TrimSpace(bal.LocalBalance.Sat) == "" {
-		return onChain, nil
-	}
-	sats, err := strconv.ParseInt(strings.TrimSpace(bal.LocalBalance.Sat), 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("parse LND local channel balance: %w", err)
-	}
-	return onChain + float64(sats)/1e8, nil
+	return onChain + float64(bal.GetLocalBalance().GetSat())/1e8, nil
 }
 
 // marketBuyPollMaxAttempts and marketBuyPollDelay bound how long MarketBuyBTC waits
@@ -1123,28 +1113,25 @@ const (
 // result or the attempt budget is exhausted. exhausted is true when every attempt
 // returned terminal=false without error; err carries the error from the final
 // attempt, if any.
-func pollUntilTerminal(ctx context.Context, maxAttempts int, delay time.Duration, fetch func(ctx context.Context) (terminal bool, err error)) (exhausted bool, err error) {
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		terminal, fetchErr := fetch(ctx)
-		if fetchErr != nil {
-			err = fetchErr
-		} else {
-			err = nil
-			if terminal {
-				return false, nil
-			}
+func pollUntilTerminal(ctx context.Context, maxAttempts uint, delay time.Duration, fetch func(ctx context.Context) (terminal bool, err error)) (exhausted bool, err error) {
+	_, err = backoff.Retry(ctx, func() (struct{}, error) {
+		terminal, err := fetch(ctx)
+		if err == nil && !terminal {
+			err = errNotTerminal
 		}
-		if attempt == maxAttempts-1 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return true, ctx.Err()
-		case <-time.After(delay):
-		}
+		return struct{}{}, err
+	},
+		backoff.WithBackOff(backoff.NewConstantBackOff(delay)),
+		backoff.WithMaxTries(maxAttempts),
+		backoff.WithMaxElapsedTime(0),
+	)
+	if errors.Is(err, errNotTerminal) {
+		return true, nil
 	}
-	return true, err
+	return err != nil, err
 }
+
+var errNotTerminal = errors.New("order is not terminal yet")
 
 // krakenExecution polls Kraken's QueryOrders for txID until the order reaches a
 // terminal status (or the poll budget is exhausted), then translates whatever was
@@ -1516,7 +1503,7 @@ func (s *Service) HedgeSizeWithin(ctx context.Context, venue, instrument string,
 	}
 	// Kraken and Coinbase linear perpetuals trade in 0.0001 BTC lots. The
 	// venue rejects the order if that ever changes.
-	return math.Floor(maxBTC*1e4+1e-8) / 1e4, nil
+	return cex.RoundDownToStep(maxBTC, 0.0001), nil
 }
 
 // CheckHedgeInstrument rejects an unusable hedge before committing spot capital.

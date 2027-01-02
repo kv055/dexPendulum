@@ -60,21 +60,21 @@ test.describe('Live offers list', () => {
     await expect(detail.getByText('Spot notional (CEX buy)')).toHaveCount(0);
     await expect(detail.getByText('Fiat collateral (CEX)')).toHaveCount(0);
 
-    await jsClick(detail.getByRole('tab', { name: 'Trade economics' }));
+    await detail.getByRole('tab', { name: 'Trade economics' }).click();
     await expect(detail.getByRole('tabpanel', { name: 'Trade economics' })).toBeVisible();
     await expect(detail.getByText('Total costs', { exact: true })).toBeVisible();
     await expect(detail.getByText('Gross DEX premium', { exact: true })).toBeVisible();
     await expect(detail.getByText('Net profit', { exact: true }).first()).toBeVisible();
     await expect(detail.getByText(/^(Bid|Ask) side$/)).toHaveCount(0);
 
-    await jsClick(detail.getByRole('tab', { name: 'Capital allocation' }));
+    await detail.getByRole('tab', { name: 'Capital allocation' }).click();
     await expect(detail.getByRole('tabpanel', { name: 'Capital allocation' })).toBeVisible();
     // Mock CEX hedge is unavailable, so live detail defaults to hedgeless capital labels.
     await expect(detail.getByText('Fiat collateral (CEX)')).toBeVisible();
     await expect(detail.getByText('BTC liquidity pool')).toBeVisible();
     await expect(detail.getByText('Total costs', { exact: true })).toHaveCount(0);
 
-    await jsClick(detail.getByRole('tab', { name: 'Risk' }));
+    await detail.getByRole('tab', { name: 'Risk' }).click();
     await expect(detail.getByRole('tabpanel', { name: 'Risk' })).toBeVisible();
     await expect(detail.getByText('Reputation')).toBeVisible();
     await expect(detail.getByText('Maker stake')).toBeVisible();

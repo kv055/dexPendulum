@@ -1,5 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import * as AlertDialog from '@radix-ui/react-alert-dialog';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, errorMessage } from '../api/client';
+import { useAction } from '../shared/queryClient';
 import { confirmFiatReceived } from '../utils/api';
 import { useTimezone } from '../hooks/useTimezone';
 import { formatDateTimeParts } from '../utils/formatters';
@@ -118,94 +121,75 @@ function formatSignedCurrency(value: number, currency: string) {
   return value > 0 ? `+${formatted}` : formatted;
 }
 
+const LIST_KEY = ['transactions'];
+const LIST_POLL_MS = 30_000;
+const NO_ENTRIES: MmTransaction[] = [];
+
 export function MmTransactionsLog() {
   const { timezone } = useTimezone();
-  const [entries, setEntries] = useState<MmTransaction[]>([]);
+  const queryClient = useQueryClient();
+  const { data: entries = NO_ENTRIES, isPending: loading, error: listError, dataUpdatedAt } = useQuery({
+    queryKey: LIST_KEY,
+    queryFn: async () => (await apiFetch<MmTransactionListResponse>('/api/taker-controller/transactions?limit=20')).transactions,
+    refetchInterval: LIST_POLL_MS,
+  });
+
   const [expanded, setExpanded] = useState<number | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [details, setDetails] = useState<Record<number, MmTransaction>>({});
-  const [detailLoading, setDetailLoading] = useState<number | null>(null);
+  const expandedRow = entries.find(entry => entry.id === expanded);
+  // A worker or another operator may complete the trade while this view is open.
+  // The row's timestamp is part of the key, so details never outlive their row.
+  const detailKey = [...LIST_KEY, expanded, expandedRow?.updated_at];
+  const detailQuery = useQuery({
+    queryKey: detailKey,
+    queryFn: async () => {
+      const detail = await apiFetch<MmTransaction>(`/api/taker-controller/transactions/${expanded}`);
+      return detail?.id === expanded && typeof detail.status === 'string' ? detail : null;
+    },
+    enabled: expandedRow != null,
+    // While the details of a changed row load, its open forms stay in place.
+    placeholderData: previous => (previous?.id === expanded ? previous : undefined),
+  });
+  const loadedDetail = detailQuery.isPlaceholderData ? null : detailQuery.data;
+  const detailLoading = detailQuery.isLoading;
+
   const [confirming, setConfirming] = useState<MmTransaction | null>(null);
   const [confirmNote, setConfirmNote] = useState('');
-  const [confirmBusy, setConfirmBusy] = useState(false);
+  const release = useAction();
+  const confirmBusy = release.busy;
   const [confirmResult, setConfirmResult] = useState<Record<number, { ok: boolean; message: string }>>({});
+  // Shown until the next successful list load.
+  const [notice, setNotice] = useState<{ text: string; listAt: number } | null>(null);
+  const error = (notice?.listAt === dataUpdatedAt ? notice.text : null)
+    ?? listError?.message ?? detailQuery.error?.message ?? null;
 
   function openConfirm(entry: MmTransaction) {
-    setConfirming(details[entry.id] ?? entry);
+    setConfirming(entry);
     setConfirmNote('');
   }
 
-  async function submitConfirm() {
-    if (!confirming || confirmBusy) return;
-    const target = confirming;
-    setConfirmBusy(true);
-    try {
-      const result = await confirmFiatReceived(target.id, confirmNote.trim() || undefined);
-      setConfirmResult(current => ({ ...current, [target.id]: { ok: result.release_enqueued, message: result.message } }));
-      setEntries(current => current.map(e => e.id === target.id ? { ...e, status: 'DexFiatHasArrived' } : e));
-      setConfirming(null);
-    } catch (err) {
-      setConfirmResult(current => ({ ...current, [target.id]: { ok: false, message: errorMessage(err, 'Could not confirm the fiat arrival.') } }));
-      setConfirming(null);
-    } finally {
-      setConfirmBusy(false);
-    }
-  }
-
-  async function toggleEntry(entry: MmTransaction) {
-    if (expanded === entry.id) {
-      setExpanded(null);
-      return;
-    }
-    setExpanded(entry.id);
-    if (details[entry.id]) return;
-
-    setDetailLoading(entry.id);
-    try {
-      const detail = await apiFetch<MmTransaction>(`/api/taker-controller/transactions/${entry.id}`);
-      if (detail?.id === entry.id && typeof detail.status === 'string') {
-        setDetails(current => ({ ...current, [entry.id]: detail }));
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to load transaction detail';
-      setError(message);
-    } finally {
-      setDetailLoading(current => current === entry.id ? null : current);
-    }
-  }
-
-  useEffect(() => {
-    let active = true;
-
-    const load = async () => {
+  function submitConfirm(target: MmTransaction) {
+    release.run(async () => {
       try {
-        const data = await apiFetch<MmTransactionListResponse>('/api/taker-controller/transactions?limit=20');
-        if (!active) return;
-        setEntries(data.transactions);
-        // A worker or another operator may have completed the trade while
-        // this view was open. Discard details superseded by the new row.
-        setDetails(current => Object.fromEntries(data.transactions.flatMap(row => {
-          const cached = current[row.id];
-          return cached && cached.updated_at >= row.updated_at ? [[row.id, cached]] : [];
-        })));
-        setError(null);
+        const result = await confirmFiatReceived(target.id, confirmNote.trim() || undefined);
+        setConfirmResult(current => ({ ...current, [target.id]: { ok: result.release_enqueued, message: result.message } }));
+        patchRow(target.id, { status: 'DexFiatHasArrived' });
       } catch (err) {
-        if (!active) return;
-        const message = err instanceof Error ? err.message : 'Failed to load MM transactions';
-        setError(message);
-      } finally {
-        if (active) setLoading(false);
+        setConfirmResult(current => ({ ...current, [target.id]: { ok: false, message: errorMessage(err, 'Could not confirm the fiat arrival.') } }));
       }
-    };
+      setConfirming(null);
+    });
+  }
 
-    load();
-    const id = setInterval(load, 30_000);
-    return () => {
-      active = false;
-      clearInterval(id);
-    };
-  }, []);
+  function patchRow(id: number, change: Partial<MmTransaction>) {
+    queryClient.setQueryData<MmTransaction[]>(LIST_KEY, current => current?.map(row => row.id === id ? { ...row, ...change } : row));
+  }
+
+  /** Shows what the server recorded for the open trade, then reloads its details. */
+  async function applyDecision(detail: MmTransaction, change: Partial<MmTransaction>, failure: string) {
+    queryClient.setQueryData(detailKey, { ...detail, ...change });
+    const { isError } = await detailQuery.refetch();
+    if (isError) setNotice({ text: failure, listAt: queryClient.getQueryState(LIST_KEY)?.dataUpdatedAt ?? 0 });
+  }
 
   return (
     <div className="absolute inset-0 overflow-y-auto flex flex-col gap-0.5">
@@ -224,7 +208,7 @@ export function MmTransactionsLog() {
         const closedReview = isClosedReview(entry);
         const statusLabel = closedReview ? 'Closed' : STATUS_LABELS[entry.status] ?? entry.status;
         const premium = formatSignedPct(entry.premium_over_cex_price_to_break_even_prediction ?? 0);
-        const detail = details[entry.id] ?? entry;
+        const detail = (isOpen && loadedDetail) || entry;
         const needsSettlement = detail.transaction_complete && hasFinancialActivity(detail);
         const pnl = (detail.realized_at || !!detail.realized_settlement) && detail.total_transaction_pnl != null
           ? formatSignedCurrency(detail.total_transaction_pnl, 'EUR')
@@ -233,7 +217,7 @@ export function MmTransactionsLog() {
         return (
           <div key={entry.id} className="border-b border-border last:border-0">
             <button
-              onClick={() => void toggleEntry(entry)}
+              onClick={() => setExpanded(isOpen ? null : entry.id)}
               className="w-full flex items-center gap-2 text-[0.75rem] py-1.5 bg-transparent border-none cursor-pointer text-left hover:bg-white/5 rounded px-1 transition-colors"
             >
               <span className="text-muted shrink-0 w-26">{created.day} {created.time}</span>
@@ -252,7 +236,7 @@ export function MmTransactionsLog() {
               <div className="flex items-center gap-2 px-1 pb-1.5">
                 <button
                   type="button"
-                  onClick={() => openConfirm(entry)}
+                  onClick={() => openConfirm(detail)}
                   className="rounded border border-accent/50 bg-transparent px-2 py-0.5 text-[0.68rem] text-accent cursor-pointer hover:bg-accent/10"
                 >
                   Fiat received → release
@@ -280,26 +264,20 @@ export function MmTransactionsLog() {
                     onResolved={result => {
                       setConfirmResult(current => ({ ...current, [entry.id]: { ok: true, message: result.message } }));
                       const change = { status: result.status, transaction_complete: result.transaction_complete };
-                      setEntries(current => current.map(e => e.id === entry.id ? { ...e, ...change } : e));
-                      setDetails(current => ({ ...current, [entry.id]: { ...detail, ...change } }));
-                      void apiFetch<MmTransaction>(`/api/taker-controller/transactions/${entry.id}`)
-                        .then(row => setDetails(current => ({ ...current, [entry.id]: row })))
-                        .catch(() => setError('Decision recorded. Reload to see the current trade.'));
+                      patchRow(entry.id, change);
+                      void applyDecision(detail, change, 'Decision recorded. Reload to see the current trade.');
                     }}
                   />}
                 {!detailLoading && needsSettlement && !detail.realized_at && !detail.realized_settlement &&
                   (detail.trade_mode !== 'hedgeless_double_collateral' || detail.btc_pool_refill_status === 'restored') &&
-                  <RecordSettlement id={entry.id} onSaved={receipt => {
-                    setDetails(current => ({ ...current, [entry.id]: {
-                      ...detail, total_transaction_pnl: receipt.net_eur_cents / 100, realized_settlement: receipt,
-                    } }));
-                    void apiFetch<MmTransaction>(`/api/taker-controller/transactions/${entry.id}`)
-                      .then(row => setDetails(current => ({ ...current, [entry.id]: row })))
-                      .catch(() => setError('Settlement recorded. Reload to see the timestamp.'));
-                  }} />}
+                  <RecordSettlement id={entry.id} onSaved={receipt => void applyDecision(
+                    detail,
+                    { total_transaction_pnl: receipt.net_eur_cents / 100, realized_settlement: receipt },
+                    'Settlement recorded. Reload to see the timestamp.',
+                  )} />}
                 <TransactionDetail
                   entry={detail}
-                  loading={detailLoading === entry.id}
+                  loading={detailLoading}
                   premium={premium}
                   pnl={pnl}
                   updated={`${updated.day} ${updated.time}`}
@@ -311,37 +289,41 @@ export function MmTransactionsLog() {
       })}
 
       {confirming && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-labelledby="confirm-fiat-title">
-          <div className="w-full max-w-md rounded-lg border border-border bg-surface p-4 text-[0.78rem] flex flex-col gap-3">
-            <h4 id="confirm-fiat-title" className="text-[0.85rem] font-semibold text-text">Confirm fiat received for #{confirming.id}?</h4>
-            <p className="text-muted">
-              Only confirm after you have checked your payment account yourself. This marks the fiat as arrived
-              and releases the BTC on the DEX; a release cannot be undone.
-            </p>
-            <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-3 gap-y-1">
-              <dt className="text-muted">Amount</dt><dd className="text-text font-medium">{formatFiatAmount(confirming)}</dd>
-              <dt className="text-muted">Currency</dt><dd className="text-text">{confirming.fiat_currency || 'n/a'}</dd>
-              <dt className="text-muted">Payment account</dt><dd className="text-text">{confirming.payment_method || 'n/a'}</dd>
-              <dt className="text-muted">DEX</dt><dd className="text-text">{confirming.dex || 'n/a'}</dd>
-            </dl>
-            <label className="flex flex-col gap-1">
-              <span className="text-muted">Note (optional)</span>
-              <input
-                type="text"
-                maxLength={500}
-                value={confirmNote}
-                onChange={event => setConfirmNote(event.target.value)}
-                className="rounded border border-border bg-bg px-2 py-1 text-text"
-              />
-            </label>
-            <div className="flex justify-end gap-2">
-              <button type="button" className="lt-button" onClick={() => setConfirming(null)} disabled={confirmBusy}>Cancel</button>
-              <button type="button" className="lt-button lt-button--primary" onClick={() => void submitConfirm()} disabled={confirmBusy}>
-                {confirmBusy ? 'Confirming…' : 'Fiat received → release'}
-              </button>
-            </div>
-          </div>
-        </div>
+        <AlertDialog.Root open onOpenChange={() => { if (!confirmBusy) setConfirming(null); }}>
+          <AlertDialog.Portal>
+            <AlertDialog.Overlay className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+              <AlertDialog.Content className="w-full max-w-md rounded-lg border border-border bg-surface p-4 text-[0.78rem] flex flex-col gap-3">
+                <AlertDialog.Title className="text-[0.85rem] font-semibold text-text">Confirm fiat received for #{confirming.id}?</AlertDialog.Title>
+                <AlertDialog.Description className="text-muted">
+                  Only confirm after you have checked your payment account yourself. This marks the fiat as arrived
+                  and releases the BTC on the DEX; a release cannot be undone.
+                </AlertDialog.Description>
+                <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-3 gap-y-1">
+                  <dt className="text-muted">Amount</dt><dd className="text-text font-medium">{formatFiatAmount(confirming)}</dd>
+                  <dt className="text-muted">Currency</dt><dd className="text-text">{confirming.fiat_currency || 'n/a'}</dd>
+                  <dt className="text-muted">Payment account</dt><dd className="text-text">{confirming.payment_method || 'n/a'}</dd>
+                  <dt className="text-muted">DEX</dt><dd className="text-text">{confirming.dex || 'n/a'}</dd>
+                </dl>
+                <label className="flex flex-col gap-1">
+                  <span className="text-muted">Note (optional)</span>
+                  <input
+                    type="text"
+                    maxLength={500}
+                    value={confirmNote}
+                    onChange={event => setConfirmNote(event.target.value)}
+                    className="rounded border border-border bg-bg px-2 py-1 text-text"
+                  />
+                </label>
+                <div className="flex justify-end gap-2">
+                  <AlertDialog.Cancel className="lt-button" disabled={confirmBusy}>Cancel</AlertDialog.Cancel>
+                  <button type="button" className="lt-button lt-button--primary" onClick={() => submitConfirm(confirming)} disabled={confirmBusy}>
+                    {confirmBusy ? 'Confirming…' : 'Fiat received → release'}
+                  </button>
+                </div>
+              </AlertDialog.Content>
+            </AlertDialog.Overlay>
+          </AlertDialog.Portal>
+        </AlertDialog.Root>
       )}
     </div>
   );

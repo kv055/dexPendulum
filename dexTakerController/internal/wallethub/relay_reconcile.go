@@ -5,8 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"strconv"
 	"strings"
+
+	"github.com/lightningnetwork/lnd/lnrpc"
 )
 
 // ── relay reconciliation ──────────────────────────────────────────────────────
@@ -14,46 +15,6 @@ import (
 // The dexrelay worker persists a payment intent BEFORE broadcasting and, on
 // resume, reconciles that intent against LND wallet history instead of
 // re-sending. These queries are read-only: they never move funds.
-
-// OnChainOutputDetail is one output of a wallet transaction.
-type OnChainOutputDetail struct {
-	// Address is the output destination address.
-	Address string `json:"address"`
-	// Amount is the output value in satoshis (LND REST encodes int64 as a string).
-	Amount       string `json:"amount"`
-	IsOurAddress bool   `json:"is_our_address"`
-}
-
-// OnChainTransaction is one entry of LND's wallet transaction history.
-type OnChainTransaction struct {
-	// TxHash is the transaction id.
-	TxHash string `json:"tx_hash"`
-	// Amount is the net wallet value change in satoshis (LND REST encodes
-	// int64 as a string; negative when funds left the wallet).
-	Amount string `json:"amount"`
-	// NumConfirmations is the confirmation depth.
-	NumConfirmations int64 `json:"num_confirmations"`
-	// TotalFees is the fee paid in satoshis (LND REST encodes int64 as a string).
-	TotalFees string `json:"total_fees"`
-	// DestAddresses lists the non-change destination addresses.
-	DestAddresses []string `json:"dest_addresses"`
-	// OutputDetails carries the per-output address and value when LND reports it.
-	OutputDetails []OnChainOutputDetail `json:"output_details"`
-	// Label is the optional transaction label.
-	Label string `json:"label"`
-}
-
-// ListOnChainTransactions returns the LND wallet's on-chain transaction history.
-// Uses a 32 MiB response cap because active wallets exceed the default 1 MiB REST limit.
-func (c *Client) ListOnChainTransactions(ctx context.Context) ([]OnChainTransaction, error) {
-	var resp struct {
-		Transactions []OnChainTransaction `json:"transactions"`
-	}
-	if err := c.getWithLimit(ctx, "/v1/transactions", 32<<20, &resp); err != nil {
-		return nil, err
-	}
-	return resp.Transactions, nil
-}
 
 // FindOnChainSend requires a unique outgoing transaction with an exact external
 // output. The wallet debit includes fees and other outputs and proves no amount
@@ -75,25 +36,21 @@ func (c *Client) findOnChainSend(ctx context.Context, address string, amountSat 
 	if address == "" || amountSat <= 0 {
 		return "", false, fmt.Errorf("address and a positive amount are required")
 	}
-	txs, err := c.ListOnChainTransactions(ctx)
+	resp, err := c.node.GetTransactions(ctx, &lnrpc.GetTransactionsRequest{})
 	if err != nil {
 		return "", false, err
 	}
 	var match string
-	for _, tx := range txs {
+	for _, tx := range resp.Transactions {
 		if label != "" && tx.Label != label {
 			continue
 		}
-		net, err := strconv.ParseInt(tx.Amount, 10, 64)
-		if err != nil || net >= 0 || tx.NumConfirmations < 0 || strings.TrimSpace(tx.TxHash) == "" {
+		// Only transactions that took money out of the wallet can be a send.
+		if tx.Amount >= 0 || tx.NumConfirmations < 0 || strings.TrimSpace(tx.TxHash) == "" {
 			continue
 		}
 		for _, out := range tx.OutputDetails {
-			if out.IsOurAddress || out.Address != address {
-				continue
-			}
-			amt, err := strconv.ParseInt(out.Amount, 10, 64)
-			if err != nil || amt != amountSat {
+			if out.IsOurAddress || out.Address != address || out.Amount != amountSat {
 				continue
 			}
 			if match != "" {
@@ -107,9 +64,9 @@ func (c *Client) findOnChainSend(ctx context.Context, address string, amountSat 
 
 // LookupLightningPayment returns the LND status (SUCCEEDED, FAILED, IN_FLIGHT,
 // …) of the outgoing payment for paymentHash, or found=false when router
-// history has no such payment. Uses GET /v2/router/track/{hash} so active
-// nodes with large payment histories cannot hit response size caps. Read-only:
-// it never pays.
+// history has no such payment. Tracks the single payment so active nodes with
+// large payment histories cannot hit response size caps. Read-only: it never
+// pays.
 func (c *Client) LookupLightningPayment(ctx context.Context, paymentHash string) (string, bool, error) {
 	want, ok := paymentHashBytes(paymentHash)
 	if !ok {

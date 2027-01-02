@@ -152,7 +152,8 @@ Important variables:
 - `ROBOSATS_URL`
 - `BINANCE_API_BASE_URL`
 - `KRAKEN_API_BASE_URL`
-- `LND_HOST`
+- `LND_HOST` (LND's gRPC `host:port`, e.g. `lnd:10009`; a REST URL on port 8080
+  such as `https://lnd:8080` also works and maps to port 10009 on the same host)
 - `LND_TLS_CERT_PATH`
 - `LND_MACAROON_PATH`
 - `LND_SEED_MNEMONIC_FILE`

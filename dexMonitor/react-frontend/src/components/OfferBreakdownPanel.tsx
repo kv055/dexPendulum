@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import * as Tabs from '@radix-ui/react-tabs';
 import { formatDuration, formatTime, premiumClass } from '../utils/formatters';
 import { stripTrailingZeros } from '../utils/numberFormat';
 import type { AbortCostBreakdown, BTCNetworkFeeDetail as BTCDetail, CapitalRequirement, CostBreakdown, Offer } from '../types';
@@ -733,56 +734,6 @@ function RiskSection({ offer, capital, amountUnit }: { offer?: Offer | null; cap
 
 type BreakdownTabId = 'summary' | 'economics' | 'capital' | 'route' | 'risk';
 
-function BreakdownTabBar({
-  tabs,
-  activeId,
-  onSelect,
-}: {
-  tabs: Array<{ id: BreakdownTabId; label: string }>;
-  activeId: BreakdownTabId;
-  onSelect: (id: BreakdownTabId) => void;
-}) {
-  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
-    const index = tabs.findIndex(tab => tab.id === activeId);
-    const next = tabs[(index + (event.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
-    event.preventDefault();
-    onSelect(next.id);
-    event.currentTarget.querySelector<HTMLButtonElement>(`#breakdown-tab-${next.id}`)?.focus();
-  };
-
-  return (
-    <div
-      role="tablist"
-      aria-label="Offer breakdown sections"
-      data-testid="offer-breakdown-tabs"
-      onKeyDown={onKeyDown}
-      className="flex min-w-0 items-center overflow-x-auto"
-    >
-      {tabs.map(tab => {
-        const selected = activeId === tab.id;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            id={`breakdown-tab-${tab.id}`}
-            aria-selected={selected}
-            aria-controls={`breakdown-panel-${tab.id}`}
-            tabIndex={selected ? 0 : -1}
-            onClick={() => onSelect(tab.id)}
-            className={`relative -mb-px flex shrink-0 items-center whitespace-nowrap border-b-2 px-3 py-2.5 text-[0.72rem] transition-colors ${
-              selected ? 'border-accent font-semibold text-text' : 'border-transparent font-medium text-muted hover:text-text'
-            }`}
-          >
-            {tab.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 export function CostBreakdownPanel({
   bd,
   abortCost,
@@ -927,10 +878,20 @@ export function CostBreakdownPanel({
   return (
     <div className="flex flex-col gap-3 text-[0.72rem]">
       {/* No frame of its own: both callers render it inside the bordered offers card. */}
-      <div className="@container">
+      <Tabs.Root className="@container" value={activeTab} onValueChange={id => setSelectedTab(id as BreakdownTabId)}>
         {/* pr-11 keeps the controls clear of the panel's absolute close button. */}
         <div className="flex flex-wrap items-center justify-between gap-x-3 border-b border-border pl-1 pr-11">
-          <BreakdownTabBar tabs={tabs} activeId={activeTab} onSelect={setSelectedTab} />
+          <Tabs.List aria-label="Offer breakdown sections" data-testid="offer-breakdown-tabs" className="flex min-w-0 items-center overflow-x-auto">
+            {tabs.map(tab => (
+              <Tabs.Trigger
+                key={tab.id}
+                value={tab.id}
+                className="relative -mb-px flex shrink-0 items-center whitespace-nowrap border-b-2 px-3 py-2.5 text-[0.72rem] transition-colors data-[state=active]:border-accent data-[state=active]:font-semibold data-[state=active]:text-text data-[state=inactive]:border-transparent data-[state=inactive]:font-medium data-[state=inactive]:text-muted data-[state=inactive]:hover:text-text"
+              >
+                {tab.label}
+              </Tabs.Trigger>
+            ))}
+          </Tabs.List>
           <Segmented
             ariaLabel="Amount unit"
             value={amountUnit}
@@ -941,12 +902,7 @@ export function CostBreakdownPanel({
         </div>
         <div className="pt-3 @xl:pt-4">
           {activeTab === 'summary' && (
-            <section
-              role="tabpanel"
-              id="breakdown-panel-summary"
-              aria-labelledby="breakdown-tab-summary"
-              className="flex flex-col gap-4"
-            >
+            <Tabs.Content value="summary" className="flex flex-col gap-4">
               <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                   <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-bg px-2 py-0.5 text-[0.66rem] font-semibold text-text">
@@ -1007,16 +963,11 @@ export function CostBreakdownPanel({
                   {overview}
                 </section>
               )}
-            </section>
+            </Tabs.Content>
           )}
 
           {activeTab === 'economics' && (
-            <section
-              role="tabpanel"
-              id="breakdown-panel-economics"
-              aria-labelledby="breakdown-tab-economics"
-              className="flex flex-col gap-3"
-            >
+            <Tabs.Content value="economics" className="flex flex-col gap-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-[0.68rem] text-muted">
                   Gross premium minus execution costs for a{' '}
@@ -1129,42 +1080,29 @@ export function CostBreakdownPanel({
                   )}
                 </p>
               )}
-            </section>
+            </Tabs.Content>
           )}
 
           {activeTab === 'capital' && hasSupportingColumn && (
-            <section
-              role="tabpanel"
-              id="breakdown-panel-capital"
-              aria-labelledby="breakdown-tab-capital"
-              className="grid gap-3 @4xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]"
-            >
+            <Tabs.Content value="capital" className="grid gap-3 @4xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
               {hasCapital && bd.capital && <CapitalAllocationCard capital={bd.capital} />}
               {hasAbortCost && abortCost && <AbortCostCard abortCost={abortCost} money={money} />}
-            </section>
+            </Tabs.Content>
           )}
 
           {activeTab === 'risk' && (
-            <section
-              role="tabpanel"
-              id="breakdown-panel-risk"
-              aria-labelledby="breakdown-tab-risk"
-            >
+            <Tabs.Content value="risk">
               <RiskSection offer={offer} capital={bd.capital} amountUnit={amountUnit} />
-            </section>
+            </Tabs.Content>
           )}
 
           {activeTab === 'route' && routeControls && (
-            <section
-              role="tabpanel"
-              id="breakdown-panel-route"
-              aria-labelledby="breakdown-tab-route"
-            >
+            <Tabs.Content value="route">
               {routeControls}
-            </section>
+            </Tabs.Content>
           )}
         </div>
-      </div>
+      </Tabs.Root>
     </div>
   );
 }

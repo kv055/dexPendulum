@@ -18,11 +18,17 @@ BACKEND_TOOLS_DIR ?= /tmp/dexarb-backend-tools
 STATICCHECK_VERSION := 2026.2.2
 # renovate: datasource=go depName=golang.org/x/tools
 DEADCODE_VERSION := v0.54.0
+PROTO_TOOLS_DIR ?= /tmp/dexarb-proto-tools
+# Bump the protoc version and checksum together, by hand.
+PROTOC_VERSION := 37.1
+PROTOC_LINUX_X64_SHA256 := 46f17ec11a31c78aee697c1e588924b8a3c85d72ffbd10690f6b617a331e4bd8
+# renovate: datasource=go depName=google.golang.org/grpc/cmd/protoc-gen-go-grpc
+PROTOC_GEN_GO_GRPC_VERSION := v1.6.2
 
 .DEFAULT_GOAL := help
 .PHONY: help staging-up staging-wait staging-down staging-logs staging-rebuild staging-ps staging-env-check staging-migrate \
 	prune docker-reclaim sonar-up sonar-scan sonar-down sonar-reset compose-validate grafana-validate backend-tools backend-check \
-	api-install api-bundle api-lint api-route-check api-generate api-check api-contract-test
+	api-install api-bundle api-lint api-route-check api-generate api-check api-contract-test bisqpb-generate
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -114,6 +120,20 @@ api-contract-test: ## Exercise registered handlers through generated OpenAPI val
 		echo "==> $$module OpenAPI contract tests"; \
 		(cd $$module && go test ./... -run 'OpenAPI|ResponseValidation|LegacyStrictServer'); \
 	done
+
+# protoc-gen-go is built from the protobuf version in commons/go.mod, so it moves
+# with the runtime. A module on an incompatible older runtime fails to compile.
+bisqpb-generate: ## Regenerate the Bisq protobuf/gRPC stubs in commons/bisqpb (Linux x86-64)
+	@mkdir -p $(PROTO_TOOLS_DIR)
+	curl -fsSL -o $(PROTO_TOOLS_DIR)/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v$(PROTOC_VERSION)/protoc-$(PROTOC_VERSION)-linux-x86_64.zip
+	echo "$(PROTOC_LINUX_X64_SHA256)  $(PROTO_TOOLS_DIR)/protoc.zip" | sha256sum -c -
+	cd $(PROTO_TOOLS_DIR) && python3 -m zipfile -e protoc.zip . && chmod +x bin/protoc
+	GOBIN=$(PROTO_TOOLS_DIR)/bin go -C commons install google.golang.org/protobuf/cmd/protoc-gen-go
+	GOBIN=$(PROTO_TOOLS_DIR)/bin go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@$(PROTOC_GEN_GO_GRPC_VERSION)
+	PATH="$(PROTO_TOOLS_DIR)/bin:$$PATH" protoc -I commons \
+		--go_out=commons --go_opt=paths=source_relative \
+		--go-grpc_out=commons --go-grpc_opt=paths=source_relative \
+		bisqpb/bisq.proto
 
 prune: ## Drop stale remote refs and delete local branches already merged into develop
 	@git fetch origin --prune

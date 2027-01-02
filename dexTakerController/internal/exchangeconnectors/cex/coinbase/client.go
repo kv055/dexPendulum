@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"commons/coinbaseauth"
+	"dexTakerController/internal/exchangeconnectors/cex"
 	"github.com/google/uuid"
 )
 
@@ -488,18 +489,15 @@ func NormalizeOrderQty(qty float64, f ProductFilter) (float64, error) {
 	if f.TradingDisabled || f.CancelOnly || (f.Status != "" && !strings.EqualFold(strings.TrimSpace(f.Status), "online")) {
 		return 0, fmt.Errorf("coinbase: product %s is not tradeable (status=%s disabled=%v cancel_only=%v)", f.ProductID, f.Status, f.TradingDisabled, f.CancelOnly)
 	}
-	normalized := qty
-	if f.BaseIncrement > 0 {
-		steps := math.Ceil((qty - 1e-12) / f.BaseIncrement)
-		if steps < 1 {
-			steps = 1
-		}
-		normalized = math.Round(steps*f.BaseIncrement*1e8) / 1e8
+	step := f.BaseIncrement
+	if step <= 0 {
+		step = cex.Satoshi
 	}
-	if f.BaseMinSize > 0 && normalized+1e-12 < f.BaseMinSize {
+	normalized := cex.RoundUpToStep(qty, step)
+	if f.BaseMinSize > 0 && normalized < f.BaseMinSize {
 		return 0, fmt.Errorf("coinbase: quantity %.8f BTC is below %s base_min_size %.8f", normalized, f.ProductID, f.BaseMinSize)
 	}
-	if f.BaseMaxSize > 0 && normalized-1e-12 > f.BaseMaxSize {
+	if f.BaseMaxSize > 0 && normalized > f.BaseMaxSize {
 		return 0, fmt.Errorf("coinbase: quantity %.8f BTC exceeds %s base_max_size %.8f", normalized, f.ProductID, f.BaseMaxSize)
 	}
 	return normalized, nil
@@ -511,14 +509,15 @@ func NormalizeLimitPrice(maxPrice float64, f ProductFilter) (float64, error) {
 	if !(maxPrice > 0) || math.IsNaN(maxPrice) || math.IsInf(maxPrice, 0) {
 		return 0, fmt.Errorf("coinbase: limit price must be positive")
 	}
-	if f.QuoteIncrement <= 0 {
-		return math.Floor(maxPrice*1e2) / 1e2, nil
+	tick := f.QuoteIncrement
+	if tick <= 0 {
+		tick = 0.01
 	}
-	ticks := math.Floor((maxPrice + 1e-12) / f.QuoteIncrement)
-	if ticks < 1 {
-		return 0, fmt.Errorf("coinbase: limit price %.8f is below %s quote_increment %.8f", maxPrice, f.ProductID, f.QuoteIncrement)
+	price := cex.RoundDownToStep(maxPrice, tick)
+	if price <= 0 {
+		return 0, fmt.Errorf("coinbase: limit price %.8f is below %s quote_increment %.8f", maxPrice, f.ProductID, tick)
 	}
-	return math.Round(ticks*f.QuoteIncrement*1e8) / 1e8, nil
+	return price, nil
 }
 
 // BestAsk returns the live top-of-book ask price for productID from

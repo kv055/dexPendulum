@@ -636,3 +636,23 @@ func TestMarketBuyMarksPreSubmissionFailure(t *testing.T) {
 		t.Fatalf("expected explicit non-submission: %v", err)
 	}
 }
+
+type hedgeLookupRepo struct {
+	credentialRepo
+	lookup string
+}
+
+func (r *hedgeLookupRepo) GetTransactionsByCEX(cex string) ([]db.Transaction, error) {
+	r.lookup = cex
+	return nil, nil
+}
+
+func TestHedgePositionsUsesDatabaseProviderID(t *testing.T) {
+	for _, name := range []string{"Binance", "Kraken", "Coinbase"} {
+		repo := &hedgeLookupRepo{}
+		_, err := NewService(repo, Config{}).HedgePositions(t.Context(), name)
+		if err != nil || repo.lookup != strings.ToLower(name) {
+			t.Errorf("%s lookup = %q, err %v", name, repo.lookup, err)
+		}
+	}
+}

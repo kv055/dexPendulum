@@ -30,9 +30,9 @@ type PeachFactory func(ctx context.Context) (*peach.Client, error)
 type PeachReturnAddressFunc func(ctx context.Context) (string, error)
 
 // PeachPayoutInfoLoader loads local receiving-account payout details for a
-// canonical payment method name.
+// canonical payment method name and the trade's fiat currency.
 type PeachPayoutInfoLoader interface {
-	GetPeachAccountPayoutInfo(ctx context.Context, paymentMethodName string) (*peach.AccountPayoutInfo, error)
+	GetPeachAccountPayoutInfo(ctx context.Context, paymentMethodName, currency string) (*peach.AccountPayoutInfo, error)
 }
 
 // PeachRawTxFetcher fetches raw Bitcoin transaction hex to verify the Escrow V4
@@ -114,7 +114,7 @@ func (t *Taker) takePeach(ctx context.Context, in OfferInput) (*TakeResult, erro
 		return nil, err
 	}
 
-	acctInfo, err := loader.GetPeachAccountPayoutInfo(ctx, paymentMethod)
+	acctInfo, err := loader.GetPeachAccountPayoutInfo(ctx, paymentMethod, currency)
 	if err != nil {
 		return nil, fmt.Errorf("peach: load payout info for %q: %w", paymentMethod, err)
 	}
@@ -223,6 +223,36 @@ type peachSale struct {
 	Minimum                         float64
 }
 
+// peachSaleFrom reads the terms of the sale that the operator approved.
+func peachSaleFrom(execution map[string]any) (peachSale, error) {
+	var sale peachSale
+	raw, err := json.Marshal(execution["peach_sale"])
+	if err != nil || json.Unmarshal(raw, &sale) != nil || sale.Offer <= 0 {
+		return peachSale{}, fmt.Errorf("peach: missing original sale terms")
+	}
+	return sale, nil
+}
+
+// matchesFunded reports whether a contract that waits for its release still has
+// the approved terms and the escrow that this trade funded.
+func (sale peachSale) matchesFunded(c *peach.Contract, escrowAddress string) error {
+	switch {
+	case sale.Seller == "" || c.Seller.ID != sale.Seller || sale.Buyer == "" || c.Buyer.ID != sale.Buyer:
+		return fmt.Errorf("peach: contract parties changed")
+	case c.BuyOffer69ID != nil && *c.BuyOffer69ID != sale.Offer:
+		return fmt.Errorf("peach: contract belongs to another offer")
+	case sale.Amount <= 0 || c.Amount != sale.Amount:
+		return fmt.Errorf("peach: contract amount %d sats differs from the approved %d sats", c.Amount, sale.Amount)
+	case sale.Currency == "" || !strings.EqualFold(c.Currency, sale.Currency) || sale.Method == "" || c.PaymentMethod != sale.Method:
+		return fmt.Errorf("peach: contract payment terms changed")
+	case !(sale.Minimum > 0 && c.Price >= sale.Minimum) || math.IsInf(c.Price, 0):
+		return fmt.Errorf("peach: contract price %.2f is below the approved %.2f %s", c.Price, sale.Minimum, sale.Currency)
+	case escrowAddress == "" || c.Escrow != escrowAddress:
+		return fmt.Errorf("peach: contract escrow differs from the one this trade funded")
+	}
+	return nil
+}
+
 func (sale peachSale) validate(c *peach.Contract, contractID string) error {
 	if c == nil || contractID == "" || c.ID != contractID || c.BuyOffer69ID == nil || *c.BuyOffer69ID != sale.Offer ||
 		sale.Offer <= 0 || sale.Seller == "" || sale.Buyer == "" || c.Seller.ID != sale.Seller || c.Buyer.ID != sale.Buyer ||
@@ -318,9 +348,11 @@ func (t *Taker) pollPeachDeposit(ctx context.Context, execution map[string]any) 
 	if err != nil {
 		return "", "", err
 	}
-	var sale peachSale
-	raw, err := json.Marshal(execution["peach_sale"])
-	if err != nil || json.Unmarshal(raw, &sale) != nil || sale.Offer != buyOfferID {
+	sale, err := peachSaleFrom(execution)
+	if err != nil {
+		return "", "", err
+	}
+	if sale.Offer != buyOfferID {
 		return "", "", fmt.Errorf("peach: missing original sale terms")
 	}
 	if id := StringField(execution, "contract_id"); id != "" {
@@ -411,8 +443,8 @@ func (r *Releaser) reconcilePeachRelease(ctx context.Context, contractID string)
 	return nil, fmt.Errorf("no verified payout for peachbitcoin contract %s", contractID)
 }
 
-func (r *Releaser) releasePeach(ctx context.Context, contractID string) (*ReleaseResult, error) {
-	client, partialSigHex, released, err := r.signPeachRelease(ctx, contractID)
+func (r *Releaser) releasePeach(ctx context.Context, contractID string, execution map[string]any) (*ReleaseResult, error) {
+	client, partialSigHex, released, err := r.signPeachRelease(ctx, contractID, execution)
 	if err != nil {
 		return nil, releaseerr.MarkNotSent(err)
 	}
@@ -446,9 +478,10 @@ func (r *Releaser) releasePeach(ctx context.Context, contractID string) (*Releas
 	}, nil
 }
 
-// signPeachRelease checks the contract and signs the Escrow V4 release. It confirms
-// nothing. An already released contract returns its payout instead.
-func (r *Releaser) signPeachRelease(ctx context.Context, contractID string) (*peach.Client, string, *ReleaseResult, error) {
+// signPeachRelease checks the contract against our record of the trade and signs the
+// Escrow V4 release. It confirms nothing. An already released contract returns its
+// payout instead.
+func (r *Releaser) signPeachRelease(ctx context.Context, contractID string, execution map[string]any) (*peach.Client, string, *ReleaseResult, error) {
 	client, err := r.peachClient(ctx)
 	if err != nil {
 		return nil, "", nil, err
@@ -484,6 +517,14 @@ func (r *Releaser) signPeachRelease(ctx context.Context, contractID string) (*pe
 		}, nil
 	}
 
+	sale, err := peachSaleFrom(execution)
+	if err != nil {
+		return nil, "", nil, releaseerr.Refusef("%w", err)
+	}
+	if err := sale.matchesFunded(contract, StringField(execution, "escrow_address")); err != nil {
+		return nil, "", nil, releaseerr.Refusef("refusing release for contract %s: %w", contractID, err)
+	}
+
 	if err := peach.VerifyBuyerReleaseAddress(contract); err != nil {
 		return nil, "", nil, releaseerr.Refusef("%w", err)
 	}
@@ -508,7 +549,11 @@ func (r *Releaser) signPeachRelease(ctx context.Context, contractID string) (*pe
 	}
 
 	var rawFundingTxHex string
-	if r.rawTxFetcher != nil && len(fundingResp.Funding.TxIDs) == 1 {
+	if r.rawTxFetcher == nil {
+		return nil, "", nil, fmt.Errorf("peach: no Bitcoin transaction source is configured to verify the escrow")
+	}
+	// With several funding transactions the signer refuses the release.
+	if len(fundingResp.Funding.TxIDs) == 1 {
 		rawFundingTxHex, err = r.rawTxFetcher.FetchTransactionHex(ctx, fundingResp.Funding.TxIDs[0])
 		if err != nil {
 			return nil, "", nil, fmt.Errorf("peach: fetch funding tx %s to verify escrow output: %w", fundingResp.Funding.TxIDs[0], err)
@@ -521,6 +566,10 @@ func (r *Releaser) signPeachRelease(ctx context.Context, contractID string) (*pe
 		rawFundingTxHex,
 		client.NonceGuard(),
 	)
+	if errors.Is(err, peach.ErrNonceClaimUnavailable) {
+		// Nothing was signed. The same session can be claimed on a later try.
+		return nil, "", nil, fmt.Errorf("peach: sign escrow v4 release for %s: %w", contractID, err)
+	}
 	if err != nil {
 		return nil, "", nil, releaseerr.Refusef("peach: sign escrow v4 release for %s: %w", contractID, err)
 	}

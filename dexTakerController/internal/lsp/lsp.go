@@ -4,7 +4,6 @@ package lsp
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -56,12 +55,15 @@ type Status struct {
 	HeadroomSat       int64  `json:"headroom_sat"`
 	MaxSwapFeeSat     int64  `json:"max_swap_fee_sat"`
 	MaxSwapFeePPM     int64  `json:"max_swap_fee_ppm"`
+	// Part of an incoming payment that would restore the selected channel's
+	// reserve or node headroom before any new sats become spendable.
+	swapDeficitSat int64
 }
 
 // Inspect matches the configured point and pubkey exactly (ignoring case),
 // then calculates balances from active channels only. LND reserve, commitment
 // fee and pending HTLC amounts are conservatively excluded.
-func Inspect(cfg Config, channels []lnd.Channel) Status {
+func Inspect(cfg Config, channels []*lnd.Channel) Status {
 	s := Status{Enabled: cfg.Enabled, Configured: strings.TrimSpace(cfg.ChannelPoint) != "" && strings.TrimSpace(cfg.RemotePubkey) != "", ChannelPoint: cfg.ChannelPoint, RemotePubkey: cfg.RemotePubkey, ProviderLabel: cfg.ProviderLabel, HeadroomSat: cfg.HeadroomSat, MaxSwapFeeSat: cfg.MaxSwapFeeSat, MaxSwapFeePPM: cfg.MaxSwapFeePPM}
 	if !cfg.Enabled {
 		if !s.Configured {
@@ -79,15 +81,17 @@ func Inspect(cfg Config, channels []lnd.Channel) Status {
 		if !ch.Active {
 			continue
 		}
-		local, remote := usable(ch, cfg.HeadroomSat)
+		local, remote, deficit := usable(ch)
 		s.UsableOutboundSat += local
 		s.UsableInboundSat += remote
 		if same(ch.ChannelPoint, cfg.ChannelPoint) && same(ch.RemotePubkey, cfg.RemotePubkey) {
 			s.LSPHealthy = true
 			s.LSPOutboundSat = local
 			s.LSPInboundSat = remote
+			s.swapDeficitSat = deficit
 		}
 	}
+	s.swapDeficitSat += max(0, cfg.HeadroomSat-s.UsableOutboundSat)
 	s.UsableOutboundSat = ApplyHeadroom(s.UsableOutboundSat, cfg.HeadroomSat)
 	s.UsableInboundSat = ApplyHeadroom(s.UsableInboundSat, cfg.HeadroomSat)
 	s.LSPOutboundSat = ApplyHeadroom(s.LSPOutboundSat, cfg.HeadroomSat)
@@ -98,48 +102,47 @@ func Inspect(cfg Config, channels []lnd.Channel) Status {
 	return s
 }
 
+// CheckSwapLiquidity applies to a swap sized at the trade's exact outbound
+// shortfall. Spending more than that to replenish reserves would draw extra
+// wallet funds outside the trade budget.
+func (s Status) CheckSwapLiquidity(outputSat int64) error {
+	if s.swapDeficitSat > 0 {
+		return fmt.Errorf("a %d sat swap would leave insufficient spendable outbound liquidity: cover %d sats of LSP reserve, commitment fees, pending HTLCs and node headroom before trading", outputSat, s.swapDeficitSat)
+	}
+	if s.LSPInboundSat < outputSat {
+		return fmt.Errorf("insufficient registered LSP inbound liquidity for submarine swap: available %d sats, required %d sats", s.LSPInboundSat, outputSat)
+	}
+	return nil
+}
+
 // UsableChannelBalances sums conservative spendable outbound and inbound
 // balances across all active channels, excluding channel reserves, commitment
 // fees, and pending HTLC amounts.
-func UsableChannelBalances(channels []lnd.Channel) (outboundSat, inboundSat int64) {
+func UsableChannelBalances(channels []*lnd.Channel) (outboundSat, inboundSat int64) {
 	for _, ch := range channels {
 		if !ch.Active {
 			continue
 		}
-		local, remote := usable(ch, 0)
+		local, remote, _ := usable(ch)
 		outboundSat += local
 		inboundSat += remote
 	}
 	return outboundSat, inboundSat
 }
 
-func usable(ch lnd.Channel, headroom int64) (int64, int64) {
-	local := sat(ch.LocalBalance) - sat(ch.LocalChanReserveSat) - sat(ch.CommitFee) - pending(ch)
-	remote := sat(ch.RemoteBalance) - sat(ch.RemoteChanReserveSat) - pending(ch)
-	if local < 0 {
-		local = 0
-	}
-	if remote < 0 {
-		remote = 0
-	}
-	// Headroom is a node-level safety amount. Applying it once per direction is
-	// conservative without multiplying it by the number of channels.
-	return local, remote
+func usable(ch *lnd.Channel) (outbound, inbound, deficit int64) {
+	held := pending(ch)
+	local := ch.LocalBalance - ch.LocalChanReserveSat - ch.CommitFee - held
+	remote := ch.RemoteBalance - ch.RemoteChanReserveSat - held
+	return max(0, local), max(0, remote), max(0, -local)
 }
 
-func pending(ch lnd.Channel) int64 {
+func pending(ch *lnd.Channel) int64 {
 	var total int64
-	for _, h := range ch.PendingHTLCs {
-		total += sat(h.Amount)
+	for _, h := range ch.PendingHtlcs {
+		total += h.Amount
 	}
 	return total
-}
-func sat(v string) int64 {
-	n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	if n < 0 {
-		return 0
-	}
-	return n
 }
 func same(a, b string) bool { return strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) }
 

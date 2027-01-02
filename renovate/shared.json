@@ -69,7 +69,6 @@
           "api-docs/specs/**/*.openapi.yaml",
           "**/internal/api/gen/**/*.gen.go",
           "**/internal/api/gen/**/*.gen_test.go",
-          "commons/api/client/**/*.gen.go",
           "dexMonitor/react-frontend/src/generated/*.ts"
         ],
         "executionMode": "branch",

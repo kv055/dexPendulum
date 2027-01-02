@@ -1,4 +1,5 @@
-import type { ResolvedRoute } from './api/takerControllerContract';
+import type { ResolvedRoute, TradeMode } from './api/takerControllerContract';
+import type { components } from './generated/unified-api';
 
 export interface BTCNetworkFeeDetail {
   tx_vbytes: number;
@@ -72,8 +73,6 @@ export interface CostBreakdown {
   total_cost_btc: number;
   capital?: CapitalRequirement | null;
 }
-
-export type TradeMode = 'hedgefull_single_collateral' | 'hedgeless_double_collateral';
 
 export type TransactionalLiquidityAmountSource = 'custom' | 'capped_volume';
 export type TransactionalLiquidityTargetDirection = 'bid' | 'ask';
@@ -313,11 +312,7 @@ export interface LiveOfferAnalysis {
   min_volume?: LiveOfferScenario | null;
 }
 
-export interface LifecyclePoint {
-  time: string;
-  price: number;
-  net_premium_pct?: number | null;
-}
+export type LifecyclePoint = components['schemas']['LifecyclePoint'];
 
 export type OfferDirection = 'bid' | 'ask';
 
@@ -999,27 +994,6 @@ export interface PaymentMethodGroup {
   methods: string[];
 }
 
-export interface CexInfo {
-  name: string;
-}
-
-export interface DexRoutingProfile {
-  dex: string;
-  bid: string;
-  ask: string;
-}
-
-export interface FeeTierOption {
-  value: string;
-  label: string;
-}
-
-export interface TradeCostConfig {
-  cexes: CexInfo[];
-  dex_routing_profiles: DexRoutingProfile[];
-  fee_tiers: FeeTierOption[];
-}
-
 export type PremiumFilterMode = 'raw' | 'net_full' | 'net_capped';
 export type LiveRangeMetric = 'profit' | 'premium';
 export type PaymentMethodScope = 'all' | 'linked';
@@ -1086,19 +1060,13 @@ export interface CexHedgePositionsResponse {
 export type {
   CexDepositAddress,
   CexHedgeOpenResult,
-  CexPreTradeCheckRequest,
   CexSpotBuyResult,
-  CexSpotTrade,
-  CexTradeflowRequest,
   CexTradeflowResult,
-  CexWithdrawalAddress,
-  ExecutionDetail,
-  FeeLine,
-  MempoolTxStatus,
   MMTransactionStatus,
   PreTradeCheckReport,
   PreTradeCheckResult,
   ResolvedRoute,
+  TradeMode,
   WithdrawalTrackResult,
 } from './api/takerControllerContract';
 

@@ -75,3 +75,21 @@ func servePublicIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = w.Write(withPublicEditionMeta(html))
 }
+
+// The public database role cannot access sessions. Deny private routes
+// unconditionally, even when a browser sends an operator session cookie.
+func monitorAccess(svc *auth.Service, next http.Handler) http.Handler {
+	protected := gatePredicate()
+	if !publicEdition {
+		return svc.LoadAndSave(svc.Gate(protected)(next))
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if protected(r.URL.Path) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

@@ -4,7 +4,6 @@ import {
   buildLiveOffersSearch,
   buildPastOffersSearch,
   buildStatisticsBody,
-  marketRequestKey,
   type MarketRequestParams,
 } from './marketParams';
 
@@ -15,14 +14,6 @@ const params: MarketRequestParams = {
 };
 
 describe('market request parameters', () => {
-  it('uses stable keys for the same request parameters', () => {
-    expect(marketRequestKey(params)).toBe(marketRequestKey({ ...params }));
-  });
-
-  it('refreshes market requests when central capability policy changes', () => {
-    expect(marketRequestKey(params)).not.toBe(marketRequestKey({ ...params, capabilityRevision: 1 }));
-  });
-
   it('sends only the display cap, not browser routing preferences, with live requests', () => {
     const live = new URLSearchParams(buildLiveOffersSearch(params));
     const past = new URLSearchParams(buildPastOffersSearch(params));

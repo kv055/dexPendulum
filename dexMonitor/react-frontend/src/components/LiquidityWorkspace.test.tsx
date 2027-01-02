@@ -1,5 +1,6 @@
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { render } from '../test/render';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../utils/api', () => ({
@@ -137,7 +138,7 @@ vi.mock('../utils/api', () => ({
 }));
 
 import { LiquidityWorkspace } from './LiquidityWorkspace';
-import { fetchCexBalances, fetchCexHedgePositions, fetchDexPendingLiquidity, fetchLNDWalletStatus, fetchLSPChannelStatus, fetchMagmaLSPInfo, createMagmaLSPOrder, payMagmaLSPOrder, fetchTradingAccounts, fetchTransactionalLiquiditySettings, updateLSPChannel, updateTransactionalLiquiditySettings } from '../utils/api';
+import { closeLNDChannel, createMagmaLSPOrder, fetchCexBalances, fetchCexHedgePositions, fetchDexPendingLiquidity, fetchLNDWalletStatus, fetchLSPChannel, fetchLSPChannelStatus, fetchMagmaLSPInfo, fetchTradingAccounts, fetchTransactionalLiquiditySettings, openLNDChannel, payMagmaLSPOrder, updateLSPChannel, updateTransactionalLiquiditySettings } from '../utils/api';
 import { FiltersProvider } from '../context/FiltersContext';
 import { PreferencesProvider } from '../context/PreferencesContext';
 import { CEXPermissionsContext, type CEXPermissionsContextValue } from '../hooks/useCEXPermissions';
@@ -283,8 +284,8 @@ describe('LiquidityWorkspace', () => {
 
     renderWorkspace([{ id: 1, exchange: 'Bisq', direction: 'bid', payment_methods: [], offer_id: 'offer-1', is_live: true, ref_price: 50000 }]);
 
-    expect(await screen.findByRole('heading', { name: 'Routing matrix' })).toBeTruthy();
-    const requirements = screen.getByLabelText('Routing capital requirements');
+    const requirements = await screen.findByLabelText('Routing capital requirements');
+    expect(screen.getByRole('heading', { name: 'Routing matrix' })).toBeTruthy();
     expect(within(requirements).getByText('Total required capital')).toBeTruthy();
     expect(within(requirements).getByText('Total required fiat')).toBeTruthy();
     expect(within(requirements).getByText('Total required bitcoin')).toBeTruthy();
@@ -355,6 +356,49 @@ describe('LiquidityWorkspace', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }));
 
     expect(updateTransactionalLiquiditySettings).toHaveBeenCalledWith(expect.objectContaining({ target_direction: 'ask' }));
+  });
+
+  it('drops unsaved target edits on Cancel', async () => {
+    vi.mocked(fetchTransactionalLiquiditySettings).mockResolvedValueOnce(liquiditySettings());
+    const user = userEvent.setup();
+    renderWorkspace();
+    await screen.findAllByText('100 EUR');
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    const amount = () => screen.getByRole('spinbutton', { name: /Transactional liquidity/ });
+    await user.clear(amount());
+    await user.type(amount(), '12345678');
+    expect(amount()).toHaveProperty('value', '123456');
+    await user.click(screen.getByRole('radio', { name: 'Hedgeless' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(amount()).toHaveProperty('value', '100');
+    expect(screen.getByRole('radio', { name: 'Hedgeless' })).toHaveProperty('checked', false);
+    expect(updateTransactionalLiquiditySettings).not.toHaveBeenCalled();
+  });
+
+  it('keeps unsaved target edits, but follows the route, when a route is chosen meanwhile', async () => {
+    const settings = liquiditySettings();
+    vi.mocked(fetchTransactionalLiquiditySettings).mockResolvedValueOnce(settings);
+    vi.mocked(fetchLSPChannelStatus).mockResolvedValueOnce({
+      channel_point: 'txid:0', remote_pubkey: '03remote', provider_label: 'Hub', enabled: true, configured: true, lsp_healthy: true,
+      headroom_sat: 0, max_swap_fee_sat: 1, max_swap_fee_ppm: 1, lsp_inbound_sat: 0, lsp_outbound_sat: 0, usable_inbound_sat: 0, usable_outbound_sat: 0,
+    });
+    vi.mocked(updateTransactionalLiquiditySettings).mockImplementation(async payload => ({ ...settings, ...payload }));
+    const user = userEvent.setup();
+    renderWorkspace();
+    await screen.findAllByText('100 EUR');
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    const amount = screen.getByRole('spinbutton', { name: /Transactional liquidity/ });
+    await user.clear(amount);
+    await user.type(amount, '250');
+    await user.click(screen.getByRole('button', { name: /^channel balance/i }));
+    await user.click(screen.getByRole('tab', { name: /lsp channel/i }));
+    await user.click(await screen.findByRole('button', { name: 'Use LSP channel for routing' }));
+    await waitFor(() => expect(updateTransactionalLiquiditySettings).toHaveBeenCalledWith(expect.objectContaining({ amount_fiat: 100, lightning_liquidity_source: 'lsp_channel' })));
+
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(updateTransactionalLiquiditySettings).toHaveBeenCalledTimes(2));
+    expect(updateTransactionalLiquiditySettings).toHaveBeenLastCalledWith(expect.objectContaining({ amount_fiat: 250, lightning_liquidity_source: 'lsp_channel' }));
   });
 
   it('uses the Settings-overlay cap as the persisted capped-volume amount', async () => {
@@ -620,6 +664,101 @@ describe('LiquidityWorkspace', () => {
     await user.click(screen.getByRole('button', { name: 'Open channel' }));
 
     expect(screen.getByRole('alert').textContent).toContain('Enter a node pubkey');
+  });
+
+  it('opens and closes a channel only after confirmation, and never retries', async () => {
+    const user = userEvent.setup();
+    vi.mocked(openLNDChannel).mockRejectedValue(new Error('peer is offline'));
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: /^channel balance/i }));
+    await user.click(screen.getByRole('button', { name: 'Configure' }));
+    await user.type(screen.getByPlaceholderText('Remote node public key'), '02abc');
+    await user.type(screen.getByPlaceholderText('1000000'), '500000');
+
+    await user.click(screen.getByRole('button', { name: 'Open channel' }));
+    expect((await screen.findByRole('alertdialog')).textContent).toContain('Open a channel with 02abc?');
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(openLNDChannel).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Open channel' }));
+    await user.click(await screen.findByRole('button', { name: 'OK' }));
+    expect((await screen.findByText('peer is offline')).getAttribute('role')).toBe('alert');
+    expect(openLNDChannel).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(openLNDChannel).mock.calls[0][0]).toMatchObject({ node_pubkey: '02abc', local_funding_amount_sat: 500000, allow_additional_channel: false });
+
+    await user.click(screen.getAllByRole('button', { name: /^force close/i })[0]);
+    expect((await screen.findByRole('alertdialog')).textContent).toContain('Force-close this channel?');
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(closeLNDChannel).not.toHaveBeenCalled();
+  });
+
+  it('sends only the preset id for a public node', async () => {
+    const user = userEvent.setup();
+    vi.mocked(openLNDChannel).mockResolvedValueOnce({ funding_txid: 'abc' } as Awaited<ReturnType<typeof openLNDChannel>>);
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: /^channel balance/i }));
+    await user.click(screen.getByRole('button', { name: 'Configure' }));
+    await user.type(screen.getByPlaceholderText('Remote node public key'), '02abc');
+    await user.selectOptions(screen.getByLabelText('Public node (optional)'), 'kraken');
+    expect(screen.getByPlaceholderText('Remote node public key')).toHaveProperty('disabled', true);
+    await user.type(screen.getByPlaceholderText('1000000'), '2000000');
+    await user.type(screen.getByLabelText('Push sats'), '5000');
+    await user.click(screen.getByLabelText('Private channel'));
+    await user.click(screen.getByRole('button', { name: 'Open channel' }));
+    await user.click(await screen.findByRole('button', { name: 'OK' }));
+
+    await waitFor(() => expect(openLNDChannel).toHaveBeenCalledWith({
+      preset_id: 'kraken', node_pubkey: undefined, peer_host: undefined, local_funding_amount_sat: 2000000,
+      push_sat: 5000, sat_per_vbyte: 2, private: true, allow_additional_channel: false,
+    }));
+    expect(await screen.findByText(/Funding transaction: abc/)).toBeTruthy();
+    // The form is empty again, so a second click cannot open the same channel twice.
+    expect(screen.getByPlaceholderText('1000000')).toHaveProperty('value', '');
+  });
+
+  it.each([
+    ['Local funding (sats)', '0'],
+    ['Push sats', '500000'],
+    ['Fee (sat/vB)', '0'],
+  ])('rejects %s = %s before asking', async (label, value) => {
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: /^channel balance/i }));
+    await user.click(screen.getByRole('button', { name: 'Configure' }));
+    await user.type(screen.getByPlaceholderText('Remote node public key'), '02abc');
+    await user.type(screen.getByPlaceholderText('1000000'), '500000');
+    await user.clear(screen.getByLabelText(label));
+    await user.type(screen.getByLabelText(label), value);
+    await user.click(screen.getByRole('button', { name: 'Open channel' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('valid funding, push, and fee amounts');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(openLNDChannel).not.toHaveBeenCalled();
+  });
+
+  it('forgets a cleared LSP registration in the form', async () => {
+    const registered = {
+      channel_point: 'txid:0', remote_pubkey: '03remote', provider_label: 'Hub', enabled: true,
+      headroom_sat: 10000, max_swap_fee_sat: 5000, max_swap_fee_ppm: 10000,
+    };
+    vi.mocked(fetchLSPChannel).mockResolvedValueOnce(registered);
+    vi.mocked(fetchLSPChannelStatus).mockResolvedValueOnce({
+      ...registered, configured: true, lsp_healthy: true,
+      lsp_inbound_sat: 400000, lsp_outbound_sat: 600000, usable_inbound_sat: 390000, usable_outbound_sat: 590000,
+    });
+    const user = userEvent.setup();
+    renderWorkspace();
+    await user.click(screen.getByRole('button', { name: /^channel balance/i }));
+    await user.click(screen.getByRole('tab', { name: /lsp channel/i }));
+    await screen.findByText('LSP channel active');
+    expect(screen.getByLabelText('LND channel')).toHaveProperty('value', 'txid:0');
+    await user.type(screen.getByLabelText('Headroom (sats)'), '1');
+    await user.click(screen.getByRole('button', { name: 'Clear registration' }));
+    await waitFor(() => expect(screen.queryByText('LSP channel active')).toBeNull());
+    expect(screen.getByLabelText('LND channel')).toHaveProperty('value', '');
+    expect(screen.getByLabelText('Headroom (sats)')).toHaveProperty('value', '0');
+    expect(screen.getByRole('button', { name: 'Save LSP selection' })).toHaveProperty('disabled', true);
   });
 
   it('shows and saves the LSP channel controls in the LSP workspace', async () => {

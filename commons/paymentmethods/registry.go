@@ -5,8 +5,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
+
+	lru "github.com/hashicorp/golang-lru/v2"
 )
 
 // Registry canonicalizes raw payment-method labels against a set of
@@ -20,7 +21,7 @@ type Registry struct {
 	rows         []compiledRow     // scan order: match_order, id
 	maxNameWords int
 	warnings     []string
-	phraseCache  sync.Map // normalized phrase -> string (resolved name, "" = no match)
+	phraseCache  *lru.Cache[string, string] // normalized phrase -> resolved name, "" = no match
 }
 
 type compiledRow struct {
@@ -48,6 +49,10 @@ var explicitBankRails = map[string]bool{
 	"Same Bank":       true,
 }
 
+// maxCachedPhrases bounds the memoized phrases, which come from free-text
+// offers. Distinct phrases per run number in the hundreds.
+const maxCachedPhrases = 10_000
+
 // NewRegistry compiles rows into a Registry. It never fails: a row whose
 // merge_regex does not compile is kept for exact-name matching and the
 // problem is recorded in Warnings.
@@ -61,7 +66,10 @@ func NewRegistry(rows []MethodRow) *Registry {
 		return sorted[i].ID < sorted[j].ID
 	})
 
+	// lru.New only fails for a non-positive size.
+	phraseCache, _ := lru.New[string, string](maxCachedPhrases)
 	r := &Registry{
+		phraseCache:  phraseCache,
 		exactToName:  make(map[string]string, len(sorted)),
 		catIDByName:  make(map[string]string, len(sorted)),
 		known:        make(map[string]bool, len(sorted)),
@@ -158,8 +166,7 @@ func (r *Registry) IsRegisteredCanonical(canonical string) bool {
 
 // matchPhrase resolves one normalized phrase to a canonical name: exact name
 // hit first, then an anchored merge_regex scan in match order. Results are
-// memoized — distinct phrases per run number in the hundreds, so the linear
-// regex scan amortizes away.
+// memoized, so the linear regex scan amortizes away.
 func (r *Registry) matchPhrase(norm string) (string, bool) {
 	if norm == "" {
 		return "", false
@@ -167,17 +174,16 @@ func (r *Registry) matchPhrase(norm string) (string, bool) {
 	if name, ok := r.exactToName[norm]; ok {
 		return name, true
 	}
-	if cached, ok := r.phraseCache.Load(norm); ok {
-		name := cached.(string)
-		return name, name != ""
+	if cached, ok := r.phraseCache.Get(norm); ok {
+		return cached, cached != ""
 	}
 	for _, row := range r.rows {
 		if row.reFull != nil && row.reFull.MatchString(norm) {
-			r.phraseCache.Store(norm, row.name)
+			r.phraseCache.Add(norm, row.name)
 			return row.name, true
 		}
 	}
-	r.phraseCache.Store(norm, "")
+	r.phraseCache.Add(norm, "")
 	return "", false
 }
 

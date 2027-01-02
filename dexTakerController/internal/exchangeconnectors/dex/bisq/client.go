@@ -10,21 +10,18 @@ import (
 	"sync"
 	"time"
 
+	"commons/bisqpb"
+
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/reflect/protodesc"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/descriptorpb"
-	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 const (
-	defaultHost                   = "localhost:9998"
-	defaultCurrencyCode           = "EUR"
-	defaultTakerFeeCurrency       = "BTC"
-	tradesCategoryOpen      int32 = 0
+	defaultHost             = "localhost:9998"
+	defaultCurrencyCode     = "EUR"
+	defaultTakerFeeCurrency = "BTC"
 )
 
 // Client represents a client.
@@ -194,19 +191,18 @@ const maxP2PMessageAge = 15 * time.Minute
 
 // GetNetworkStatus queries the patched Wallets.GetNetworkStatus RPC.
 func (c *Client) GetNetworkStatus(ctx context.Context) (*NetworkStatus, error) {
-	req := newMessage("GetNetworkStatusRequest")
-	resp := newMessage("GetNetworkStatusReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Wallets/GetNetworkStatus", req, resp); err != nil {
+	resp, err := c.wallets().GetNetworkStatus(ctx, &bisqpb.GetNetworkStatusRequest{})
+	if err != nil {
 		return nil, err
 	}
 	return &NetworkStatus{
-		P2PPeers:               int32(int64Field(resp, "p2p_peers")),
-		P2PBootstrapped:        boolField(resp, "p2p_bootstrapped"),
-		P2PLastMessageAgeMs:    int64Field(resp, "p2p_last_message_age_ms"),
-		BTCPeers:               int32(int64Field(resp, "btc_peers")),
-		BTCChainHeight:         int32(int64Field(resp, "btc_chain_height")),
-		BTCChainSynced:         boolField(resp, "btc_chain_synced"),
-		DAOStateReadyAndInSync: boolField(resp, "dao_state_ready_and_in_sync"),
+		P2PPeers:               resp.GetP2PPeers(),
+		P2PBootstrapped:        resp.GetP2PBootstrapped(),
+		P2PLastMessageAgeMs:    resp.GetP2PLastMessageAgeMs(),
+		BTCPeers:               resp.GetBtcPeers(),
+		BTCChainHeight:         resp.GetBtcChainHeight(),
+		BTCChainSynced:         resp.GetBtcChainSynced(),
+		DAOStateReadyAndInSync: resp.GetDaoStateReadyAndInSync(),
 	}, nil
 }
 
@@ -340,56 +336,42 @@ func (c *Client) GetMyOffers(ctx context.Context, direction, currencyCode string
 		currencyCode = defaultCurrencyCode
 	}
 
-	req := newMessage("GetMyOffersRequest")
-	setString(req, "direction", direction)
-	setString(req, "currency_code", currencyCode)
-
-	resp := newMessage("GetMyOffersReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Offers/GetMyOffers", req, resp); err != nil {
+	resp, err := c.offers().GetMyOffers(ctx, &bisqpb.GetMyOffersRequest{Direction: direction, CurrencyCode: currencyCode})
+	if err != nil {
 		return nil, err
 	}
 
-	list := resp.Get(resp.Descriptor().Fields().ByName("offers")).List()
-	out := make([]Offer, 0, list.Len())
-	for i := 0; i < list.Len(); i++ {
-		out = append(out, offerFromMessage(list.Get(i).Message()))
+	out := make([]Offer, 0, len(resp.GetOffers()))
+	for _, o := range resp.GetOffers() {
+		out = append(out, offerFromProto(o))
 	}
 	return out, nil
 }
 
 // GetPaymentAccounts retrieves a payment accounts.
 func (c *Client) GetPaymentAccounts(ctx context.Context) ([]PaymentAccount, error) {
-	req := newMessage("GetPaymentAccountsRequest")
-	resp := newMessage("GetPaymentAccountsReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.PaymentAccounts/GetPaymentAccounts", req, resp); err != nil {
+	resp, err := c.paymentAccounts().GetPaymentAccounts(ctx, &bisqpb.GetPaymentAccountsRequest{})
+	if err != nil {
 		return nil, err
 	}
 
-	list := resp.Get(resp.Descriptor().Fields().ByName("payment_accounts")).List()
-	out := make([]PaymentAccount, 0, list.Len())
-	for i := 0; i < list.Len(); i++ {
-		out = append(out, paymentAccountFromMessage(list.Get(i).Message()))
+	out := make([]PaymentAccount, 0, len(resp.GetPaymentAccounts()))
+	for _, a := range resp.GetPaymentAccounts() {
+		out = append(out, paymentAccountFromProto(a))
 	}
 	return out, nil
 }
 
 // GetPaymentMethods returns the fiat payment methods supported by the connected daemon.
 func (c *Client) GetPaymentMethods(ctx context.Context) ([]PaymentMethod, error) {
-	req := newMessage("GetPaymentMethodsRequest")
-	resp := newMessage("GetPaymentMethodsReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.PaymentAccounts/GetPaymentMethods", req, resp); err != nil {
+	resp, err := c.paymentAccounts().GetPaymentMethods(ctx, &bisqpb.GetPaymentMethodsRequest{})
+	if err != nil {
 		return nil, err
 	}
 
-	list := resp.Get(resp.Descriptor().Fields().ByName("payment_methods")).List()
-	out := make([]PaymentMethod, 0, list.Len())
-	for i := 0; i < list.Len(); i++ {
-		msg := list.Get(i).Message()
-		out = append(out, PaymentMethod{
-			ID:             stringField(msg, "id"),
-			MaxTradePeriod: int64Field(msg, "max_trade_period"),
-			MaxTradeLimit:  int64Field(msg, "max_trade_limit"),
-		})
+	out := make([]PaymentMethod, 0, len(resp.GetPaymentMethods()))
+	for _, m := range resp.GetPaymentMethods() {
+		out = append(out, PaymentMethod{ID: m.GetId(), MaxTradePeriod: m.GetMaxTradePeriod(), MaxTradeLimit: m.GetMaxTradeLimit()})
 	}
 	return out, nil
 }
@@ -399,13 +381,11 @@ func (c *Client) GetPaymentAccountForm(ctx context.Context, paymentMethodID stri
 	if strings.TrimSpace(paymentMethodID) == "" {
 		return "", errors.New("bisq: payment method ID is required")
 	}
-	req := newMessage("GetPaymentAccountFormRequest")
-	setString(req, "payment_method_id", paymentMethodID)
-	resp := newMessage("GetPaymentAccountFormReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.PaymentAccounts/GetPaymentAccountForm", req, resp); err != nil {
+	resp, err := c.paymentAccounts().GetPaymentAccountForm(ctx, &bisqpb.GetPaymentAccountFormRequest{PaymentMethodId: paymentMethodID})
+	if err != nil {
 		return "", err
 	}
-	form := stringField(resp, "payment_account_form_json")
+	form := resp.GetPaymentAccountFormJson()
 	if strings.TrimSpace(form) == "" {
 		return "", errors.New("bisq: payment account form is empty")
 	}
@@ -417,28 +397,24 @@ func (c *Client) CreatePaymentAccount(ctx context.Context, paymentAccountForm st
 	if strings.TrimSpace(paymentAccountForm) == "" {
 		return nil, errors.New("bisq: payment account form is required")
 	}
-	req := newMessage("CreatePaymentAccountRequest")
-	setString(req, "payment_account_form", paymentAccountForm)
-	resp := newMessage("CreatePaymentAccountReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.PaymentAccounts/CreatePaymentAccount", req, resp); err != nil {
+	resp, err := c.paymentAccounts().CreatePaymentAccount(ctx, &bisqpb.CreatePaymentAccountRequest{PaymentAccountForm: paymentAccountForm})
+	if err != nil {
 		return nil, err
 	}
-	paField := resp.Descriptor().Fields().ByName("payment_account")
-	if !resp.Has(paField) {
+	if resp.GetPaymentAccount() == nil {
 		return nil, errors.New("bisq: create payment account returned no account")
 	}
-	account := paymentAccountFromMessage(resp.Get(paField).Message())
+	account := paymentAccountFromProto(resp.GetPaymentAccount())
 	return &account, nil
 }
 
 // Version returns the Bisq daemon release reported by its gRPC API.
 func (c *Client) Version(ctx context.Context) (string, error) {
-	req := newMessage("GetVersionRequest")
-	resp := newMessage("GetVersionReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.GetVersion/GetVersion", req, resp); err != nil {
+	resp, err := bisqpb.NewGetVersionClient(lazyConn{c}).GetVersion(ctx, &bisqpb.GetVersionRequest{})
+	if err != nil {
 		return "", err
 	}
-	return resp.Get(resp.Descriptor().Fields().ByName("version")).String(), nil
+	return resp.GetVersion(), nil
 }
 
 // SepaAccountParams carries the discrete fields needed to create a SEPA payment account on
@@ -462,23 +438,20 @@ type SepaAccountParams struct {
 // is mishandled by the form parser), so the daemon builds the SepaAccount from these discrete
 // fields instead. Bisq rate-limits this to one call per minute.
 func (c *Client) CreateSepaPaymentAccount(ctx context.Context, params SepaAccountParams) (*PaymentAccount, error) {
-	req := newMessage("CreateSepaPaymentAccountRequest")
-	setString(req, "account_name", params.AccountName)
-	setString(req, "holder_name", params.HolderName)
-	setString(req, "iban", params.IBAN)
-	setString(req, "bic", params.BIC)
-	setString(req, "country_code", params.CountryCode)
-
-	resp := newMessage("CreateSepaPaymentAccountReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.PaymentAccounts/CreateSepaPaymentAccount", req, resp); err != nil {
+	resp, err := c.paymentAccounts().CreateSepaPaymentAccount(ctx, &bisqpb.CreateSepaPaymentAccountRequest{
+		AccountName: params.AccountName,
+		HolderName:  params.HolderName,
+		Iban:        params.IBAN,
+		Bic:         params.BIC,
+		CountryCode: params.CountryCode,
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	paField := resp.Descriptor().Fields().ByName("payment_account")
-	if !resp.Has(paField) {
+	if resp.GetPaymentAccount() == nil {
 		return nil, errors.New("bisq: create SEPA payment account returned no account")
 	}
-	account := paymentAccountFromMessage(resp.Get(paField).Message())
+	account := paymentAccountFromProto(resp.GetPaymentAccount())
 	return &account, nil
 }
 
@@ -488,10 +461,8 @@ func (c *Client) DeletePaymentAccount(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("bisq: payment account ID is required")
 	}
-	req := newMessage("DeletePaymentAccountRequest")
-	setString(req, "payment_account_id", id)
-	resp := newMessage("DeletePaymentAccountReply")
-	return c.invoke(ctx, "/io.bisq.protobuffer.PaymentAccounts/DeletePaymentAccount", req, resp)
+	_, err := c.paymentAccounts().DeletePaymentAccount(ctx, &bisqpb.DeletePaymentAccountRequest{PaymentAccountId: id})
+	return err
 }
 
 // TakeOffer accepts an existing DEX offer. PaymentAccountID is required; the
@@ -507,14 +478,13 @@ func (c *Client) TakeOffer(ctx context.Context, offerID string, params TakeOffer
 		params.TakerFeeCurrencyCode = defaultTakerFeeCurrency
 	}
 
-	req := newMessage("TakeOfferRequest")
-	setString(req, "offer_id", offerID)
-	setString(req, "payment_account_id", params.PaymentAccountID)
-	setString(req, "taker_fee_currency_code", params.TakerFeeCurrencyCode)
-	setUint64(req, "amount", params.AmountSats)
-
-	resp := newMessage("TakeOfferReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Trades/TakeOffer", req, resp); err != nil {
+	resp, err := c.trades().TakeOffer(ctx, &bisqpb.TakeOfferRequest{
+		OfferId:              offerID,
+		PaymentAccountId:     params.PaymentAccountID,
+		TakerFeeCurrencyCode: params.TakerFeeCurrencyCode,
+		Amount:               params.AmountSats,
+	})
+	if err != nil {
 		return nil, err
 	}
 	return tradeFromTakeReply(resp)
@@ -532,22 +502,39 @@ func (c *Client) QuoteTakeOffer(ctx context.Context, offerID string, params Quot
 	if params.TakerFeeCurrencyCode == "" {
 		params.TakerFeeCurrencyCode = defaultTakerFeeCurrency
 	}
-	req := newMessage("QuoteTakeOfferRequest")
-	setString(req, "offer_id", offerID)
-	setString(req, "payment_account_id", params.PaymentAccountID)
-	setString(req, "taker_fee_currency_code", params.TakerFeeCurrencyCode)
-	setUint64(req, "amount", params.AmountSats)
-	resp := newMessage("QuoteTakeOfferReply")
 	// Failed requests count against the daemon's one-call/second limit too.
 	// Never issue a dummy quote as a capability probe ahead of a real quote.
 	if err := c.waitQuoteTurn(ctx); err != nil {
 		return nil, err
 	}
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Trades/QuoteTakeOffer", req, resp); err != nil {
+	resp, err := c.trades().QuoteTakeOffer(ctx, &bisqpb.QuoteTakeOfferRequest{
+		OfferId:              offerID,
+		PaymentAccountId:     params.PaymentAccountID,
+		TakerFeeCurrencyCode: params.TakerFeeCurrencyCode,
+		Amount:               params.AmountSats,
+	})
+	if err != nil {
 		return nil, err
 	}
-	quote := takeOfferQuoteFromMessage(resp)
-	return &quote, nil
+	return &TakeOfferQuote{
+		OfferID:                  resp.GetOfferId(),
+		PaymentAccountID:         resp.GetPaymentAccountId(),
+		PaymentMethodID:          resp.GetPaymentMethodId(),
+		CurrencyCode:             resp.GetCurrencyCode(),
+		Price:                    resp.GetPrice(),
+		IsBuyOffer:               resp.GetIsBuyOffer(),
+		TradeAmountSats:          resp.GetTradeAmountSats(),
+		SecurityDepositSats:      resp.GetSecurityDepositSats(),
+		TakerFeeSats:             resp.GetTakerFeeSats(),
+		IsCurrencyForTakerFeeBtc: resp.GetIsCurrencyForTakerFeeBtc(),
+		MiningFeeSats:            resp.GetMiningFeeSats(),
+		TotalToPaySats:           resp.GetTotalToPaySats(),
+		FundsNeededForTradeSats:  resp.GetFundsNeededForTradeSats(),
+		MissingSats:              resp.GetMissingSats(),
+		IsBtcWalletFunded:        resp.GetIsBtcWalletFunded(),
+		Volume:                   resp.GetVolume(),
+		VolumeAsLong:             resp.GetVolumeAsLong(),
+	}, nil
 }
 
 func (c *Client) waitQuoteTurn(ctx context.Context) error {
@@ -586,16 +573,16 @@ func (c *Client) GuardedTakeOffer(ctx context.Context, offerID string, params Gu
 	if params.TakerFeeCurrencyCode == "" {
 		params.TakerFeeCurrencyCode = defaultTakerFeeCurrency
 	}
-	req := newMessage("GuardedTakeOfferRequest")
-	setString(req, "offer_id", offerID)
-	setString(req, "payment_account_id", params.PaymentAccountID)
-	setString(req, "taker_fee_currency_code", params.TakerFeeCurrencyCode)
-	setUint64(req, "amount", params.AmountSats)
-	setUint64(req, "max_wallet_debit_sats", params.MaxWalletDebitSats)
-	setInt64(req, "min_volume_as_long", params.MinVolumeAsLong)
-	setInt64(req, "deadline_epoch_millis", params.DeadlineAt.UnixMilli())
-	resp := newMessage("TakeOfferReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Trades/GuardedTakeOffer", req, resp); err != nil {
+	resp, err := c.trades().GuardedTakeOffer(ctx, &bisqpb.GuardedTakeOfferRequest{
+		OfferId:              offerID,
+		PaymentAccountId:     params.PaymentAccountID,
+		TakerFeeCurrencyCode: params.TakerFeeCurrencyCode,
+		Amount:               params.AmountSats,
+		MaxWalletDebitSats:   params.MaxWalletDebitSats,
+		MinVolumeAsLong:      params.MinVolumeAsLong,
+		DeadlineEpochMillis:  params.DeadlineAt.UnixMilli(),
+	})
+	if err != nil {
 		return nil, err
 	}
 	return tradeFromTakeReply(resp)
@@ -604,42 +591,33 @@ func (c *Client) GuardedTakeOffer(ctx context.Context, offerID string, params Gu
 // RequireGuardVersion uses a side-effect-free RPC, not a dummy quote. Old
 // daemons ignore unknown protobuf fields, so method presence alone is unsafe.
 func (c *Client) RequireGuardVersion(ctx context.Context) error {
-	req, resp := newMessage("GetTakeCapabilitiesRequest"), newMessage("GetTakeCapabilitiesReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Trades/GetTakeCapabilities", req, resp); err != nil {
+	resp, err := c.trades().GetTakeCapabilities(ctx, &bisqpb.GetTakeCapabilitiesRequest{})
+	if err != nil {
 		return err
 	}
-	if resp.Get(resp.Descriptor().Fields().ByName("guard_version")).Uint() != 2 {
+	if resp.GetGuardVersion() != 2 {
 		return errors.New("bisq: daemon does not support guarded take version 2")
 	}
 	return nil
 }
 
-func tradeFromTakeReply(resp *dynamicpb.Message) (*Trade, error) {
-	tradeField := resp.Descriptor().Fields().ByName("trade")
-	if !resp.Has(tradeField) {
-		if reason := takeFailureReason(resp); reason != "" {
+func tradeFromTakeReply(resp *bisqpb.TakeOfferReply) (*Trade, error) {
+	if resp.GetTrade() == nil {
+		if reason := takeFailureReason(resp.GetFailureReason()); reason != "" {
 			return nil, fmt.Errorf("bisq: take offer failed: %s", reason)
 		}
 		return nil, errors.New("bisq: take offer returned no trade")
 	}
-	trade := tradeFromMessage(resp.Get(tradeField).Message())
+	trade := tradeFromProto(resp.GetTrade())
 	return &trade, nil
 }
 
-func takeFailureReason(resp *dynamicpb.Message) string {
-	if resp == nil {
-		return ""
-	}
-	f := resp.Descriptor().Fields().ByName("failure_reason")
-	if f == nil || !resp.Has(f) {
-		return ""
-	}
-	msg := resp.Get(f).Message()
-	if desc := strings.TrimSpace(stringField(msg, "description")); desc != "" {
+func takeFailureReason(reason *bisqpb.AvailabilityResultWithDescription) string {
+	if desc := strings.TrimSpace(reason.GetDescription()); desc != "" {
 		return desc
 	}
-	if codeField := msg.Descriptor().Fields().ByName("availability_result"); codeField != nil && msg.Has(codeField) {
-		return fmt.Sprintf("availability_result=%d", msg.Get(codeField).Int())
+	if code := reason.GetAvailabilityResult(); code != 0 {
+		return fmt.Sprintf("availability_result=%d", code)
 	}
 	return ""
 }
@@ -660,22 +638,14 @@ func FiatAmountFromVolumeAsLong(volumeAsLong int64) float64 {
 
 // GetOpenPositions retrieves an open positions.
 func (c *Client) GetOpenPositions(ctx context.Context) ([]Trade, error) {
-	return c.getTradesByCategory(ctx, tradesCategoryOpen)
-}
-
-func (c *Client) getTradesByCategory(ctx context.Context, category int32) ([]Trade, error) {
-	req := newMessage("GetTradesRequest")
-	setEnum(req, "category", category)
-
-	resp := newMessage("GetTradesReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Trades/GetTrades", req, resp); err != nil {
+	resp, err := c.trades().GetTrades(ctx, &bisqpb.GetTradesRequest{Category: bisqpb.GetTradesRequest_OPEN})
+	if err != nil {
 		return nil, err
 	}
 
-	list := resp.Get(resp.Descriptor().Fields().ByName("trades")).List()
-	out := make([]Trade, 0, list.Len())
-	for i := 0; i < list.Len(); i++ {
-		out = append(out, tradeFromMessage(list.Get(i).Message()))
+	out := make([]Trade, 0, len(resp.GetTrades()))
+	for _, t := range resp.GetTrades() {
+		out = append(out, tradeFromProto(t))
 	}
 	return out, nil
 }
@@ -709,19 +679,14 @@ func (c *Client) GetPosition(ctx context.Context, tradeID string) (*Trade, error
 		return nil, errors.New("bisq: trade ID is required")
 	}
 
-	req := newMessage("GetTradeRequest")
-	setString(req, "trade_id", tradeID)
-
-	resp := newMessage("GetTradeReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Trades/GetTrade", req, resp); err != nil {
+	resp, err := c.trades().GetTrade(ctx, &bisqpb.GetTradeRequest{TradeId: tradeID})
+	if err != nil {
 		return nil, err
 	}
-
-	tradeField := resp.Descriptor().Fields().ByName("trade")
-	if !resp.Has(tradeField) {
+	if resp.GetTrade() == nil {
 		return nil, fmt.Errorf("bisq: trade %s not found", tradeID)
 	}
-	trade := tradeFromMessage(resp.Get(tradeField).Message())
+	trade := tradeFromProto(resp.GetTrade())
 	return &trade, nil
 }
 
@@ -734,10 +699,8 @@ func (c *Client) ConfirmPaymentReceived(ctx context.Context, tradeID string) err
 	if tradeID == "" {
 		return errors.New("bisq: trade ID is required")
 	}
-	req := newMessage("ConfirmPaymentReceivedRequest")
-	setString(req, "trade_id", tradeID)
-	resp := newMessage("ConfirmPaymentReceivedReply")
-	return c.invoke(ctx, "/io.bisq.protobuffer.Trades/ConfirmPaymentReceived", req, resp)
+	_, err := c.trades().ConfirmPaymentReceived(ctx, &bisqpb.ConfirmPaymentReceivedRequest{TradeId: tradeID})
+	return err
 }
 
 // WithdrawFunds sends the completed trade's proceeds (the seller security
@@ -750,12 +713,8 @@ func (c *Client) WithdrawFunds(ctx context.Context, tradeID, address, memo strin
 	if strings.TrimSpace(address) == "" {
 		return errors.New("bisq: withdrawal address is required")
 	}
-	req := newMessage("WithdrawFundsRequest")
-	setString(req, "trade_id", tradeID)
-	setString(req, "address", address)
-	setString(req, "memo", memo)
-	resp := newMessage("WithdrawFundsReply")
-	return c.invoke(ctx, "/io.bisq.protobuffer.Trades/WithdrawFunds", req, resp)
+	_, err := c.trades().WithdrawFunds(ctx, &bisqpb.WithdrawFundsRequest{TradeId: tradeID, Address: address, Memo: memo})
+	return err
 }
 
 // TransactionByMemo finds a wallet transaction written by WithdrawFunds. A
@@ -840,45 +799,45 @@ func (c *Client) CreatePosition(ctx context.Context, params CreatePositionParams
 		params.PaymentAccountID = accounts[0].ID
 	}
 
-	req := newMessage("CreateOfferRequest")
-	setString(req, "currency_code", params.CurrencyCode)
-	setString(req, "direction", params.Direction)
-	setString(req, "price", params.Price)
-	setBool(req, "use_market_based_price", params.UseMarketBasedPrice)
-	setFloat64(req, "market_price_margin_pct", params.MarketPriceMarginPct)
-	setUint64(req, "amount", params.AmountSats)
-	setUint64(req, "min_amount", params.MinAmountSats)
-	setFloat64(req, "buyer_security_deposit_pct", params.BuyerSecurityDepositPct)
-	setString(req, "trigger_price", params.TriggerPrice)
-	setString(req, "payment_account_id", params.PaymentAccountID)
-	setString(req, "maker_fee_currency_code", params.MakerFeeCurrencyCode)
-
-	resp := newMessage("CreateOfferReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Offers/CreateOffer", req, resp); err != nil {
+	resp, err := c.offers().CreateOffer(ctx, &bisqpb.CreateOfferRequest{
+		CurrencyCode:            params.CurrencyCode,
+		Direction:               params.Direction,
+		Price:                   params.Price,
+		UseMarketBasedPrice:     params.UseMarketBasedPrice,
+		MarketPriceMarginPct:    params.MarketPriceMarginPct,
+		Amount:                  params.AmountSats,
+		MinAmount:               params.MinAmountSats,
+		BuyerSecurityDepositPct: params.BuyerSecurityDepositPct,
+		TriggerPrice:            params.TriggerPrice,
+		PaymentAccountId:        params.PaymentAccountID,
+		MakerFeeCurrencyCode:    params.MakerFeeCurrencyCode,
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	offerField := resp.Descriptor().Fields().ByName("offer")
-	if !resp.Has(offerField) {
+	if resp.GetOffer() == nil {
 		return nil, errors.New("bisq: create offer returned no offer")
 	}
-	offer := offerFromMessage(resp.Get(offerField).Message())
+	offer := offerFromProto(resp.GetOffer())
 	return &offer, nil
 }
 
 // GetFundingAddresses returns the bisq wallet's BTC funding addresses with balances.
 // Bisq keeps at least one unused funding address available at all times.
 func (c *Client) GetFundingAddresses(ctx context.Context) ([]AddressBalance, error) {
-	req := newMessage("GetFundingAddressesRequest")
-	resp := newMessage("GetFundingAddressesReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Wallets/GetFundingAddresses", req, resp); err != nil {
+	resp, err := c.wallets().GetFundingAddresses(ctx, &bisqpb.GetFundingAddressesRequest{})
+	if err != nil {
 		return nil, err
 	}
 
-	list := resp.Get(resp.Descriptor().Fields().ByName("address_balance_info")).List()
-	out := make([]AddressBalance, 0, list.Len())
-	for i := 0; i < list.Len(); i++ {
-		out = append(out, addressBalanceFromMessage(list.Get(i).Message()))
+	out := make([]AddressBalance, 0, len(resp.GetAddressBalanceInfo()))
+	for _, a := range resp.GetAddressBalanceInfo() {
+		out = append(out, AddressBalance{
+			Address:          a.GetAddress(),
+			BalanceSats:      a.GetBalance(),
+			NumConfirmations: a.GetNumConfirmations(),
+			IsAddressUnused:  a.GetIsAddressUnused(),
+		})
 	}
 	return out, nil
 }
@@ -948,37 +907,30 @@ func (c *Client) FundingAddressConfirmedSats(ctx context.Context, address string
 // GetBalances returns the bisq wallet's balance summary for currencyCode ("BTC" or "BSQ").
 // The wallet must be unlocked (see UnlockWallet) when it is encrypted.
 func (c *Client) GetBalances(ctx context.Context, currencyCode string) (*WalletBalances, error) {
-	req := newMessage("GetBalancesRequest")
-	setString(req, "currency_code", currencyCode)
-	resp := newMessage("GetBalancesReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Wallets/GetBalances", req, resp); err != nil {
+	resp, err := c.wallets().GetBalances(ctx, &bisqpb.GetBalancesRequest{CurrencyCode: currencyCode})
+	if err != nil {
 		return nil, err
 	}
-
-	balField := resp.Descriptor().Fields().ByName("balances")
-	if !resp.Has(balField) {
+	if resp.GetBalances() == nil {
 		return nil, errors.New("bisq: get balances returned no balance info")
 	}
-	msg := resp.Get(balField).Message()
 	out := &WalletBalances{}
-	if f := msg.Descriptor().Fields().ByName("btc"); f != nil && msg.Has(f) {
-		btc := msg.Get(f).Message()
+	if btc := resp.GetBalances().GetBtc(); btc != nil {
 		out.BTC = &BtcBalance{
-			AvailableSats:      uint64Field(btc, "available_balance"),
-			ReservedSats:       uint64Field(btc, "reserved_balance"),
-			TotalAvailableSats: uint64Field(btc, "total_available_balance"),
-			LockedSats:         uint64Field(btc, "locked_balance"),
+			AvailableSats:      btc.GetAvailableBalance(),
+			ReservedSats:       btc.GetReservedBalance(),
+			TotalAvailableSats: btc.GetTotalAvailableBalance(),
+			LockedSats:         btc.GetLockedBalance(),
 		}
 	}
-	if f := msg.Descriptor().Fields().ByName("bsq"); f != nil && msg.Has(f) {
-		bsq := msg.Get(f).Message()
+	if bsq := resp.GetBalances().GetBsq(); bsq != nil {
 		out.BSQ = &BsqBalance{
-			AvailableConfirmedSats: uint64Field(bsq, "available_confirmed_balance"),
-			UnverifiedSats:         uint64Field(bsq, "unverified_balance"),
-			UnconfirmedChangeSats:  uint64Field(bsq, "unconfirmed_change_balance"),
-			LockedForVotingSats:    uint64Field(bsq, "locked_for_voting_balance"),
-			LockupBondsSats:        uint64Field(bsq, "lockup_bonds_balance"),
-			UnlockingBondsSats:     uint64Field(bsq, "unlocking_bonds_balance"),
+			AvailableConfirmedSats: bsq.GetAvailableConfirmedBalance(),
+			UnverifiedSats:         bsq.GetUnverifiedBalance(),
+			UnconfirmedChangeSats:  bsq.GetUnconfirmedChangeBalance(),
+			LockedForVotingSats:    bsq.GetLockedForVotingBalance(),
+			LockupBondsSats:        bsq.GetLockupBondsBalance(),
+			UnlockingBondsSats:     bsq.GetUnlockingBondsBalance(),
 		}
 	}
 	return out, nil
@@ -987,16 +939,14 @@ func (c *Client) GetBalances(ctx context.Context, currencyCode string) (*WalletB
 // GetTransactions returns the bisq wallet's known bitcoin transaction summaries.
 // The wallet must be unlocked (see UnlockWallet) when it is encrypted.
 func (c *Client) GetTransactions(ctx context.Context) ([]WalletTransaction, error) {
-	req := newMessage("GetTransactionsRequest")
-	resp := newMessage("GetTransactionsReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Wallets/GetTransactions", req, resp); err != nil {
+	resp, err := c.wallets().GetTransactions(ctx, &bisqpb.GetTransactionsRequest{})
+	if err != nil {
 		return nil, err
 	}
 
-	list := resp.Get(resp.Descriptor().Fields().ByName("tx_info")).List()
-	out := make([]WalletTransaction, 0, list.Len())
-	for i := 0; i < list.Len(); i++ {
-		out = append(out, walletTransactionFromMessage(list.Get(i).Message()))
+	out := make([]WalletTransaction, 0, len(resp.GetTxInfo()))
+	for _, tx := range resp.GetTxInfo() {
+		out = append(out, walletTransactionFromProto(tx))
 	}
 	return out, nil
 }
@@ -1005,41 +955,29 @@ func (c *Client) GetTransactions(ctx context.Context) ([]WalletTransaction, erro
 // returns the resulting transaction summary. txFeeRate (sats/byte) and memo are optional.
 // The wallet must be unlocked (see UnlockWallet) when it is encrypted.
 func (c *Client) SendBtc(ctx context.Context, address, amountBTC, txFeeRate, memo string) (*WalletTransaction, error) {
-	req := newMessage("SendBtcRequest")
-	setString(req, "address", address)
-	setString(req, "amount", amountBTC)
-	setString(req, "tx_fee_rate", txFeeRate)
-	setString(req, "memo", memo)
-	resp := newMessage("SendBtcReply")
-	if err := c.invoke(ctx, "/io.bisq.protobuffer.Wallets/SendBtc", req, resp); err != nil {
+	resp, err := c.wallets().SendBtc(ctx, &bisqpb.SendBtcRequest{Address: address, Amount: amountBTC, TxFeeRate: txFeeRate, Memo: memo})
+	if err != nil {
 		return nil, err
 	}
-
-	txField := resp.Descriptor().Fields().ByName("tx_info")
-	if !resp.Has(txField) {
+	if resp.GetTxInfo() == nil {
 		return nil, errors.New("bisq: send btc returned no transaction")
 	}
-	tx := walletTransactionFromMessage(resp.Get(txField).Message())
+	tx := walletTransactionFromProto(resp.GetTxInfo())
 	return &tx, nil
 }
 
 // UnlockWallet unlocks an encrypted bisq wallet for timeoutSeconds so wallet-sensitive
 // RPCs (GetBalances, SendBtc, …) can run. No-op on unencrypted wallets.
 func (c *Client) UnlockWallet(ctx context.Context, password string, timeoutSeconds uint64) error {
-	req := newMessage("UnlockWalletRequest")
-	setString(req, "password", password)
-	setUint64(req, "timeout", timeoutSeconds)
-	resp := newMessage("UnlockWalletReply")
-	return c.invoke(ctx, "/io.bisq.protobuffer.Wallets/UnlockWallet", req, resp)
+	_, err := c.wallets().UnlockWallet(ctx, &bisqpb.UnlockWalletRequest{Password: password, Timeout: timeoutSeconds})
+	return err
 }
 
 // RemoveWalletPassword permanently decrypts an encrypted bisq wallet. The wallet must
 // be unlocked or the password must match the current encryption password.
 func (c *Client) RemoveWalletPassword(ctx context.Context, password string) error {
-	req := newMessage("RemoveWalletPasswordRequest")
-	setString(req, "password", password)
-	resp := newMessage("RemoveWalletPasswordReply")
-	return c.invoke(ctx, "/io.bisq.protobuffer.Wallets/RemoveWalletPassword", req, resp)
+	_, err := c.wallets().RemoveWalletPassword(ctx, &bisqpb.RemoveWalletPasswordRequest{Password: password})
+	return err
 }
 
 // EnsureWalletUnencrypted permanently removes wallet encryption if the
@@ -1058,30 +996,47 @@ func (c *Client) EnsureWalletUnencrypted(ctx context.Context, password string) (
 	return false, err
 }
 
-func walletTransactionFromMessage(msg protoreflect.Message) WalletTransaction {
+func walletTransactionFromProto(tx *bisqpb.TxInfo) WalletTransaction {
 	return WalletTransaction{
-		TxID:          stringField(msg, "tx_id"),
-		InputSumSats:  uint64Field(msg, "input_sum"),
-		OutputSumSats: uint64Field(msg, "output_sum"),
-		FeeSats:       uint64Field(msg, "fee"),
-		SizeBytes:     int64Field(msg, "size"),
-		IsPending:     boolField(msg, "is_pending"),
-		Memo:          stringField(msg, "memo"),
+		TxID:          tx.GetTxId(),
+		InputSumSats:  tx.GetInputSum(),
+		OutputSumSats: tx.GetOutputSum(),
+		FeeSats:       tx.GetFee(),
+		SizeBytes:     int64(tx.GetSize()),
+		IsPending:     tx.GetIsPending(),
+		Memo:          tx.GetMemo(),
 	}
 }
 
-func (c *Client) invoke(ctx context.Context, method string, req, resp *dynamicpb.Message) error {
-	conn, err := c.connection(ctx)
+func (c *Client) offers() bisqpb.OffersClient { return bisqpb.NewOffersClient(lazyConn{c}) }
+func (c *Client) paymentAccounts() bisqpb.PaymentAccountsClient {
+	return bisqpb.NewPaymentAccountsClient(lazyConn{c})
+}
+func (c *Client) trades() bisqpb.TradesClient   { return bisqpb.NewTradesClient(lazyConn{c}) }
+func (c *Client) wallets() bisqpb.WalletsClient { return bisqpb.NewWalletsClient(lazyConn{c}) }
+
+// lazyConn lets the generated clients run on a Client: it dials on first use and
+// names the failed RPC in the error.
+type lazyConn struct{ c *Client }
+
+// Invoke performs a unary RPC.
+func (l lazyConn) Invoke(ctx context.Context, method string, req, resp any, opts ...grpc.CallOption) error {
+	conn, err := l.c.connection()
 	if err != nil {
 		return err
 	}
-	if err := conn.Invoke(ctx, method, req, resp); err != nil {
+	if err := conn.Invoke(ctx, method, req, resp, opts...); err != nil {
 		return fmt.Errorf("bisq: %s failed: %w", method, err)
 	}
 	return nil
 }
 
-func (c *Client) connection(ctx context.Context) (*grpc.ClientConn, error) {
+// NewStream is required by grpc.ClientConnInterface; the RPCs used here are all unary.
+func (lazyConn) NewStream(context.Context, *grpc.StreamDesc, string, ...grpc.CallOption) (grpc.ClientStream, error) {
+	return nil, errors.New("bisq: streaming RPCs are not supported")
+}
+
+func (c *Client) connection() (*grpc.ClientConn, error) {
 	c.once.Do(func() {
 		c.conn, c.connErr = grpc.NewClient(
 			c.host,
@@ -1102,599 +1057,58 @@ func (c bisqCreds) GetRequestMetadata(_ context.Context, _ ...string) (map[strin
 // RequireTransportSecurity reports whether the credentials require transport security.
 func (c bisqCreds) RequireTransportSecurity() bool { return false }
 
-var (
-	bisqFileDesc     protoreflect.FileDescriptor
-	bisqFileDescOnce sync.Once
-	bisqFileDescErr  error
-)
-
-func fileDescriptor() protoreflect.FileDescriptor {
-	bisqFileDescOnce.Do(func() {
-		fd := buildFileDescriptor()
-		bisqFileDesc, bisqFileDescErr = protodesc.NewFile(fd, nil)
-	})
-	if bisqFileDescErr != nil {
-		panic(bisqFileDescErr)
-	}
-	return bisqFileDesc
-}
-
-func newMessage(name string) *dynamicpb.Message {
-	md := fileDescriptor().Messages().ByName(protoreflect.Name(name))
-	if md == nil {
-		panic("bisq descriptor missing message: " + name)
-	}
-	return dynamicpb.NewMessage(md)
-}
-
-func setString(msg *dynamicpb.Message, fieldName string, value string) {
-	if value == "" {
-		return
-	}
-	field := msg.Descriptor().Fields().ByName(protoreflect.Name(fieldName))
-	msg.Set(field, protoreflect.ValueOfString(value))
-}
-
-func setBool(msg *dynamicpb.Message, fieldName string, value bool) {
-	field := msg.Descriptor().Fields().ByName(protoreflect.Name(fieldName))
-	msg.Set(field, protoreflect.ValueOfBool(value))
-}
-
-func setFloat64(msg *dynamicpb.Message, fieldName string, value float64) {
-	if value == 0 {
-		return
-	}
-	field := msg.Descriptor().Fields().ByName(protoreflect.Name(fieldName))
-	msg.Set(field, protoreflect.ValueOfFloat64(value))
-}
-
-func setUint64(msg *dynamicpb.Message, fieldName string, value uint64) {
-	if value == 0 {
-		return
-	}
-	field := msg.Descriptor().Fields().ByName(protoreflect.Name(fieldName))
-	msg.Set(field, protoreflect.ValueOfUint64(value))
-}
-
-func setInt64(msg *dynamicpb.Message, fieldName string, value int64) {
-	if value == 0 {
-		return
-	}
-	field := msg.Descriptor().Fields().ByName(protoreflect.Name(fieldName))
-	msg.Set(field, protoreflect.ValueOfInt64(value))
-}
-
-func takeOfferQuoteFromMessage(msg protoreflect.Message) TakeOfferQuote {
-	return TakeOfferQuote{
-		OfferID:                  stringField(msg, "offer_id"),
-		PaymentAccountID:         stringField(msg, "payment_account_id"),
-		PaymentMethodID:          stringField(msg, "payment_method_id"),
-		CurrencyCode:             stringField(msg, "currency_code"),
-		Price:                    stringField(msg, "price"),
-		IsBuyOffer:               boolField(msg, "is_buy_offer"),
-		TradeAmountSats:          uint64Field(msg, "trade_amount_sats"),
-		SecurityDepositSats:      uint64Field(msg, "security_deposit_sats"),
-		TakerFeeSats:             uint64Field(msg, "taker_fee_sats"),
-		IsCurrencyForTakerFeeBtc: boolField(msg, "is_currency_for_taker_fee_btc"),
-		MiningFeeSats:            uint64Field(msg, "mining_fee_sats"),
-		TotalToPaySats:           uint64Field(msg, "total_to_pay_sats"),
-		FundsNeededForTradeSats:  uint64Field(msg, "funds_needed_for_trade_sats"),
-		MissingSats:              uint64Field(msg, "missing_sats"),
-		IsBtcWalletFunded:        boolField(msg, "is_btc_wallet_funded"),
-		Volume:                   stringField(msg, "volume"),
-		VolumeAsLong:             int64Field(msg, "volume_as_long"),
-	}
-}
-
-func setEnum(msg *dynamicpb.Message, fieldName string, value int32) {
-	field := msg.Descriptor().Fields().ByName(protoreflect.Name(fieldName))
-	msg.Set(field, protoreflect.ValueOfEnum(protoreflect.EnumNumber(value)))
-}
-
-func offerFromMessage(msg protoreflect.Message) Offer {
+func offerFromProto(o *bisqpb.OfferInfo) Offer {
 	return Offer{
-		ID:                     stringField(msg, "id"),
-		Direction:              stringField(msg, "direction"),
-		Price:                  stringField(msg, "price"),
-		AmountSats:             uint64Field(msg, "amount"),
-		MinAmountSats:          uint64Field(msg, "min_amount"),
-		Volume:                 stringField(msg, "volume"),
-		MinVolume:              stringField(msg, "min_volume"),
-		PaymentAccountID:       stringField(msg, "payment_account_id"),
-		PaymentMethodID:        stringField(msg, "payment_method_id"),
-		PaymentMethodShortName: stringField(msg, "payment_method_short_name"),
-		State:                  stringField(msg, "state"),
-		IsActivated:            boolField(msg, "is_activated"),
-		IsMyOffer:              boolField(msg, "is_my_offer"),
+		ID:                     o.GetId(),
+		Direction:              o.GetDirection(),
+		Price:                  o.GetPrice(),
+		AmountSats:             o.GetAmount(),
+		MinAmountSats:          o.GetMinAmount(),
+		Volume:                 o.GetVolume(),
+		MinVolume:              o.GetMinVolume(),
+		PaymentAccountID:       o.GetPaymentAccountId(),
+		PaymentMethodID:        o.GetPaymentMethodId(),
+		PaymentMethodShortName: o.GetPaymentMethodShortName(),
+		State:                  o.GetState(),
+		IsActivated:            o.GetIsActivated(),
+		IsMyOffer:              o.GetIsMyOffer(),
 	}
 }
 
-func paymentAccountFromMessage(msg protoreflect.Message) PaymentAccount {
-	paymentMethodID := ""
-	tradeCurrency := ""
-
-	pmField := msg.Descriptor().Fields().ByName("payment_method")
-	if pmField != nil && msg.Has(pmField) {
-		paymentMethodID = stringField(msg.Get(pmField).Message(), "id")
-	}
-	tcField := msg.Descriptor().Fields().ByName("selected_trade_currency")
-	if tcField != nil && msg.Has(tcField) {
-		tradeCurrency = stringField(msg.Get(tcField).Message(), "code")
-	}
-
+func paymentAccountFromProto(a *bisqpb.PaymentAccount) PaymentAccount {
 	return PaymentAccount{
-		ID:              stringField(msg, "id"),
-		AccountName:     stringField(msg, "account_name"),
-		PaymentMethodID: paymentMethodID,
-		TradeCurrency:   tradeCurrency,
+		ID:              a.GetId(),
+		AccountName:     a.GetAccountName(),
+		PaymentMethodID: a.GetPaymentMethod().GetId(),
+		TradeCurrency:   a.GetSelectedTradeCurrency().GetCode(),
 	}
 }
 
-func tradeFromMessage(msg protoreflect.Message) Trade {
+func tradeFromProto(t *bisqpb.TradeInfo) Trade {
 	out := Trade{
-		TradeID:                      stringField(msg, "trade_id"),
-		Role:                         stringField(msg, "role"),
-		State:                        stringField(msg, "state"),
-		Phase:                        stringField(msg, "phase"),
-		TradePrice:                   stringField(msg, "trade_price"),
-		TradeVolume:                  stringField(msg, "trade_volume"),
-		TradeAmountSats:              uint64Field(msg, "trade_amount_as_long"),
-		IsPaymentStartedMessageSent:  boolField(msg, "is_payment_started_message_sent"),
-		IsPaymentReceivedMessageSent: boolField(msg, "is_payment_received_message_sent"),
-		IsPayoutPublished:            boolField(msg, "is_payout_published"),
-		IsCompleted:                  boolField(msg, "is_completed"),
-		HasFailed:                    boolField(msg, "has_failed"),
-		ErrorMessage:                 stringField(msg, "error_message"),
-		DepositTxID:                  stringField(msg, "deposit_tx_id"),
-		PayoutTxID:                   stringField(msg, "payout_tx_id"),
-		ContractAsJSON:               stringField(msg, "contract_as_json"),
-		TradePeriodState:             stringField(msg, "trade_period_state"),
-		ClosingStatus:                stringField(msg, "closing_status"),
-		DisputeState:                 stringField(msg, "dispute_state"),
+		TradeID:                      t.GetTradeId(),
+		OfferID:                      t.GetOffer().GetId(),
+		Role:                         t.GetRole(),
+		State:                        t.GetState(),
+		Phase:                        t.GetPhase(),
+		TradePrice:                   t.GetTradePrice(),
+		TradeVolume:                  t.GetTradeVolume(),
+		TradeAmountSats:              t.GetTradeAmountAsLong(),
+		IsPaymentStartedMessageSent:  t.GetIsPaymentStartedMessageSent(),
+		IsPaymentReceivedMessageSent: t.GetIsPaymentReceivedMessageSent(),
+		IsPayoutPublished:            t.GetIsPayoutPublished(),
+		IsCompleted:                  t.GetIsCompleted(),
+		HasFailed:                    t.GetHasFailed(),
+		ErrorMessage:                 t.GetErrorMessage(),
+		DepositTxID:                  t.GetDepositTxId(),
+		PayoutTxID:                   t.GetPayoutTxId(),
+		ContractAsJSON:               t.GetContractAsJson(),
+		TradePeriodState:             t.GetTradePeriodState(),
+		ClosingStatus:                t.GetClosingStatus(),
+		DisputeState:                 t.GetDisputeState(),
 	}
-	if ms := uint64Field(msg, "date"); ms > 0 {
+	if ms := t.GetDate(); ms > 0 {
 		out.CreatedAt = time.UnixMilli(int64(ms)).UTC()
-	}
-
-	offerField := msg.Descriptor().Fields().ByName("offer")
-	if offerField != nil && msg.Has(offerField) {
-		out.OfferID = stringField(msg.Get(offerField).Message(), "id")
 	}
 	return out
 }
-
-func addressBalanceFromMessage(msg protoreflect.Message) AddressBalance {
-	return AddressBalance{
-		Address:          stringField(msg, "address"),
-		BalanceSats:      int64Field(msg, "balance"),
-		NumConfirmations: int64Field(msg, "num_confirmations"),
-		IsAddressUnused:  boolField(msg, "is_address_unused"),
-	}
-}
-
-func stringField(msg protoreflect.Message, name string) string {
-	field := msg.Descriptor().Fields().ByName(protoreflect.Name(name))
-	if field == nil || !msg.Has(field) {
-		return ""
-	}
-	return msg.Get(field).String()
-}
-
-func boolField(msg protoreflect.Message, name string) bool {
-	field := msg.Descriptor().Fields().ByName(protoreflect.Name(name))
-	if field == nil || !msg.Has(field) {
-		return false
-	}
-	return msg.Get(field).Bool()
-}
-
-func uint64Field(msg protoreflect.Message, name string) uint64 {
-	field := msg.Descriptor().Fields().ByName(protoreflect.Name(name))
-	if field == nil || !msg.Has(field) {
-		return 0
-	}
-	return msg.Get(field).Uint()
-}
-
-func int64Field(msg protoreflect.Message, name string) int64 {
-	field := msg.Descriptor().Fields().ByName(protoreflect.Name(name))
-	if field == nil || !msg.Has(field) {
-		return 0
-	}
-	return msg.Get(field).Int()
-}
-
-func buildFileDescriptor() *descriptorpb.FileDescriptorProto {
-	return &descriptorpb.FileDescriptorProto{
-		Syntax:  strptr("proto3"),
-		Name:    strptr("bisq_minimal.proto"),
-		Package: strptr("io.bisq.protobuffer"),
-		MessageType: []*descriptorpb.DescriptorProto{
-			message("GetVersionRequest", nil),
-			message("GetVersionReply", []*descriptorpb.FieldDescriptorProto{
-				field("version", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("OfferInfo", []*descriptorpb.FieldDescriptorProto{
-				field("id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("direction", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("price", 3, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("amount", 6, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("min_amount", 7, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("volume", 8, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("min_volume", 9, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("payment_account_id", 13, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("payment_method_id", 14, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("payment_method_short_name", 15, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("state", 19, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("is_activated", 24, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("is_my_offer", 25, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-			}),
-			message("PaymentMethod", []*descriptorpb.FieldDescriptorProto{
-				field("id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("max_trade_period", 2, descriptorpb.FieldDescriptorProto_TYPE_INT64),
-				field("max_trade_limit", 3, descriptorpb.FieldDescriptorProto_TYPE_INT64),
-			}),
-			message("TradeCurrency", []*descriptorpb.FieldDescriptorProto{
-				field("code", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("PaymentAccount", []*descriptorpb.FieldDescriptorProto{
-				field("id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				messageField("payment_method", 3, ".io.bisq.protobuffer.PaymentMethod"),
-				field("account_name", 4, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				messageField("selected_trade_currency", 6, ".io.bisq.protobuffer.TradeCurrency"),
-			}),
-			message("GetMyOffersRequest", []*descriptorpb.FieldDescriptorProto{
-				field("direction", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("currency_code", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("GetMyOffersReply", []*descriptorpb.FieldDescriptorProto{
-				repeatedMessageField("offers", 1, ".io.bisq.protobuffer.OfferInfo"),
-			}),
-			message("CreateOfferRequest", []*descriptorpb.FieldDescriptorProto{
-				field("currency_code", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("direction", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("price", 3, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("use_market_based_price", 4, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("market_price_margin_pct", 5, descriptorpb.FieldDescriptorProto_TYPE_DOUBLE),
-				field("amount", 6, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("min_amount", 7, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("buyer_security_deposit_pct", 8, descriptorpb.FieldDescriptorProto_TYPE_DOUBLE),
-				field("trigger_price", 9, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("payment_account_id", 10, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("maker_fee_currency_code", 11, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("CreateOfferReply", []*descriptorpb.FieldDescriptorProto{
-				messageField("offer", 1, ".io.bisq.protobuffer.OfferInfo"),
-			}),
-			message("GetPaymentAccountsRequest", nil),
-			message("GetPaymentAccountsReply", []*descriptorpb.FieldDescriptorProto{
-				repeatedMessageField("payment_accounts", 1, ".io.bisq.protobuffer.PaymentAccount"),
-			}),
-			message("GetPaymentMethodsRequest", nil),
-			message("GetPaymentMethodsReply", []*descriptorpb.FieldDescriptorProto{
-				repeatedMessageField("payment_methods", 1, ".io.bisq.protobuffer.PaymentMethod"),
-			}),
-			message("GetPaymentAccountFormRequest", []*descriptorpb.FieldDescriptorProto{
-				field("payment_method_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("GetPaymentAccountFormReply", []*descriptorpb.FieldDescriptorProto{
-				field("payment_account_form_json", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("CreatePaymentAccountRequest", []*descriptorpb.FieldDescriptorProto{
-				field("payment_account_form", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("CreatePaymentAccountReply", []*descriptorpb.FieldDescriptorProto{
-				messageField("payment_account", 1, ".io.bisq.protobuffer.PaymentAccount"),
-			}),
-			// CreateSepaPaymentAccount / DeletePaymentAccount are provided by the dexPendulum
-			// bisq source patch (bisq-patches/payment-accounts-sepa-delete.patch); the stock
-			// daemon exposes neither.
-			message("CreateSepaPaymentAccountRequest", []*descriptorpb.FieldDescriptorProto{
-				field("account_name", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("holder_name", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("iban", 3, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("bic", 4, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("country_code", 5, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("CreateSepaPaymentAccountReply", []*descriptorpb.FieldDescriptorProto{
-				messageField("payment_account", 1, ".io.bisq.protobuffer.PaymentAccount"),
-			}),
-			message("DeletePaymentAccountRequest", []*descriptorpb.FieldDescriptorProto{
-				field("payment_account_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("DeletePaymentAccountReply", nil),
-			message("TakeOfferRequest", []*descriptorpb.FieldDescriptorProto{
-				field("offer_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("payment_account_id", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("taker_fee_currency_code", 3, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("amount", 4, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-			}),
-			message("TradeInfo", []*descriptorpb.FieldDescriptorProto{
-				messageField("offer", 1, ".io.bisq.protobuffer.OfferInfo"),
-				field("trade_id", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("date", 4, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("role", 5, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("deposit_tx_id", 10, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("payout_tx_id", 11, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("trade_amount_as_long", 12, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("trade_price", 13, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("state", 15, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("phase", 16, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("trade_period_state", 17, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("is_payment_started_message_sent", 20, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("is_payment_received_message_sent", 21, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("is_payout_published", 22, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("is_completed", 23, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				// contract_as_json (24) and contract (25) carry the trade contract once formed;
-				// field numbers match the modern bisq TradeInfo proto (consistent with the
-				// is_completed=23 / trade_volume=26 / has_failed=30 numbering already used here).
-				field("contract_as_json", 24, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("trade_volume", 26, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("closing_status", 29, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("has_failed", 30, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("error_message", 31, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				// dispute_state (34) is added by bisq-patches/trade-dispute-state.patch.
-				field("dispute_state", 34, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("AvailabilityResultWithDescription", []*descriptorpb.FieldDescriptorProto{
-				field("availability_result", 1, descriptorpb.FieldDescriptorProto_TYPE_INT32),
-				field("description", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("TakeOfferReply", []*descriptorpb.FieldDescriptorProto{
-				messageField("trade", 1, ".io.bisq.protobuffer.TradeInfo"),
-				messageField("failure_reason", 2, ".io.bisq.protobuffer.AvailabilityResultWithDescription"),
-			}),
-			message("QuoteTakeOfferRequest", []*descriptorpb.FieldDescriptorProto{
-				field("offer_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("payment_account_id", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("taker_fee_currency_code", 3, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("amount", 4, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-			}),
-			message("QuoteTakeOfferReply", []*descriptorpb.FieldDescriptorProto{
-				field("offer_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("payment_account_id", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("payment_method_id", 3, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("currency_code", 4, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("price", 5, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("is_buy_offer", 6, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("trade_amount_sats", 7, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("security_deposit_sats", 8, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("taker_fee_sats", 9, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("is_currency_for_taker_fee_btc", 10, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("mining_fee_sats", 11, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("total_to_pay_sats", 12, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("funds_needed_for_trade_sats", 13, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("missing_sats", 14, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("is_btc_wallet_funded", 15, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("volume", 16, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("volume_as_long", 17, descriptorpb.FieldDescriptorProto_TYPE_INT64),
-			}),
-			message("GuardedTakeOfferRequest", []*descriptorpb.FieldDescriptorProto{
-				field("offer_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("payment_account_id", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("taker_fee_currency_code", 3, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("amount", 4, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("max_wallet_debit_sats", 5, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("min_volume_as_long", 6, descriptorpb.FieldDescriptorProto_TYPE_INT64),
-				field("deadline_epoch_millis", 7, descriptorpb.FieldDescriptorProto_TYPE_INT64),
-			}),
-			message("GetTakeCapabilitiesRequest", nil),
-			message("GetTakeCapabilitiesReply", []*descriptorpb.FieldDescriptorProto{
-				field("guard_version", 1, descriptorpb.FieldDescriptorProto_TYPE_UINT32),
-			}),
-			message("GetTradeRequest", []*descriptorpb.FieldDescriptorProto{
-				field("trade_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("GetTradeReply", []*descriptorpb.FieldDescriptorProto{
-				messageField("trade", 1, ".io.bisq.protobuffer.TradeInfo"),
-			}),
-			message("GetTradesRequest", []*descriptorpb.FieldDescriptorProto{
-				enumField("category", 1, ".io.bisq.protobuffer.GetTradesRequest.Category"),
-			}, &descriptorpb.EnumDescriptorProto{
-				Name: strptr("Category"),
-				Value: []*descriptorpb.EnumValueDescriptorProto{
-					{Name: strptr("OPEN"), Number: int32ptr(0)},
-					{Name: strptr("CLOSED"), Number: int32ptr(1)},
-					{Name: strptr("FAILED"), Number: int32ptr(2)},
-				},
-			}),
-			message("GetTradesReply", []*descriptorpb.FieldDescriptorProto{
-				repeatedMessageField("trades", 1, ".io.bisq.protobuffer.TradeInfo"),
-			}),
-			message("ConfirmPaymentReceivedRequest", []*descriptorpb.FieldDescriptorProto{
-				field("trade_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("ConfirmPaymentReceivedReply", nil),
-			message("WithdrawFundsRequest", []*descriptorpb.FieldDescriptorProto{
-				field("trade_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("address", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("memo", 3, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("WithdrawFundsReply", nil),
-			message("AddressBalanceInfo", []*descriptorpb.FieldDescriptorProto{
-				field("address", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("balance", 2, descriptorpb.FieldDescriptorProto_TYPE_INT64),
-				field("num_confirmations", 3, descriptorpb.FieldDescriptorProto_TYPE_INT64),
-				field("is_address_unused", 4, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-			}),
-			message("GetFundingAddressesRequest", nil),
-			message("GetFundingAddressesReply", []*descriptorpb.FieldDescriptorProto{
-				repeatedMessageField("address_balance_info", 1, ".io.bisq.protobuffer.AddressBalanceInfo"),
-			}),
-			message("TxInfo", []*descriptorpb.FieldDescriptorProto{
-				field("tx_id", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("input_sum", 2, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("output_sum", 3, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("fee", 4, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("size", 5, descriptorpb.FieldDescriptorProto_TYPE_INT32),
-				field("is_pending", 6, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("memo", 7, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("GetBalancesRequest", []*descriptorpb.FieldDescriptorProto{
-				field("currency_code", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("GetNetworkStatusRequest", nil),
-			message("GetNetworkStatusReply", []*descriptorpb.FieldDescriptorProto{
-				field("p2p_peers", 1, descriptorpb.FieldDescriptorProto_TYPE_INT32),
-				field("p2p_bootstrapped", 2, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("p2p_last_message_age_ms", 3, descriptorpb.FieldDescriptorProto_TYPE_INT64),
-				field("btc_peers", 4, descriptorpb.FieldDescriptorProto_TYPE_INT32),
-				field("btc_chain_height", 5, descriptorpb.FieldDescriptorProto_TYPE_INT32),
-				field("btc_chain_synced", 6, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-				field("dao_state_ready_and_in_sync", 7, descriptorpb.FieldDescriptorProto_TYPE_BOOL),
-			}),
-			message("GetBalancesReply", []*descriptorpb.FieldDescriptorProto{
-				messageField("balances", 1, ".io.bisq.protobuffer.BalancesInfo"),
-			}),
-			message("BalancesInfo", []*descriptorpb.FieldDescriptorProto{
-				messageField("bsq", 1, ".io.bisq.protobuffer.BsqBalanceInfo"),
-				messageField("btc", 2, ".io.bisq.protobuffer.BtcBalanceInfo"),
-			}),
-			message("BsqBalanceInfo", []*descriptorpb.FieldDescriptorProto{
-				field("available_confirmed_balance", 1, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("unverified_balance", 2, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("unconfirmed_change_balance", 3, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("locked_for_voting_balance", 4, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("lockup_bonds_balance", 5, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("unlocking_bonds_balance", 6, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-			}),
-			message("BtcBalanceInfo", []*descriptorpb.FieldDescriptorProto{
-				field("available_balance", 1, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("reserved_balance", 2, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("total_available_balance", 3, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-				field("locked_balance", 4, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-			}),
-			message("GetTransactionsRequest", nil),
-			message("GetTransactionsReply", []*descriptorpb.FieldDescriptorProto{
-				repeatedMessageField("tx_info", 1, ".io.bisq.protobuffer.TxInfo"),
-			}),
-			message("SendBtcRequest", []*descriptorpb.FieldDescriptorProto{
-				field("address", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("amount", 2, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("tx_fee_rate", 3, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("memo", 4, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("SendBtcReply", []*descriptorpb.FieldDescriptorProto{
-				messageField("tx_info", 1, ".io.bisq.protobuffer.TxInfo"),
-			}),
-			message("UnlockWalletRequest", []*descriptorpb.FieldDescriptorProto{
-				field("password", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-				field("timeout", 2, descriptorpb.FieldDescriptorProto_TYPE_UINT64),
-			}),
-			message("UnlockWalletReply", nil),
-			message("RemoveWalletPasswordRequest", []*descriptorpb.FieldDescriptorProto{
-				field("password", 1, descriptorpb.FieldDescriptorProto_TYPE_STRING),
-			}),
-			message("RemoveWalletPasswordReply", nil),
-		},
-		Service: []*descriptorpb.ServiceDescriptorProto{
-			{
-				Name: strptr("GetVersion"),
-				Method: []*descriptorpb.MethodDescriptorProto{
-					method("GetVersion", ".io.bisq.protobuffer.GetVersionRequest", ".io.bisq.protobuffer.GetVersionReply"),
-				},
-			},
-			{
-				Name: strptr("Offers"),
-				Method: []*descriptorpb.MethodDescriptorProto{
-					method("GetMyOffers", ".io.bisq.protobuffer.GetMyOffersRequest", ".io.bisq.protobuffer.GetMyOffersReply"),
-					method("CreateOffer", ".io.bisq.protobuffer.CreateOfferRequest", ".io.bisq.protobuffer.CreateOfferReply"),
-				},
-			},
-			{
-				Name: strptr("PaymentAccounts"),
-				Method: []*descriptorpb.MethodDescriptorProto{
-					method("GetPaymentAccounts", ".io.bisq.protobuffer.GetPaymentAccountsRequest", ".io.bisq.protobuffer.GetPaymentAccountsReply"),
-					method("GetPaymentMethods", ".io.bisq.protobuffer.GetPaymentMethodsRequest", ".io.bisq.protobuffer.GetPaymentMethodsReply"),
-					method("GetPaymentAccountForm", ".io.bisq.protobuffer.GetPaymentAccountFormRequest", ".io.bisq.protobuffer.GetPaymentAccountFormReply"),
-					method("CreatePaymentAccount", ".io.bisq.protobuffer.CreatePaymentAccountRequest", ".io.bisq.protobuffer.CreatePaymentAccountReply"),
-					method("CreateSepaPaymentAccount", ".io.bisq.protobuffer.CreateSepaPaymentAccountRequest", ".io.bisq.protobuffer.CreateSepaPaymentAccountReply"),
-					method("DeletePaymentAccount", ".io.bisq.protobuffer.DeletePaymentAccountRequest", ".io.bisq.protobuffer.DeletePaymentAccountReply"),
-				},
-			},
-			{
-				Name: strptr("Trades"),
-				Method: []*descriptorpb.MethodDescriptorProto{
-					method("TakeOffer", ".io.bisq.protobuffer.TakeOfferRequest", ".io.bisq.protobuffer.TakeOfferReply"),
-					method("QuoteTakeOffer", ".io.bisq.protobuffer.QuoteTakeOfferRequest", ".io.bisq.protobuffer.QuoteTakeOfferReply"),
-					method("GuardedTakeOffer", ".io.bisq.protobuffer.GuardedTakeOfferRequest", ".io.bisq.protobuffer.TakeOfferReply"),
-					method("GetTakeCapabilities", ".io.bisq.protobuffer.GetTakeCapabilitiesRequest", ".io.bisq.protobuffer.GetTakeCapabilitiesReply"),
-					method("GetTrade", ".io.bisq.protobuffer.GetTradeRequest", ".io.bisq.protobuffer.GetTradeReply"),
-					method("GetTrades", ".io.bisq.protobuffer.GetTradesRequest", ".io.bisq.protobuffer.GetTradesReply"),
-					method("ConfirmPaymentReceived", ".io.bisq.protobuffer.ConfirmPaymentReceivedRequest", ".io.bisq.protobuffer.ConfirmPaymentReceivedReply"),
-					method("WithdrawFunds", ".io.bisq.protobuffer.WithdrawFundsRequest", ".io.bisq.protobuffer.WithdrawFundsReply"),
-				},
-			},
-			{
-				Name: strptr("Wallets"),
-				Method: []*descriptorpb.MethodDescriptorProto{
-					method("GetNetworkStatus", ".io.bisq.protobuffer.GetNetworkStatusRequest", ".io.bisq.protobuffer.GetNetworkStatusReply"),
-					method("GetBalances", ".io.bisq.protobuffer.GetBalancesRequest", ".io.bisq.protobuffer.GetBalancesReply"),
-					method("GetTransactions", ".io.bisq.protobuffer.GetTransactionsRequest", ".io.bisq.protobuffer.GetTransactionsReply"),
-					method("SendBtc", ".io.bisq.protobuffer.SendBtcRequest", ".io.bisq.protobuffer.SendBtcReply"),
-					method("UnlockWallet", ".io.bisq.protobuffer.UnlockWalletRequest", ".io.bisq.protobuffer.UnlockWalletReply"),
-					method("RemoveWalletPassword", ".io.bisq.protobuffer.RemoveWalletPasswordRequest", ".io.bisq.protobuffer.RemoveWalletPasswordReply"),
-					method("GetFundingAddresses", ".io.bisq.protobuffer.GetFundingAddressesRequest", ".io.bisq.protobuffer.GetFundingAddressesReply"),
-				},
-			},
-		},
-	}
-}
-
-func message(name string, fields []*descriptorpb.FieldDescriptorProto, enums ...*descriptorpb.EnumDescriptorProto) *descriptorpb.DescriptorProto {
-	return &descriptorpb.DescriptorProto{
-		Name:     strptr(name),
-		Field:    fields,
-		EnumType: enums,
-	}
-}
-
-func field(name string, number int32, kind descriptorpb.FieldDescriptorProto_Type) *descriptorpb.FieldDescriptorProto {
-	return &descriptorpb.FieldDescriptorProto{
-		Name:   strptr(name),
-		Number: int32ptr(number),
-		Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-		Type:   kind.Enum(),
-	}
-}
-
-func messageField(name string, number int32, typeName string) *descriptorpb.FieldDescriptorProto {
-	return &descriptorpb.FieldDescriptorProto{
-		Name:     strptr(name),
-		Number:   int32ptr(number),
-		Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-		Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
-		TypeName: strptr(typeName),
-	}
-}
-
-func repeatedMessageField(name string, number int32, typeName string) *descriptorpb.FieldDescriptorProto {
-	return &descriptorpb.FieldDescriptorProto{
-		Name:     strptr(name),
-		Number:   int32ptr(number),
-		Label:    descriptorpb.FieldDescriptorProto_LABEL_REPEATED.Enum(),
-		Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
-		TypeName: strptr(typeName),
-	}
-}
-
-func enumField(name string, number int32, typeName string) *descriptorpb.FieldDescriptorProto {
-	return &descriptorpb.FieldDescriptorProto{
-		Name:     strptr(name),
-		Number:   int32ptr(number),
-		Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-		Type:     descriptorpb.FieldDescriptorProto_TYPE_ENUM.Enum(),
-		TypeName: strptr(typeName),
-	}
-}
-
-func method(name, input, output string) *descriptorpb.MethodDescriptorProto {
-	return &descriptorpb.MethodDescriptorProto{
-		Name:       strptr(name),
-		InputType:  strptr(input),
-		OutputType: strptr(output),
-	}
-}
-
-func strptr(v string) *string { return &v }
-func int32ptr(v int32) *int32 { return &v }

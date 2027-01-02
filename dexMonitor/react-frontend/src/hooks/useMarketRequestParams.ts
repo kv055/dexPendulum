@@ -4,7 +4,7 @@ import { useFilters } from './useFilters';
 import { usePreferences } from './usePreferences';
 import type { MarketRequestParams } from '../shared/marketParams';
 
-export function useMarketRequestParams(): { params: MarketRequestParams; ready: boolean } {
+export function useMarketRequestParams(): { params: MarketRequestParams } {
   const { filters } = useFilters();
   const { maxFiatLimit } = usePreferences();
   const { revision: capabilityRevision } = useCEXPermissions();
@@ -23,5 +23,5 @@ export function useMarketRequestParams(): { params: MarketRequestParams; ready: 
     maxFiatLimit,
   ]);
 
-  return { params, ready: true };
+  return { params };
 }

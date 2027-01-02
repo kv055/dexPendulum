@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -454,8 +455,9 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 	// Forwarders send a JSON object matching Notification {app,title,text,time}.
 	// Some (e.g. MacroDroid) wrap it in stray leading whitespace or prefix text,
 	// so extract the first valid {...} object rather than requiring the whole
-	// body to be JSON. When no object is found, fall back to treating the raw
-	// payload as the notification text and mine amount/sender from it.
+	// body to be JSON. Unescaped bank text can break that JSON, so next try the
+	// documented phone template, then treat the raw payload as the notification
+	// text and mine amount/sender from it.
 	jsonObj, isJSON := extractJSONObject(rawBody)
 	if isJSON {
 		if err := json.Unmarshal(jsonObj, &n); err != nil {
@@ -463,6 +465,8 @@ func (s *Server) handleNotify(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("decode notification: %v", err)})
 			return
 		}
+	} else if parsed, ok := parsePhoneTemplate(rawBody); ok {
+		n = parsed
 	} else if len(bytes.TrimSpace(rawBody)) > 0 {
 		n = Notification{Text: string(rawBody)}
 	}
@@ -558,6 +562,19 @@ func appFromUserAgent(ua string) string {
 	default:
 		return ""
 	}
+}
+
+// phoneTemplate reads the body from the phone setup instructions,
+// {"app":"…","title":"…","text":"…"} with an optional "time", when unescaped
+// line breaks or quotes in the bank's text make it invalid JSON.
+var phoneTemplate = regexp.MustCompile(`(?s)\{\s*"app"\s*:\s*"(.*?)"\s*,\s*"title"\s*:\s*"(.*?)"\s*,\s*"text"\s*:\s*"(.*?)"(?:\s*,\s*"time"\s*:\s*"([^"]*)")?\s*\}\s*$`)
+
+func parsePhoneTemplate(raw []byte) (Notification, bool) {
+	fields := phoneTemplate.FindSubmatch(raw)
+	if fields == nil {
+		return Notification{}, false
+	}
+	return Notification{App: string(fields[1]), Title: string(fields[2]), Text: string(fields[3]), Time: string(fields[4])}, true
 }
 
 // extractJSONObject locates the first valid JSON object ({...}) in raw, tolerating

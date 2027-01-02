@@ -1,4 +1,5 @@
-import { useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
+import * as Tabs from '@radix-ui/react-tabs';
 import {
   ARTICLES,
   PREVIEW_NOTICE,
@@ -8,13 +9,6 @@ import {
   type ResourceLink,
 } from './content';
 import { DEX_PROJECTS, type DexProject } from './dexEcosystem';
-
-type ResourcesPage = 'about' | 'ecosystem';
-
-const PAGES: { id: ResourcesPage; label: string }[] = [
-  { id: 'about', label: 'About' },
-  { id: 'ecosystem', label: 'DEX Ecosystem' },
-];
 
 function ExternalLink({ link, className = '' }: { link: ResourceLink; className?: string }) {
   return (
@@ -112,30 +106,31 @@ function EcosystemPage() {
   );
 }
 
+const PAGES = [
+  { id: 'about', label: 'About', content: <AboutPage /> },
+  { id: 'ecosystem', label: 'DEX Ecosystem', content: <EcosystemPage /> },
+];
+
 /** The Resources tab of the public monitor deployment. */
 export function ResourcesView() {
-  const [page, setPage] = useState<ResourcesPage>('about');
-
   return (
     <div className="lg:flex-1 lg:min-h-0 lg:overflow-y-auto">
-      <div className="max-w-5xl mx-auto flex flex-col gap-2 sm:gap-3 pb-3">
-        <div role="tablist" aria-label="Resources sections" className="flex gap-1">
-          {PAGES.map(p => (
-            <button
-              key={p.id}
-              type="button"
-              role="tab"
-              aria-selected={page === p.id}
-              onClick={() => setPage(p.id)}
-              className={`text-sm font-semibold px-3 py-1 rounded-md border border-border cursor-pointer
-                ${page === p.id ? 'bg-surface text-text' : 'bg-transparent text-muted hover:text-text'}`}
+      <Tabs.Root defaultValue="about" className="max-w-5xl mx-auto flex flex-col gap-2 sm:gap-3 pb-3">
+        <Tabs.List aria-label="Resources sections" className="flex gap-1">
+          {PAGES.map(page => (
+            <Tabs.Trigger
+              key={page.id}
+              value={page.id}
+              className="text-sm font-semibold px-3 py-1 rounded-md border border-border cursor-pointer data-[state=active]:bg-surface data-[state=active]:text-text data-[state=inactive]:bg-transparent data-[state=inactive]:text-muted data-[state=inactive]:hover:text-text"
             >
-              {p.label}
-            </button>
+              {page.label}
+            </Tabs.Trigger>
           ))}
-        </div>
-        {page === 'about' ? <AboutPage /> : <EcosystemPage />}
-      </div>
+        </Tabs.List>
+        {PAGES.map(page => (
+          <Tabs.Content key={page.id} value={page.id} className="flex flex-col gap-2 sm:gap-3">{page.content}</Tabs.Content>
+        ))}
+      </Tabs.Root>
     </div>
   );
 }

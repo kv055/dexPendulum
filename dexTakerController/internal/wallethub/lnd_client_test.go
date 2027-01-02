@@ -2,12 +2,10 @@ package lnd
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"strings"
+	"math"
 	"testing"
+
+	"github.com/lightningnetwork/lnd/lnrpc"
 )
 
 func TestInitConfigHasRestoreSecret(t *testing.T) {
@@ -71,100 +69,100 @@ func TestInitConfigValidate(t *testing.T) {
 	}
 }
 
-func TestMultiBackupBytes(t *testing.T) {
+func TestMultiBackup(t *testing.T) {
 	raw := []byte("encrypted-scb-payload")
-	snapshot := &ChanBackupSnapshot{
-		MultiChanBackup: &MultiChanBackup{
-			MultiChanBackup: base64.StdEncoding.EncodeToString(raw),
-			ChanPoints: []ChannelPoint{
-				{FundingTxidStr: "abc", OutputIndex: 1},
-			},
-		},
-	}
-
-	got, count, err := MultiBackupBytes(snapshot)
-	if err != nil {
-		t.Fatalf("MultiBackupBytes() error = %v", err)
-	}
-	if count != 1 {
-		t.Fatalf("channel count = %d, want 1", count)
-	}
-	if string(got) != string(raw) {
-		t.Fatalf("backup bytes = %q, want %q", got, raw)
+	multi := &lnrpc.MultiChanBackup{MultiChanBackup: raw, ChanPoints: []*lnrpc.ChannelPoint{{OutputIndex: 1}}}
+	single := &lnrpc.ChannelBackups{ChanBackups: []*lnrpc.ChannelBackup{{}, {}}}
+	for name, tc := range map[string]struct {
+		snapshot *lnrpc.ChanBackupSnapshot
+		want     string
+		count    int
+	}{
+		"channel points":               {&lnrpc.ChanBackupSnapshot{MultiChanBackup: multi, SingleChanBackups: single}, string(raw), 1},
+		"count from single backups":    {&lnrpc.ChanBackupSnapshot{MultiChanBackup: &lnrpc.MultiChanBackup{MultiChanBackup: raw}, SingleChanBackups: single}, string(raw), 2},
+		"no blob ignores the singles":  {&lnrpc.ChanBackupSnapshot{MultiChanBackup: &lnrpc.MultiChanBackup{}, SingleChanBackups: single}, "", 0},
+		"empty snapshot":               {&lnrpc.ChanBackupSnapshot{}, "", 0},
+		"missing snapshot (nil value)": {nil, "", 0},
+	} {
+		if got, count := multiBackup(tc.snapshot); string(got) != tc.want || count != tc.count {
+			t.Errorf("%s: multiBackup() = (%q, %d), want (%q, %d)", name, got, count, tc.want, tc.count)
+		}
 	}
 }
 
-func TestMultiBackupBytesEmptySnapshot(t *testing.T) {
-	got, count, err := MultiBackupBytes(nil)
-	if err != nil {
-		t.Fatalf("MultiBackupBytes(nil) error = %v", err)
-	}
-	if got != nil || count != 0 {
-		t.Fatalf("got (%q, %d), want (nil, 0)", got, count)
-	}
-}
-
-func TestSyncChannelBackupsRestoresOnlyAfterFreshInit(t *testing.T) {
+func TestSyncChannelBackupsRestoresOnlyWhenNeeded(t *testing.T) {
 	existing := []byte("stored-scb")
 	exported := []byte("exported-scb")
-	restoreCalled := false
-
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/channels/backup/restore":
-			restoreCalled = true
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(restoreChanBackupResponse{NumRestored: 1})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/channels/backup":
-			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(ChanBackupSnapshot{
-				MultiChanBackup: &MultiChanBackup{
-					MultiChanBackup: base64.StdEncoding.EncodeToString(exported),
-					ChanPoints:      []ChannelPoint{{FundingTxidStr: "abc", OutputIndex: 0}},
-				},
-			})
-		default:
-			http.NotFound(w, r)
+	restored, live := 0, true
+	client := fakeServer{unary: func(_ context.Context, method string, req any) (any, error) {
+		switch method {
+		case "GetState":
+			return &lnrpc.GetStateResponse{State: lnrpc.WalletState_SERVER_ACTIVE}, nil
+		case "RestoreChannelBackups":
+			if got := req.(*lnrpc.RestoreChanBackupRequest).GetMultiChanBackup(); string(got) != string(existing) {
+				t.Errorf("restored %q, want %q", got, existing)
+			}
+			restored, live = restored+1, true
+			return &lnrpc.RestoreBackupResponse{NumRestored: 1}, nil
+		case "ExportAllChannelBackups":
+			multi := &lnrpc.MultiChanBackup{MultiChanBackup: exported}
+			if live {
+				multi.ChanPoints = []*lnrpc.ChannelPoint{{}}
+			}
+			return &lnrpc.ChanBackupSnapshot{MultiChanBackup: multi}, nil
 		}
-	}))
-	defer server.Close()
+		return nil, unexpected(t, method)
+	}}.client(t)
 
-	client := &Client{host: server.URL, httpClient: server.Client()}
-
-	if err := client.syncChannelBackups(context.Background(), existing); err != nil {
+	if err := client.syncChannelBackups(t.Context(), existing, 1); err != nil {
 		t.Fatalf("syncChannelBackups() error = %v", err)
 	}
-	if restoreCalled {
+	if restored != 0 {
 		t.Fatal("restore called on normal restart")
 	}
-	got, count := client.LastExportedChannelBackup()
-	if count != 1 || string(got) != string(exported) {
+	if got, count := client.LastExportedChannelBackup(); count != 1 || string(got) != string(exported) {
 		t.Fatalf("export = (%q, %d), want (%q, 1)", got, count, exported)
 	}
 
-	restoreCalled = false
+	// LND crashed after wallet creation but before the restore.
+	live = false
+	if err := client.syncChannelBackups(t.Context(), existing, 1); err != nil || restored != 1 {
+		t.Fatalf("interrupted restore: restored=%d err=%v", restored, err)
+	}
+
 	client.walletJustInitialized = true
-	if err := client.syncChannelBackups(context.Background(), existing); err != nil {
+	if err := client.syncChannelBackups(t.Context(), existing, 0); err != nil {
 		t.Fatalf("syncChannelBackups() after init error = %v", err)
 	}
-	if !restoreCalled {
+	if restored != 2 {
 		t.Fatal("restore not called after fresh wallet init")
 	}
 }
 
-func TestLNDAPIErrorWalletLockedIsReadable(t *testing.T) {
-	body := []byte(`{"code":2,"message":"wallet locked, unlock it to enable full RPC access","details":[]}`)
-	err := newLNDAPIError(http.MethodGet, "/v1/balance/blockchain", 500, body)
-	want := "the LND wallet is locked"
-	if got := err.Error(); !strings.Contains(got, want) || strings.Contains(got, `"code":2`) {
-		t.Fatalf("Error() = %q, want readable message containing %q without raw JSON", got, want)
+func TestSpendableConfirmedSat(t *testing.T) {
+	balance := &OnChainBalanceResponse{ConfirmedBalance: 100_000, LockedBalance: 20_000, ReservedBalanceAnchorChan: 10_000}
+	if got := SpendableConfirmedSat(balance); got != 70_000 {
+		t.Fatalf("spendable = %d, want 70000", got)
+	}
+	balance.LockedBalance = 95_000
+	if got := SpendableConfirmedSat(balance); got != 0 {
+		t.Fatalf("overcommitted spendable = %d, want 0", got)
+	}
+	if got := SpendableConfirmedSat(nil); got != 0 {
+		t.Fatalf("missing balance = %d, want 0", got)
 	}
 }
 
-func TestLNDAPIErrorUnknownMessageFallsBackToLNDText(t *testing.T) {
-	body := []byte(`{"code":1,"message":"something else failed"}`)
-	err := newLNDAPIError("POST", "/v1/channels", 500, body).(*LNDAPIError)
-	if err.Message != "something else failed" || err.Code != 1 {
-		t.Fatalf("LNDAPIError = %+v", err)
+func TestConfirmedBalanceForAddressSumsOnlyThatAddress(t *testing.T) {
+	client := fakeServer{unary: func(_ context.Context, method string, req any) (any, error) {
+		if r, ok := req.(*lnrpc.ListUnspentRequest); !ok || r.MinConfs != 1 || r.MaxConfs != math.MaxInt32 {
+			t.Errorf("%s request = %v; must ask for confirmed outputs only", method, req)
+		}
+		return &lnrpc.ListUnspentResponse{Utxos: []*lnrpc.Utxo{
+			{Address: "bc1qhub", AmountSat: 1000}, {Address: "bc1qother", AmountSat: 5}, {Address: "BC1QHUB", AmountSat: 20},
+		}}, nil
+	}}.client(t)
+	if got, err := client.ConfirmedBalanceForAddress(t.Context(), " bc1qhub "); err != nil || got != 1020 {
+		t.Fatalf("balance = %d, %v; want 1020", got, err)
 	}
 }

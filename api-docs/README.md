@@ -38,8 +38,8 @@ make api-contract-test
 ```
 
 Generation updates the self-contained bundles, strict Go server interfaces and
-models in each service, Go clients in `commons/api/client/`, and browser types
-in `dexMonitor/react-frontend/src/generated/`. `make api-check` also lints all
+models in each service, and browser types in
+`dexMonitor/react-frontend/src/generated/`. `make api-check` also lints all
 contracts and verifies that generated and explicitly raw runtime routes account
 for every operation. Contracts marked `validated-legacy` use generated strict
 request binding and validate the established handler's complete response before

@@ -52,8 +52,8 @@ type CreateParams struct {
 type LNDWallet interface {
 	NodeInfo(ctx context.Context) (*lnd.NodeInfoResponse, error)
 	OnChainBalance(ctx context.Context) (*lnd.OnChainBalanceResponse, error)
-	ListChannels(ctx context.Context) ([]lnd.Channel, error)
-	ListPeers(ctx context.Context) ([]lnd.Peer, error)
+	ListChannels(ctx context.Context) ([]*lnd.Channel, error)
+	ListPeers(ctx context.Context) ([]*lnd.Peer, error)
 	ConnectPeer(ctx context.Context, pubkey, host string) error
 	PayInvoice(ctx context.Context, paymentRequest string, feeLimitSat int64) (*lnd.PayInvoiceResponse, error)
 	DecodeInvoice(ctx context.Context, paymentRequest string) (*lnd.DecodedInvoice, error)
@@ -380,6 +380,10 @@ func (c *Coordinator) syncOrder(ctx context.Context, record OrderRecord) (OrderR
 		AnnounceChannel:     record.AnnounceChannel,
 		ChannelExpiryBlocks: record.ChannelExpiryBlocks,
 	}, remote)
+	// These fields are local receipts and are absent from Magma's response.
+	updated.AutoRegistered = record.AutoRegistered
+	updated.RemotePubkey = record.RemotePubkey
+	updated.FundingOutpoint = record.FundingOutpoint
 	updated.PaymentHash = record.PaymentHash
 	updated.CreatedAt = record.CreatedAt
 	if remote.OrderState == "FAILED" && updated.FailureReason == "" {
@@ -471,8 +475,8 @@ func walletSpendable(ctx context.Context, wallet LNDWallet) (confirmed, unconfir
 		return 0, 0, 0, fmt.Errorf("LND wallet client is not configured")
 	}
 	if bal, balErr := wallet.OnChainBalance(ctx); balErr == nil && bal != nil {
-		confirmed, _ = ParseSatString(bal.ConfirmedBalance)
-		unconfirmed, _ = ParseSatString(bal.UnconfirmedBalance)
+		confirmed = bal.ConfirmedBalance
+		unconfirmed = bal.UnconfirmedBalance
 	}
 	channels, chErr := wallet.ListChannels(ctx)
 	if chErr != nil {
@@ -482,8 +486,7 @@ func walletSpendable(ctx context.Context, wallet LNDWallet) (confirmed, unconfir
 		if !ch.Active {
 			continue
 		}
-		local, _ := ParseSatString(ch.LocalBalance)
-		outbound += local
+		outbound += ch.LocalBalance
 	}
 	return confirmed, unconfirmed, outbound, nil
 }

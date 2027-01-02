@@ -121,11 +121,12 @@ func TestAuditHodlConfirmation(t *testing.T) {
 }
 
 func TestHodlLostConfirmationRequiresMatchingDeposit(t *testing.T) {
-	for _, scenario := range []string{"confirmed", "wrong id", "changed address", "changed price", "pending"} {
+	for _, scenario := range []string{"confirmed", "wrong id", "changed address", "changed price", "pending", "no script yet", "foreign escrow", "no escrow secrets"} {
 		t.Run(scenario, func(t *testing.T) {
 			in := OfferInput{OfferID: "offer", BTCAmount: .001, FiatAmount: 100, FiatCurrency: "EUR"}
 			pending := hodlhodl.Contract{ID: "receipt", OfferID: "offer", YourRole: "seller", Status: hodlhodl.ContractPending, AssetCode: "BTC", CurrencyCode: "EUR", Volume: "0.00100000", Value: "100.00"}
-			pending.Escrow.Address = "escrow"
+			secrets, script, address := testHodlEscrow(t, 7)
+			pending.Escrow.Address, pending.Escrow.WitnessScript, pending.Escrow.Index = address, script, 7
 			final := pending
 			final.Status = hodlhodl.ContractDepositing
 			switch scenario {
@@ -133,6 +134,14 @@ func TestHodlLostConfirmationRequiresMatchingDeposit(t *testing.T) {
 				final.ID = "other"
 			case "changed address":
 				final.Escrow.Address = "other"
+			case "no script yet":
+				final.Escrow.WitnessScript = ""
+			case "foreign escrow":
+				// A valid escrow of ours, but not for this contract's key.
+				_, final.Escrow.WitnessScript, final.Escrow.Address = testHodlEscrow(t, 8)
+				pending.Escrow = final.Escrow
+			case "no escrow secrets":
+				secrets = HodlHodlEscrowConfig{}
 			case "changed price":
 				final.Value = "99"
 			case "pending":
@@ -146,10 +155,13 @@ func TestHodlLostConfirmationRequiresMatchingDeposit(t *testing.T) {
 				http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			}))
 			defer srv.Close()
-			tk := &Taker{hodlhodl: hodlhodl.NewClient(srv.URL, "key")}
+			tk := (&Taker{hodlhodl: hodlhodl.NewClient(srv.URL, "key")}).WithHodlHodlEscrow(secrets)
 			got, err := tk.fundableHodlContract(t.Context(), in, pending.ID, &pending)
 			if (err == nil) != (scenario == "confirmed") || (got != nil) != (err == nil) {
 				t.Fatalf("contract=%v error=%v", got, err)
+			}
+			if errors.Is(err, ErrDepositPending) != (scenario == "no script yet") {
+				t.Fatalf("error=%v, only a missing script is worth waiting for", err)
 			}
 		})
 	}

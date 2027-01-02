@@ -147,6 +147,9 @@ func TestRoboSatsReleaseUsesPinnedSessionAndNativeID(t *testing.T) {
 		if r.Method != "POST" || r.URL.Path != "/api/order/" || r.URL.Query().Get("order_id") != "42" || json.NewDecoder(r.Body).Decode(&body) != nil || body["action"] != "confirm" || r.Header.Get("Authorization") == "" {
 			t.Errorf("wrong confirmation request: %s %s", r.Method, r.URL)
 		}
+		if text, err := verifyActionSignature(id.PublicKeyArmored, body["signature"]); err != nil || text != "confirm:42:lake" {
+			t.Errorf("release signature covers %q: %v", text, err)
+		}
 		_, _ = w.Write([]byte(`{"id":42,"type":0,"status":10}`))
 	}))
 	defer srv.Close()

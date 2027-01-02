@@ -1,6 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { errorMessage } from '../api/client';
-import { fetchPreTradeSettings, updatePreTradeSettings } from '../utils/api';
+import { useConfirm } from '../shared/useConfirm';
+import { fetchPreTradeSettings, updatePreTradeSettings, type PreTradeSettings } from '../utils/api';
+
+const QUERY_KEY = ['pre-trade-settings'];
 
 /**
  * Taker Controller switch "Require payment notifications before trading".
@@ -10,39 +13,29 @@ import { fetchPreTradeSettings, updatePreTradeSettings } from '../utils/api';
  * transactions log.
  */
 export function PaymentNotificationsSetting() {
-  const [required, setRequired] = useState<boolean | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    fetchPreTradeSettings()
-      .then(settings => { if (active) setRequired(settings.require_payment_notifications); })
-      .catch(err => { if (active) setError(errorMessage(err, 'Could not load the pre-trade settings.')); });
-    return () => { active = false; };
-  }, []);
+  const queryClient = useQueryClient();
+  const { confirm, confirmDialog } = useConfirm();
+  const { data, error: loadError } = useQuery({ queryKey: QUERY_KEY, queryFn: () => fetchPreTradeSettings() });
+  const { mutate, isPending: saving, error: saveError } = useMutation({
+    mutationFn: (next: PreTradeSettings) => updatePreTradeSettings(next),
+    onSuccess: saved => queryClient.setQueryData(QUERY_KEY, saved),
+  });
+  const required = data?.require_payment_notifications ?? null;
+  const error = saveError ?? loadError;
 
   const toggle = async () => {
     if (required === null || saving) return;
     const next = !required;
-    if (!next && !window.confirm(
+    if (!next && !await confirm(
       'Trade without payment notifications?\n\nThe Payment notification channels check will no longer block trades. '
       + 'If no notification arrives, you must check your payment account yourself and confirm "Fiat received" in the transactions log before BTC is released.',
     )) return;
-    setSaving(true);
-    setError(null);
-    try {
-      const saved = await updatePreTradeSettings({ require_payment_notifications: next });
-      setRequired(saved.require_payment_notifications);
-    } catch (err) {
-      setError(errorMessage(err, 'Could not save the setting.'));
-    } finally {
-      setSaving(false);
-    }
+    mutate({ require_payment_notifications: next });
   };
 
   return (
     <section aria-labelledby="payment-notifications-heading" className="liquidity-settings-card lw-panel">
+      {confirmDialog}
       <div className="lt-header">
         <div className="min-w-0">
           <h4 id="payment-notifications-heading" className="lw-panel__title">Require payment notifications before trading</h4>
@@ -70,7 +63,7 @@ export function PaymentNotificationsSetting() {
           Payment notifications are not required: the notification check is skipped, so confirm fiat manually before release.
         </div>
       )}
-      {error && <div className="lt-feedback text-red" aria-live="polite">{error}</div>}
+      {error && <div className="lt-feedback text-red" aria-live="polite">{errorMessage(error)}</div>}
     </section>
   );
 }

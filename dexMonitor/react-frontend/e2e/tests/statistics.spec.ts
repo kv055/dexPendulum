@@ -16,7 +16,7 @@ test.describe('Statistics', () => {
   // and the reload deduped onto the aborted (never-dispatching) promise.
   test('switches between live, past, and shared views', async ({ page }) => {
     await gotoAndWaitForData(page);
-    await page.getByRole('button', { name: 'Statistics', exact: true }).click();
+    await page.getByRole('link', { name: 'Statistics', exact: true }).click();
 
     const statsFilters = page.getByRole('complementary', { name: 'Statistics filters' });
     await expect(statsFilters).toBeVisible();
@@ -66,18 +66,18 @@ test.describe('Statistics', () => {
     await expect(page.getByRole('img', { name: /offered btc volume by premium rate/i })).toHaveCount(0);
     await expect(page.getByText('1 offer', { exact: true })).toHaveCount(1);
     await page.getByRole('button', { name: 'Offer scatter chart' }).click();
-    await page.getByRole('option', { name: 'Volume vs premium' }).click();
+    await page.getByRole('menuitemradio', { name: 'Volume vs premium' }).click();
     await expect(page.getByRole('img', { name: /offered btc volume by premium rate/i })).toBeVisible();
     await page.getByRole('button', { name: 'Offer scatter chart' }).click();
-    await page.getByRole('option', { name: 'Counterparty deposit (BTC) vs premium' }).click();
+    await page.getByRole('menuitemradio', { name: 'Counterparty deposit (BTC) vs premium' }).click();
     await expect(page.getByRole('img', { name: /counterparty deposit in BTC by premium rate/i })).toBeVisible();
     await expect(page.getByText('1 offer', { exact: true })).toHaveCount(1);
     await page.getByRole('button', { name: 'Offer scatter chart' }).click();
-    await page.getByRole('option', { name: 'Counterparty deposit (%) vs premium' }).click();
+    await page.getByRole('menuitemradio', { name: 'Counterparty deposit (%) vs premium' }).click();
     await expect(page.getByRole('img', { name: /counterparty deposit percent by premium rate/i })).toBeVisible();
     await expect(page.getByText('1 offer', { exact: true })).toHaveCount(1);
     await page.getByRole('button', { name: 'Offer scatter chart' }).click();
-    await page.getByRole('option', { name: 'Lifecycle vs premium' }).click();
+    await page.getByRole('menuitemradio', { name: 'Lifecycle vs premium' }).click();
     await expect(page.getByRole('img', { name: /offer lifecycle length by premium rate/i })).toBeVisible();
     const lifecycleChart = page.getByRole('img', { name: /offer lifecycle length by premium rate/i });
     const chartBounds = await lifecycleChart.boundingBox();
@@ -159,11 +159,11 @@ test.describe('Statistics', () => {
     await expect(page.getByText('46 in last 168h (live + past)')).toBeVisible();
     await expect(page.getByText('3 offers', { exact: true })).toHaveCount(1);
     await page.getByRole('button', { name: 'Offer scatter chart' }).click();
-    await page.getByRole('option', { name: 'Counterparty deposit (BTC) vs premium' }).click();
+    await page.getByRole('menuitemradio', { name: 'Counterparty deposit (BTC) vs premium' }).click();
     await expect(page.getByRole('img', { name: /counterparty deposit in BTC by premium rate/i })).toBeVisible();
     await expect(page.getByText('2 offers', { exact: true })).toHaveCount(1);
     await page.getByRole('button', { name: 'Offer scatter chart' }).click();
-    await page.getByRole('option', { name: 'Counterparty deposit (%) vs premium' }).click();
+    await page.getByRole('menuitemradio', { name: 'Counterparty deposit (%) vs premium' }).click();
     await expect(page.getByRole('img', { name: /counterparty deposit percent by premium rate/i })).toBeVisible();
     await expect(page.getByText('2 offers', { exact: true })).toHaveCount(1);
   });
@@ -173,7 +173,7 @@ test.describe('Statistics', () => {
   // had to pan back to the start of the axis.
   test('axis drag zoom anchors on the grabbed point', async ({ page }) => {
     await gotoAndWaitForData(page);
-    await page.getByRole('button', { name: 'Statistics', exact: true }).click();
+    await page.getByRole('link', { name: 'Statistics', exact: true }).click();
     const lifecycleChart = page.getByRole('img', { name: /offer lifecycle length by premium rate/i });
     await expect(lifecycleChart).toBeVisible();
     const chartBounds = await lifecycleChart.boundingBox();
@@ -203,7 +203,7 @@ test.describe('Statistics', () => {
 
   test('wheel zoom over the chart does not scroll the page', async ({ page }) => {
     await gotoAndWaitForData(page);
-    await page.getByRole('button', { name: 'Statistics', exact: true }).click();
+    await page.getByRole('link', { name: 'Statistics', exact: true }).click();
     const lifecycleChart = page.getByRole('img', { name: /offer lifecycle length by premium rate/i });
     await expect(lifecycleChart).toBeVisible();
     const chartBounds = await lifecycleChart.boundingBox();

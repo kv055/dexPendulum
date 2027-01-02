@@ -76,6 +76,52 @@ func TestPaymentSignalProducesNeutralSourceOutput(t *testing.T) {
 	}
 }
 
+func TestPaymentSignalDistinguishesRepeatPaymentsAndRetriedDelivery(t *testing.T) {
+	raw := []byte(`{"app":"Wise","title":"Money received","text":"You received €100 from Jane Doe"}`)
+	var n Notification
+	if err := json.Unmarshal(raw, &n); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	first := PaymentSignal(n, raw, "phone-1", now, 1).Event
+	retry := PaymentSignal(n, raw, "phone-1", now.Add(time.Minute), 2).Event
+	next := PaymentSignal(n, raw, "phone-2", now.Add(24*time.Hour), 3).Event
+	if first.SourceEventID != retry.SourceEventID || first.SourceEventID == next.SourceEventID {
+		t.Fatal("only a retry of the original notification should share its event ID")
+	}
+	if first.RawMessageHash != next.RawMessageHash {
+		t.Fatal("the audit hash must still reflect the original payload")
+	}
+	// Legacy senders provide no identity. A delayed replay must not become
+	// a fresh payment simply because it arrived on a different day.
+	legacy := PaymentSignal(n, raw, "", now, 4).Event
+	replay := PaymentSignal(n, raw, "", now.Add(24*time.Hour), 5).Event
+	if legacy.SourceEventID != replay.SourceEventID {
+		t.Fatal("legacy notification replay bypassed deduplication")
+	}
+}
+
+func TestPaymentSignalIgnoresUnfilledPhonePlaceholders(t *testing.T) {
+	now := time.Now()
+	id := func(body, eventID string) string {
+		var n Notification
+		if err := json.Unmarshal([]byte(body), &n); err != nil {
+			t.Fatal(err)
+		}
+		return PaymentSignal(n, []byte(body), eventID, now, 1).Event.SourceEventID
+	}
+	jane := `{"app":"Wise","title":"Money received","text":"You received €100 from Jane Doe"}`
+	john := `{"app":"Wise","title":"Money received","text":"You received €250 from John Roe"}`
+	for _, eventID := range []string{"{not_app_package}-{not_timestamp}", "[not_timestamp]"} {
+		if id(jane, eventID) == id(john, eventID) {
+			t.Errorf("%s: two different payments share one event ID", eventID)
+		}
+	}
+	if got := id(jane, " com.wise-1767000000000 "); got != "com.wise-1767000000000" {
+		t.Errorf("filled-in event ID = %q", got)
+	}
+}
+
 func TestRuleStoreRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "rules.json")

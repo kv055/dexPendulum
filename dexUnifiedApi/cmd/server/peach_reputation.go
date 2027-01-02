@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"dexunifiedapi/internal/sellerrating"
@@ -291,66 +290,20 @@ func fetchPeachRatingStats(ctx context.Context, makerID string, rep peachUserRep
 	return &st
 }
 
-// peachReputationCache is a small in-memory per-maker cache. The server is
-// long-running, so it survives between snapshot pushes.
-type peachReputationCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	entries map[string]peachCacheEntry
-}
+var peachReputations = newMakerCache("PeachReputation", peachReputationTTL, peachUncachedFetchCap, fetchPeachMakerRating)
 
-type peachCacheEntry struct {
-	rating    peachMakerRating
-	fetchedAt time.Time
-}
-
-func newPeachReputationCache(ttl time.Duration) *peachReputationCache {
-	return &peachReputationCache{ttl: ttl, entries: make(map[string]peachCacheEntry)}
-}
-
-var peachReputations = newPeachReputationCache(peachReputationTTL)
-
-func (c *peachReputationCache) peekFresh(makerID string, now time.Time) (peachMakerRating, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[makerID]
-	if !ok || now.Sub(e.fetchedAt) >= c.ttl {
-		return peachMakerRating{}, false
-	}
-	return e.rating, true
-}
-
-// Resolve returns a maker's reputation, using the cache when fresh and otherwise
-// fetching. On a fetch failure it falls back to any stale cached value; ok is
-// false only when there is no value at all (so the offer keeps no rating rather
-// than a wrong one).
-func (c *peachReputationCache) Resolve(ctx context.Context, makerID string) (peachMakerRating, bool) {
+func fetchPeachMakerRating(ctx context.Context, makerID string) (peachMakerRating, error) {
 	now := time.Now()
-	if s, ok := c.peekFresh(makerID, now); ok {
-		return s, true
-	}
-
-	fctx, cancel := context.WithTimeout(ctx, peachUserFetchTimeout)
-	rep, err := fetchPeachUserReputation(fctx, makerID)
-	cancel()
+	profileCtx, cancel := context.WithTimeout(ctx, peachUserFetchTimeout)
+	defer cancel()
+	rep, err := fetchPeachUserReputation(profileCtx, makerID)
 	if err != nil {
-		c.mu.Lock()
-		e, ok := c.entries[makerID]
-		c.mu.Unlock()
-		if ok {
-			return e.rating, true // slightly stale beats nothing
-		}
-		fmt.Printf("[PeachReputation] fetch failed for %s: %v\n", makerID, err)
-		return peachMakerRating{}, false
+		return peachMakerRating{}, err
 	}
-	rating := peachMakerRating{
+	return peachMakerRating{
 		score:   mapPeachReputation(rep),
 		signals: mapPeachSignals(rep, fetchPeachRatingStats(ctx, makerID, rep), now),
-	}
-	c.mu.Lock()
-	c.entries[makerID] = peachCacheEntry{rating: rating, fetchedAt: now}
-	c.mu.Unlock()
-	return rating, true
+	}, nil
 }
 
 // peachMakersWithID returns offerID→makerID for every live Peach offer that
@@ -417,28 +370,7 @@ func resolveAndApplyPeachRatings(ctx context.Context, offers []LiveOffer, outOff
 		return
 	}
 
-	now := time.Now()
-	ratingByMaker := make(map[string]peachMakerRating)
-	ordered := make([]string, 0, len(targets))
-	for _, makerID := range targets {
-		ordered = append(ordered, makerID)
-		if _, done := ratingByMaker[makerID]; done {
-			continue
-		}
-		if s, ok := peachReputations.peekFresh(makerID, now); ok {
-			ratingByMaker[makerID] = s
-		}
-	}
-
-	toFetch := pickUncachedFetchQueue(ordered, func(id string) bool {
-		_, ok := ratingByMaker[id]
-		return ok
-	}, peachUncachedFetchCap)
-	for _, makerID := range toFetch {
-		if s, ok := peachReputations.Resolve(ctx, makerID); ok {
-			ratingByMaker[makerID] = s
-		}
-	}
+	ratingByMaker := peachReputations.resolve(ctx, targets)
 	byOfferID := peachRatingsByOffer(targets, ratingByMaker, offers)
 	if len(byOfferID) == 0 {
 		return
@@ -520,6 +452,7 @@ func (h *LiveHub) applySellerRatings(byOfferID map[int64]peachMakerRating) {
 		h.offers[i].SellerRatingSignals = s.signals
 	}
 	h.offersMu.Unlock()
+	h.rebuildRouteBook()
 	h.broadcastAll()
 }
 

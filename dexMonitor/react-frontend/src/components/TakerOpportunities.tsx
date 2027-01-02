@@ -74,14 +74,10 @@ const TradeTracingPanel = lazy(() => import('./TradeTracingPanel').then(module =
 
 interface Props {
   stats: PastOrderStats | null;
-  statsAll: PastOrderStats | null;
   statsNetCapped: PastOrderStats | null;
-  statsAllNetCapped: PastOrderStats | null;
   statsNetMin: PastOrderStats | null;
-  statsAllNetMin: PastOrderStats | null;
   fastOrders: PastProfitableOrderCompact[];
   detailedOrders: PastProfitableOrder[];
-  statsLoading: boolean;
   ordersLoading: boolean;
   cappedLoading: boolean;
   maxFiatLimit: number | null;

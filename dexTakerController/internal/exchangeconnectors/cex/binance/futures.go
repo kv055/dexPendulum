@@ -20,8 +20,8 @@ import (
 const defaultFuturesBaseURL = "https://fapi.binance.com"
 
 // FuturesClient adapts Binance's official USDⓈ-M Futures SDK to the controller's
-// hedge interface. Authentication, signing, HTTP transport, and WebSocket
-// transport remain owned by the SDK.
+// hedge interface. The SDK handles authentication, signing and REST calls,
+// including listen-key management.
 type FuturesClient struct {
 	client    *futures.BinanceDerivativesTradingUsdsFuturesClient
 	apiKey    string
@@ -379,13 +379,13 @@ func (c *FuturesClient) CheckSizeWithin(ctx context.Context, sym string, btcSize
 	if !(lower > 0 && lower <= upper) {
 		return fmt.Errorf("binance futures: no feasible %s hedge for this quote. Minimum %.8f BTC, available after reserves %.8f BTC, lot %.8f BTC", sym, lower, math.Max(0, capBTC), stepSize)
 	}
-	if !(btcSize+1e-12 >= lower) {
+	if !(btcSize >= lower) {
 		return fmt.Errorf("binance futures: %s hedge %.8f BTC is below minimum %.8f BTC (maximum %.8f, lot %.8f)", sym, btcSize, lower, upper, stepSize)
 	}
-	if btcSize-1e-12 > upper {
+	if btcSize > upper {
 		return fmt.Errorf("binance futures: %s hedge %.8f BTC exceeds maximum %.8f BTC (minimum %.8f, lot %.8f)", sym, btcSize, upper, lower, stepSize)
 	}
-	if steps := btcSize / stepSize; math.Abs(steps-math.Round(steps)) > 1e-6 {
+	if !cex.IsWholeSteps(btcSize, stepSize) {
 		return fmt.Errorf("binance futures: %s requires whole %.8f BTC lots (got %.8f BTC)", sym, stepSize, btcSize)
 	}
 	return nil
@@ -401,7 +401,7 @@ func (c *FuturesClient) LargestSizeWithin(ctx context.Context, sym string, capBT
 	if !(lower > 0 && lower <= upper) {
 		return 0, nil
 	}
-	return math.Round(upper*1e8) / 1e8, nil
+	return upper, nil
 }
 
 // sizeBounds reads the live lot and notional rules. upper is the largest whole
@@ -450,8 +450,8 @@ func (c *FuturesClient) sizeBounds(ctx context.Context, sym string, capBTC float
 			}
 			minQty = math.Max(minQty, minNotional/mark)
 		}
-		lower = math.Ceil((minQty-1e-12)/stepSize) * stepSize
-		upper = math.Floor((math.Min(maxQty, capBTC)+1e-12)/stepSize) * stepSize
+		lower = cex.RoundUpToStep(minQty, stepSize)
+		upper = cex.RoundDownToStep(math.Min(maxQty, capBTC), stepSize)
 		return lower, upper, stepSize, nil
 	}
 	return 0, 0, 0, fmt.Errorf("binance futures: %s not found in exchangeInfo", sym)
@@ -507,6 +507,8 @@ func (c *FuturesClient) currentPosition(ctx context.Context, beforeBuy bool) (ce
 		nonZeroRows++
 		netAmount += amount
 		if nonZeroRows == 1 {
+			update.MarkPrice = parseStringFloat(row.GetMarkPrice())
+			update.Margin = parseStringFloat(row.GetIsolatedWallet())
 			if rawEntry := strings.TrimSpace(row.GetEntryPrice()); rawEntry != "" {
 				entry, entryErr := strconv.ParseFloat(rawEntry, 64)
 				if entryErr != nil || math.IsNaN(entry) || math.IsInf(entry, 0) {

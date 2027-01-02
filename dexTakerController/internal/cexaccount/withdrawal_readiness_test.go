@@ -24,6 +24,8 @@ func TestWithdrawalEnforcesAdmittedKeyAndFee(t *testing.T) {
 		switch r.URL.Path {
 		case "/sapi/v1/capital/config/getall":
 			fmt.Fprintf(w, `[{"coin":"BTC","withdrawAllEnable":true,"networkList":[{"network":"BTC","withdrawEnable":true,"busy":false,"withdrawMin":"0.0001","withdrawMax":"10","withdrawIntegerMultiple":"0.00000001","withdrawFee":"%.8f"}]}]`, float64(fee.Load())/1e8)
+		case "/sapi/v1/localentity/questionnaire-requirements":
+			fmt.Fprint(w, `{"questionnaireCountryCode":"NIL"}`)
 		case "/sapi/v1/capital/withdraw/apply":
 			sends.Add(1)
 			fmt.Fprint(w, `{"id":"test"}`)

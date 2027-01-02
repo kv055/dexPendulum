@@ -425,7 +425,7 @@ export async function gotoAndWaitForData(page: Page, paymentScope?: 'all') {
   await Promise.all([liveOffersResponse, analyticsResponse, ohlcResponse]);
   if (paymentScope === 'all') {
     await openControlPanel(page);
-    await jsClick(controlPanel(page).getByTitle('Show all methods, linked methods, or selected linked methods'));
+    await openMenu(controlPanel(page).getByTitle('Show all methods, linked methods, or selected linked methods'));
     await page.getByRole('menuitemradio', { name: 'All methods', exact: true }).click();
     await closeControlPanel(page);
   }
@@ -438,6 +438,11 @@ export async function gotoAndWaitForData(page: Page, paymentScope?: 'all') {
  */
 export async function jsClick(locator: Locator) {
   await locator.evaluate(el => (el as HTMLElement).click());
+}
+
+/** Open a dropdown menu; its button reacts to keys and pointer presses, not to jsClick. */
+export async function openMenu(trigger: Locator) {
+  await trigger.press('Enter');
 }
 
 /**
@@ -470,7 +475,7 @@ export async function closeSettings(page: Page) {
 
 /** Locator for the settings overlay panel */
 export function settingsOverlay(page: Page) {
-  return page.locator('aside').filter({ hasText: 'Interface Preferences' });
+  return page.getByRole('dialog', { name: 'Settings' });
 }
 
 /**
@@ -481,7 +486,7 @@ export function settingsOverlay(page: Page) {
  * call sites (there is no separate tab to return to).
  */
 export async function openControlPanel(page: Page) {
-  await jsClick(page.getByRole('button', { name: 'dex Monitor' }));
+  await jsClick(page.getByRole('link', { name: 'dex Monitor' }));
   await controlPanel(page).waitFor({ state: 'visible' });
   await jsClick(page.getByRole('button', { name: 'Live Offers', exact: true }));
 }

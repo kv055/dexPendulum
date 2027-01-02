@@ -328,8 +328,7 @@ func normalizeKrakenOrderStatus(status string, filled, quantity float64) string 
 // PF_XBTUSD is a linear contract. Its order, fill and position quantities
 // are all BTC, independent of price. Never silently round an invalid lot.
 func validLinearSize(btc float64) bool {
-	lots := btc * 10000
-	return lots >= 1 && math.Abs(lots-math.Round(lots)) < 1e-8
+	return cex.IsWholeSteps(btc, 0.0001)
 }
 
 // CheckInstrument is read-only and runs before the spot purchase.

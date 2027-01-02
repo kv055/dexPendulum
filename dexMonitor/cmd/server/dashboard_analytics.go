@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"commons/pgbind"
 	"dexmonitor/internal/pastorders"
 )
 
@@ -211,43 +212,9 @@ func (p dashboardAnalyticsParams) contextCacheKey() string {
 }
 
 func loadGeneralStatsContextForParams(p dashboardAnalyticsParams) (generalStatsContext, error) {
-	key := p.contextCacheKey()
-	now := time.Now()
-	generalStatsCache.Lock()
-	if entry, ok := generalStatsCache.entries[key]; ok && now.Before(entry.expiry) {
-		ctx := entry.ctx
-		generalStatsCache.Unlock()
-		return ctx, nil
-	}
-	generalStatsCache.Unlock()
-
-	val, err, _ := generalStatsCache.group.Do(key, func() (any, error) {
-		now := time.Now()
-		generalStatsCache.Lock()
-		if entry, ok := generalStatsCache.entries[key]; ok && now.Before(entry.expiry) {
-			ctx := entry.ctx
-			generalStatsCache.Unlock()
-			return ctx, nil
-		}
-		generalStatsCache.Unlock()
-
-		ctx, err := loadGeneralStatsContextUncachedForParams(p)
-		if err != nil {
-			return generalStatsContext{}, err
-		}
-		generalStatsCache.Lock()
-		if generalStatsCache.entries == nil {
-			generalStatsCache.entries = make(map[string]generalStatsCacheEntry)
-		}
-		sweepGeneralStatsCache(now)
-		generalStatsCache.entries[key] = generalStatsCacheEntry{ctx: ctx, expiry: now.Add(dashboardCacheTTL)}
-		generalStatsCache.Unlock()
-		return ctx, nil
+	return cachedGeneralStats(p.contextCacheKey(), func() (generalStatsContext, error) {
+		return loadGeneralStatsContextUncachedForParams(p)
 	})
-	if err != nil {
-		return generalStatsContext{}, err
-	}
-	return val.(generalStatsContext), nil
 }
 
 func loadGeneralStatsContextUncachedForParams(p dashboardAnalyticsParams) (generalStatsContext, error) {
@@ -264,7 +231,7 @@ func loadGeneralStatsContextUncachedForParams(p dashboardAnalyticsParams) (gener
 		args = append(args, time.Now().Add(-time.Duration(historyHours)*time.Hour))
 	}
 
-	rows, err := db.Query(rebind(query), args...)
+	rows, err := db.Query(pgbind.Rebind(query), args...)
 	if err != nil {
 		return generalStatsContext{}, err
 	}
@@ -327,7 +294,7 @@ func (p dashboardAnalyticsParams) hasCustomPastRange() bool {
 
 func loadClosedOffers168h(fiatCurrency string) ([]map[string]any, error) {
 	rows, err := db.Query(
-		rebind(closedAnalyzedOffersQuery),
+		pgbind.Rebind(closedAnalyzedOffersQuery),
 		fiatCurrency,
 		time.Now().Add(-168*time.Hour),
 	)

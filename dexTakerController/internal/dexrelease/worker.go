@@ -20,6 +20,7 @@ import (
 	"dexTakerController/internal/db"
 	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/releaseerr"
+	"github.com/cenkalti/backoff/v5"
 )
 
 const (
@@ -87,7 +88,7 @@ type Worker struct {
 	lister          pendingLister
 	notifier        anomalyNotifier
 	jobs            chan uint
-	maxRetries      int
+	maxRetries      uint
 
 	sweepInterval       time.Duration
 	maxFailures         int
@@ -373,26 +374,21 @@ func (w *Worker) giveUp(ctx context.Context, txID uint, failures int, cause erro
 // before a durable intent leave the row retryable by a later webhook.
 // Once the request may have been sent, only a read-only lookup is safe.
 func (w *Worker) releaseWithRetry(ctx context.Context, txID uint) error {
-	var lastErr error
-	for attempt := 1; attempt <= w.maxRetries; attempt++ {
-		if err := w.release(ctx, txID); err != nil {
-			lastErr = err
-			if errors.Is(err, errReleaseUncertain) || errors.Is(err, releaseerr.Refused) || errors.Is(err, db.ErrInvalidFiatEvidence) || isAwaitingBuyerError(err) || errors.Is(err, errBuyerDeadline) {
-				return err
-			}
-			log.Printf("dexrelease: tx %d release attempt %d/%d: %v", txID, attempt, w.maxRetries, err)
-			if attempt < w.maxRetries {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(retryBackoff):
-				}
-			}
-			continue
+	_, err := backoff.Retry(ctx, func() (struct{}, error) {
+		err := w.release(ctx, txID)
+		if errors.Is(err, errReleaseUncertain) || errors.Is(err, releaseerr.Refused) || errors.Is(err, db.ErrInvalidFiatEvidence) || isAwaitingBuyerError(err) || errors.Is(err, errBuyerDeadline) {
+			err = backoff.Permanent(err)
 		}
-		return nil
-	}
-	return lastErr
+		return struct{}{}, err
+	},
+		backoff.WithBackOff(backoff.NewConstantBackOff(retryBackoff)),
+		backoff.WithMaxTries(w.maxRetries),
+		backoff.WithMaxElapsedTime(0),
+		backoff.WithNotify(func(err error, wait time.Duration) {
+			log.Printf("dexrelease: tx %d release failed: %v; retrying in %s", txID, err, wait)
+		}),
+	)
+	return err
 }
 
 var errBuyerDeadline = errors.New("buyer confirmation deadline expired")
@@ -527,7 +523,7 @@ func (w *Worker) release(ctx context.Context, txID uint) error {
 		}
 		var result *dexaccount.ReleaseResult
 		if !easy || meta.Execution["bisq2_fiat_confirmed"] != contractID {
-			result, err = w.submitRelease(ctx, tx, &meta, dexaccount.ReleaseInput{Exchange: exchange, ContractID: contractID, RequestID: uint64(tx.ID)})
+			result, err = w.submitRelease(ctx, tx, &meta, dexaccount.ReleaseInput{Exchange: exchange, ContractID: contractID, RequestID: uint64(tx.ID), Execution: meta.Execution})
 			if err != nil {
 				return fmt.Errorf("release on %s: %w", exchange, err)
 			}

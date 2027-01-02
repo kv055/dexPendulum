@@ -39,7 +39,7 @@ type directionalTemplateStore interface {
 }
 
 type templateVariableStore interface {
-	GetChatTemplateVariables(ctx context.Context, paymentMethodName string) (map[string]string, error)
+	GetChatTemplateVariables(ctx context.Context, paymentMethodName, currency string) (map[string]string, error)
 }
 
 // RelayRegistrar registers a venue chat with the shared Telegram relay.
@@ -119,7 +119,7 @@ func (c *Client) AfterFunded(ctx context.Context, tx *db.Transaction) error {
 		}
 		variables := map[string]string(nil)
 		if variableStore, ok := c.templates.(templateVariableStore); ok {
-			variables, err = variableStore.GetChatTemplateVariables(ctx, tx.PaymentMethod)
+			variables, err = variableStore.GetChatTemplateVariables(ctx, tx.PaymentMethod, tx.FiatCurrency)
 			if err != nil {
 				return fmt.Errorf("tradechat: load chat template variables: %w", err)
 			}

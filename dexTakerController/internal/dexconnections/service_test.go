@@ -53,7 +53,7 @@ func (f *fakeStore) UpsertHodlHodlInstructionMapping(_ context.Context, m db.Hod
 	f.upserted = &m
 	return &m, nil
 }
-func (f *fakeStore) GetPeachAccountPayoutInfo(_ context.Context, method string) (*peach.AccountPayoutInfo, error) {
+func (f *fakeStore) GetPeachAccountPayoutInfo(_ context.Context, method, _ string) (*peach.AccountPayoutInfo, error) {
 	if f.payouts == nil {
 		return nil, nil
 	}

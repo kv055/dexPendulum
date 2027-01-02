@@ -332,17 +332,13 @@ func (c *FuturesClient) CheckInstrument(ctx context.Context, instrument string, 
 		if parseErr != nil || !(inc > 0) {
 			return fmt.Errorf("coinbase intx: invalid base_increment %q for %s", rawInc, inst)
 		}
-		steps := btcSize / inc
-		if math.Abs(steps-math.Round(steps)) > 1e-6 {
+		if !cex.IsWholeSteps(btcSize, inc) {
 			return fmt.Errorf("coinbase intx: %s requires whole %.8f BTC lots (got %.8f BTC)", inst, inc, btcSize)
-		}
-		if btcSize+1e-12 < inc {
-			return fmt.Errorf("coinbase intx: hedge size %.8f BTC is below %s base_increment %.8f", btcSize, inst, inc)
 		}
 	}
 	if rawMin := strings.TrimSpace(payload.MinSize); rawMin != "" {
 		minSize, parseErr := strconv.ParseFloat(rawMin, 64)
-		if parseErr == nil && minSize > 0 && btcSize+1e-12 < minSize {
+		if parseErr == nil && minSize > 0 && btcSize < minSize {
 			return fmt.Errorf("coinbase intx: hedge size %.8f BTC is below %s min_size %.8f", btcSize, inst, minSize)
 		}
 	}

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	bisqgrpc "dexunifiedapi/bisq_grpc/go"
+	"commons/bisqpb"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -113,7 +113,7 @@ func TestIsBisqRateLimited(t *testing.T) {
 // PERMISSION_DENIED message (GrpcCallRateMeter treats a timestamp as stale only
 // once it is more than one second old).
 type meteredOffersServer struct {
-	bisqgrpc.UnimplementedOffersServer
+	bisqpb.UnimplementedOffersServer
 	mu         sync.Mutex
 	accepted   []time.Time
 	rejections int
@@ -122,7 +122,7 @@ type meteredOffersServer struct {
 	rejectFirst int
 }
 
-func (s *meteredOffersServer) GetOffers(_ context.Context, req *bisqgrpc.GetOffersRequest) (*bisqgrpc.GetOffersReply, error) {
+func (s *meteredOffersServer) GetOffers(_ context.Context, req *bisqpb.GetOffersRequest) (*bisqpb.GetOffersReply, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
@@ -138,7 +138,7 @@ func (s *meteredOffersServer) GetOffers(_ context.Context, req *bisqgrpc.GetOffe
 			"the maximum allowed number of getoffers calls (1/second) has been exceeded")
 	}
 	s.accepted = append(s.accepted, now)
-	return &bisqgrpc.GetOffersReply{Offers: []*bisqgrpc.OfferInfo{
+	return &bisqpb.GetOffersReply{Offers: []*bisqpb.OfferInfo{
 		{Id: req.CurrencyCode + "-" + req.Direction, Price: "54000", Amount: 10_000_000},
 	}}, nil
 }

@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   PaymentMethodRow,
   PaymentMethodUpdatePayload,
@@ -6,10 +7,12 @@ import type {
 import {
   degradePaymentMethodToAlias,
   deletePaymentMethod,
-  fetchPaymentMethods,
   promotePaymentMethodAlias,
   updatePaymentMethod,
 } from '../utils/api';
+import { errorMessage } from '../api/client';
+import { paymentMethodsQuery } from '../shared/queries';
+import { useAction } from '../shared/queryClient';
 
 // The six catalog categories — must match the payment_methods.category CHECK
 // constraint and commons/paymentmethods byte-for-byte.
@@ -83,39 +86,31 @@ function sourceLabel(source: string): string {
   return SOURCE_LABELS[source as keyof typeof SOURCE_LABELS] ?? source;
 }
 
+const NO_ROWS: PaymentMethodRow[] = [];
+
 export function PaymentMethodsPanel() {
   const [open, setOpen] = useState(false);
-  const [rows, setRows] = useState<PaymentMethodRow[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const queryClient = useQueryClient();
+  // Opening the catalog (re)loads it.
+  const { data: rows = NO_ROWS, isFetching: loading, error, refetch } = useQuery({ ...paymentMethodsQuery, enabled: open });
+  const setRows = (next: PaymentMethodRow[]) => queryClient.setQueryData(paymentMethodsQuery.queryKey, next);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [editingId, setEditingId] = useState<number | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [rowError, setRowError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
+  const [aliasError, setAliasError] = useState<string | null>(null);
+  const rowAction = useAction();
+  const categoryAction = useAction();
+  const aliasAction = useAction();
+  const saving = rowAction.busy || categoryAction.busy || aliasAction.busy;
+  const rowError = aliasError ?? (rowAction.error && errorMessage(rowAction.error));
   const [categoryPickerId, setCategoryPickerId] = useState<number | null>(null);
-  const [categoryPickerError, setCategoryPickerError] = useState<string | null>(null);
   const [aliasPickerId, setAliasPickerId] = useState<number | null>(null);
-  const [aliasPickerError, setAliasPickerError] = useState<string | null>(null);
   const [aliasInput, setAliasInput] = useState('');
   // Empty string = no filter; "__unset__" = methods with an empty array for that column.
   const [searchQuery, setSearchQuery] = useState('');
   const [sourceFilter, setSourceFilter] = useState('');
   const [currencyFilter, setCurrencyFilter] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const pm = await fetchPaymentMethods();
-      setRows(pm.payment_methods);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load payment methods');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
 
   const filteredRows = useMemo(() => {
     const normalizedSearch = searchQuery.trim().toLocaleLowerCase();
@@ -171,97 +166,62 @@ export function PaymentMethodsPanel() {
     setEditingId(row.id);
     setDraft(draftFromRow(row));
     setAliasInput('');
-    setRowError(null);
+    clearRowError();
   }
 
-  async function saveDraft(id: number) {
-    if (!draft) return;
-    const row = rows.find(candidate => candidate.id === id);
-    if (!row) return;
-    setSaving(true);
-    setRowError(null);
-    try {
-      const res = await updatePaymentMethod(id, payloadFromDraft(draft, row));
-      setRows(res.payment_methods);
-      setEditingId(null);
-      setDraft(null);
-    } catch (err) {
-      setRowError(err instanceof Error ? err.message : 'Update failed');
-    } finally {
-      setSaving(false);
-    }
+  function clearRowError() {
+    setAliasError(null);
+    rowAction.reset();
   }
 
-  async function removeRow(id: number) {
-    setSaving(true);
-    setRowError(null);
-    try {
+  function closeEditor() {
+    setEditingId(null);
+    setDraft(null);
+  }
+
+  function saveDraft(row: PaymentMethodRow, edited: Draft) {
+    setAliasError(null);
+    rowAction.run(async () => {
+      setRows((await updatePaymentMethod(row.id, payloadFromDraft(edited, row))).payment_methods);
+      closeEditor();
+    });
+  }
+
+  function removeRow(id: number) {
+    setAliasError(null);
+    rowAction.run(async () => {
       await deletePaymentMethod(id);
-      setRows(prev => prev.filter(r => r.id !== id));
-      setEditingId(null);
-      setDraft(null);
-    } catch (err) {
-      setRowError(err instanceof Error ? err.message : 'Delete failed');
-    } finally {
-      setSaving(false);
-    }
+      queryClient.setQueryData(paymentMethodsQuery.queryKey, prev => prev?.filter(row => row.id !== id));
+      closeEditor();
+    });
   }
 
-  async function assignCategory(row: PaymentMethodRow, category: string) {
+  function assignCategory(row: PaymentMethodRow, category: string) {
     if (category === row.category) {
       setCategoryPickerId(null);
       return;
     }
-
-    setSaving(true);
-    setCategoryPickerError(null);
-    try {
-      const draft = draftFromRow(row);
-      const res = await updatePaymentMethod(row.id, payloadFromDraft({ ...draft, category }, row));
-      setRows(res.payment_methods);
+    categoryAction.run(async () => {
+      setRows((await updatePaymentMethod(row.id, payloadFromDraft({ ...draftFromRow(row), category }, row))).payment_methods);
       setCategoryPickerId(null);
-      if (editingId === row.id) {
-        setEditingId(null);
-        setDraft(null);
-      }
-    } catch (err) {
-      setCategoryPickerError(err instanceof Error ? err.message : 'Category update failed');
-    } finally {
-      setSaving(false);
-    }
+      if (editingId === row.id) closeEditor();
+    });
   }
 
-  async function degradeToAlias(row: PaymentMethodRow, providerId: number) {
-    const provider = rows.find(candidate => candidate.id === providerId);
-    if (!provider) return;
-
-    setSaving(true);
-    setAliasPickerError(null);
-    try {
-      const res = await degradePaymentMethodToAlias(row.id, provider.id);
-      setRows(res.payment_methods);
+  function degradeToAlias(row: PaymentMethodRow, providerId: number) {
+    aliasAction.run(async () => {
+      setRows((await degradePaymentMethodToAlias(row.id, providerId)).payment_methods);
       setAliasPickerId(null);
-    } catch (err) {
-      setAliasPickerError(err instanceof Error ? err.message : 'Alias update failed');
-    } finally {
-      setSaving(false);
-    }
+    });
   }
 
-  async function promoteAlias(row: PaymentMethodRow, alias: string) {
-    setSaving(true);
-    setRowError(null);
-    try {
-      const res = await promotePaymentMethodAlias(row.id, alias);
-      setRows(res.payment_methods);
-      setEditingId(null);
-      setDraft(null);
+  function promoteAlias(row: PaymentMethodRow, alias: string) {
+    setAliasError(null);
+    rowAction.run(async () => {
+      setRows((await promotePaymentMethodAlias(row.id, alias)).payment_methods);
+      closeEditor();
       setAliasInput('');
-    } catch (err) {
-      setRowError(err instanceof Error ? err.message : 'Could not create a payment method from this alias');
-    } finally {
-      setSaving(false);
-    }
+    });
   }
 
   function addAlias() {
@@ -269,12 +229,12 @@ export function PaymentMethodsPanel() {
     const alias = aliasInput.trim();
     if (alias === '') return;
     if (draft.alias_list.some(candidate => candidate.localeCompare(alias, undefined, { sensitivity: 'accent' }) === 0)) {
-      setRowError('This alias is already in the list.');
+      setAliasError('This alias is already in the list.');
       return;
     }
     setDraft({ ...draft, alias_list: [...draft.alias_list, alias] });
     setAliasInput('');
-    setRowError(null);
+    clearRowError();
   }
 
   function removeAlias(alias: string) {
@@ -288,18 +248,14 @@ export function PaymentMethodsPanel() {
         <h3 className="text-[0.65rem] uppercase tracking-widest font-semibold text-muted">Payment Methods</h3>
         <div className="flex items-center gap-1.5">
           {open && (
-            <button type="button" className={compactButtonCls} onClick={() => void load()} disabled={loading}>
+            <button type="button" className={compactButtonCls} onClick={() => void refetch()} disabled={loading}>
               {loading ? 'Loading…' : 'Reload'}
             </button>
           )}
           <button
             type="button"
             className={compactPrimaryButtonCls}
-            onClick={() => {
-              // Opening the catalog (re)loads it, as the open effect used to.
-              if (!open) void load();
-              setOpen(!open);
-            }}
+            onClick={() => setOpen(!open)}
           >
             {open ? 'Hide' : 'Manage'}
           </button>
@@ -308,7 +264,7 @@ export function PaymentMethodsPanel() {
 
       {open && (
         <div className="max-h-[50vh] overflow-y-auto flex flex-col gap-2 pr-1">
-          {error && <p className="text-xs text-red">{error}</p>}
+          {error && !loading && <p className="text-xs text-red">{errorMessage(error)}</p>}
           <p className="text-[0.68rem] text-muted">
             Categorize payment methods and aliases. Observed DEX sources and currencies are filled
             by the snapshot service. Link catalog methods to payment solutions under Accounts
@@ -453,7 +409,7 @@ export function PaymentMethodsPanel() {
                             type="button"
                             className={compactButtonCls}
                             onClick={() => {
-                              setCategoryPickerError(null);
+                              categoryAction.reset();
                               setCategoryPickerId(prev => (prev === row.id ? null : row.id));
                             }}
                           >
@@ -463,7 +419,7 @@ export function PaymentMethodsPanel() {
                             type="button"
                             className={compactButtonCls}
                             onClick={() => {
-                              setAliasPickerError(null);
+                              aliasAction.reset();
                               setAliasPickerId(prev => (prev === row.id ? null : row.id));
                             }}
                           >
@@ -488,7 +444,7 @@ export function PaymentMethodsPanel() {
                             <select
                               className={compactInputCls}
                               value={row.category}
-                              onChange={e => void assignCategory(row, e.target.value)}
+                              onChange={e => assignCategory(row, e.target.value)}
                               disabled={saving}
                             >
                               {CATEGORIES.map(c => (
@@ -496,7 +452,7 @@ export function PaymentMethodsPanel() {
                               ))}
                             </select>
                           </label>
-                          {categoryPickerError && <p className="text-[0.68rem] text-red">{categoryPickerError}</p>}
+                          {categoryAction.error && <p className="text-[0.68rem] text-red">{errorMessage(categoryAction.error)}</p>}
                         </div>
                       )}
 
@@ -508,7 +464,7 @@ export function PaymentMethodsPanel() {
                               className={compactInputCls}
                               defaultValue=""
                               onChange={e => {
-                                if (e.target.value !== '') void degradeToAlias(row, Number(e.target.value));
+                                if (e.target.value !== '') degradeToAlias(row, Number(e.target.value));
                               }}
                               disabled={saving}
                             >
@@ -525,7 +481,7 @@ export function PaymentMethodsPanel() {
                               })}
                             </select>
                           </label>
-                          {aliasPickerError && <p className="text-[0.68rem] text-red">{aliasPickerError}</p>}
+                          {aliasAction.error && <p className="text-[0.68rem] text-red">{errorMessage(aliasAction.error)}</p>}
                         </div>
                       )}
 
@@ -628,7 +584,7 @@ export function PaymentMethodsPanel() {
                                       <button
                                         type="button"
                                         className={compactButtonCls}
-                                        onClick={() => void promoteAlias(row, alias)}
+                                        onClick={() => promoteAlias(row, alias)}
                                         disabled={saving || draftHasChanges(draft, row)}
                                         title={draftHasChanges(draft, row)
                                           ? 'Save your changes before creating a payment method from an alias'
@@ -667,7 +623,7 @@ export function PaymentMethodsPanel() {
                               <button
                                 type="button"
                                 className={compactPrimaryButtonCls}
-                                onClick={() => void saveDraft(row.id)}
+                                onClick={() => saveDraft(row, draft)}
                                 disabled={saving}
                               >
                                 {saving ? 'Saving…' : 'Save'}
@@ -676,7 +632,7 @@ export function PaymentMethodsPanel() {
                                 <button
                                   type="button"
                                   className={compactButtonCls}
-                                  onClick={() => void removeRow(row.id)}
+                                  onClick={() => removeRow(row.id)}
                                   disabled={saving}
                                 >
                                   Delete

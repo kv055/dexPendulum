@@ -20,8 +20,7 @@ make api-check
 ```
 
 The self-contained MM bundles are committed under
-`api-docs/specs/dex-taker-controller/`, and typed Go clients are committed under
-`commons/api/client/`. The monitor browser contract describes its
+`api-docs/specs/dex-taker-controller/`. The monitor browser contract describes its
 `/api/taker-controller` proxy surface and reuses the MM execution schemas; its
 generated types live in
 `dexMonitor/react-frontend/src/generated/monitor-api.ts`.

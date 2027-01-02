@@ -3,6 +3,8 @@ package bisq
 import (
 	"testing"
 
+	"commons/bisqpb"
+
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -20,11 +22,11 @@ func TestTradeInfoDisputeFieldsDecodeFromWire(t *testing.T) {
 	appendString(29, "Pending")
 	appendString(34, "MEDIATION_REQUESTED")
 
-	msg := newMessage("TradeInfo")
-	if err := proto.Unmarshal(raw, msg.Interface()); err != nil {
+	msg := &bisqpb.TradeInfo{}
+	if err := proto.Unmarshal(raw, msg); err != nil {
 		t.Fatal(err)
 	}
-	trade := tradeFromMessage(msg)
+	trade := tradeFromProto(msg)
 	if trade.TradeID != "trade-1" || trade.TradePeriodState != "TRADE_PERIOD_OVER" ||
 		trade.ClosingStatus != "Pending" || trade.DisputeState != "MEDIATION_REQUESTED" {
 		t.Fatalf("decoded trade = %+v", trade)

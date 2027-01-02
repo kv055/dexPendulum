@@ -1,5 +1,6 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { render } from '../test/render';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const baseRow = vi.hoisted(() => ({
@@ -65,7 +66,7 @@ describe('MmTransactionsLog manual fiat confirmation', () => {
     renderLog();
     await user.click(await screen.findByRole('button', { name: 'Fiat received → release' }));
 
-    const dialog = screen.getByRole('dialog');
+    const dialog = screen.getByRole('alertdialog');
     expect(within(dialog).getByText('Confirm fiat received for #41?')).toBeTruthy();
     expect(within(dialog).getByText('250 EUR')).toBeTruthy();
     expect(within(dialog).getByText('EUR')).toBeTruthy();
@@ -77,7 +78,7 @@ describe('MmTransactionsLog manual fiat confirmation', () => {
 
     await waitFor(() => expect(confirmFiatReceived).toHaveBeenCalledWith(41, 'checked Revolut app'));
     expect(await screen.findByText(/release worker will release the BTC/)).toBeTruthy();
-    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Fiat received → release' })).toBeNull();
   });
 
@@ -86,8 +87,24 @@ describe('MmTransactionsLog manual fiat confirmation', () => {
     renderLog();
     await user.click(await screen.findByRole('button', { name: 'Fiat received → release' }));
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(confirmFiatReceived).not.toHaveBeenCalled();
+  });
+
+  it('Escape closes the dialog, but not while a release is being sent', async () => {
+    const user = userEvent.setup();
+    renderLog();
+    await user.click(await screen.findByRole('button', { name: 'Fiat received → release' }));
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(confirmFiatReceived).not.toHaveBeenCalled();
+
+    vi.mocked(confirmFiatReceived).mockReturnValue(new Promise(() => {}));
+    await user.click(screen.getByRole('button', { name: 'Fiat received → release' }));
+    await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Fiat received → release' }));
+    await screen.findByRole('button', { name: 'Confirming…' });
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('alertdialog')).toBeTruthy();
   });
 
   it('shows the server rejection', async () => {
@@ -95,7 +112,7 @@ describe('MmTransactionsLog manual fiat confirmation', () => {
     const user = userEvent.setup();
     renderLog();
     await user.click(await screen.findByRole('button', { name: 'Fiat received → release' }));
-    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Fiat received → release' }));
+    await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Fiat received → release' }));
     expect(await screen.findByText(/already confirmed/)).toBeTruthy();
   });
 });

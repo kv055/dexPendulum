@@ -429,7 +429,7 @@ Some jobs act as a user rather than with the workflow's `GITHUB_TOKEN`: the self
 The `deploy` job in [`.github/workflows/ci-cd.yml`](../.github/workflows/ci-cd.yml) handles secrets delivery to the VPS without ever storing plaintext in the repo or in CI logs:
 
 1. **Verify** — checks that all five `.env.enc` files are present in the checkout. If any is missing the job fails with a hint to run the encryption locally.
-2. **Install dotenvx** on the runner (`curl -sfS https://dotenvx.sh | sh`).
+2. **Install dotenvx** on the runner with [`ci-install-dotenvx.sh`](ci-install-dotenvx.sh), which pins the version and checks the archive's SHA-256 digest. It runs in its own step, before any step that receives a private key. To upgrade, change the version and both digests in that script.
 3. **Decrypt** — each `.env.enc` is decrypted in-place using its corresponding private key injected as an environment variable:
    ```
    DOTENV_PRIVATE_KEY_ENC=<key>  dotenvx decrypt -f <path>/.env.enc

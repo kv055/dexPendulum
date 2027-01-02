@@ -670,7 +670,7 @@ func internalSecretExempt(path string) bool {
 // bootstrapping and retain their precise wallet diagnostics.
 func (s *Server) startupGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.startup.Snapshot().DatabaseReady || r.URL.Path == "/livez" || r.URL.Path == "/readyz" || r.URL.Path == "/health" || r.URL.Path == "/metrics" {
+		if (s.startup.Snapshot().DatabaseReady && s.currentRepo() != nil) || r.URL.Path == "/livez" || r.URL.Path == "/readyz" || r.URL.Path == "/health" || r.URL.Path == "/metrics" {
 			next.ServeHTTP(w, r)
 			return
 		}

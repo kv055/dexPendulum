@@ -29,32 +29,22 @@ const (
 type Connector struct {
 	sh       *browser.Stagehand
 	browser  *browser.Instance
-	totp     *auth.TOTPClient
 	passkey  *auth.PasskeyManager
 	auth     *auth.Resolver
 	cfg      models.ConnectorConfig
 	loggedIn bool
 }
 
-func New(cfg models.ConnectorConfig, inst *browser.Instance, shCfg browser.StagehandConfig, totp *auth.TOTPClient, passkey *auth.PasskeyManager) (*Connector, error) {
+func New(cfg models.ConnectorConfig, inst *browser.Instance, shCfg browser.StagehandConfig, passkey *auth.PasskeyManager) (*Connector, error) {
 	registry := browser.NewSelectorRegistry(serviceName)
 	RegisterSelectors(registry)
 	sh := browser.NewStagehand(serviceName, shCfg, registry)
 
-	if totp != nil && cfg.TOTPSecret != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := totp.Register(ctx, serviceName, cfg.TOTPSecret); err != nil {
-			log.Printf("[paypal] warning: failed to register TOTP secret with API: %v", err)
-		}
-	}
-
-	resolver := auth.NewResolver(totp, passkey, nil, nil)
+	resolver := auth.NewResolver(cfg.TOTPSecret, passkey, nil, nil)
 
 	return &Connector{
 		sh:      sh,
 		browser: inst,
-		totp:    totp,
 		passkey: passkey,
 		auth:    resolver,
 		cfg:     cfg,
@@ -155,7 +145,7 @@ func (c *Connector) handle2FA(ctx context.Context) error {
 		log.Printf("[paypal] passkey 2FA failed, trying next method")
 	}
 
-	if pref.Secondary == connector.TwoFATOTP && c.totp != nil {
+	if pref.Secondary == connector.TwoFATOTP && c.cfg.TOTPSecret != "" {
 		if err := c.handleTOTP(ctx); err == nil {
 			return nil
 		}
@@ -186,7 +176,7 @@ func (c *Connector) handleTOTP(ctx context.Context) error {
 	_ = c.sh.Click(ctx, "totp_choice_btn")
 	time.Sleep(1 * time.Second)
 
-	code, _, err := c.totp.GenerateCode(ctx, serviceName)
+	code, err := auth.TOTPCode(c.cfg.TOTPSecret)
 	if err != nil {
 		return fmt.Errorf("paypal: totp generate: %w", err)
 	}

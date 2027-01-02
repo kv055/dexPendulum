@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"commons/offerprice"
+	"commons/pgbind"
 	"dexmonitor/internal/pastorders"
 )
 
@@ -191,7 +192,7 @@ SELECT
 	counterparty_stake_btc,
 	counterparty_stake_pct
 FROM offers
-WHERE last_seen >= ?
+WHERE fiat_currency = ? AND last_seen >= ?
 ORDER BY last_seen DESC
 `
 
@@ -290,9 +291,13 @@ func buildOfferLifecyclePremiumPoints(
 
 func loadStatisticsContextForParams(p dashboardAnalyticsParams) (statisticsContext, error) {
 	query := statisticsOffersQuery
-	args := []any{}
+	fiat := strings.ToUpper(strings.TrimSpace(p.Fiat))
+	if fiat == "" {
+		fiat = "EUR"
+	}
+	args := []any{fiat}
 	if p.hasCustomPastRange() {
-		query = strings.Replace(query, "WHERE last_seen >= ?", "WHERE last_seen >= ? AND last_seen < ?", 1)
+		query = strings.Replace(query, "last_seen >= ?", "last_seen >= ? AND last_seen < ?", 1)
 		args = append(args, p.pastRangeStart.Format("2006-01-02 15:04:05"), p.pastRangeEnd.Format("2006-01-02 15:04:05"))
 	} else {
 		historyHours := p.Hours
@@ -302,7 +307,7 @@ func loadStatisticsContextForParams(p dashboardAnalyticsParams) (statisticsConte
 		args = append(args, time.Now().Add(-time.Duration(historyHours)*time.Hour))
 	}
 
-	rows, err := db.Query(rebind(query), args...)
+	rows, err := db.Query(pgbind.Rebind(query), args...)
 	if err != nil {
 		return statisticsContext{}, err
 	}
@@ -394,7 +399,7 @@ func loadLiveLifecyclePremiums(windowStart, windowEnd, cutoff time.Time) (map[in
 		args = append(args, windowEnd.Format("2006-01-02 15:04:05"))
 	}
 
-	rows, err := db.Query(rebind(query), args...)
+	rows, err := db.Query(pgbind.Rebind(query), args...)
 	if err != nil {
 		// Non-fatal: without lifecycle rows (or the table itself) the chart
 		// simply loses its live-offer fallback, as before this lookup existed.

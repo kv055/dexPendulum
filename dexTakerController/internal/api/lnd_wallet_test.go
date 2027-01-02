@@ -9,13 +9,15 @@ import (
 	"time"
 
 	lnd "dexTakerController/internal/wallethub"
+
+	"github.com/lightningnetwork/lnd/lnrpc"
 )
 
 type fakeLNDWalletClient struct {
 	nodeInfo *lnd.NodeInfoResponse
-	channels []lnd.Channel
-	peers    []lnd.Peer
-	onChain  []lnd.WalletAddressProperty
+	channels []*lnd.Channel
+	peers    []*lnd.Peer
+	onChain  []*lnd.WalletAddressProperty
 	newAddr  string
 }
 
@@ -30,24 +32,24 @@ func waitForCancellation[T any](ctx context.Context) (T, error) {
 func (b *blockingLNDWalletClient) NodeInfo(ctx context.Context) (*lnd.NodeInfoResponse, error) {
 	return waitForCancellation[*lnd.NodeInfoResponse](ctx)
 }
-func (b *blockingLNDWalletClient) ListChannels(ctx context.Context) ([]lnd.Channel, error) {
-	return waitForCancellation[[]lnd.Channel](ctx)
+func (b *blockingLNDWalletClient) ListChannels(ctx context.Context) ([]*lnd.Channel, error) {
+	return waitForCancellation[[]*lnd.Channel](ctx)
 }
 func (b *blockingLNDWalletClient) ListPendingChannels(ctx context.Context) (*lnd.PendingChannelsResponse, error) {
 	return waitForCancellation[*lnd.PendingChannelsResponse](ctx)
 }
-func (b *blockingLNDWalletClient) ListPeers(ctx context.Context) ([]lnd.Peer, error) {
-	return waitForCancellation[[]lnd.Peer](ctx)
+func (b *blockingLNDWalletClient) ListPeers(ctx context.Context) ([]*lnd.Peer, error) {
+	return waitForCancellation[[]*lnd.Peer](ctx)
 }
-func (b *blockingLNDWalletClient) ListWalletAddresses(ctx context.Context) ([]lnd.WalletAddressProperty, error) {
-	return waitForCancellation[[]lnd.WalletAddressProperty](ctx)
+func (b *blockingLNDWalletClient) ListWalletAddresses(ctx context.Context) ([]*lnd.WalletAddressProperty, error) {
+	return waitForCancellation[[]*lnd.WalletAddressProperty](ctx)
 }
 
 func (f *fakeLNDWalletClient) NodeInfo(context.Context) (*lnd.NodeInfoResponse, error) {
 	return f.nodeInfo, nil
 }
 
-func (f *fakeLNDWalletClient) ListChannels(context.Context) ([]lnd.Channel, error) {
+func (f *fakeLNDWalletClient) ListChannels(context.Context) ([]*lnd.Channel, error) {
 	return f.channels, nil
 }
 
@@ -55,11 +57,11 @@ func (f *fakeLNDWalletClient) ListPendingChannels(context.Context) (*lnd.Pending
 	return &lnd.PendingChannelsResponse{}, nil
 }
 
-func (f *fakeLNDWalletClient) ListPeers(context.Context) ([]lnd.Peer, error) {
+func (f *fakeLNDWalletClient) ListPeers(context.Context) ([]*lnd.Peer, error) {
 	return f.peers, nil
 }
 
-func (f *fakeLNDWalletClient) ListWalletAddresses(context.Context) ([]lnd.WalletAddressProperty, error) {
+func (f *fakeLNDWalletClient) ListWalletAddresses(context.Context) ([]*lnd.WalletAddressProperty, error) {
 	return f.onChain, nil
 }
 
@@ -68,11 +70,7 @@ func (f *fakeLNDWalletClient) NewAddress(context.Context) (string, error) {
 }
 
 func (f *fakeLNDWalletClient) GraphNode(context.Context, string) (*lnd.GraphNode, error) {
-	return &lnd.GraphNode{Node: struct {
-		PubKey string `json:"pub_key"`
-		Alias  string `json:"alias"`
-		Color  string `json:"color"`
-	}{Alias: "ACME Hub"}}, nil
+	return &lnd.GraphNode{Node: &lnrpc.LightningNode{Alias: "ACME Hub"}}, nil
 }
 
 func (f *fakeLNDWalletClient) ConnectPeer(context.Context, string, string) error {
@@ -107,22 +105,23 @@ func TestHandleLNDWalletStatusReturnsChannels(t *testing.T) {
 			SyncedToChain:     true,
 			SyncedToGraph:     true,
 		},
-		channels: []lnd.Channel{{
+		channels: []*lnd.Channel{{
 			RemotePubkey:  "03remote",
-			Capacity:      "100000",
-			LocalBalance:  "90000",
-			RemoteBalance: "10000",
+			Capacity:      100000,
+			LocalBalance:  90000,
+			RemoteBalance: 10000,
 			Active:        true,
 			Private:       false,
 			ChannelPoint:  "abc:0",
 		}},
-		peers: []lnd.Peer{{
-			PubKey:  "03remote",
-			Address: "1.2.3.4:9735",
+		peers: []*lnd.Peer{{
+			SyncType: lnrpc.Peer_ACTIVE_SYNC,
+			PubKey:   "03remote",
+			Address:  "1.2.3.4:9735",
 		}},
-		onChain: []lnd.WalletAddressProperty{{
+		onChain: []*lnd.WalletAddressProperty{{
 			Address: "bc1qexample",
-			Balance: "5000",
+			Balance: 5000,
 		}},
 	}
 	s := (&Server{}).WithLNDWallet(client)
@@ -135,6 +134,9 @@ func TestHandleLNDWalletStatusReturnsChannels(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, `"remote_alias":"ACME Hub"`) {
 		t.Fatalf("expected remote alias in response, got %s", body)
+	}
+	if !strings.Contains(body, `"sync_type":"ACTIVE_SYNC"`) || !strings.Contains(body, `"local_balance_sat":90000`) {
+		t.Fatalf("API field encoding changed: %s", body)
 	}
 	if !strings.Contains(body, `"kind":"lightning"`) {
 		t.Fatalf("expected lightning identity in addresses, got %s", body)
@@ -259,13 +261,13 @@ func TestHandleLNDCloseChannelSuccess(t *testing.T) {
 }
 
 func TestChannelHealth(t *testing.T) {
-	if got := channelHealth(lnd.Channel{Active: false}); got != "inactive" {
+	if got := channelHealth(&lnd.Channel{Active: false}); got != "inactive" {
 		t.Fatalf("inactive channel health = %q", got)
 	}
-	if got := channelHealth(lnd.Channel{Active: true, Capacity: "100000", LocalBalance: "1000"}); got != "low_outbound" {
+	if got := channelHealth(&lnd.Channel{Active: true, Capacity: 100000, LocalBalance: 1000}); got != "low_outbound" {
 		t.Fatalf("low outbound health = %q", got)
 	}
-	if got := channelHealth(lnd.Channel{Active: true, Capacity: "100000", LocalBalance: "50000"}); got != "healthy" {
+	if got := channelHealth(&lnd.Channel{Active: true, Capacity: 100000, LocalBalance: 50000}); got != "healthy" {
 		t.Fatalf("healthy channel health = %q", got)
 	}
 }

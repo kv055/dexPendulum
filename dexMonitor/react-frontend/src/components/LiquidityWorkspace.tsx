@@ -1,7 +1,17 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { zodResolver } from '@hookform/resolvers/zod';
+import * as Tabs from '@radix-ui/react-tabs';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useForm, useWatch, type FieldErrors, type UseFormRegisterReturn } from 'react-hook-form';
+import { z } from '../shared/zod';
+import { errorMessage } from '../api/client';
+import { perform, type Report } from '../shared/actionReport';
+import { cexDepositAddressesQuery, lndChannelPresetsQuery, lndWalletQuery, tradingAccountsQuery } from '../shared/queries';
+import { useAction, useLatest } from '../shared/queryClient';
+import { useConfirm } from '../shared/useConfirm';
 import { PaymentNotificationsSetting } from './PaymentNotificationsSetting';
-import { closeLNDChannel, createMagmaLSPOrder, fetchCexBalances, fetchCexDepositAddresses, fetchCexHedgePositions, fetchDexPendingLiquidity, fetchLNDChannelPresets, fetchLNDWalletStatus, fetchLSPChannel, fetchLSPChannelStatus, fetchMagmaLSPInfo, fetchMagmaLSPOrder, fetchMagmaOffers, fetchSubmarineSwaps, fetchTradingAccounts, fetchTransactionalLiquiditySettings, openLNDChannel, payMagmaLSPOrder, updateLSPChannel, updateTransactionalLiquiditySettings } from '../utils/api';
-import type { CexAssetBalance, CexDepositAddress, CexHedgePosition, LNDChannelPreset, LNDWalletChannelSummary, LNDWalletStatus, LSPChannelConfig, LSPChannelStatus, MagmaLSPInfo, MagmaLSPOrder, MagmaOffer, SubmarineSwapRecord, TradeMode, TradingAccount, TransactionalLiquidityAmountSource, TransactionalLiquiditySettings, TransactionalLiquiditySource, TransactionalLiquidityTargetDirection, TransactionalRoutingProfile } from '../types';
+import { closeLNDChannel, createMagmaLSPOrder, fetchCexBalances, fetchCexHedgePositions, fetchDexPendingLiquidity, fetchLSPChannel, fetchLSPChannelStatus, fetchMagmaLSPInfo, fetchMagmaLSPOrder, fetchMagmaOffers, fetchSubmarineSwaps, fetchTransactionalLiquiditySettings, openLNDChannel, payMagmaLSPOrder, updateLSPChannel, updateTransactionalLiquiditySettings } from '../utils/api';
+import type { CexAssetBalance, CexHedgePosition, LNDChannelPreset, LNDWalletChannelSummary, LSPChannelConfig, LSPChannelStatus, MagmaLSPOrder, MagmaOffer, TradeMode, TradingAccount, TransactionalLiquidityAmountSource, TransactionalLiquiditySettings, TransactionalLiquiditySource, TransactionalLiquidityTargetDirection, TransactionalRoutingProfile } from '../types';
 import { useFilters } from '../hooks/useFilters';
 import { usePreferences } from '../hooks/usePreferences';
 import { useCEXPermissions } from '../hooks/useCEXPermissions';
@@ -9,7 +19,6 @@ import { LocalQrCode } from './LocalQrCode';
 
 type PoolAction = 'fill' | 'drain';
 type TransferRoute = 'exchange' | 'manual';
-type CexInventoryPane = 'balances' | 'positions' | 'trades' | 'withdrawals';
 
 type CexLiquiditySource = {
   accountID: number;
@@ -171,18 +180,17 @@ function formatRoutingProfiles(profiles: readonly string[]) {
   return ROUTING_PROFILE_OPTIONS.filter(option => profiles.includes(option.value)).map(option => option.label).join(' · ');
 }
 
-function SegmentedControl<T extends string>({ label, name, value, options, onChange }: {
+function SegmentedControl({ label, field, value, options }: {
   label: string;
-  name: string;
-  value: T;
-  options: ReadonlyArray<{ value: T; label: string }>;
-  onChange: (value: T) => void;
+  field: UseFormRegisterReturn;
+  value: string;
+  options: ReadonlyArray<{ value: string; label: string }>;
 }) {
   return (
     <div className="lt-segmented" role="radiogroup" aria-label={label}>
       {options.map(option => (
         <label key={option.value} className={option.value === value ? 'is-selected' : ''}>
-          <input type="radio" className="sr-only" name={name} value={option.value} checked={option.value === value} onChange={() => onChange(option.value)} />
+          <input type="radio" className="sr-only" value={option.value} {...field} />
           {option.label}
         </label>
       ))}
@@ -203,7 +211,7 @@ const LIGHTNING_SOURCE_OPTIONS: Array<{ value: TransactionalLiquiditySource; lab
   { value: 'lsp_channel', label: 'LSP collateral' },
 ];
 
-const CEX_INVENTORY_PANES:Array<{ id: CexInventoryPane; label: string; soon: string }> = [
+const CEX_INVENTORY_PANES = [
   { id: 'balances', label: 'Balances', soon: '' },
   { id: 'positions', label: 'Open positions', soon: 'Open spot and futures positions for this exchange will appear here.' },
   { id: 'trades', label: 'Trade history', soon: 'Spot and futures fills for this exchange will appear here.' },
@@ -409,8 +417,134 @@ function formatAssetAmount(value: number) {
   return value.toLocaleString(undefined, { maximumFractionDigits: 8 });
 }
 
+const LIQUIDITY_POLL_MS = 60_000;
+const MAGMA_ORDER_POLL_MS = 5_000;
+const MAGMA_FINAL_STATES = ['COMPLETED', 'FAILED'];
+const TRANSACTIONAL_SETTINGS_KEY = ['transactional-liquidity-settings'];
+const LSP_CONFIG_KEY = ['lsp-channel'];
+const LSP_STATUS_KEY = ['lsp-channel-status'];
+const NO_ACCOUNTS: TradingAccount[] = [];
+const NO_CEX_LIQUIDITY: CexLiquiditySource[] = [];
+
+type TransactionalForm = Omit<TransactionalLiquiditySettings, 'amount_fiat' | 'config_version' | 'updated_at'> & { amount_fiat: string };
+
+const DEFAULT_TRANSACTIONAL_FORM: TransactionalForm = {
+  fiat_currency: 'EUR',
+  amount_source: 'custom',
+  amount_fiat: '',
+  trade_mode: 'hedgefull_single_collateral',
+  target_direction: 'bid',
+  lightning_liquidity_source: 'own_channels',
+  supported_routing_profiles: DEFAULT_ROUTING_PROFILES,
+  fee_tier: 'economic',
+  coupled_hedge: false,
+};
+
+function transactionalFormFrom(settings: TransactionalLiquiditySettings): TransactionalForm {
+  return {
+    fiat_currency: settings.fiat_currency,
+    amount_source: settings.amount_source,
+    amount_fiat: settings.amount_fiat == null ? '' : String(settings.amount_fiat),
+    trade_mode: settings.trade_mode,
+    target_direction: settings.target_direction ?? 'bid',
+    lightning_liquidity_source: settings.lightning_liquidity_source ?? 'own_channels',
+    supported_routing_profiles: normalizeSupportedRoutingProfiles(settings.supported_routing_profiles, settings.trade_mode),
+    fee_tier: settings.fee_tier ?? 'economic',
+    coupled_hedge: settings.coupled_hedge ?? false,
+  };
+}
+
+const isPositive = (value: number) => Number.isFinite(value) && value > 0;
+const firstError = (errors: FieldErrors) => String(Object.values(errors)[0]?.message);
+
+/** The request for a target. Capped volume saves the current position limit from Settings. */
+const targetSchema = (maxFiatLimit: number | null) => z.custom<TransactionalForm>().transform((form, context) => {
+  const cappedVolume = form.amount_source === 'capped_volume';
+  const amount = Number(cappedVolume ? maxFiatLimit : form.amount_fiat);
+  if (!isPositive(amount)) {
+    context.addIssue({
+      code: 'custom',
+      path: ['amount_fiat'],
+      message: cappedVolume
+        ? 'Set a positive Max Position Size (Fiat) in Settings before saving capped volume.'
+        : 'Enter a persisted fiat amount greater than zero.',
+    });
+    return z.NEVER;
+  }
+  return {
+    ...form,
+    amount_fiat: amount,
+    supported_routing_profiles: normalizeSupportedRoutingProfiles(form.supported_routing_profiles, form.trade_mode),
+    coupled_hedge: form.trade_mode === 'hedgefull_single_collateral' && form.coupled_hedge,
+  };
+});
+
+// New server data keeps unsaved edits. Cancel and a finished save drop them, and
+// must say so: an explicit reset() applies the form's resetOptions as well.
+const KEEP_EDITS = { keepDirtyValues: true };
+const DROP_EDITS = { keepDirtyValues: false };
+
+const EMPTY_CHANNEL_FORM = { presetID: '', nodePubkey: '', peerHost: '', fundingSats: '', pushSats: '', feeRate: '2', private: false };
+
+const openChannelSchema = (presets: LNDChannelPreset[]) => z.object({
+  presetID: z.string(),
+  nodePubkey: z.string().trim(),
+  peerHost: z.string().trim(),
+  fundingSats: z.string(),
+  pushSats: z.string(),
+  feeRate: z.string(),
+  private: z.boolean(),
+}).transform((form, context) => {
+  const preset = presets.find(({ id }) => id === form.presetID);
+  const fundingSats = Number(form.fundingSats);
+  const pushSats = Number(form.pushSats || 0);
+  const feeRate = Number(form.feeRate || 2);
+  if ((!preset && !form.nodePubkey) || !isPositive(fundingSats) || !(pushSats >= 0 && pushSats < fundingSats) || !isPositive(feeRate)) {
+    context.addIssue({ code: 'custom', path: ['fundingSats'], message: 'Enter a node pubkey or choose a public node, then provide valid funding, push, and fee amounts.' });
+    return z.NEVER;
+  }
+  return { ...form, preset, fundingSats, pushSats, feeRate };
+});
+
+const magmaOrderSchema = z.object({
+  pool: z.string(),
+  inboundSats: z.string(),
+  expiryBlocks: z.string(),
+  privateChannel: z.boolean(),
+}).transform(({ pool, inboundSats, expiryBlocks, privateChannel }, context) => {
+  const order = { pool, lsp_balance_sat: Number(inboundSats), announce_channel: !privateChannel, channel_expiry_blocks: Number(expiryBlocks) };
+  if (!isPositive(order.lsp_balance_sat)) context.addIssue({ code: 'custom', path: ['inboundSats'], message: 'Enter a positive inbound capacity in sats.' });
+  if (!isPositive(order.channel_expiry_blocks)) context.addIssue({ code: 'custom', path: ['expiryBlocks'], message: 'Enter a positive channel expiry in blocks.' });
+  return order;
+});
+
+function lspConfigFrom(status: LSPChannelStatus): LSPChannelConfig {
+  const { channel_point, remote_pubkey, provider_label, enabled, headroom_sat, max_swap_fee_sat, max_swap_fee_ppm, updated_at } = status;
+  return { channel_point, remote_pubkey, provider_label, enabled, headroom_sat, max_swap_fee_sat, max_swap_fee_ppm, updated_at };
+}
+
+/** Balances and hedges per exchange. A failing exchange keeps its last known inventory and carries the error. */
+async function loadCexLiquidity(accounts: TradingAccount[], previous: CexLiquiditySource[] = []): Promise<CexLiquiditySource[]> {
+  return Promise.all(accounts.map(async ({ id: accountID, provider }) => {
+    const [balances, hedges] = await Promise.allSettled([fetchCexBalances(accountID), fetchCexHedgePositions(accountID)]);
+    const failed = [balances, hedges].filter(result => result.status === 'rejected');
+    const error = failed.length === 2 ? errorMessage(failed[0].reason, 'Source unavailable') : 'Partial source unavailable';
+    const prior = failed.length > 0 && previous.find(source => source.accountID === accountID);
+    if (prior) return { ...prior, error };
+    const response = balances.status === 'fulfilled' ? balances.value : null;
+    return {
+      accountID,
+      provider,
+      spotAssets: response?.assets ?? [response?.bitcoin, ...(response?.fiat ?? [])].filter((balance): balance is CexAssetBalance => Boolean(balance)),
+      activeHedges: hedges.status === 'fulfilled' ? hedges.value.active : [],
+      error: failed.length > 0 ? error : undefined,
+    };
+  }));
+}
 
 export function LiquidityWorkspace() {
+  const queryClient = useQueryClient();
+  const refreshLndWallet = () => queryClient.invalidateQueries({ queryKey: lndWalletQuery.queryKey });
   const { filters, refPrice } = useFilters();
   const { maxFiatLimit } = usePreferences();
   const { exchanges: cexPolicies, ready: cexPoliciesReady } = useCEXPermissions();
@@ -422,7 +556,6 @@ export function LiquidityWorkspace() {
   const cexInventoryExpanded = expandedCard === 'cex';
   const hubInventoryExpanded = expandedCard === 'hub';
   const lightningInventoryExpanded = expandedCard === 'lightning';
-  const [lightningPath, setLightningPath] = useState<TransactionalLiquiditySource>('own_channels');
   const [hubBalanceUnit, setHubBalanceUnit] = useState<HubBalanceUnit>(() => {
     const stored = window.localStorage.getItem(HUB_BALANCE_UNIT_STORAGE_KEY);
     return stored === 'sats' ? 'sats' : 'btc';
@@ -430,61 +563,131 @@ export function LiquidityWorkspace() {
   const [transferRoute, setTransferRoute] = useState<TransferRoute>('exchange');
   const [amount, setAmount] = useState('');
   const [manualAddress, setManualAddress] = useState('');
-  const [accounts, setAccounts] = useState<TradingAccount[]>([]);
-  const [lndWallet, setLndWallet] = useState<LNDWalletStatus | null>(null);
-  const [cexLiquidity, setCexLiquidity] = useState<CexLiquiditySource[]>([]);
   const [selectedCexInventoryAccountID, setSelectedCexInventoryAccountID] = useState<number | null>(null);
-  const [cexInventoryPane, setCexInventoryPane] = useState<CexInventoryPane>('balances');
-  const [liquidityLoading, setLiquidityLoading] = useState(true);
-  const [cexLiquidityError, setCexLiquidityError] = useState<string | null>(null);
-  const [lndLiquidityError, setLndLiquidityError] = useState<string | null>(null);
-  const [dexPendingLiquidity, setDexPendingLiquidity] = useState<{ btc_value: number; transaction_count: number } | null>(null);
-  const [dexLiquidityError, setDexLiquidityError] = useState<string | null>(null);
+  const { confirm, confirmDialog } = useConfirm();
+  const [cexInventoryPane, setCexInventoryPane] = useState('balances');
   // The operator's picks. The effective exchange and destination are derived
   // below from the options that exist (selectedExchangeID, selectedDestination).
   const [exchangeChoice, setSelectedExchangeID] = useState('');
   const [destinationChoice, setSelectedDestination] = useState('');
-  // The last BTC deposit-address lookup, keyed by exchange account id.
-  const [depositFetch, setDepositFetch] = useState<{ exchangeID: string; addresses: CexDepositAddress[] } | null>(null);
-  const [loadingAccounts, setLoadingAccounts] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [channelForm, setChannelForm] = useState({ nodePubkey: '', peerHost: '', fundingSats: '', pushSats: '', feeRate: '2', private: false });
-  const [channelPresets, setChannelPresets] = useState<LNDChannelPreset[]>([]);
-  const [selectedChannelPresetID, setSelectedChannelPresetID] = useState('');
-  const [channelNotice, setChannelNotice] = useState<string | null>(null);
-  const [channelError, setChannelError] = useState<string | null>(null);
-  const [openingChannel, setOpeningChannel] = useState(false);
-  const [closingChannelPoint, setClosingChannelPoint] = useState<string | null>(null);
-  const [lspConfig, setLspConfig] = useState<LSPChannelConfig>(emptyLSPConfig);
-  const [lspStatus, setLspStatus] = useState<LSPChannelStatus | null>(null);
-  const [submarineSwaps, setSubmarineSwaps] = useState<SubmarineSwapRecord[]>([]);
-  const [, setLspLoading] = useState(true);
-  const [savingLsp, setSavingLsp] = useState(false);
-  const [lspNotice, setLspNotice] = useState<string | null>(null);
-  const [lspError, setLspError] = useState<string | null>(null);
-  const [magmaInfo, setMagmaInfo] = useState<MagmaLSPInfo | null>(null);
-  // The request (pool) whose Magma info last settled, and its error. Loading and
-  // error are derived from it, so the fetch effect sets state only when a
-  // request settles.
-  const [magmaInfoSettled, setMagmaInfoSettled] = useState<{ key: string; error: string | null } | null>(null);
-  const [magmaForm, setMagmaForm] = useState({ pool: 'recommended', inboundSats: '', privateChannel: true, expiryBlocks: String(DEFAULT_MAGMA_EXPIRY_BLOCKS) });
-  const [magmaOrder, setMagmaOrder] = useState<MagmaLSPOrder | null>(null);
-  const [creatingMagmaOrder, setCreatingMagmaOrder] = useState(false);
-  const [payingMagmaOrder, setPayingMagmaOrder] = useState(false);
+  const [channelReport, setChannelReport] = useState<Report>({});
+  // Null until an action reports; a load error shows only until then.
+  const [lspReport, setLspReport] = useState<Report | null>(null);
+  const [createdMagmaOrder, setCreatedMagmaOrder] = useState<MagmaLSPOrder | null>(null);
   const [magmaNotice, setMagmaNotice] = useState<string | null>(null);
-  const [magmaOffers, setMagmaOffers] = useState<MagmaOffer[]>([]);
-  const [magmaOffersReload, setMagmaOffersReload] = useState(0);
-  // Same scheme as magmaInfoSettled; the key is the reload count.
-  const [magmaOffersSettled, setMagmaOffersSettled] = useState<{ key: number; error: string | null } | null>(null);
-  const [transactionalSettings, setTransactionalSettings] = useState<TransactionalLiquiditySettings | null>(null);
-  const [transactionalForm, setTransactionalForm] = useState({ fiat_currency: 'EUR', amount_source: 'custom' as TransactionalLiquidityAmountSource, amount_fiat: '', trade_mode: 'hedgefull_single_collateral' as TradeMode, target_direction: 'bid' as TransactionalLiquidityTargetDirection, lightning_liquidity_source: 'own_channels' as TransactionalLiquiditySource, supported_routing_profiles: [...DEFAULT_ROUTING_PROFILES], fee_tier: 'economic' as const, coupled_hedge: false });
-  const [transactionalLoading, setTransactionalLoading] = useState(true);
   const [transactionalEditing, setTransactionalEditing] = useState(false);
-  const [transactionalSaving, setTransactionalSaving] = useState(false);
-  const [savingLightningRoute, setSavingLightningRoute] = useState(false);
-  const [transactionalNotice, setTransactionalNotice] = useState<string | null>(null);
-  const [transactionalError, setTransactionalError] = useState<string | null>(null);
+  const [transactionalReport, setTransactionalReport] = useState<Report>({});
+  const saveTarget = useAction();
+  const saveRoute = useAction();
+  const openChannel = useAction();
+  const closeChannel = useAction();
+  const saveLsp = useAction();
+  const createOrder = useAction();
+  const payOrder = useAction();
+
+  const accountsQuery = useQuery({ ...tradingAccountsQuery, refetchInterval: LIQUIDITY_POLL_MS });
+  const accounts = accountsQuery.data ?? NO_ACCOUNTS;
+  // Balances cover all active CEX accounts. The exchange selector is separately
+  // restricted by the authoritative capability policy below.
+  const activeCexAccounts = accounts.filter(account => account.category === 'CEX' && account.is_active && account.api_keys.some(key => key.is_active));
+  const cexQuery = useQuery({
+    queryKey: ['cex-liquidity', activeCexAccounts.map(account => account.id)],
+    queryFn: ({ client, queryKey }) => loadCexLiquidity(activeCexAccounts, client.getQueryData(queryKey)),
+    enabled: accountsQuery.data !== undefined,
+    refetchInterval: LIQUIDITY_POLL_MS,
+  });
+  const cexLiquidity = useLatest(cexQuery.data) ?? NO_CEX_LIQUIDITY;
+  const lndQuery = useQuery({ ...lndWalletQuery, refetchInterval: LIQUIDITY_POLL_MS });
+  const lndWallet = lndQuery.data ?? null;
+  const dexQuery = useQuery({
+    queryKey: ['dex-pending-liquidity'],
+    queryFn: () => fetchDexPendingLiquidity(),
+    refetchInterval: LIQUIDITY_POLL_MS,
+  });
+  const dexPendingLiquidity = dexQuery.data ?? null;
+  const loadingAccounts = accountsQuery.isFetching;
+  const liquidityLoading = accountsQuery.isFetching || cexQuery.isFetching || lndQuery.isFetching || dexQuery.isFetching;
+  const cexLiquidityError = accountsQuery.error;
+  const lndLiquidityError = lndQuery.error;
+
+  const settingsQuery = useQuery({ queryKey: TRANSACTIONAL_SETTINGS_KEY, queryFn: () => fetchTransactionalLiquiditySettings() });
+  const transactionalSettings = settingsQuery.data ?? null;
+  const transactionalLoading = settingsQuery.isPending;
+  const targetForm = useForm({
+    defaultValues: DEFAULT_TRANSACTIONAL_FORM,
+    values: transactionalSettings ? transactionalFormFrom(transactionalSettings) : undefined,
+    resetOptions: KEEP_EDITS,
+    resolver: zodResolver(targetSchema(maxFiatLimit)),
+  });
+  const target = useWatch({ control: targetForm.control }) as TransactionalForm;
+  const transactionalError = transactionalReport.error ?? (settingsQuery.error && errorMessage(settingsQuery.error));
+  // The operator's pick, or the source that trades use.
+  const [lightningPathChoice, setLightningPath] = useState<TransactionalLiquiditySource | null>(null);
+  const lightningPath = lightningPathChoice ?? transactionalSettings?.lightning_liquidity_source ?? 'own_channels';
+  const lspPaneOpen = lightningPath === 'lsp_channel';
+
+  const channelPresets = useQuery(lndChannelPresetsQuery).data ?? [];
+  const channelForm = useForm({ defaultValues: EMPTY_CHANNEL_FORM, resolver: zodResolver(openChannelSchema(channelPresets)) });
+  const selectedChannelPresetID = useWatch({ control: channelForm.control, name: 'presetID' });
+  const lspConfigQuery = useQuery({ queryKey: LSP_CONFIG_KEY, queryFn: () => fetchLSPChannel() });
+  const lspStatusQuery = useQuery({ queryKey: LSP_STATUS_KEY, queryFn: () => fetchLSPChannelStatus() });
+  const swapsQuery = useQuery({ queryKey: ['submarine-swaps'], queryFn: async () => (await fetchSubmarineSwaps()) ?? [] });
+  const lspStatus = lspStatusQuery.data ?? null;
+  const lspForm = useForm<LSPChannelConfig>({
+    defaultValues: emptyLSPConfig,
+    values: lspStatus?.configured ? lspConfigFrom(lspStatus) : lspConfigQuery.data,
+    resetOptions: KEEP_EDITS,
+  });
+  const lspConfig = useWatch({ control: lspForm.control }) as LSPChannelConfig;
+  const lspLoadError = lspConfigQuery.error ?? lspStatusQuery.error ?? swapsQuery.error;
+  const lspError = lspReport ? lspReport.error : lspLoadError && errorMessage(lspLoadError);
+
+  const magmaForm = useForm({
+    defaultValues: { pool: 'recommended', inboundSats: '', expiryBlocks: String(DEFAULT_MAGMA_EXPIRY_BLOCKS), privateChannel: true },
+    resolver: zodResolver(magmaOrderSchema),
+  });
+  const { getValues: getMagmaValues, setValue: setMagmaValue } = magmaForm;
+  const magmaPool = useWatch({ control: magmaForm.control, name: 'pool' });
+  const magmaInfoQuery = useQuery({
+    queryKey: ['magma-info', magmaPool],
+    queryFn: () => fetchMagmaLSPInfo(magmaPool),
+    enabled: lspPaneOpen,
+  });
+  const magmaInfo = useLatest(magmaInfoQuery.data) ?? null;
+  const magmaInfoLoading = lspPaneOpen && magmaInfoQuery.isPending;
+  // Fill empty order fields from the quote.
+  useEffect(() => {
+    if (!magmaInfo) return;
+    const { inboundSats, expiryBlocks } = getMagmaValues();
+    const minInbound = Number(magmaInfo.info?.min_initial_lsp_balance_sat || 0);
+    if (!inboundSats && minInbound > 0) setMagmaValue('inboundSats', String(minInbound));
+    if (!expiryBlocks) setMagmaValue('expiryBlocks', String(Math.min(DEFAULT_MAGMA_EXPIRY_BLOCKS, magmaInfo.info?.max_channel_expiry_blocks || DEFAULT_MAGMA_EXPIRY_BLOCKS)));
+  }, [magmaInfo, getMagmaValues, setMagmaValue]);
+  const magmaOffersQuery = useQuery({ queryKey: ['magma-offers'], queryFn: () => fetchMagmaOffers(), enabled: lspPaneOpen });
+  const magmaOffers = magmaOffersQuery.data ?? [];
+  const magmaOffersLoading = magmaOffersQuery.isFetching;
+
+  const magmaOrderKey = ['magma-order', createdMagmaOrder?.id];
+  const magmaOrder = useQuery({
+    queryKey: magmaOrderKey,
+    queryFn: async ({ signal }) => {
+      const next = await fetchMagmaLSPOrder(createdMagmaOrder!.id);
+      if (!next?.id) throw new Error('Magma returned no order.');
+      if (signal.aborted) return next;
+      if (next.order_state === 'COMPLETED') {
+        setMagmaNotice(next.auto_registered ? 'Magma channel opened and registered as the LSP channel.' : 'Magma channel opened.');
+        void queryClient.invalidateQueries({ queryKey: LSP_STATUS_KEY });
+        void refreshLndWallet();
+      }
+      if (next.order_state === 'FAILED') setMagmaNotice(next.failure_reason || 'Magma order failed.');
+      return next;
+    },
+    initialData: createdMagmaOrder ?? undefined,
+    // A failed poll does not stop the polling; a final state does.
+    enabled: query => query.state.data?.order_state != null && !MAGMA_FINAL_STATES.includes(query.state.data.order_state),
+    refetchInterval: MAGMA_ORDER_POLL_MS,
+  }).data;
 
   // The CEX policy table is authoritative: an effective spot capability means
   // the account has verified spot-trading and withdrawal permissions and the
@@ -506,8 +709,10 @@ export function LiquidityWorkspace() {
   const selectedExchange = connectedExchanges.find(account => String(account.id) === selectedExchangeID) ?? null;
   // A drain to an exchange needs that exchange's BTC deposit addresses.
   const needsDepositAddresses = action !== 'fill' && transferRoute !== 'manual' && selectedExchangeID !== '';
-  const depositAddresses = needsDepositAddresses && depositFetch?.exchangeID === selectedExchangeID ? depositFetch.addresses : [];
-  const loadingDestination = needsDepositAddresses && depositFetch?.exchangeID !== selectedExchangeID;
+  const depositQuery = useQuery({ ...cexDepositAddressesQuery(Number(selectedExchangeID)), enabled: needsDepositAddresses });
+  const depositAddresses = needsDepositAddresses ? (depositQuery.data ?? []).filter(address => address.asset.trim().toUpperCase() === 'BTC') : [];
+  const loadingDestination = needsDepositAddresses && depositQuery.isPending;
+  const loadError = accountsQuery.error ?? (needsDepositAddresses ? depositQuery.error : null);
   const channels = lndWallet?.channels ?? [];
   const pendingChannels = lndWallet?.pending_channels ?? [];
   const selectedChannelPreset = channelPresets.find(preset => preset.id === selectedChannelPresetID);
@@ -522,7 +727,7 @@ export function LiquidityWorkspace() {
   const routingCapacitySats = lightningRoutingSource === 'lsp_channel'
     ? (lspLiquidityChannel?.capacity_sat ?? 0)
     : ownCapacitySats;
-  const incompleteSwaps = submarineSwaps.filter(item => !['settled', 'refunded'].includes(item.state));
+  const incompleteSwaps = (swapsQuery.data ?? []).filter(item => !['settled', 'refunded'].includes(item.state));
   const magmaChainReady = magmaInfo?.chain_ready ?? lndWallet?.node?.synced_to_chain ?? false;
   const magmaBlockHeight = magmaInfo?.block_height ?? lndWallet?.node?.block_height;
   const lightningOutboundSat = channels.filter(channel => channel.active).reduce((sum, channel) => sum + (channel.local_balance_sat || 0), 0);
@@ -582,7 +787,7 @@ export function LiquidityWorkspace() {
   const cexAtTarget = transactionalAmount != null && hasFreshCexInventory && totalCexFiatValue >= transactionalAmount;
   const hubAtTarget = transactionalSettings != null && hubRequiredBitcoin != null && hasFreshLndInventory && lndOnChainSats / 1e8 >= hubRequiredBitcoin;
   const lightningAtTarget = transactionalSettings != null && swapRequiredBitcoin != null && hasFreshLndInventory && selectedRoutingOutboundSat / 1e8 >= swapRequiredBitcoin;
-  const dexAtTarget = !liquidityLoading && !dexLiquidityError && dexPendingLiquidity != null && dexPendingLiquidity.btc_value >= 0;
+  const dexAtTarget = !liquidityLoading && !dexQuery.error && dexPendingLiquidity != null && dexPendingLiquidity.btc_value >= 0;
   const routingProfileStatus: Record<TransactionalRoutingProfile, { ready: boolean; detail: string }> = {
     Direct_main2main: {
       ready: requiredCapital != null && hasFreshCexInventory && totalCexFiatValue >= requiredCapital,
@@ -614,357 +819,62 @@ export function LiquidityWorkspace() {
     window.localStorage.setItem(HUB_BALANCE_UNIT_STORAGE_KEY, hubBalanceUnit);
   }, [hubBalanceUnit]);
 
-  useEffect(() => {
-    let active = true;
-    void fetchTransactionalLiquiditySettings()
-      .then(settings => {
-        if (!active) return;
-        setTransactionalSettings(settings);
-        setTransactionalForm({
-          fiat_currency: settings.fiat_currency,
-          amount_source: settings.amount_source,
-          amount_fiat: settings.amount_fiat == null ? '' : String(settings.amount_fiat),
-          trade_mode: settings.trade_mode,
-          target_direction: settings.target_direction ?? 'bid',
-          lightning_liquidity_source: settings.lightning_liquidity_source ?? 'own_channels',
-          supported_routing_profiles: normalizeSupportedRoutingProfiles(settings.supported_routing_profiles, settings.trade_mode),
-          fee_tier: settings.fee_tier ?? 'economic',
-          coupled_hedge: settings.coupled_hedge ?? false,
-        });
-        setLightningPath(settings.lightning_liquidity_source ?? 'own_channels');
-      })
-      .catch(error => { if (active) { setTransactionalError(error instanceof Error ? error.message : 'Could not load transactional liquidity settings.'); setTransactionalEditing(true); } })
-      .finally(() => { if (active) setTransactionalLoading(false); });
-    return () => { active = false; };
-  }, []);
+  const saveTransactionalSettings = targetForm.handleSubmit(settings => perform(saveTarget, setTransactionalReport, async () => {
+    const updated = await updateTransactionalLiquiditySettings(settings);
+    queryClient.setQueryData(TRANSACTIONAL_SETTINGS_KEY, updated);
+    targetForm.reset(transactionalFormFrom(updated), DROP_EDITS);
+    setLightningPath(null);
+    setTransactionalEditing(false);
+    return 'Transactional liquidity targets saved.';
+  }), errors => setTransactionalReport({ error: firstError(errors) }));
 
-  useEffect(() => {
-    let active = true;
-    const load = async () => {
-      const [configResult, statusResult, swapsResult] = await Promise.allSettled([
-        fetchLSPChannel(),
-        fetchLSPChannelStatus(),
-        fetchSubmarineSwaps(),
-      ]);
-      if (!active) return;
-
-      if (configResult.status === 'fulfilled') setLspConfig(configResult.value);
-      if (statusResult.status === 'fulfilled') {
-        setLspStatus(statusResult.value);
-        if (statusResult.value.configured) {
-          setLspConfig({
-            channel_point: statusResult.value.channel_point,
-            remote_pubkey: statusResult.value.remote_pubkey,
-            provider_label: statusResult.value.provider_label,
-            enabled: statusResult.value.enabled,
-            headroom_sat: statusResult.value.headroom_sat,
-            max_swap_fee_sat: statusResult.value.max_swap_fee_sat,
-            max_swap_fee_ppm: statusResult.value.max_swap_fee_ppm,
-            updated_at: statusResult.value.updated_at,
-          });
-        }
-      }
-      if (swapsResult.status === 'fulfilled') setSubmarineSwaps(swapsResult.value ?? []);
-
-      const failure = [configResult, statusResult, swapsResult].find(result => result.status === 'rejected');
-      setLspError(failure?.status === 'rejected'
-        ? (failure.reason instanceof Error ? failure.reason.message : 'Could not load LSP channel status.')
-        : null);
-      setLspLoading(false);
-    };
-    void load();
-    return () => { active = false; };
-  }, []);
-
-  const magmaInfoLoading = lightningPath === 'lsp_channel' && magmaInfoSettled?.key !== magmaForm.pool;
-  const magmaInfoError = lightningPath === 'lsp_channel' && magmaInfoSettled?.key === magmaForm.pool ? magmaInfoSettled.error : null;
-  useEffect(() => {
-    if (lightningPath !== 'lsp_channel') return;
-    let active = true;
-    const key = magmaForm.pool;
-    void fetchMagmaLSPInfo(key)
-      .then(info => {
-        if (!active) return;
-        setMagmaInfoSettled({ key, error: null });
-        setMagmaInfo(info);
-        const minInbound = Number(info.info?.min_initial_lsp_balance_sat || 0);
-        setMagmaForm(current => ({
-          ...current,
-          inboundSats: current.inboundSats || (minInbound > 0 ? String(minInbound) : ''),
-          expiryBlocks: current.expiryBlocks || String(Math.min(DEFAULT_MAGMA_EXPIRY_BLOCKS, info.info?.max_channel_expiry_blocks || DEFAULT_MAGMA_EXPIRY_BLOCKS)),
-        }));
-      })
-      .catch(error => {
-        if (!active) return;
-        setMagmaInfoSettled({ key, error: error instanceof Error ? error.message : 'Could not load Amboss Magma quote info.' });
-      });
-    return () => { active = false; };
-  }, [lightningPath, magmaForm.pool]);
-
-  const magmaOffersLoading = lightningPath === 'lsp_channel' && magmaOffersSettled?.key !== magmaOffersReload;
-  const magmaOffersError = lightningPath === 'lsp_channel' && magmaOffersSettled?.key === magmaOffersReload ? magmaOffersSettled.error : null;
-  useEffect(() => {
-    if (lightningPath !== 'lsp_channel') return;
-    let active = true;
-    const key = magmaOffersReload;
-    void fetchMagmaOffers()
-      .then(offers => {
-        if (!active) return;
-        setMagmaOffersSettled({ key, error: null });
-        setMagmaOffers(offers);
-      })
-      .catch(error => {
-        if (!active) return;
-        setMagmaOffersSettled({ key, error: error instanceof Error ? error.message : 'Could not load the Amboss Magma offer book.' });
-      });
-    return () => { active = false; };
-  }, [lightningPath, magmaOffersReload]);
-
-  // Declared before the Magma order poll below, which calls it.
-  const refreshLndWallet = useCallback(async () => {
-    const nextWallet = await fetchLNDWalletStatus();
-    setLndWallet(nextWallet);
-  }, []);
-
-  const magmaOrderId = magmaOrder?.id;
-  const magmaOrderState = magmaOrder?.order_state;
-  useEffect(() => {
-    if (!magmaOrderId || magmaOrderState == null || ['COMPLETED', 'FAILED'].includes(magmaOrderState)) return;
-    let active = true;
-    const poll = async () => {
-      try {
-        const next = await fetchMagmaLSPOrder(magmaOrderId);
-        if (!active || !next?.id) return;
-        setMagmaOrder(next);
-        if (next.order_state === 'COMPLETED') {
-          setMagmaNotice(next.auto_registered ? 'Magma channel opened and registered as the LSP channel.' : 'Magma channel opened.');
-          setLspStatus(await fetchLSPChannelStatus());
-          await refreshLndWallet();
-        }
-        if (next.order_state === 'FAILED') {
-          setMagmaNotice(next.failure_reason || 'Magma order failed.');
-        }
-      } catch {
-        // Keep polling; transient proxy errors should not stop the UI.
-      }
-    };
-    void poll();
-    const interval = window.setInterval(() => { void poll(); }, 5000);
-    return () => { active = false; window.clearInterval(interval); };
-  }, [magmaOrderId, magmaOrderState, refreshLndWallet]);
-
-  useEffect(() => {
-    let active = true;
-    void fetchLNDChannelPresets()
-      .then(response => { if (active) setChannelPresets(response.presets ?? []); })
-      .catch(() => { if (active) setChannelPresets([]); });
-    return () => { active = false; };
-  }, []);
-
-  const saveTransactionalSettings = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const cappedAmount = transactionalForm.amount_source === 'capped_volume' ? maxFiatLimit : null;
-    const amount = transactionalForm.amount_source === 'capped_volume'
-      ? Number(cappedAmount)
-      : Number(transactionalForm.amount_fiat);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      setTransactionalError(transactionalForm.amount_source === 'capped_volume'
-        ? 'Set a positive Max Position Size (Fiat) in Settings before saving capped volume.'
-        : 'Enter a persisted fiat amount greater than zero.');
-      setTransactionalNotice(null);
-      return;
-    }
-    setTransactionalSaving(true);
-    setTransactionalError(null);
-    setTransactionalNotice(null);
-    try {
-      const updated = await updateTransactionalLiquiditySettings({
-        fiat_currency: transactionalForm.fiat_currency,
-        amount_source: transactionalForm.amount_source,
-        amount_fiat: amount,
-        trade_mode: transactionalForm.trade_mode,
-        target_direction: transactionalForm.target_direction,
-        lightning_liquidity_source: transactionalForm.lightning_liquidity_source || 'own_channels',
-        supported_routing_profiles: normalizeSupportedRoutingProfiles(transactionalForm.supported_routing_profiles, transactionalForm.trade_mode),
-        fee_tier: transactionalForm.fee_tier,
-        coupled_hedge: transactionalForm.trade_mode === 'hedgefull_single_collateral' && transactionalForm.coupled_hedge,
-      });
-      setTransactionalSettings(updated);
-      setTransactionalForm(current => ({ ...current, amount_fiat: updated.amount_fiat == null ? '' : String(updated.amount_fiat), target_direction: updated.target_direction ?? 'bid', lightning_liquidity_source: updated.lightning_liquidity_source ?? 'own_channels', supported_routing_profiles: normalizeSupportedRoutingProfiles(updated.supported_routing_profiles, updated.trade_mode), fee_tier: updated.fee_tier ?? 'economic', coupled_hedge: updated.coupled_hedge ?? false }));
-      setLightningPath(updated.lightning_liquidity_source ?? 'own_channels');
-      setTransactionalNotice('Transactional liquidity targets saved.');
-      setTransactionalEditing(false);
-    } catch (error) {
-      setTransactionalError(error instanceof Error ? error.message : 'Could not save transactional liquidity settings.');
-    } finally {
-      setTransactionalSaving(false);
-    }
-  };
-
-  const persistLightningRoutingSource = async (source: TransactionalLiquiditySource) => {
+  const persistLightningRoutingSource = (source: TransactionalLiquiditySource) => {
     const amountFiat = transactionalSettings?.amount_fiat;
     if (!transactionalSettings || amountFiat == null || amountFiat <= 0) {
-      setChannelError('Save a transactional liquidity target before choosing which Lightning path trades should use.');
-      setChannelNotice(null);
+      setChannelReport({ error: 'Save a transactional liquidity target before choosing which Lightning path trades should use.' });
       return;
     }
-    setSavingLightningRoute(true);
-    setChannelError(null);
-    setChannelNotice(null);
-    try {
+    perform(saveRoute, setChannelReport, async () => {
       const updated = await updateTransactionalLiquiditySettings({
-        fiat_currency: transactionalSettings.fiat_currency,
-        amount_source: transactionalSettings.amount_source,
+        ...transactionalFormFrom(transactionalSettings),
         amount_fiat: amountFiat,
-        trade_mode: transactionalSettings.trade_mode,
-        target_direction: transactionalSettings.target_direction ?? 'bid',
         lightning_liquidity_source: source,
-        supported_routing_profiles: normalizeSupportedRoutingProfiles(transactionalSettings.supported_routing_profiles, transactionalSettings.trade_mode),
-        fee_tier: transactionalSettings.fee_tier ?? 'economic',
-        coupled_hedge: transactionalSettings.coupled_hedge ?? false,
       });
-      setTransactionalSettings(updated);
-      setTransactionalForm(current => ({
-        ...current,
-        lightning_liquidity_source: updated.lightning_liquidity_source ?? source,
-        supported_routing_profiles: normalizeSupportedRoutingProfiles(updated.supported_routing_profiles, updated.trade_mode),
-        target_direction: updated.target_direction ?? 'bid',
-        fee_tier: updated.fee_tier ?? 'economic',
-        coupled_hedge: updated.coupled_hedge ?? false,
-      }));
+      queryClient.setQueryData(TRANSACTIONAL_SETTINGS_KEY, updated);
+      targetForm.setValue('lightning_liquidity_source', source, { shouldDirty: true });
       setLightningPath(source);
-      setChannelNotice(source === 'lsp_channel'
+      return source === 'lsp_channel'
         ? 'Trades will route through the registered LSP channel.'
-        : 'Trades will route through your own Lightning channels.');
-    } catch (error) {
-      setChannelError(error instanceof Error ? error.message : 'Could not save the Lightning routing source.');
-    } finally {
-      setSavingLightningRoute(false);
-    }
-  };
-
-  const cancelTransactionalEditing = () => {
-    if (transactionalSettings) {
-      setTransactionalForm({
-        fiat_currency: transactionalSettings.fiat_currency,
-        amount_source: transactionalSettings.amount_source,
-        amount_fiat: transactionalSettings.amount_fiat == null ? '' : String(transactionalSettings.amount_fiat),
-        trade_mode: transactionalSettings.trade_mode,
-        target_direction: transactionalSettings.target_direction ?? 'bid',
-        lightning_liquidity_source: transactionalSettings.lightning_liquidity_source ?? 'own_channels',
-        supported_routing_profiles: normalizeSupportedRoutingProfiles(transactionalSettings.supported_routing_profiles, transactionalSettings.trade_mode),
-        fee_tier: transactionalSettings.fee_tier ?? 'economic',
-        coupled_hedge: transactionalSettings.coupled_hedge ?? false,
-      });
-    }
-    setTransactionalEditing(false);
-    setTransactionalNotice(null);
-    setTransactionalError(null);
-  };
-
-  const toggleRoutingProfile = (profile: TransactionalRoutingProfile) => {
-    setTransactionalForm(current => {
-      const enabled = current.supported_routing_profiles.includes(profile);
-      const next = enabled
-        ? current.supported_routing_profiles.filter(item => item !== profile)
-        : normalizeSupportedRoutingProfiles([...current.supported_routing_profiles, profile], current.trade_mode);
-      if (next.length === 0) return current;
-      return { ...current, supported_routing_profiles: next };
+        : 'Trades will route through your own Lightning channels.';
     });
   };
 
+  const cancelTransactionalEditing = () => {
+    targetForm.reset(undefined, DROP_EDITS);
+    setTransactionalEditing(false);
+    setTransactionalReport({});
+  };
+
+  const followTradeMode = () => {
+    const { trade_mode, supported_routing_profiles } = targetForm.getValues();
+    if (trade_mode !== 'hedgefull_single_collateral') targetForm.setValue('coupled_hedge', false, { shouldDirty: true });
+    targetForm.setValue('supported_routing_profiles', normalizeSupportedRoutingProfiles(supported_routing_profiles, trade_mode), { shouldDirty: true });
+  };
+
+  const toggleRoutingProfile = (profile: TransactionalRoutingProfile) => {
+    const { supported_routing_profiles: current, trade_mode } = target;
+    const next = current.includes(profile)
+      ? current.filter(item => item !== profile)
+      : normalizeSupportedRoutingProfiles([...current, profile], trade_mode);
+    if (next.length > 0) targetForm.setValue('supported_routing_profiles', next, { shouldDirty: true });
+  };
+
+  const transactionalNotice = transactionalReport.notice;
   useEffect(() => {
     if (!transactionalNotice) return;
-    const timeout = window.setTimeout(() => setTransactionalNotice(null), 5000);
+    const timeout = window.setTimeout(() => setTransactionalReport({}), 5000);
     return () => window.clearTimeout(timeout);
   }, [transactionalNotice]);
-
-  useEffect(() => {
-    let active = true;
-    const load = async () => {
-      setLiquidityLoading(true);
-      setLoadingAccounts(true);
-      const [accountsResult, lndResult, dexResult] = await Promise.allSettled([fetchTradingAccounts(), fetchLNDWalletStatus(), fetchDexPendingLiquidity()]);
-      if (!active) return;
-
-      if (accountsResult.status === 'fulfilled') {
-        const nextAccounts = accountsResult.value;
-        // Fetch balances for all active CEX accounts. The exchange selector is
-        // separately restricted by the authoritative capability policy above.
-        const nextCexAccounts = nextAccounts.filter(account => account.category === 'CEX' && account.is_active && account.api_keys.some(key => key.is_active));
-        setAccounts(nextAccounts);
-        const snapshots = await Promise.all(nextCexAccounts.map(async account => {
-          const [balances, hedges] = await Promise.allSettled([fetchCexBalances(account.id), fetchCexHedgePositions(account.id)]);
-          if (balances.status !== 'fulfilled' && hedges.status !== 'fulfilled') {
-            const reason = balances.status === 'rejected' ? balances.reason : hedges.status === 'rejected' ? hedges.reason : null;
-            return { accountID: account.id, provider: account.provider, spotAssets: [], activeHedges: [], error: reason instanceof Error ? reason.message : 'Source unavailable' };
-          }
-          const activeHedges = hedges.status === 'fulfilled' ? hedges.value.active : [];
-          const response = balances.status === 'fulfilled' ? balances.value : null;
-          return {
-            accountID: account.id,
-            provider: account.provider,
-            spotAssets: response?.assets ?? [response?.bitcoin, ...(response?.fiat ?? [])].filter((balance): balance is CexAssetBalance => Boolean(balance)),
-            activeHedges,
-            error: balances.status === 'rejected' || hedges.status === 'rejected' ? 'Partial source unavailable' : undefined,
-          };
-        }));
-        if (!active) return;
-        setCexLiquidity(previous => snapshots.map(snapshot => {
-          if (!snapshot.error) return snapshot;
-          const prior = previous.find(item => item.accountID === snapshot.accountID);
-          return prior ? { ...prior, error: snapshot.error } : snapshot;
-        }));
-        setCexLiquidityError(null);
-        setLoadError(null);
-        setSelectedCexInventoryAccountID(current => {
-          if (current != null && snapshots.some(source => source.accountID === current)) return current;
-          return snapshots[0]?.accountID ?? null;
-        });
-      } else {
-        const message = accountsResult.reason instanceof Error ? accountsResult.reason.message : 'Could not load CEX connections.';
-        setCexLiquidityError(message);
-        setLoadError(message);
-      }
-
-      if (lndResult.status === 'fulfilled') {
-        setLndWallet(lndResult.value);
-        setLndLiquidityError(null);
-      } else {
-        setLndLiquidityError(lndResult.reason instanceof Error ? lndResult.reason.message : 'Could not load LND liquidity.');
-      }
-      if (dexResult.status === 'fulfilled') {
-        setDexPendingLiquidity(dexResult.value);
-        setDexLiquidityError(null);
-      } else {
-        setDexLiquidityError(dexResult.reason instanceof Error ? dexResult.reason.message : 'Could not load DEX liquidity.');
-      }
-      setLiquidityLoading(false);
-      setLoadingAccounts(false);
-    };
-    void load();
-    const interval = window.setInterval(() => { void load(); }, 60_000);
-    return () => { active = false; window.clearInterval(interval); };
-  }, []);
-
-  // (Re)load the BTC deposit addresses whenever a drain to an exchange needs
-  // them. The list, its loading state and the picked destination are derived.
-  useEffect(() => {
-    if (!needsDepositAddresses) return;
-    let active = true;
-    const exchangeID = selectedExchangeID;
-    void fetchCexDepositAddresses(Number(exchangeID))
-      .then(addresses => {
-        if (!active) return;
-        setDepositFetch({ exchangeID, addresses: addresses.filter(address => address.asset.trim().toUpperCase() === 'BTC') });
-      })
-      .catch(error => {
-        if (!active) return;
-        setLoadError(error instanceof Error ? error.message : 'Could not load the CEX BTC deposit address.');
-        setDepositFetch({ exchangeID, addresses: [] });
-      });
-    return () => { active = false; };
-  }, [needsDepositAddresses, selectedExchangeID]);
 
   const selectAction = (next: PoolAction) => {
     setAction(next);
@@ -992,111 +902,53 @@ export function LiquidityWorkspace() {
     setFeedback('A dedicated wallet-transfer API is not connected yet. No transfer was sent.');
   };
 
-  const saveLspChannel = async () => {
-    setSavingLsp(true);
-    setLspError(null);
-    setLspNotice(null);
-    try {
-      const saved = await updateLSPChannel(lspConfig);
-      setLspConfig(saved);
-      setLspStatus(await fetchLSPChannelStatus());
-      setLspNotice('LSP channel monitoring configuration saved.');
-    } catch (error) {
-      setLspError(error instanceof Error ? error.message : 'Failed to save the LSP channel.');
-    } finally {
-      setSavingLsp(false);
-    }
-  };
+  const saveLspChannel = (config: LSPChannelConfig, notice: string) => perform(saveLsp, setLspReport, async () => {
+    const saved = await updateLSPChannel(config);
+    queryClient.setQueryData(LSP_CONFIG_KEY, saved);
+    lspForm.reset(saved, DROP_EDITS);
+    await queryClient.invalidateQueries({ queryKey: LSP_STATUS_KEY });
+    return notice;
+  });
 
   const selectLspCandidate = (channelPoint: string) => {
     const channel = channels.find(item => item.channel_point === channelPoint);
-    setLspConfig(previous => ({
-      ...previous,
-      channel_point: channel?.channel_point || '',
-      remote_pubkey: channel?.remote_pubkey || '',
-      provider_label: channel?.remote_alias || previous.provider_label,
-      enabled: Boolean(channel),
-    }));
+    lspForm.setValue('channel_point', channel?.channel_point || '', { shouldDirty: true });
+    lspForm.setValue('remote_pubkey', channel?.remote_pubkey || '', { shouldDirty: true });
+    lspForm.setValue('provider_label', channel?.remote_alias || lspConfig.provider_label, { shouldDirty: true });
+    lspForm.setValue('enabled', Boolean(channel), { shouldDirty: true });
   };
 
-  const clearLspChannel = async () => {
-    setSavingLsp(true);
-    setLspError(null);
-    setLspNotice(null);
-    try {
-      const saved = await updateLSPChannel({ ...emptyLSPConfig });
-      setLspConfig(saved);
-      setLspStatus(await fetchLSPChannelStatus());
-      setLspNotice('LSP channel registration cleared.');
-    } catch (error) {
-      setLspError(error instanceof Error ? error.message : 'Failed to clear the LSP channel.');
-    } finally {
-      setSavingLsp(false);
-    }
+  // Magma errors share the line below the registration form with the LSP errors.
+  const reportMagma = ({ error, notice }: Report) => {
+    setLspReport(current => ({ notice: current?.notice, error }));
+    setMagmaNotice(notice ?? null);
   };
 
-  const createMagmaOrder = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const inboundSats = Number(magmaForm.inboundSats);
-    const expiryBlocks = Number(magmaForm.expiryBlocks);
-    if (!Number.isFinite(inboundSats) || inboundSats <= 0) {
-      setMagmaNotice(null);
-      setLspError('Enter a positive inbound capacity in sats.');
-      return;
-    }
-    if (!Number.isFinite(expiryBlocks) || expiryBlocks <= 0) {
-      setMagmaNotice(null);
-      setLspError('Enter a positive channel expiry in blocks.');
-      return;
-    }
+  const createMagmaOrder = magmaForm.handleSubmit(order => {
     if (!magmaChainReady) {
-      setMagmaNotice(null);
-      setLspError('LND must finish syncing to chain before creating a Magma order.');
+      reportMagma({ error: 'LND must finish syncing to chain before creating a Magma order.' });
       return;
     }
     if (!magmaWalletReady) {
-      setMagmaNotice(null);
-      setLspError(`LND Lightning outbound is too low to pay a Magma invoice (outbound ${formatSats(magmaOutboundSat)}, confirmed wallet ${formatSats(magmaConfirmedSat)}).`);
+      reportMagma({ error: `LND Lightning outbound is too low to pay a Magma invoice (outbound ${formatSats(magmaOutboundSat)}, confirmed wallet ${formatSats(magmaConfirmedSat)}).` });
       return;
     }
-    setCreatingMagmaOrder(true);
-    setLspError(null);
-    setMagmaNotice(null);
-    try {
-      const order = await createMagmaLSPOrder({
-        pool: magmaForm.pool,
-        lsp_balance_sat: inboundSats,
-        announce_channel: !magmaForm.privateChannel,
-        channel_expiry_blocks: expiryBlocks,
-      });
-      setMagmaOrder(order);
-      setMagmaNotice('Magma order created. Pay the invoice from LND or copy it for manual payment.');
-    } catch (error) {
-      setLspError(error instanceof Error ? error.message : 'Could not create the Magma order.');
-    } finally {
-      setCreatingMagmaOrder(false);
-    }
-  };
+    perform(createOrder, reportMagma, async () => {
+      setCreatedMagmaOrder(await createMagmaLSPOrder(order));
+      return 'Magma order created. Pay the invoice from LND or copy it for manual payment.';
+    });
+  }, errors => reportMagma({ error: firstError(errors) }));
 
-  const payMagmaOrderFromLnd = async () => {
+  const payMagmaOrderFromLnd = () => {
     if (!magmaOrder) return;
     if (!magmaWalletReady || magmaOutboundSat < (magmaOrder.order_total_sat || 0)) {
-      setMagmaNotice(null);
-      setLspError(`LND Lightning outbound is too low to pay this Magma invoice (outbound ${formatSats(magmaOutboundSat)}, invoice ${formatSats(magmaOrder.order_total_sat || 0)}).`);
+      reportMagma({ error: `LND Lightning outbound is too low to pay this Magma invoice (outbound ${formatSats(magmaOutboundSat)}, invoice ${formatSats(magmaOrder.order_total_sat || 0)}).` });
       return;
     }
-    setPayingMagmaOrder(true);
-    setLspError(null);
-    setMagmaNotice(null);
-    try {
-      const order = await payMagmaLSPOrder(magmaOrder.id);
-      setMagmaOrder(order);
-      setMagmaNotice('Invoice payment submitted from LND. Waiting for Magma to open the channel.');
-    } catch (error) {
-      setLspError(error instanceof Error ? error.message : 'Could not pay the Magma invoice from LND.');
-    } finally {
-      setPayingMagmaOrder(false);
-    }
+    perform(payOrder, reportMagma, async () => {
+      queryClient.setQueryData(magmaOrderKey, await payMagmaLSPOrder(magmaOrder.id));
+      return 'Invoice payment submitted from LND. Waiting for Magma to open the channel.';
+    });
   };
 
   const copyMagmaInvoice = async () => {
@@ -1105,98 +957,73 @@ export function LiquidityWorkspace() {
       await navigator.clipboard.writeText(magmaOrder.bolt11_invoice);
       setMagmaNotice('Invoice copied to clipboard.');
     } catch {
-      setLspError('Could not copy the invoice to the clipboard.');
+      setLspReport({ error: 'Could not copy the invoice to the clipboard.' });
     }
   };
 
   const applyMagmaOffer = (offer: MagmaOffer) => {
     const maxExpiry = Number(magmaInfo?.info?.max_channel_expiry_blocks || 0);
-    setMagmaForm(current => {
-      const requested = Number(current.inboundSats);
-      const maxSize = Math.max(offer.max_size_sat, offer.min_size_sat);
-      const inbound = Math.min(Math.max(Number.isFinite(requested) && requested > 0 ? requested : offer.min_size_sat, offer.min_size_sat), maxSize);
-      const minExpiry = Math.max(offer.min_block_length || 1, 1);
-      const currentExpiry = Number(current.expiryBlocks);
-      let expiryBlocks = Number.isFinite(currentExpiry) && currentExpiry > 0 ? Math.max(currentExpiry, minExpiry) : minExpiry;
-      if (maxExpiry > 0) expiryBlocks = Math.min(expiryBlocks, maxExpiry);
-      return { ...current, inboundSats: String(inbound), expiryBlocks: String(expiryBlocks) };
-    });
-    setLspError(null);
-    setMagmaNotice(`Prefilled from offer ${shortAddress(offer.id)}: inbound clamped to ${formatSats(offer.min_size_sat)}–${formatSats(offer.max_size_sat)}, expiry at least ${offer.min_block_length} blocks. Magma matches orders automatically; the closer the conditions the likelier this seller is picked.`);
+    const { inboundSats, expiryBlocks: current } = getMagmaValues();
+    const requested = Number(inboundSats);
+    const maxSize = Math.max(offer.max_size_sat, offer.min_size_sat);
+    const inbound = Math.min(Math.max(isPositive(requested) ? requested : offer.min_size_sat, offer.min_size_sat), maxSize);
+    const minExpiry = Math.max(offer.min_block_length || 1, 1);
+    let expiryBlocks = isPositive(Number(current)) ? Math.max(Number(current), minExpiry) : minExpiry;
+    if (maxExpiry > 0) expiryBlocks = Math.min(expiryBlocks, maxExpiry);
+    setMagmaValue('inboundSats', String(inbound));
+    setMagmaValue('expiryBlocks', String(expiryBlocks));
+    reportMagma({ notice: `Prefilled from offer ${shortAddress(offer.id)}: inbound clamped to ${formatSats(offer.min_size_sat)}–${formatSats(offer.max_size_sat)}, expiry at least ${offer.min_block_length} blocks. Magma matches orders automatically; the closer the conditions the likelier this seller is picked.` });
   };
 
-  const submitOpenChannel = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const fundingSats = Number(channelForm.fundingSats);
-    const pushSats = Number(channelForm.pushSats || 0);
-    const feeRate = Number(channelForm.feeRate || 2);
-    if ((!selectedChannelPreset && !channelForm.nodePubkey.trim()) || !Number.isFinite(fundingSats) || fundingSats <= 0 || !Number.isFinite(pushSats) || pushSats < 0 || pushSats >= fundingSats || !Number.isFinite(feeRate) || feeRate <= 0) {
-      setChannelError('Enter a node pubkey or choose a public node, then provide valid funding, push, and fee amounts.');
-      return;
-    }
-    const hasExistingChannel = !!selectedChannelPreset && [
-      ...channels.map(channel => channel.remote_pubkey),
-      ...(lndWallet?.pending_channels ?? []).map(channel => channel.remote_pubkey),
-    ].some(pubkey => pubkey.toLowerCase() === selectedChannelPreset.node_pubkey.toLowerCase());
-    const peerLabel = selectedChannelPreset?.name ?? channelForm.nodePubkey.trim();
+  const submitOpenChannel = channelForm.handleSubmit(async ({ preset, nodePubkey, peerHost, fundingSats, pushSats, feeRate, private: isPrivate }) => {
+    const hasExistingChannel = !!preset && [...channels, ...pendingChannels]
+      .some(({ remote_pubkey }) => remote_pubkey.toLowerCase() === preset.node_pubkey.toLowerCase());
     const confirmation = [
-      `Open a channel with ${peerLabel}?`,
+      `Open a channel with ${preset?.name ?? nodePubkey}?`,
       `Local funding: ${formatSats(fundingSats)}`,
       `Push amount: ${formatSats(pushSats)}`,
-      `Fee: ${feeRate} sat/vB · ${channelForm.private ? 'Private' : 'Public'} channel`,
+      `Fee: ${feeRate} sat/vB · ${isPrivate ? 'Private' : 'Public'} channel`,
       'The channel will remain pending until its funding transaction confirms.',
       hasExistingChannel ? 'An open or pending channel already exists for this peer.' : '',
     ].filter(Boolean).join('\n');
-    if (!window.confirm(confirmation)) return;
+    if (!await confirm(confirmation)) return;
 
-    setOpeningChannel(true);
-    setChannelError(null);
-    setChannelNotice(null);
-    try {
+    perform(openChannel, setChannelReport, async () => {
       const result = await openLNDChannel({
-        preset_id: selectedChannelPreset?.id,
-        node_pubkey: selectedChannelPreset ? undefined : channelForm.nodePubkey.trim(),
-        peer_host: selectedChannelPreset ? undefined : channelForm.peerHost.trim() || undefined,
+        preset_id: preset?.id,
+        node_pubkey: preset ? undefined : nodePubkey,
+        peer_host: preset ? undefined : peerHost || undefined,
         local_funding_amount_sat: fundingSats,
         push_sat: pushSats,
         sat_per_vbyte: feeRate,
-        private: channelForm.private,
+        private: isPrivate,
         allow_additional_channel: hasExistingChannel,
       });
-      setChannelForm({ nodePubkey: '', peerHost: '', fundingSats: '', pushSats: '', feeRate: '2', private: false });
-      setSelectedChannelPresetID('');
+      channelForm.reset();
       await refreshLndWallet();
-      setChannelNotice(`Channel opening submitted and is pending confirmation. Funding transaction: ${result.funding_txid || 'pending'}.`);
-    } catch (error) {
-      setChannelError(error instanceof Error ? error.message : 'Failed to open the channel.');
-    } finally {
-      setOpeningChannel(false);
-    }
-  };
+      return `Channel opening submitted and is pending confirmation. Funding transaction: ${result.funding_txid || 'pending'}.`;
+    });
+  }, errors => setChannelReport({ error: firstError(errors) }));
 
   const submitCloseChannel = async (channelPoint: string, force: boolean) => {
     const message = force ? 'Force-close this channel? This can be slower and more expensive.' : 'Cooperatively close this channel?';
-    if (!window.confirm(message)) return;
+    if (!await confirm(message)) return;
 
-    setClosingChannelPoint(channelPoint);
-    setChannelError(null);
-    setChannelNotice(null);
-    try {
+    perform(closeChannel, setChannelReport, async () => {
       const result = await closeLNDChannel({ channel_point: channelPoint, force, sat_per_vbyte: 2 });
       await refreshLndWallet();
-      setChannelNotice(`Channel close submitted. Closing transaction: ${result.closing_txid || 'pending'}.`);
-    } catch (error) {
-      setChannelError(error instanceof Error ? error.message : 'Failed to close the channel.');
-    } finally {
-      setClosingChannelPoint(null);
-    }
+      return `Channel close submitted. Closing transaction: ${result.closing_txid || 'pending'}.`;
+    }, channelPoint);
   };
 
+  const lspPaneError = lspError || channelReport.error;
+  const lspPaneMessage = lspPaneError || lspReport?.notice || channelReport.notice;
   // While the target form is open, the cards shrink to a row of tiles so the form fits without scrolling.
   const boardCondensed = expandedCard == null && !transactionalLoading && (transactionalEditing || !transactionalSettings);
 
   return (
     <div className={`liquidity-workspace${expandedCard ? ' has-expanded-card' : ''}`}>
+      {confirmDialog}
       <section aria-label="Liquidity allocation" className="liquidity-overview">
         <div className={`lw-board${expandedCard ? ' has-expanded' : boardCondensed ? ' is-condensed' : ''}`} role="list" aria-label="Liquidity state">
           <LiquidityCard
@@ -1214,7 +1041,7 @@ export function LiquidityWorkspace() {
           >
             {cexInventoryExpanded && <div id="cex-inventory-details" className="liquidity-cex-inventory lw-card__body" aria-label="CEX inventory details">
               {cexLiquidity.length > 0 && selectedCexInventory
-                ? <section className="liquidity-cex-inventory__exchange">
+                ? <Tabs.Root className="liquidity-cex-inventory__exchange" value={cexInventoryPane} onValueChange={setCexInventoryPane}>
                   <div className="liquidity-cex-inventory__exchange-header">
                     <label>
                       <span>Exchange</span>
@@ -1227,24 +1054,11 @@ export function LiquidityWorkspace() {
                     </label>
                     <span>{selectedCexInventory.error ? selectedCexInventory.error : 'Connected'}</span>
                   </div>
-                  <div className="liquidity-cex-inventory__tabs" role="tablist" aria-label="CEX inventory sections">
-                    {CEX_INVENTORY_PANES.map(pane => (
-                      <button
-                        key={pane.id}
-                        type="button"
-                        role="tab"
-                        id={`cex-inventory-tab-${pane.id}`}
-                        aria-controls={`cex-inventory-panel-${pane.id}`}
-                        aria-selected={cexInventoryPane === pane.id}
-                        className={cexInventoryPane === pane.id ? 'is-selected' : ''}
-                        onClick={() => setCexInventoryPane(pane.id)}
-                      >
-                        {pane.label}
-                      </button>
-                    ))}
-                  </div>
-                  {cexInventoryPane === 'balances'
-                    ? (() => {
+                  <Tabs.List className="liquidity-cex-inventory__tabs" aria-label="CEX inventory sections">
+                    {CEX_INVENTORY_PANES.map(pane => <Tabs.Trigger key={pane.id} value={pane.id}>{pane.label}</Tabs.Trigger>)}
+                  </Tabs.List>
+                  <Tabs.Content value="balances">
+                    {(() => {
                       const selectedPolicy = cexPolicies.find(item =>
                         item.account_id === selectedCexInventory.accountID ||
                         item.exchange.trim().toLowerCase() === selectedCexInventory.provider.trim().toLowerCase(),
@@ -1252,7 +1066,7 @@ export function LiquidityWorkspace() {
                       const activeInstrument = selectedPolicy?.active_hedge_instrument;
                       const isDefaultInstrument = !selectedPolicy?.policy?.hedge_instrument || selectedPolicy.policy.hedge_instrument === selectedPolicy.default_hedge_instrument;
                       return (
-                        <div id="cex-inventory-panel-balances" role="tabpanel" aria-labelledby="cex-inventory-tab-balances">
+                        <>
                           <div className="liquidity-cex-inventory__location"><div className="liquidity-cex-inventory__location-title"><span>Spot</span><small>{selectedCexInventory.spotAssets.length} asset{selectedCexInventory.spotAssets.length === 1 ? '' : 's'}</small></div>{selectedCexInventory.spotAssets.length > 0 ? <div className="liquidity-cex-inventory__assets">{selectedCexInventory.spotAssets.map(balance => <div key={`${balance.asset}-${balance.total}`}><span>{balance.asset}</span><span className="mono-nums">{formatAssetAmount(balance.available)} available</span><span className="mono-nums text-muted">{formatAssetAmount(balance.total)} total</span></div>)}</div> : <p>No spot balances returned.</p>}</div>
                           <div className="liquidity-cex-inventory__location">
                             <div className="liquidity-cex-inventory__location-title">
@@ -1261,13 +1075,14 @@ export function LiquidityWorkspace() {
                             </div>
                             {selectedCexInventory.activeHedges.length > 0 ? <div className="liquidity-cex-inventory__assets">{selectedCexInventory.activeHedges.map((hedge, index) => <div key={`${hedge.transaction_id ?? index}-${hedge.instrument ?? hedge.venue ?? 'hedge'}`}><span>{hedge.instrument || hedge.venue || 'BTC perpetual'}</span><span>{hedge.direction || 'Hedge'}</span><span className="mono-nums text-muted">{formatBTC(Math.abs(hedge.size_btc ?? 0))}</span></div>)}</div> : <p>No active futures positions.</p>}
                           </div>
-                        </div>
+                        </>
                       );
-                    })()
-                    : <div id={`cex-inventory-panel-${cexInventoryPane}`} role="tabpanel" aria-labelledby={`cex-inventory-tab-${cexInventoryPane}`}>
-                      <CexInventoryComingSoon detail={CEX_INVENTORY_PANES.find(pane => pane.id === cexInventoryPane)?.soon ?? ''} />
-                    </div>}
-                </section>
+                    })()}
+                  </Tabs.Content>
+                  {CEX_INVENTORY_PANES.filter(pane => pane.soon).map(pane => (
+                    <Tabs.Content key={pane.id} value={pane.id}><CexInventoryComingSoon detail={pane.soon} /></Tabs.Content>
+                  ))}
+                </Tabs.Root>
                 : <p className="liquidity-cex-inventory__empty">No connected CEX.</p>}
             </div>}
           </LiquidityCard>
@@ -1441,7 +1256,7 @@ export function LiquidityWorkspace() {
                         </>
                       )}
 
-                      {loadError && <p className="hub-move__alert" role="alert">{loadError}</p>}
+                      {loadError && <p className="hub-move__alert" role="alert">{errorMessage(loadError)}</p>}
                       {feedback && <p className="hub-move__notice" role="status">{feedback}</p>}
                     </form>
                   )}
@@ -1463,21 +1278,21 @@ export function LiquidityWorkspace() {
             expand={{ expanded: lightningInventoryExpanded, onToggle: () => toggleCard('lightning'), label: 'Lightning liquidity', controls: 'lightning-inventory-details' }}
             compact={boardCondensed || (expandedCard != null && !lightningInventoryExpanded)}
           >
-            {lightningInventoryExpanded && <div id="lightning-inventory-details" className="lightning-workspace lw-card__body" aria-label="Lightning channel workspace">
-              <div className="lightning-workspace__chooser" role="tablist" aria-label="Lightning liquidity path">
-                <button type="button" role="tab" id="lightning-path-own" aria-controls="lightning-pane-own" aria-selected={lightningPath === 'own_channels'} className={lightningPath === 'own_channels' ? 'is-selected' : ''} onClick={() => setLightningPath('own_channels')}>
+            {lightningInventoryExpanded && <Tabs.Root id="lightning-inventory-details" className="lightning-workspace lw-card__body" aria-label="Lightning channel workspace" value={lightningPath} onValueChange={path => setLightningPath(path as TransactionalLiquiditySource)}>
+              <Tabs.List className="lightning-workspace__chooser" aria-label="Lightning liquidity path">
+                <Tabs.Trigger value="own_channels">
                   <strong>Own liquidity</strong>
                   <span>Open channels funded from your LND on-chain wallet.</span>
                   {lightningRoutingSource === 'own_channels' && <em>Used for routing</em>}
-                </button>
-                <button type="button" role="tab" id="lightning-path-lsp" aria-controls="lightning-pane-lsp" aria-selected={lightningPath === 'lsp_channel'} className={lightningPath === 'lsp_channel' ? 'is-selected' : ''} onClick={() => setLightningPath('lsp_channel')}>
+                </Tabs.Trigger>
+                <Tabs.Trigger value="lsp_channel">
                   <strong>LSP channel</strong>
                   <span>Buy inbound capacity from Amboss Magma or register an existing LSP channel.</span>
                   {lightningRoutingSource === 'lsp_channel' && <em>Used for routing</em>}
-                </button>
-              </div>
+                </Tabs.Trigger>
+              </Tabs.List>
 
-              {lightningPath === 'own_channels' && <div id="lightning-pane-own" role="tabpanel" aria-labelledby="lightning-path-own" className="lightning-workspace__pane">
+              {lightningPath === 'own_channels' && <Tabs.Content value="own_channels" className="lightning-workspace__pane">
                 <div className="lightning-workspace__toolbar">
                   <div>
                     <h4>Own Lightning channels</h4>
@@ -1485,7 +1300,7 @@ export function LiquidityWorkspace() {
                   </div>
                   {lightningRoutingSource === 'own_channels'
                     ? null
-                    : <button type="button" disabled={savingLightningRoute} onClick={() => void persistLightningRoutingSource('own_channels')}>{savingLightningRoute ? 'Saving…' : 'Use own channels for routing'}</button>}
+                    : <button type="button" disabled={saveRoute.busy} onClick={() => persistLightningRoutingSource('own_channels')}>{saveRoute.busy ? 'Saving…' : 'Use own channels for routing'}</button>}
                 </div>
                 {ownLiquidityChannels.length > 0 && <LightningSplit outboundSat={ownOutboundSats} inboundSat={ownInboundSats} />}
                 {ownLiquidityChannels.length > 0
@@ -1493,7 +1308,7 @@ export function LiquidityWorkspace() {
                     <LightningChannelRow
                       key={channel.channel_point}
                       channel={channel}
-                      closing={closingChannelPoint === channel.channel_point}
+                      closing={closeChannel.busyKey === channel.channel_point}
                       onClose={() => void submitCloseChannel(channel.channel_point, false)}
                       onForceClose={() => void submitCloseChannel(channel.channel_point, true)}
                     />
@@ -1521,23 +1336,23 @@ export function LiquidityWorkspace() {
                     </button>
                   </div>
                   {openChannelFormExpanded && <div id="open-channel-form-details" className="lightning-open-form__details">
-                    <label><span>Public node (optional)</span><select value={selectedChannelPresetID} onChange={event => setSelectedChannelPresetID(event.target.value)}><option value="">Manual connection details</option>{channelPresets.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}</select></label>
+                    <label><span>Public node (optional)</span><select {...channelForm.register('presetID')}><option value="">Manual connection details</option>{channelPresets.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}</select></label>
                     {selectedChannelPreset && <div className="lightning-open-form__preset"><div><span>{selectedChannelPreset.name}</span> · {selectedChannelPreset.peer_host}</div><div>Minimum funding: {formatSats(selectedChannelPreset.min_funding_amount_sat)}</div>{selectedChannelPreset.warning && <div className="text-peach">{selectedChannelPreset.warning}</div>}<a href={selectedChannelPreset.source_url} target="_blank" rel="noreferrer">Source · verified {selectedChannelPreset.verified_at}</a></div>}
-                    <label><span>Node pubkey</span><input disabled={!!selectedChannelPreset} value={channelForm.nodePubkey} onChange={event => setChannelForm(current => ({ ...current, nodePubkey: event.target.value }))} placeholder="Remote node public key" /></label>
-                    <label><span>Peer host (optional)</span><input disabled={!!selectedChannelPreset} value={channelForm.peerHost} onChange={event => setChannelForm(current => ({ ...current, peerHost: event.target.value }))} placeholder="node.example:9735" /></label>
-                    <label><span>Local funding (sats)</span><input type="number" min="1" step="1" value={channelForm.fundingSats} onChange={event => setChannelForm(current => ({ ...current, fundingSats: event.target.value }))} placeholder="1000000" /></label>
+                    <label><span>Node pubkey</span><input disabled={!!selectedChannelPreset} {...channelForm.register('nodePubkey')} placeholder="Remote node public key" /></label>
+                    <label><span>Peer host (optional)</span><input disabled={!!selectedChannelPreset} {...channelForm.register('peerHost')} placeholder="node.example:9735" /></label>
+                    <label><span>Local funding (sats)</span><input type="number" min="1" step="1" {...channelForm.register('fundingSats')} placeholder="1000000" /></label>
                     <div className="lightning-open-form__pair">
-                      <label><span>Push sats</span><input type="number" min="0" step="1" value={channelForm.pushSats} onChange={event => setChannelForm(current => ({ ...current, pushSats: event.target.value }))} placeholder="0" /></label>
-                      <label><span>Fee (sat/vB)</span><input type="number" min="1" step="1" value={channelForm.feeRate} onChange={event => setChannelForm(current => ({ ...current, feeRate: event.target.value }))} /></label>
+                      <label><span>Push sats</span><input type="number" min="0" step="1" {...channelForm.register('pushSats')} placeholder="0" /></label>
+                      <label><span>Fee (sat/vB)</span><input type="number" min="1" step="1" {...channelForm.register('feeRate')} /></label>
                     </div>
-                    <label className="lightning-open-form__check"><input type="checkbox" checked={channelForm.private} onChange={event => setChannelForm(current => ({ ...current, private: event.target.checked }))} /> Private channel</label>
-                    <div className="lightning-open-form__submit"><button type="submit" disabled={openingChannel}>{openingChannel ? 'Opening channel…' : 'Open channel'}</button><span>A confirmation is required before LND receives the request.</span></div>
+                    <label className="lightning-open-form__check"><input type="checkbox" {...channelForm.register('private')} /> Private channel</label>
+                    <div className="lightning-open-form__submit"><button type="submit" disabled={openChannel.busy}>{openChannel.busy ? 'Opening channel…' : 'Open channel'}</button><span>A confirmation is required before LND receives the request.</span></div>
                   </div>}
                 </form>
-                {(channelError || channelNotice) && <p className={channelError ? 'lightning-workspace__alert' : 'lightning-workspace__notice'} role={channelError ? 'alert' : 'status'}>{channelError || channelNotice}</p>}
-              </div>}
+                {(channelReport.error || channelReport.notice) && <p className={channelReport.error ? 'lightning-workspace__alert' : 'lightning-workspace__notice'} role={channelReport.error ? 'alert' : 'status'}>{channelReport.error || channelReport.notice}</p>}
+              </Tabs.Content>}
 
-              {lightningPath === 'lsp_channel' && <div id="lightning-pane-lsp" role="tabpanel" aria-labelledby="lightning-path-lsp" className="lightning-workspace__pane">
+              {lightningPath === 'lsp_channel' && <Tabs.Content value="lsp_channel" className="lightning-workspace__pane">
                 <section className="lightning-lsp-form" aria-labelledby="magma-lsp-heading">
                   <div className="lightning-workspace__toolbar">
                     <div>
@@ -1546,7 +1361,7 @@ export function LiquidityWorkspace() {
                     </div>
                   </div>
                   {magmaInfoLoading && <p className="text-muted lw-text-xs">Loading Magma quote info…</p>}
-                  {magmaInfoError && <p className="lightning-workspace__alert" role="alert">{magmaInfoError}</p>}
+                  {magmaInfoQuery.error && <p className="lightning-workspace__alert" role="alert">{errorMessage(magmaInfoQuery.error)}</p>}
                   {!magmaChainReady && !magmaInfoLoading && (
                     <p className="lightning-workspace__alert" role="alert">
                       LND is still syncing to chain{magmaBlockHeight ? ` (block ${magmaBlockHeight.toLocaleString()})` : ''}. Magma orders stay disabled until sync completes so invoices can be paid and new channels are recognized.
@@ -1566,24 +1381,24 @@ export function LiquidityWorkspace() {
                       Chain {magmaChainReady ? 'synced' : 'syncing'}
                     </p>
                   )}
-                  <form onSubmit={event => { event.preventDefault(); void createMagmaOrder(event); }}>
+                  <form onSubmit={event => void createMagmaOrder(event)}>
                     <div className="lightning-lsp-form__fees">
                       <label><span>Seller pool</span>
-                        <select aria-label="Magma seller pool" value={magmaForm.pool} onChange={event => setMagmaForm(current => ({ ...current, pool: event.target.value }))}>
+                        <select aria-label="Magma seller pool" {...magmaForm.register('pool')}>
                           <option value="recommended">Recommended</option>
                           <option value="cheapest">Cheapest</option>
                         </select>
                       </label>
                       <label><span>Inbound capacity (sats)</span>
-                        <input type="number" min="1" aria-label="Inbound capacity (sats)" value={magmaForm.inboundSats} onChange={event => setMagmaForm(current => ({ ...current, inboundSats: event.target.value }))} />
+                        <input type="number" min="1" aria-label="Inbound capacity (sats)" {...magmaForm.register('inboundSats')} />
                       </label>
                       <label><span>Channel expiry (blocks)</span>
-                        <input type="number" min="1" aria-label="Channel expiry (blocks)" value={magmaForm.expiryBlocks} onChange={event => setMagmaForm(current => ({ ...current, expiryBlocks: event.target.value }))} />
+                        <input type="number" min="1" aria-label="Channel expiry (blocks)" {...magmaForm.register('expiryBlocks')} />
                       </label>
                     </div>
-                    <label className="lightning-open-form__check"><input type="checkbox" checked={magmaForm.privateChannel} onChange={event => setMagmaForm(current => ({ ...current, privateChannel: event.target.checked }))} /> Private channel</label>
+                    <label className="lightning-open-form__check"><input type="checkbox" {...magmaForm.register('privateChannel')} /> Private channel</label>
                     <div className="lightning-lsp-form__actions">
-                      <button type="submit" disabled={creatingMagmaOrder || magmaInfoLoading || !magmaCanCreate}>{creatingMagmaOrder ? 'Creating order…' : 'Create Magma order'}</button>
+                      <button type="submit" disabled={createOrder.busy || magmaInfoLoading || !magmaCanCreate}>{createOrder.busy ? 'Creating order…' : 'Create Magma order'}</button>
                     </div>
                   </form>
                   <div className="lightning-workspace__toolbar">
@@ -1591,10 +1406,10 @@ export function LiquidityWorkspace() {
                       <h4>Marketplace offers</h4>
                       <p>Live sell offers from the Magma book. Pick one to prefill the order form within that seller&apos;s conditions.</p>
                     </div>
-                    <button type="button" disabled={magmaOffersLoading} onClick={() => setMagmaOffersReload(count => count + 1)}>{magmaOffersLoading ? 'Refreshing…' : 'Refresh offers'}</button>
+                    <button type="button" disabled={magmaOffersLoading} onClick={() => void magmaOffersQuery.refetch()}>{magmaOffersLoading ? 'Refreshing…' : 'Refresh offers'}</button>
                   </div>
-                  {magmaOffersError && <p className="lightning-workspace__alert" role="alert">{magmaOffersError}</p>}
-                  {!magmaOffersLoading && !magmaOffersError && magmaOffers.length === 0 && (
+                  {magmaOffersQuery.error && !magmaOffersLoading && <p className="lightning-workspace__alert" role="alert">{errorMessage(magmaOffersQuery.error)}</p>}
+                  {!magmaOffersLoading && !magmaOffersQuery.error && magmaOffers.length === 0 && (
                     <p className="text-muted lw-text-xs">No enabled sell offers on the Magma book right now.</p>
                   )}
                   {magmaOffers.length > 0 && (
@@ -1639,9 +1454,9 @@ export function LiquidityWorkspace() {
                         <div><dt>Inbound</dt><dd>{formatSats(magmaOrder.lsp_balance_sat)}</dd></div>
                         {magmaOrder.funding_outpoint && <div><dt>Funding outpoint</dt><dd><code>{magmaOrder.funding_outpoint}</code></dd></div>}
                       </dl>
-                      {magmaOrder.bolt11_invoice && !['COMPLETED', 'FAILED'].includes(magmaOrder.order_state) && (
+                      {magmaOrder.bolt11_invoice && !MAGMA_FINAL_STATES.includes(magmaOrder.order_state) && (
                         <div className="lightning-lsp-form__actions">
-                          <button type="button" disabled={payingMagmaOrder || !magmaWalletReady || magmaOutboundSat < (magmaOrder.order_total_sat || 0) || ['HOLD', 'PAID'].includes(magmaOrder.payment_state)} onClick={() => void payMagmaOrderFromLnd()}>{payingMagmaOrder ? 'Paying…' : 'Pay from LND'}</button>
+                          <button type="button" disabled={payOrder.busy || !magmaWalletReady || magmaOutboundSat < (magmaOrder.order_total_sat || 0) || ['HOLD', 'PAID'].includes(magmaOrder.payment_state)} onClick={payMagmaOrderFromLnd}>{payOrder.busy ? 'Paying…' : 'Pay from LND'}</button>
                           <button type="button" onClick={() => void copyMagmaInvoice()}>Copy invoice</button>
                         </div>
                       )}
@@ -1657,7 +1472,7 @@ export function LiquidityWorkspace() {
                   </div>
                   {lightningRoutingSource === 'lsp_channel'
                     ? null
-                    : <button type="button" disabled={savingLightningRoute || !lspStatus?.configured} onClick={() => void persistLightningRoutingSource('lsp_channel')}>{savingLightningRoute ? 'Saving…' : 'Use LSP channel for routing'}</button>}
+                    : <button type="button" disabled={saveRoute.busy || !lspStatus?.configured} onClick={() => persistLightningRoutingSource('lsp_channel')}>{saveRoute.busy ? 'Saving…' : 'Use LSP channel for routing'}</button>}
                 </div>
                 {lspStatus?.lsp_healthy && <div className="lightning-lsp-status is-healthy">LSP channel active</div>}
                 {lspStatus?.configured && lspStatus.enabled && !lspStatus.lsp_healthy && lspStatus.reason && (
@@ -1678,27 +1493,27 @@ export function LiquidityWorkspace() {
                     <div><dt>Usable inbound</dt><dd>{formatSats(lspStatus?.usable_inbound_sat ?? lspLiquidityChannel.remote_balance_sat)}</dd></div>
                   </dl>
                 </article>}
-                <form className="lightning-lsp-form" onSubmit={event => { event.preventDefault(); void saveLspChannel(); }}>
+                <form className="lightning-lsp-form" onSubmit={event => void lspForm.handleSubmit(config => saveLspChannel(config, 'LSP channel monitoring configuration saved.'))(event)}>
                   <h5>Register or update</h5>
                   <label><span>LND channel</span><select aria-label="LND channel" value={lspConfig.channel_point} onChange={event => selectLspCandidate(event.target.value)}>
                     <option value="">Choose a live LND channel…</option>
                     {channels.map(channel => <option key={channel.channel_point} value={channel.channel_point}>{channel.remote_alias || shortAddress(channel.remote_pubkey)} · {formatSats(channel.capacity_sat)} · {channel.active ? 'active' : 'inactive'}</option>)}
                   </select></label>
                   <div className="lightning-lsp-form__fees">
-                    <label><span>Headroom (sats)</span><input type="number" min="0" aria-label="Headroom (sats)" value={lspConfig.headroom_sat} onChange={event => setLspConfig(previous => ({ ...previous, headroom_sat: Number(event.target.value) }))} /></label>
-                    <label><span>Maximum fee (sats)</span><input type="number" min="1" aria-label="Maximum fee (sats)" value={lspConfig.max_swap_fee_sat} onChange={event => setLspConfig(previous => ({ ...previous, max_swap_fee_sat: Number(event.target.value) }))} /></label>
-                    <label><span>Maximum fee (ppm)</span><input type="number" min="1" aria-label="Maximum fee (ppm)" value={lspConfig.max_swap_fee_ppm} onChange={event => setLspConfig(previous => ({ ...previous, max_swap_fee_ppm: Number(event.target.value) }))} /></label>
+                    <label><span>Headroom (sats)</span><input type="number" min="0" aria-label="Headroom (sats)" {...lspForm.register('headroom_sat', { setValueAs: Number })} /></label>
+                    <label><span>Maximum fee (sats)</span><input type="number" min="1" aria-label="Maximum fee (sats)" {...lspForm.register('max_swap_fee_sat', { setValueAs: Number })} /></label>
+                    <label><span>Maximum fee (ppm)</span><input type="number" min="1" aria-label="Maximum fee (ppm)" {...lspForm.register('max_swap_fee_ppm', { setValueAs: Number })} /></label>
                   </div>
                   {lspStatus?.configured && <div className="lightning-lsp-form__stats"><span>LSP outbound {formatSats(lspStatus.lsp_outbound_sat)}</span><span>LSP inbound {formatSats(lspStatus.lsp_inbound_sat)}</span></div>}
                   {incompleteSwaps.length > 0 && <p className="lightning-workspace__warn">{incompleteSwaps.length} incomplete or refund-pending submarine swap(s) require attention.</p>}
                   <div className="lightning-lsp-form__actions">
-                    <button type="submit" disabled={savingLsp || !lspConfig.channel_point}>{savingLsp ? 'Saving…' : 'Save LSP selection'}</button>
-                    {lspStatus?.configured && <button type="button" disabled={savingLsp} onClick={() => void clearLspChannel()}>Clear registration</button>}
+                    <button type="submit" disabled={saveLsp.busy || !lspConfig.channel_point}>{saveLsp.busy ? 'Saving…' : 'Save LSP selection'}</button>
+                    {lspStatus?.configured && <button type="button" disabled={saveLsp.busy} onClick={() => saveLspChannel(emptyLSPConfig, 'LSP channel registration cleared.')}>Clear registration</button>}
                   </div>
                 </form>
-                {(lspError || lspNotice || channelError || channelNotice) && <p className={lspError || channelError ? 'lightning-workspace__alert' : 'lightning-workspace__notice'} role={lspError || channelError ? 'alert' : 'status'}>{lspError || channelError || lspNotice || channelNotice}</p>}
-              </div>}
-            </div>}
+                {lspPaneMessage && <p className={lspPaneError ? 'lightning-workspace__alert' : 'lightning-workspace__notice'} role={lspPaneError ? 'alert' : 'status'}>{lspPaneMessage}</p>}
+              </Tabs.Content>}
+            </Tabs.Root>}
           </LiquidityCard>
 
           <LiquidityCard
@@ -1726,7 +1541,7 @@ export function LiquidityWorkspace() {
             </div>
             {transactionalLoading && <span className="lw-muted">Loading…</span>}
             {!transactionalLoading && transactionalSettings && !transactionalEditing && (
-              <button type="button" className="lt-button" onClick={() => { setTransactionalEditing(true); setTransactionalNotice(null); }}>Edit</button>
+              <button type="button" className="lt-button" onClick={() => { setTransactionalEditing(true); setTransactionalReport({}); }}>Edit</button>
             )}
           </div>
 
@@ -1752,50 +1567,49 @@ export function LiquidityWorkspace() {
             </dl>
           )}
 
-          {(!transactionalSettings || transactionalEditing || transactionalLoading) && <form onSubmit={saveTransactionalSettings} className="lt-form" noValidate>
+          {(!transactionalSettings || transactionalEditing || transactionalLoading) && <form onSubmit={event => void saveTransactionalSettings(event)} className="lt-form" noValidate>
             <div className="lt-form__grid">
               <div className="lt-field lt-field--amount">
                 <span className="lt-field__label">Amount</span>
                 <div className="lt-amount">
                   <SegmentedControl
                     label="Amount source"
-                    name="transactional-amount-source"
-                    value={transactionalForm.amount_source}
+                    field={targetForm.register('amount_source')}
+                    value={target.amount_source}
                     options={AMOUNT_SOURCE_OPTIONS}
-                    onChange={amountSource => setTransactionalForm(current => ({ ...current, amount_source: amountSource }))}
                   />
                   <div className="lt-amount__input">
                     <label className="contents">
-                      <span className="sr-only">Transactional liquidity ({transactionalForm.fiat_currency})</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={999999}
-                        step={50}
-                        inputMode="numeric"
-                        readOnly={transactionalForm.amount_source === 'capped_volume'}
-                        value={transactionalForm.amount_source === 'capped_volume' ? (maxFiatLimit != null && maxFiatLimit > 0 ? String(maxFiatLimit) : '') : transactionalForm.amount_fiat}
-                        onChange={event => setTransactionalForm(current => ({ ...current, amount_fiat: event.target.value.slice(0, 6) }))}
-                        placeholder={transactionalForm.amount_source === 'capped_volume' ? 'Not set' : '0'}
-                        className="mono-nums"
-                      />
+                      <span className="sr-only">Transactional liquidity ({target.fiat_currency})</span>
+                      {target.amount_source === 'capped_volume'
+                        ? <input key="capped" type="number" readOnly value={maxFiatLimit || ''} placeholder="Not set" className="mono-nums" />
+                        : <input
+                          key="custom"
+                          type="number"
+                          min={0}
+                          max={999999}
+                          step={50}
+                          inputMode="numeric"
+                          placeholder="0"
+                          className="mono-nums"
+                          {...targetForm.register('amount_fiat', { onChange: event => targetForm.setValue('amount_fiat', event.target.value.slice(0, 6), { shouldDirty: true }) })}
+                        />}
                     </label>
-                    <select aria-label="Preferred fiat" value={transactionalForm.fiat_currency} onChange={event => setTransactionalForm(current => ({ ...current, fiat_currency: event.target.value }))}>
+                    <select aria-label="Preferred fiat" {...targetForm.register('fiat_currency')}>
                       {FIAT_OPTIONS.map(currency => <option key={currency} value={currency}>{currency}</option>)}
                     </select>
                   </div>
                 </div>
-                {transactionalForm.amount_source === 'capped_volume' && <p className="lt-field__hint">Uses the Max Position Size (Fiat) from Settings.</p>}
+                {target.amount_source === 'capped_volume' && <p className="lt-field__hint">Uses the Max Position Size (Fiat) from Settings.</p>}
               </div>
 
               <div className="lt-field">
                 <span className="lt-field__label">Direction</span>
                 <SegmentedControl
                   label="Target direction"
-                  name="transactional-target-direction"
-                  value={transactionalForm.target_direction}
+                  field={targetForm.register('target_direction')}
+                  value={target.target_direction}
                   options={TARGET_DIRECTION_OPTIONS}
-                  onChange={direction => setTransactionalForm(current => ({ ...current, target_direction: direction }))}
                 />
               </div>
 
@@ -1803,19 +1617,13 @@ export function LiquidityWorkspace() {
                 <span className="lt-field__label">Mode</span>
                 <SegmentedControl
                   label="Trade mode"
-                  name="transactional-trade-mode"
-                  value={transactionalForm.trade_mode}
+                  field={targetForm.register('trade_mode', { onChange: followTradeMode })}
+                  value={target.trade_mode}
                   options={TRADE_MODE_OPTIONS}
-                  onChange={tradeMode => setTransactionalForm(current => ({
-                    ...current,
-                    trade_mode: tradeMode,
-                    coupled_hedge: tradeMode === 'hedgefull_single_collateral' ? current.coupled_hedge : false,
-                    supported_routing_profiles: normalizeSupportedRoutingProfiles(current.supported_routing_profiles, tradeMode),
-                  }))}
                 />
-                {transactionalForm.trade_mode === 'hedgefull_single_collateral' && (
+                {target.trade_mode === 'hedgefull_single_collateral' && (
                   <label className="lt-check">
-                    <input type="checkbox" checked={transactionalForm.coupled_hedge} onChange={event => setTransactionalForm(current => ({ ...current, coupled_hedge: event.target.checked }))} />
+                    <input type="checkbox" {...targetForm.register('coupled_hedge')} />
                     Coupled hedge
                   </label>
                 )}
@@ -1824,8 +1632,8 @@ export function LiquidityWorkspace() {
               <div className="lt-field">
                 <span className="lt-field__label">Routing</span>
                 <div className="lt-chips" role="group" aria-label="Supported routing profiles">
-                  {routingProfileOptions(transactionalForm.trade_mode).map(option => {
-                    const selected = transactionalForm.supported_routing_profiles.includes(option.value);
+                  {routingProfileOptions(target.trade_mode).map(option => {
+                    const selected = target.supported_routing_profiles.includes(option.value);
                     return (
                       <button
                         key={option.value}
@@ -1842,15 +1650,14 @@ export function LiquidityWorkspace() {
                 </div>
               </div>
 
-              {swapRoutingEnabled(transactionalForm.supported_routing_profiles) && (
+              {swapRoutingEnabled(target.supported_routing_profiles) && (
                 <div className="lt-field">
                   <span className="lt-field__label">Lightning</span>
                   <SegmentedControl
                     label="Lightning liquidity source"
-                    name="transactional-lightning-source"
-                    value={transactionalForm.lightning_liquidity_source}
+                    field={targetForm.register('lightning_liquidity_source')}
+                    value={target.lightning_liquidity_source}
                     options={LIGHTNING_SOURCE_OPTIONS}
-                    onChange={source => setTransactionalForm(current => ({ ...current, lightning_liquidity_source: source }))}
                   />
                 </div>
               )}
@@ -1859,8 +1666,8 @@ export function LiquidityWorkspace() {
             <div className="lt-form__footer">
               <span className="lt-form__meta">Miner fees: Economic</span>
               <div className="lt-form__actions">
-                {transactionalSettings && <button type="button" className="lt-button" onClick={cancelTransactionalEditing} disabled={transactionalSaving}>Cancel</button>}
-                <button type="submit" className="lt-button lt-button--primary" disabled={transactionalSaving || transactionalLoading}>{transactionalSaving ? 'Saving…' : 'Save'}</button>
+                {transactionalSettings && <button type="button" className="lt-button" onClick={cancelTransactionalEditing} disabled={saveTarget.busy}>Cancel</button>}
+                <button type="submit" className="lt-button lt-button--primary" disabled={saveTarget.busy || transactionalLoading}>{saveTarget.busy ? 'Saving…' : 'Save'}</button>
               </div>
             </div>
           </form>}

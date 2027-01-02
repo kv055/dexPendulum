@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -27,20 +26,10 @@ func (a lndBoltzRuntime) CreateSwapInvoice(ctx context.Context, amountSat int64)
 	if err != nil {
 		return swap.Invoice{}, err
 	}
-	if response == nil || strings.TrimSpace(response.PaymentRequest) == "" || strings.TrimSpace(response.RHash) == "" {
+	if response == nil || strings.TrimSpace(response.PaymentRequest) == "" || len(response.RHash) == 0 {
 		return swap.Invoice{}, fmt.Errorf("LND returned an incomplete swap invoice")
 	}
-	return swap.Invoice{PaymentRequest: response.PaymentRequest, PaymentHash: paymentHashHex(response.RHash)}, nil
-}
-
-// paymentHashHex converts LND REST's base64 r_hash to the hex form shown by
-// explorers and Boltz. Unparseable input is kept as-is (display only).
-func paymentHashHex(rHash string) string {
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rHash))
-	if err != nil || len(raw) != 32 {
-		return rHash
-	}
-	return hex.EncodeToString(raw)
+	return swap.Invoice{PaymentRequest: response.PaymentRequest, PaymentHash: hex.EncodeToString(response.RHash)}, nil
 }
 
 // SwapFeeRate is the live on-chain fee rate for swap lockups and refunds,
@@ -67,12 +56,5 @@ func (a lndBoltzRuntime) ConfirmedOnChainBTC(ctx context.Context) (float64, erro
 	if err != nil {
 		return 0, err
 	}
-	if balance == nil {
-		return 0, nil
-	}
-	sats, err := balance.SpendableConfirmedSat()
-	if err != nil {
-		return 0, fmt.Errorf("parse LND confirmed balance: %w", err)
-	}
-	return float64(sats) / 1e8, nil
+	return float64(lnd.SpendableConfirmedSat(balance)) / 1e8, nil
 }

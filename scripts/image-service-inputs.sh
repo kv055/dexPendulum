@@ -133,7 +133,7 @@ image_service_inputs_changed() {
       ;;
     unified-snapshot)
       repo_tree_paths_changed dexUnifiedApi "$from_sha" "$to_sha" \
-        Dockerfile.snapshot go.mod go.sum cmd/snapshot internal db bisq_grpc/go \
+        Dockerfile.snapshot go.mod go.sum cmd/snapshot internal db \
         ':!:**/*_test.go' ':!:**/testdata/**'
       ;;
     postgres-backup)
@@ -153,7 +153,7 @@ image_service_inputs_changed() {
       ;;
     fiat-controller)
       repo_tree_paths_changed dexFiatController "$from_sha" "$to_sha" \
-        . ':!:**/*_test.go' ':!:**/testdata/**' ':!:services/totp-api' \
+        . ':!:**/*_test.go' ':!:**/testdata/**' \
         ':!:.env' ':!:.env.enc' ':!:.env.local' ':!:.env.production' \
         ':!:**/node_modules/**' ':!:**/dist/**' ':!:**/build/**'
       ;;

@@ -1,4 +1,6 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { render } from '../test/render';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SettingsOverlay } from './SettingsOverlay';
 import { clearEditionMeta, setPublicEditionMeta } from '../test/edition';
@@ -36,14 +38,22 @@ describe('SettingsOverlay editions', () => {
   });
 
   it('offers the shared CEX exchange switches in the trading edition', () => {
-    render(<SettingsOverlay open onClose={vi.fn()} />);
+    render(<SettingsOverlay onClose={vi.fn()} />);
     expect(screen.getByText('CEX Exchanges')).toBeTruthy();
     expect(screen.getByText('Preferred Timezone')).toBeTruthy();
   });
 
+  it('is a named dialog that Escape closes', async () => {
+    const onClose = vi.fn();
+    render(<SettingsOverlay onClose={onClose} />);
+    expect(screen.getByRole('dialog', { name: 'Settings' })).toBeTruthy();
+    await userEvent.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps only per-viewer preferences in the public edition', () => {
     setPublicEditionMeta();
-    render(<SettingsOverlay open onClose={vi.fn()} />);
+    render(<SettingsOverlay onClose={vi.fn()} />);
     expect(screen.queryByText('CEX Exchanges')).toBeNull();
     expect(screen.getByText('Preferred Timezone')).toBeTruthy();
     expect(screen.getByText('Seller Trust Score')).toBeTruthy();

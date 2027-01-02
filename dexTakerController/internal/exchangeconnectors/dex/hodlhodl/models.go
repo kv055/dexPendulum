@@ -119,10 +119,10 @@ type Contract struct {
 		Confirmations int    `json:"confirmations"`
 		// Index is the BIP32 child index (m/<index>) of the seller's per-contract
 		// escrow key, derived from the account-level encrypted seed. Required to sign
-		// the release transaction. (Field name pending verification against a live API.)
+		// the release transaction.
 		Index uint32 `json:"index"`
 		// WitnessScript is the hex P2WSH multisig redeem/witness script of the escrow
-		// output, needed for the BIP143 sighash. (Field name pending live verification.)
+		// output, needed for the BIP143 sighash. HodlHodl leaves it null at first.
 		WitnessScript        string `json:"witness_script"`
 		AmountDeposited      string `json:"amount_deposited"`
 		AmountReleased       string `json:"amount_released"`
@@ -243,10 +243,10 @@ type ReleaseTransaction struct {
 	// InAmounts is the satoshi amount of each escrow input being spent, in input order
 	// (required for the BIP143 segwit sighash).
 	InAmounts []int64 `json:"in_amounts"`
-	// GoesToBuyer / GoesToSeller are the sat outputs, used to sanity-check the release
-	// pays the buyer the expected amount before signing.
-	GoesToBuyer  int64 `json:"goes_to_buyer"`
-	GoesToSeller int64 `json:"goes_to_seller"`
+	// GoesToBuyer / GoesToSeller are BTC decimal strings such as "10.99979546", unlike
+	// InAmounts. GoesToBuyer equals the buyer's output, net of all fees.
+	GoesToBuyer  string `json:"goes_to_buyer"`
+	GoesToSeller string `json:"goes_to_seller"`
 }
 
 // releaseTransactionResponse wraps GET …/release_transaction.

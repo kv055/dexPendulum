@@ -844,3 +844,55 @@ func TestEnsureUnifiedSchemaDropsLegacyDexmmWebhookURL(t *testing.T) {
 		t.Error("telegram_settings.dextaker_webhook_url is missing")
 	}
 }
+
+// Older databases keep accounts.provider and accounts.category as text with
+// CHECK lists; some have no list. Peach, freely named banks and wallet
+// addresses must be accepted on all of them, without losing stored accounts.
+func TestEnsureUnifiedSchemaAcceptsOfferedAccountProviders(t *testing.T) {
+	const legacyChecks = `,
+		CONSTRAINT accounts_provider_allowed_check CHECK (provider IN (
+			'WISE', 'PayPal', 'Revolut', 'N26', 'Robosats', 'Bisq', 'Bisq2', 'HodlHodl', 'Kraken',
+			'Coinbase', 'Bitstamp', 'Binance', 'ByBit', 'KuCoin', 'Huobi', 'LND wallet')),
+		CONSTRAINT accounts_category_allowed_check CHECK (
+			category IS NULL OR category IN ('Fiat Transmitter', 'DEX', 'CEX', 'Bank'))`
+	for name, tc := range map[string]struct {
+		legacyColumns string // empty: a new database
+		keepsList     bool
+	}{
+		"new database":         {"", true},
+		"text with lists":      {"provider TEXT NOT NULL, category TEXT" + legacyChecks, true},
+		"text without a list":  {"provider TEXT NOT NULL, category TEXT", false},
+		"varchar without list": {"provider VARCHAR(64) NOT NULL, category VARCHAR(64)", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := testdb.OpenUninitialized(t)
+			if tc.legacyColumns != "" {
+				if _, err := db.Exec(`CREATE TABLE accounts (id BIGSERIAL PRIMARY KEY, ` + tc.legacyColumns + `);
+					INSERT INTO accounts (provider, category) VALUES ('Kraken', 'CEX'), ('LND wallet', NULL)`); err != nil {
+					t.Fatalf("create legacy accounts table: %v", err)
+				}
+				markExistingSchemaFilesApplied(t, db)
+				markExistingMigrationFilesAppliedExcept(t, db, "20261231120000_accounts_provider_names.sql")
+			}
+			if err := dbutil.EnsureUnifiedSchema(db); err != nil {
+				t.Fatalf("apply schema: %v", err)
+			}
+			if tc.legacyColumns != "" {
+				var kept int
+				if err := db.QueryRow(`SELECT count(*) FROM accounts WHERE (provider, category) = ('Kraken', 'CEX') OR (provider = 'LND wallet' AND category IS NULL)`).Scan(&kept); err != nil || kept != 2 {
+					t.Errorf("stored accounts kept = %d, %v; want 2", kept, err)
+				}
+			}
+			for _, row := range []string{"'Peach', 'DEX'", "'Sparkasse', 'Bank'", "'Cold storage', 'Wallet addresses'", "'Binance', 'CEX'"} {
+				if _, err := db.Exec(`INSERT INTO accounts (provider, category) VALUES (` + row + `)`); err != nil {
+					t.Errorf("%s rejected: %v", row, err)
+				}
+			}
+			for _, row := range []string{"'No Such Exchange', 'CEX'", "'No Such Exchange', NULL"} {
+				if _, err := db.Exec(`INSERT INTO accounts (provider, category) VALUES (` + row + `)`); (err != nil) != tc.keepsList {
+					t.Errorf("%s: err = %v, want rejected = %v", row, err, tc.keepsList)
+				}
+			}
+		})
+	}
+}

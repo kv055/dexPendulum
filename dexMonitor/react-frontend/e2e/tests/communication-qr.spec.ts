@@ -54,10 +54,10 @@ test('generates communication QR codes locally without third-party requests', as
   );
 
   await gotoAndWaitForData(page);
-  await page.getByRole('button', { name: 'Trading Accounts', exact: true }).click();
+  await page.getByRole('link', { name: 'Trading Accounts', exact: true }).click();
   const panel = page.getByTestId('trading-accounts-panel');
   await expect(panel).toBeVisible();
-  await panel.getByRole('button', { name: /^Communication/ }).click();
+  await panel.getByRole('tab', { name: /^Communication/ }).click();
 
   const telegramSection = panel
     .getByRole('heading', { name: 'Telegram bot' })

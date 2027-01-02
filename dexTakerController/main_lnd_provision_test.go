@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"dexTakerController/internal/api"
+	lnd "dexTakerController/internal/wallethub"
 )
 
 func TestGenerateWalletPasswordFormat(t *testing.T) {
@@ -48,6 +49,7 @@ func TestIsPermanentLNDInitError(t *testing.T) {
 		{"config incomplete direct", api.ErrLNDConfigIncomplete, true},
 		{"config incomplete wrapped", fmt.Errorf("LND wallet client was not created: %w", api.ErrLNDConfigIncomplete), true},
 		{"restore secret wrapped", fmt.Errorf("%w: mnemonic must contain 24 words", api.ErrLNDRestoreSecretInvalid), true},
+		{"ambiguous LND_HOST", fmt.Errorf("building LND client: %w", lnd.ErrInvalidHost), true},
 		{"transient connection", errors.New("dial tcp 10.0.0.5:10009: connect: connection refused"), false},
 		{"transient database", errors.New("load LND wallet credentials: database unavailable"), false},
 	}

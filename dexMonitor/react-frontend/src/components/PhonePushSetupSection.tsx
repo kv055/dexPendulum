@@ -1,4 +1,8 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
+import * as Tabs from '@radix-ui/react-tabs';
+import { useQuery } from '@tanstack/react-query';
+import { errorMessage } from '../api/client';
+import { useAction } from '../shared/queryClient';
 import {
   fetchPhonePushSetup,
   revealPhonePushSecrets,
@@ -9,6 +13,9 @@ import { LocalQrCode } from './LocalQrCode';
 
 const notifyBody = '{"app":"<bank-app>","title":"<notification-title>","text":"<notification-text>","time":"<optional-ISO-8601>"}';
 const heartbeatBody = '{"device_id":"<stable-phone-name>"}';
+// MacroDroid Magic Text: posting app and the time (ms) the notification was
+// posted. https://macrodroidforum.com/wiki/index.php/Magic_text
+const notificationEventId = '{not_app_package}-{not_timestamp}';
 type CallbackHistoryFilter = 'all' | 'heartbeat' | 'payment';
 
 function PhoneIcon() {
@@ -105,7 +112,7 @@ function SetupGuide({
         )}
       </Step>
       <Step number={4} title="Forward matching notifications">
-        Add an HTTP Request action using POST and the shared header secret above.
+        Add an HTTP Request action using POST, the shared header secret above, and an <code>X-Event-ID</code> header set to <code>{notificationEventId}</code>. It is unique per notification, so repeat payments with identical text are not discarded as duplicates, and MacroDroid will reuse it when it retries.
         <InlineValue copyValue={setup.notify_url}>{setup.notify_url}</InlineValue>
       </Step>
       <Step number={5} title="Keep the phone online">
@@ -152,47 +159,19 @@ function TechnicalRow({ label, value }: { label: string; value: string }) {
 }
 
 export function PhonePushSetupSection() {
-  const [setup, setSetup] = useState<PhonePushSetup | null>(null);
+  const { data: setup, error: loadError, isFetching, refetch } = useQuery({
+    queryKey: ['phone-push-setup'],
+    queryFn: () => fetchPhonePushSetup(),
+  });
+  // Revealed secrets stay out of the query cache.
   const [secrets, setSecrets] = useState<PhonePushSecrets | null>(null);
-  const [activeTab, setActiveTab] = useState<'setup' | 'status'>('setup');
-  const [setupMethod, setSetupMethod] = useState<'macrodroid' | 'relay'>('macrodroid');
+  const revealAction = useAction();
+  const reveal = () => revealAction.run(async () => setSecrets(await revealPhonePushSecrets()));
+  const busy = isFetching || revealAction.busy;
+  const error = busy ? null : revealAction.error ?? loadError;
+  const [activeTab, setActiveTab] = useState('setup');
+  const [setupMethod, setSetupMethod] = useState('macrodroid');
   const [callbackHistoryFilter, setCallbackHistoryFilter] = useState<CallbackHistoryFilter>('all');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(true);
-
-  async function load() {
-    setBusy(true);
-    setError('');
-    try {
-      setSetup(await fetchPhonePushSetup());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  // Initial load: the same request as load(), with state set only once it
-  // settles. busy starts true, so the controls are disabled until then.
-  useEffect(() => {
-    let active = true;
-    fetchPhonePushSetup()
-      .then(s => { if (active) setSetup(s); }, err => { if (active) setError(err instanceof Error ? err.message : String(err)); })
-      .finally(() => { if (active) setBusy(false); });
-    return () => { active = false; };
-  }, []);
-
-  async function reveal() {
-    setBusy(true);
-    setError('');
-    try {
-      setSecrets(await revealPhonePushSecrets());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
 
   const qrPayload = useMemo(() => {
     if (!setup) return '';
@@ -209,6 +188,8 @@ PAYMENT NOTIFICATION MACRO
    URL: ${setup.notify_url}
    Content type: application/json
    Header: X-Webhook-Secret = <Notification secret>
+   Header: X-Event-ID = ${notificationEventId}
+   (Unique per notification; reused when a request is retried. Keeps repeat payments with identical text apart.)
    Body: {"app":"{not_app_name}","title":"{not_title}","text":"{notification}"}
 4. Save and test with a harmless real notification. Use MacroDroid's Magic Text picker for the values above.
 
@@ -283,7 +264,7 @@ PHONE SETTINGS
             ) : null}
             <button
               type="button"
-              onClick={() => void load()}
+              onClick={() => { revealAction.reset(); void refetch(); }}
               disabled={busy}
               className="rounded-md border border-border/80 bg-surface/70 px-2.5 py-1 text-[0.62rem] text-muted transition hover:border-blue/40 hover:text-blue disabled:opacity-50"
             >
@@ -294,7 +275,7 @@ PHONE SETTINGS
       </header>
 
       <div className="p-4">
-        {error ? <p className="mb-3 rounded-lg border border-red/30 bg-red/5 px-3 py-2 text-[0.65rem] text-red">{error}</p> : null}
+        {error ? <p className="mb-3 rounded-lg border border-red/30 bg-red/5 px-3 py-2 text-[0.65rem] text-red">{errorMessage(error)}</p> : null}
 
         {!setup ? (
           <div className="grid min-h-36 place-items-center text-xs text-muted">{busy ? 'Loading phone setup…' : 'Phone setup is unavailable.'}</div>
@@ -323,255 +304,230 @@ PHONE SETTINGS
               </p>
             ) : null}
 
-            <div className="mt-5 flex border-b border-border">
-              {(['setup', 'status'] as const).map(tab => (
-                <button
-                  key={tab}
-                  type="button"
-                  onClick={() => setActiveTab(tab)}
-                  className={`border-b-2 px-3 py-2 text-[0.64rem] font-medium transition ${
-                    activeTab === tab
-                      ? 'border-blue text-blue'
-                      : 'border-transparent text-muted hover:text-text'
-                  }`}
-                >
-                  {tab === 'setup' ? 'Setup guide' : 'Status'}
-                </button>
-              ))}
-            </div>
-
-            {activeTab === 'setup' ? (
-              <div className="mt-5">
-                <div
-                  role="tablist"
-                  aria-label="Phone setup method"
-                  className="grid grid-cols-2 rounded-lg border border-border/80 bg-bg/35 p-1"
-                >
-                  {([
-                    ['macrodroid', 'MacroDroid'],
-                    ['relay', 'PushPush Relay'],
-                  ] as const).map(([method, label]) => (
-                    <button
-                      key={method}
-                      id={`phone-setup-${method}-tab`}
-                      type="button"
-                      role="tab"
-                      aria-selected={setupMethod === method}
-                      aria-controls={`phone-setup-${method}-panel`}
-                      onClick={() => setSetupMethod(method)}
-                      className={`rounded-md px-3 py-2 text-[0.64rem] font-semibold transition ${
-                        setupMethod === method
-                          ? 'bg-surface text-blue shadow-sm ring-1 ring-blue/15'
-                          : 'text-muted hover:text-text'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                {setupMethod === 'macrodroid' ? (
-                  <div
-                    id="phone-setup-macrodroid-panel"
-                    role="tabpanel"
-                    aria-labelledby="phone-setup-macrodroid-tab"
-                    className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_17rem] lg:items-start"
+            <Tabs.Root value={activeTab} onValueChange={setActiveTab}>
+              <Tabs.List aria-label="Phone monitoring sections" className="mt-5 flex border-b border-border">
+                {([['setup', 'Setup guide'], ['status', 'Status']] as const).map(([tab, label]) => (
+                  <Tabs.Trigger
+                    key={tab}
+                    value={tab}
+                    className="border-b-2 px-3 py-2 text-[0.64rem] font-medium transition data-[state=active]:border-blue data-[state=active]:text-blue data-[state=inactive]:border-transparent data-[state=inactive]:text-muted data-[state=inactive]:hover:text-text"
                   >
-                    <div className="min-w-0">
-                      <div className="border-b border-border">
-                        <p className="text-[0.58rem] font-semibold uppercase tracking-[0.14em] text-blue">MacroDroid setup</p>
-                        <p className="mt-0.5 text-[0.68rem] text-muted">Create notification and heartbeat macros manually.</p>
-                      </div>
-                      <SetupGuide
-                        setup={setup}
-                        secrets={secrets}
-                        busy={busy}
-                        onReveal={() => void reveal()}
-                      />
-                    </div>
+                    {label}
+                  </Tabs.Trigger>
+                ))}
+              </Tabs.List>
 
-                    <aside className="w-full rounded-xl border border-blue/20 bg-blue/5 p-3">
-                      <div className="grid gap-3">
-                        <div className="overflow-hidden rounded-lg border border-white/80 bg-white p-2 shadow-sm">
-                          <LocalQrCode
-                            value={qrPayload}
-                            size={256}
-                            alt="Non-secret combined phone monitoring setup reference QR code"
-                            fallback="Use the connection details below instead."
-                            className="mx-auto aspect-square w-full"
-                          />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <p className="text-[0.64rem] font-semibold text-text">MacroDroid setup reference</p>
-                            <span className="rounded bg-blue/10 px-1.5 py-0.5 text-[0.46rem] font-semibold uppercase tracking-wider text-blue">Guide QR</span>
-                          </div>
-                          <p className="mt-1.5 text-[0.55rem] leading-relaxed text-muted">
-                            Scanning opens a plain-text guide with the live callback URLs, HTTP settings, Magic Text and heartbeat interval.
-                          </p>
-                          <p className="mt-2 text-[0.52rem] font-medium text-blue">No credentials are stored in this code.</p>
-                        </div>
-                      </div>
-                    </aside>
-                  </div>
-                ) : (
-                  <div
-                    id="phone-setup-relay-panel"
-                    role="tabpanel"
-                    aria-labelledby="phone-setup-relay-tab"
-                    className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_17rem] lg:items-start"
-                  >
-                    <div className="min-w-0">
-                      <div className="border-b border-border">
-                        <p className="text-[0.58rem] font-semibold uppercase tracking-[0.14em] text-blue">PushPush Relay setup</p>
-                        <p className="mt-0.5 text-[0.68rem] text-muted">Pair the dedicated Android app in one scan.</p>
-                      </div>
-                      <ol className="mt-4">
-                        <Step number={1} title="Install and open PushPush Relay">
-                          Install the relay app on the payment phone, open it and choose the QR pairing flow.
-                        </Step>
-                        <Step number={2} title="Reveal and scan the pairing QR">
-                          The QR contains this deployment&apos;s callback URLs, shared secret, and the linked+active payment methods. Reveal it only while the phone is ready to scan.
-                        </Step>
-                        <Step number={3} title="Grant notification access">
-                          Allow the app to read notifications from the banking apps you select, run in the background and ignore battery optimisation.
-                        </Step>
-                        <Step number={4} title="Confirm the phone comes online">
-                          The app starts sending heartbeats after pairing. The connection status above updates after the first successful heartbeat.
-                        </Step>
-                      </ol>
-                    </div>
-
-                    <aside className="w-full rounded-xl border border-blue/25 bg-blue/5 p-3">
-                      {pairingQrPayload ? (
-                        <div className="grid gap-3">
-                          <div className="overflow-hidden rounded-lg border border-white/80 bg-white p-2 shadow-sm">
-                            <LocalQrCode
-                              value={pairingQrPayload}
-                              size={256}
-                              alt="PushPush Relay app pairing QR code"
-                              fallback="Use the connection details below instead."
-                              className="mx-auto aspect-square w-full"
-                            />
-                          </div>
-                          <div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <p className="text-[0.64rem] font-semibold text-text">Ready to scan</p>
-                              <span className="rounded bg-red/10 px-1.5 py-0.5 text-[0.46rem] font-semibold uppercase tracking-wider text-red">Secret inside</span>
-                            </div>
-                            <p className="mt-1.5 text-[0.55rem] leading-relaxed text-muted">
-                              Scan this code with PushPush Relay. Do not share or save it.
-                            </p>
-                            <button
-                              type="button"
-                              onClick={() => setSecrets(null)}
-                              className="mt-3 w-full rounded-md border border-red/25 bg-red/5 px-2.5 py-1.5 text-[0.6rem] font-semibold text-red transition hover:bg-red/10"
-                            >
-                              Hide pairing QR
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="grid min-h-64 place-items-center text-center">
-                          <div>
-                            <span className="mx-auto flex size-10 items-center justify-center rounded-full border border-blue/25 bg-surface text-lg text-blue" aria-hidden="true">⌁</span>
-                            <p className="mt-3 text-[0.68rem] font-semibold text-text">Pairing QR hidden</p>
-                            <p className="mt-1.5 text-[0.55rem] leading-relaxed text-muted">
-                              Reveal it when the relay app is open and ready to scan.
-                            </p>
-                            <button
-                              type="button"
-                              disabled={busy || !setup.notify_credential_configured}
-                              onClick={() => void reveal()}
-                              className="mt-3 rounded-md bg-blue px-3 py-1.5 text-[0.62rem] font-semibold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
-                            >
-                              {busy ? 'Revealing…' : 'Reveal pairing QR'}
-                            </button>
-                            {!setup.notify_credential_configured ? (
-                              <p className="mt-2 text-[0.52rem] text-amber-600">Configure the shared callback secret first.</p>
-                            ) : null}
-                          </div>
-                        </div>
-                      )}
-                    </aside>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="mt-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <p className="text-[0.58rem] font-semibold uppercase tracking-[0.14em] text-blue">Callback history</p>
-                    <p className="mt-0.5 text-[0.68rem] text-muted">Accepted, blocked, and malformed phone callback attempts.</p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="flex rounded-md border border-border/80 bg-bg/35 p-0.5" aria-label="Filter callback history">
-                      {([
-                        ['all', 'Both'],
-                        ['heartbeat', 'Heartbeats'],
-                        ['payment', 'Payments'],
-                      ] as const).map(([filter, label]) => (
-                        <button
-                          key={filter}
-                          type="button"
-                          aria-pressed={callbackHistoryFilter === filter}
-                          onClick={() => setCallbackHistoryFilter(filter)}
-                          className={`rounded px-2 py-1 text-[0.55rem] font-medium transition ${
-                            callbackHistoryFilter === filter
-                              ? 'bg-blue text-white shadow-sm'
-                              : 'text-muted hover:text-text'
-                          }`}
+              {activeTab === 'setup' && (
+                <Tabs.Content value="setup" className="mt-5">
+                  <Tabs.Root value={setupMethod} onValueChange={setSetupMethod}>
+                    <Tabs.List aria-label="Phone setup method" className="grid grid-cols-2 rounded-lg border border-border/80 bg-bg/35 p-1">
+                      {([['macrodroid', 'MacroDroid'], ['relay', 'PushPush Relay']] as const).map(([method, label]) => (
+                        <Tabs.Trigger
+                          key={method}
+                          value={method}
+                          className="rounded-md px-3 py-2 text-[0.64rem] font-semibold transition data-[state=active]:bg-surface data-[state=active]:text-blue data-[state=active]:shadow-sm data-[state=active]:ring-1 data-[state=active]:ring-blue/15 data-[state=inactive]:text-muted data-[state=inactive]:hover:text-text"
                         >
                           {label}
-                        </button>
+                        </Tabs.Trigger>
                       ))}
-                    </div>
-                    <span className="text-[0.58rem] text-muted">Latest 50 requests</span>
-                  </div>
-                </div>
-                {setup.callback_history_error ? (
-                  <p className="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[0.63rem] text-amber-600">
-                    {setup.callback_history_error}
-                  </p>
-                ) : setup.callback_history.length === 0 ? (
-                  <p className="mt-3 rounded-lg border border-border/80 bg-bg/35 px-3 py-5 text-center text-[0.65rem] text-muted">
-                    No callback attempts have been recorded yet. Run the heartbeat macro once from the physical phone.
-                  </p>
-                ) : filteredCallbackHistory.length === 0 ? (
-                  <p className="mt-3 rounded-lg border border-border/80 bg-bg/35 px-3 py-5 text-center text-[0.65rem] text-muted">
-                    No {callbackHistoryFilter === 'heartbeat' ? 'heartbeat' : 'payment'} callback attempts are in the latest 50 requests.
-                  </p>
-                ) : (
-                  <div className="mt-3 overflow-hidden rounded-lg border border-border/80">
-                    <div className="max-h-96 divide-y divide-border/70 overflow-y-auto">
-                      {filteredCallbackHistory.map((attempt, index) => {
-                        const blocked = attempt.outcome === 'blocked';
-                        const accepted = attempt.outcome === 'accepted';
-                        const label = attempt.endpoint === 'notify' ? 'Payment notification' : 'Phone heartbeat';
-                        const actor = attempt.device_id || attempt.app || attempt.detail || 'No device or app label';
-                        return (
-                          <div key={`${attempt.received_at}-${attempt.endpoint}-${index}`} className="grid gap-1.5 px-3 py-2.5 sm:grid-cols-[1fr_auto] sm:items-center">
+                    </Tabs.List>
+
+                    {setupMethod === 'macrodroid' && (
+                      <Tabs.Content value="macrodroid" className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_17rem] lg:items-start">
+                        <div className="min-w-0">
+                          <div className="border-b border-border">
+                            <p className="text-[0.58rem] font-semibold uppercase tracking-[0.14em] text-blue">MacroDroid setup</p>
+                            <p className="mt-0.5 text-[0.68rem] text-muted">Create notification and heartbeat macros manually.</p>
+                          </div>
+                          <SetupGuide
+                            setup={setup}
+                            secrets={secrets}
+                            busy={busy}
+                            onReveal={reveal}
+                          />
+                        </div>
+
+                        <aside className="w-full rounded-xl border border-blue/20 bg-blue/5 p-3">
+                          <div className="grid gap-3">
+                            <div className="overflow-hidden rounded-lg border border-white/80 bg-white p-2 shadow-sm">
+                              <LocalQrCode
+                                value={qrPayload}
+                                size={256}
+                                alt="Non-secret combined phone monitoring setup reference QR code"
+                                fallback="Use the connection details below instead."
+                                className="mx-auto aspect-square w-full"
+                              />
+                            </div>
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-2">
-                                <span className="text-[0.64rem] font-medium text-text">{label}</span>
-                                <span className={`rounded px-1.5 py-0.5 text-[0.5rem] font-semibold uppercase tracking-wide ${
-                                  accepted ? 'bg-green/10 text-green' : blocked ? 'bg-red/10 text-red' : 'bg-amber-500/10 text-amber-600'
-                                }`}>{attempt.outcome}</span>
-                                <span className="text-[0.55rem] text-muted">HTTP {attempt.status_code}</span>
+                                <p className="text-[0.64rem] font-semibold text-text">MacroDroid setup reference</p>
+                                <span className="rounded bg-blue/10 px-1.5 py-0.5 text-[0.46rem] font-semibold uppercase tracking-wider text-blue">Guide QR</span>
                               </div>
-                              <p className="mt-0.5 truncate text-[0.58rem] text-muted">{actor}</p>
+                              <p className="mt-1.5 text-[0.55rem] leading-relaxed text-muted">
+                                Scanning opens a plain-text guide with the live callback URLs, HTTP settings, Magic Text and heartbeat interval.
+                              </p>
+                              <p className="mt-2 text-[0.52rem] font-medium text-blue">No credentials are stored in this code.</p>
                             </div>
-                            <time className="text-[0.56rem] text-muted" dateTime={attempt.received_at}>
-                              {new Date(attempt.received_at).toLocaleString()}
-                            </time>
                           </div>
-                        );
-                      })}
+                        </aside>
+                      </Tabs.Content>
+                    )}
+                    {setupMethod === 'relay' && (
+                      <Tabs.Content value="relay" className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_17rem] lg:items-start">
+                        <div className="min-w-0">
+                          <div className="border-b border-border">
+                            <p className="text-[0.58rem] font-semibold uppercase tracking-[0.14em] text-blue">PushPush Relay setup</p>
+                            <p className="mt-0.5 text-[0.68rem] text-muted">Pair the dedicated Android app in one scan.</p>
+                          </div>
+                          <ol className="mt-4">
+                            <Step number={1} title="Install and open PushPush Relay">
+                              Install the relay app on the payment phone, open it and choose the QR pairing flow.
+                            </Step>
+                            <Step number={2} title="Reveal and scan the pairing QR">
+                              The QR contains this deployment&apos;s callback URLs, shared secret, and the linked+active payment methods. Reveal it only while the phone is ready to scan.
+                            </Step>
+                            <Step number={3} title="Grant notification access">
+                              Allow the app to read notifications from the banking apps you select, run in the background and ignore battery optimisation.
+                            </Step>
+                            <Step number={4} title="Confirm the phone comes online">
+                              The app starts sending heartbeats after pairing. The connection status above updates after the first successful heartbeat.
+                            </Step>
+                          </ol>
+                        </div>
+
+                        <aside className="w-full rounded-xl border border-blue/25 bg-blue/5 p-3">
+                          {pairingQrPayload ? (
+                            <div className="grid gap-3">
+                              <div className="overflow-hidden rounded-lg border border-white/80 bg-white p-2 shadow-sm">
+                                <LocalQrCode
+                                  value={pairingQrPayload}
+                                  size={256}
+                                  alt="PushPush Relay app pairing QR code"
+                                  fallback="Use the connection details below instead."
+                                  className="mx-auto aspect-square w-full"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <p className="text-[0.64rem] font-semibold text-text">Ready to scan</p>
+                                  <span className="rounded bg-red/10 px-1.5 py-0.5 text-[0.46rem] font-semibold uppercase tracking-wider text-red">Secret inside</span>
+                                </div>
+                                <p className="mt-1.5 text-[0.55rem] leading-relaxed text-muted">
+                                  Scan this code with PushPush Relay. Do not share or save it.
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={() => setSecrets(null)}
+                                  className="mt-3 w-full rounded-md border border-red/25 bg-red/5 px-2.5 py-1.5 text-[0.6rem] font-semibold text-red transition hover:bg-red/10"
+                                >
+                                  Hide pairing QR
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="grid min-h-64 place-items-center text-center">
+                              <div>
+                                <span className="mx-auto flex size-10 items-center justify-center rounded-full border border-blue/25 bg-surface text-lg text-blue" aria-hidden="true">⌁</span>
+                                <p className="mt-3 text-[0.68rem] font-semibold text-text">Pairing QR hidden</p>
+                                <p className="mt-1.5 text-[0.55rem] leading-relaxed text-muted">
+                                  Reveal it when the relay app is open and ready to scan.
+                                </p>
+                                <button
+                                  type="button"
+                                  disabled={busy || !setup.notify_credential_configured}
+                                  onClick={reveal}
+                                  className="mt-3 rounded-md bg-blue px-3 py-1.5 text-[0.62rem] font-semibold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
+                                >
+                                  {busy ? 'Revealing…' : 'Reveal pairing QR'}
+                                </button>
+                                {!setup.notify_credential_configured ? (
+                                  <p className="mt-2 text-[0.52rem] text-amber-600">Configure the shared callback secret first.</p>
+                                ) : null}
+                              </div>
+                            </div>
+                          )}
+                        </aside>
+                      </Tabs.Content>
+                    )}
+                  </Tabs.Root>
+                </Tabs.Content>
+              )}
+              {activeTab === 'status' && (
+                <Tabs.Content value="status" className="mt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-[0.58rem] font-semibold uppercase tracking-[0.14em] text-blue">Callback history</p>
+                      <p className="mt-0.5 text-[0.68rem] text-muted">Accepted, blocked, and malformed phone callback attempts.</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex rounded-md border border-border/80 bg-bg/35 p-0.5" aria-label="Filter callback history">
+                        {([
+                          ['all', 'Both'],
+                          ['heartbeat', 'Heartbeats'],
+                          ['payment', 'Payments'],
+                        ] as const).map(([filter, label]) => (
+                          <button
+                            key={filter}
+                            type="button"
+                            aria-pressed={callbackHistoryFilter === filter}
+                            onClick={() => setCallbackHistoryFilter(filter)}
+                            className={`rounded px-2 py-1 text-[0.55rem] font-medium transition ${
+                              callbackHistoryFilter === filter
+                                ? 'bg-blue text-white shadow-sm'
+                                : 'text-muted hover:text-text'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <span className="text-[0.58rem] text-muted">Latest 50 requests</span>
                     </div>
                   </div>
-                )}
-              </div>
-            )}
+                  {setup.callback_history_error ? (
+                    <p className="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[0.63rem] text-amber-600">
+                      {setup.callback_history_error}
+                    </p>
+                  ) : setup.callback_history.length === 0 ? (
+                    <p className="mt-3 rounded-lg border border-border/80 bg-bg/35 px-3 py-5 text-center text-[0.65rem] text-muted">
+                      No callback attempts have been recorded yet. Run the heartbeat macro once from the physical phone.
+                    </p>
+                  ) : filteredCallbackHistory.length === 0 ? (
+                    <p className="mt-3 rounded-lg border border-border/80 bg-bg/35 px-3 py-5 text-center text-[0.65rem] text-muted">
+                      No {callbackHistoryFilter === 'heartbeat' ? 'heartbeat' : 'payment'} callback attempts are in the latest 50 requests.
+                    </p>
+                  ) : (
+                    <div className="mt-3 overflow-hidden rounded-lg border border-border/80">
+                      <div className="max-h-96 divide-y divide-border/70 overflow-y-auto">
+                        {filteredCallbackHistory.map((attempt, index) => {
+                          const blocked = attempt.outcome === 'blocked';
+                          const accepted = attempt.outcome === 'accepted';
+                          const label = attempt.endpoint === 'notify' ? 'Payment notification' : 'Phone heartbeat';
+                          const actor = attempt.device_id || attempt.app || attempt.detail || 'No device or app label';
+                          return (
+                            <div key={`${attempt.received_at}-${attempt.endpoint}-${index}`} className="grid gap-1.5 px-3 py-2.5 sm:grid-cols-[1fr_auto] sm:items-center">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-[0.64rem] font-medium text-text">{label}</span>
+                                  <span className={`rounded px-1.5 py-0.5 text-[0.5rem] font-semibold uppercase tracking-wide ${
+                                    accepted ? 'bg-green/10 text-green' : blocked ? 'bg-red/10 text-red' : 'bg-amber-500/10 text-amber-600'
+                                  }`}>{attempt.outcome}</span>
+                                  <span className="text-[0.55rem] text-muted">HTTP {attempt.status_code}</span>
+                                </div>
+                                <p className="mt-0.5 truncate text-[0.58rem] text-muted">{actor}</p>
+                              </div>
+                              <time className="text-[0.56rem] text-muted" dateTime={attempt.received_at}>
+                                {new Date(attempt.received_at).toLocaleString()}
+                              </time>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </Tabs.Content>
+              )}
+            </Tabs.Root>
 
             <details className="group mt-5 rounded-lg border border-border/80 bg-bg/35">
               <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2.5 text-[0.68rem] font-medium text-text">
@@ -590,7 +546,7 @@ PHONE SETTINGS
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => void reveal()}
+                      onClick={reveal}
                       className="rounded-md bg-blue px-2.5 py-1.5 text-[0.62rem] font-semibold text-white shadow-sm transition hover:brightness-110 disabled:opacity-50"
                     >
                       Reveal credentials
@@ -607,6 +563,7 @@ PHONE SETTINGS
                 <div className="mt-3 rounded-lg border border-border/70 bg-surface px-3">
                   <TechnicalRow label="Method" value="POST" />
                   <TechnicalRow label="Header" value="X-Webhook-Secret" />
+                  <TechnicalRow label="Event ID Header" value={`X-Event-ID: ${notificationEventId}`} />
                   <TechnicalRow label="Notification JSON" value={notifyBody} />
                   <TechnicalRow label="Heartbeat JSON" value={heartbeatBody} />
                 </div>

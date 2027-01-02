@@ -1304,9 +1304,9 @@ func (tf *TradeFlow) advanceRefill(ctx context.Context, tx *db.Transaction) erro
 			if tf.robo == nil {
 				return fmt.Errorf("RoboSats funding receipt unavailable")
 			}
-			session, err := tf.robo.Progress(ctx, uint64(tx.ID))
-			if err != nil {
-				return err
+			session, progressErr := tf.robo.Progress(ctx, uint64(tx.ID))
+			if progressErr != nil {
+				return progressErr
 			}
 			if session == nil || !session.Funded || session.Payments["escrow"] == nil {
 				return fmt.Errorf("RoboSats escrow is not confirmed")

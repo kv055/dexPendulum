@@ -23,10 +23,6 @@ export interface AnalyticsPastRange {
   timezone: string;
 }
 
-export function marketRequestKey(params: MarketRequestParams): string {
-  return JSON.stringify(params);
-}
-
 export function appendTradeCostParams(search: URLSearchParams, params: MarketRequestParams): URLSearchParams {
   if (params.maxFiatLimit != null && params.maxFiatLimit > 0) {
     search.set('max_fiat_limit', String(params.maxFiatLimit));

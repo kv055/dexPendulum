@@ -17,7 +17,11 @@ type PaymentEvent = paymentevents.PaymentEvent
 // match, escalate, or release the signal.
 func PaymentSignal(n Notification, raw []byte, sourceEventID string, received time.Time, auditID int64) paymentevents.InboundSignal {
 	amountMinor, currency := n.amountMinorAndCurrency()
-	if strings.TrimSpace(sourceEventID) == "" {
+	// The phone sends placeholders it cannot fill in literally, e.g.
+	// "{not_timestamp}". Every payment would then share one ID and all but the
+	// first be dropped as duplicates, so fall back to the notification itself.
+	sourceEventID = strings.TrimSpace(sourceEventID)
+	if sourceEventID == "" || strings.ContainsAny(sourceEventID, "{}[]") {
 		sourceEventID = paymentevents.EventIDFromBytes(raw)
 	}
 	providerTime := parseNotificationTime(n.Time)
@@ -32,7 +36,7 @@ func PaymentSignal(n Notification, raw []byte, sourceEventID string, received ti
 		Event: PaymentEvent{
 			Source:            paymentevents.SourcePush,
 			Provider:          providerFromNotification(n),
-			SourceEventID:     strings.TrimSpace(sourceEventID),
+			SourceEventID:     sourceEventID,
 			Sender:            n.senderName(),
 			AmountMinor:       amountMinor,
 			Currency:          strings.ToUpper(strings.TrimSpace(currency)),

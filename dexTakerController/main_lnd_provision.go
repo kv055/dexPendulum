@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"dexTakerController/internal/api"
+	lnd "dexTakerController/internal/wallethub"
 )
 
 // generateWalletPassword returns a fresh 256-bit secret encoded as URL-safe
@@ -26,7 +27,8 @@ func generateWalletPassword() (string, error) {
 // operator fixes the configuration and restarts the controller.
 func isPermanentLNDInitError(err error) bool {
 	return errors.Is(err, api.ErrLNDConfigIncomplete) ||
-		errors.Is(err, api.ErrLNDRestoreSecretInvalid)
+		errors.Is(err, api.ErrLNDRestoreSecretInvalid) ||
+		errors.Is(err, lnd.ErrInvalidHost)
 }
 
 func describePermanentLNDInitError(err error) string {

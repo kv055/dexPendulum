@@ -5,6 +5,7 @@ import (
 	identity "commons/robosats"
 	"context"
 	"crypto/sha256"
+	"dexTakerController/internal/releaseerr"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +71,12 @@ type Client struct {
 	identityMu     sync.Mutex
 	identity       *Identity
 	identityPinned bool
+	// identityRegistered reports that identity holds the keys the coordinator
+	// has on file, not a key pair generated for first contact.
+	identityRegistered bool
+	// alias is the coordinator's federation name, set per trade by the
+	// Coordinator. Order actions are signed for it; see orderAction.
+	alias string
 }
 
 // Robot identifies a robot. Coordinators return public_key and
@@ -284,6 +291,7 @@ func (c *Client) WithAuthToken(authToken string) *Client {
 		chatPath:          c.chatPath,
 		http:              c.http,
 		proxyErr:          c.proxyErr,
+		alias:             c.alias,
 	}
 }
 
@@ -331,6 +339,7 @@ func (c *Client) restoreIdentityFromRobot(robot Robot) error {
 		return permanent("robosats: registered identity differs from admitted robot")
 	}
 	c.identity = identity
+	c.identityRegistered = true
 	return nil
 }
 
@@ -373,7 +382,10 @@ func (c *Client) TakeOfferWithAmount(ctx context.Context, offerID, amount string
 	if offerID == "" {
 		return nil, errors.New("robosats: offer ID is required")
 	}
-	body := map[string]any{"action": "take"}
+	body, err := c.orderAction(ctx, "take", offerID)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(amount) != "" {
 		body["amount"] = strings.TrimSpace(amount)
 	}
@@ -447,8 +459,11 @@ func (c *Client) ConfirmFiatReceived(ctx context.Context, orderID string) (*Posi
 	if orderID == "" {
 		return nil, errors.New("robosats: order ID is required")
 	}
+	body, err := c.orderAction(ctx, "confirm", orderID)
+	if err != nil {
+		return nil, releaseerr.MarkNotSent(err)
+	}
 	var pos Position
-	body := map[string]any{"action": "confirm"}
 	if err := c.request(ctx, http.MethodPost, c.orderPath(orderID), body, &pos); err != nil {
 		return nil, err
 	}

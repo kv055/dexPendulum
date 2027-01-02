@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sync"
 	"time"
 
 	"commons/exchangecredentials"
 	"commons/hedge"
+	"github.com/hashicorp/golang-lru/v2/expirable"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -27,45 +27,34 @@ type feeSnapshotSource interface {
 	get(ctx context.Context, provider string) (PersistedFees, error)
 }
 
+type hedgeInputResult struct {
+	inputs hedge.LivePerpInputs
+	err    error
+}
+
 type cachedHedgeInput struct {
-	mu        sync.Mutex
-	values    map[hedge.Venue]hedge.LivePerpInputs
-	fetched   map[hedge.Venue]time.Time
-	fetchErr  map[hedge.Venue]error
+	entries   *expirable.LRU[hedge.Venue, hedgeInputResult]
 	group     singleflight.Group
-	ttl       time.Duration
 	provider  exchangecredentials.Provider
 	feeReader feeSnapshotSource
 }
 
 func newCachedHedgeInput(ttl time.Duration, provider exchangecredentials.Provider, feeReader feeSnapshotSource) *cachedHedgeInput {
 	return &cachedHedgeInput{
-		values:    map[hedge.Venue]hedge.LivePerpInputs{},
-		fetched:   map[hedge.Venue]time.Time{},
-		fetchErr:  map[hedge.Venue]error{},
-		ttl:       ttl,
+		entries:   expirable.NewLRU[hedge.Venue, hedgeInputResult](maxCachedVenues, nil, ttl),
 		provider:  provider,
 		feeReader: feeReader,
 	}
 }
 
 func (c *cachedHedgeInput) get(venue hedge.Venue) (hedge.LivePerpInputs, error) {
-	c.mu.Lock()
-	if fetchedAt, ok := c.fetched[venue]; ok && time.Since(fetchedAt) < c.ttl {
-		value, ferr := c.values[venue], c.fetchErr[venue]
-		c.mu.Unlock()
-		return value, ferr
+	if cached, ok := c.entries.Get(venue); ok {
+		return cached.inputs, cached.err
 	}
-	c.mu.Unlock()
-
 	val, err, _ := c.group.Do(string(venue), func() (any, error) {
-		c.mu.Lock()
-		if fetchedAt, ok := c.fetched[venue]; ok && time.Since(fetchedAt) < c.ttl {
-			value, ferr := c.values[venue], c.fetchErr[venue]
-			c.mu.Unlock()
-			return value, ferr
+		if cached, ok := c.entries.Get(venue); ok {
+			return cached.inputs, cached.err
 		}
-		c.mu.Unlock()
 
 		var (
 			inputs hedge.LivePerpInputs
@@ -108,19 +97,13 @@ func (c *cachedHedgeInput) get(venue hedge.Venue) (hedge.LivePerpInputs, error) 
 			inputs, err = hedge.FallbackVenueInputs(venue)
 		}
 
-		c.mu.Lock()
-		if err == nil {
-			c.values[venue] = inputs
-		} else {
-			// Drop any stale success so the fresh failure is authoritative below.
-			delete(c.values, venue)
-		}
-		// Stamp even on failure: incomplete persisted fees won't resolve within
+		// Failures are cached too: incomplete persisted fees won't resolve within
 		// seconds, and without this every offer re-fetches per venue (thousands
 		// of redundant reads per request). Same convention as cachedFee.
-		c.fetchErr[venue] = err
-		c.fetched[venue] = time.Now()
-		c.mu.Unlock()
+		if err != nil {
+			inputs = hedge.LivePerpInputs{}
+		}
+		c.entries.Add(venue, hedgeInputResult{inputs, err})
 		return inputs, err
 	})
 	return val.(hedge.LivePerpInputs), err

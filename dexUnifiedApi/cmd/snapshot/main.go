@@ -2,6 +2,7 @@ package main
 
 import (
 	"commons/apierror"
+	"commons/bisqpb"
 	"commons/fiat"
 	"commons/logging"
 	"commons/offerprice"
@@ -27,8 +28,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	bisqgrpc "dexunifiedapi/bisq_grpc/go"
 
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
@@ -374,13 +373,13 @@ func fetchBisqCurrency(ctx context.Context, direction, currency string, btcPrice
 	}
 	defer conn.Close()
 
-	stub := bisqgrpc.NewOffersClient(conn)
-	req := &bisqgrpc.GetOffersRequest{
+	stub := bisqpb.NewOffersClient(conn)
+	req := &bisqpb.GetOffersRequest{
 		Direction:    strings.ToUpper(externalOfferDirection(direction)),
 		CurrencyCode: currency,
 	}
 	// The daemon allows one GetOffers call per second; see bisqOffersPacer.
-	var reply *bisqgrpc.GetOffersReply
+	var reply *bisqpb.GetOffersReply
 	for attempt := 1; ; attempt++ {
 		err = bisqOffersPacer.do(ctx, func() error {
 			var callErr error
@@ -411,7 +410,7 @@ func fetchBisqCurrency(ctx context.Context, direction, currency string, btcPrice
 
 // mapBisqOffer converts a bisq v1 gRPC OfferInfo into our offer struct.
 // Pure — no I/O — so the field mapping is unit-testable without a daemon.
-func mapBisqOffer(o *bisqgrpc.OfferInfo, direction string, now time.Time) offer {
+func mapBisqOffer(o *bisqpb.OfferInfo, direction string, now time.Time) offer {
 	price, _ := strconv.ParseFloat(o.Price, 64)
 	btcMin := float64(o.MinAmount) / 1e8
 	btcMax := float64(o.Amount) / 1e8

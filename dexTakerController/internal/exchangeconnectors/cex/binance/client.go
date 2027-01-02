@@ -11,6 +11,7 @@ import (
 	"time"
 
 	sharedbinance "commons/cexclient/binance"
+	"dexTakerController/internal/exchangeconnectors/cex"
 	spot "github.com/binance/binance-connector-go/clients/spot"
 	spotmodels "github.com/binance/binance-connector-go/clients/spot/src/restapi/models"
 	wallet "github.com/binance/binance-connector-go/clients/wallet"
@@ -503,18 +504,15 @@ func NormalizeOrderQty(qty float64, f SymbolFilter) (float64, error) {
 	if f.Status != "" && !strings.EqualFold(strings.TrimSpace(f.Status), "TRADING") {
 		return 0, fmt.Errorf("binance: symbol %s is not TRADING (status=%s)", f.Symbol, f.Status)
 	}
-	normalized := qty
-	if f.StepSize > 0 {
-		steps := math.Ceil((qty - 1e-12) / f.StepSize)
-		if steps < 1 {
-			steps = 1
-		}
-		normalized = math.Round(steps*f.StepSize*1e8) / 1e8
+	step := f.StepSize
+	if step <= 0 {
+		step = cex.Satoshi
 	}
-	if f.MinQty > 0 && normalized+1e-12 < f.MinQty {
+	normalized := cex.RoundUpToStep(qty, step)
+	if f.MinQty > 0 && normalized < f.MinQty {
 		return 0, fmt.Errorf("binance: quantity %.8f BTC is below %s minQty %.8f", normalized, f.Symbol, f.MinQty)
 	}
-	if f.MaxQty > 0 && normalized-1e-12 > f.MaxQty {
+	if f.MaxQty > 0 && normalized > f.MaxQty {
 		return 0, fmt.Errorf("binance: quantity %.8f BTC exceeds %s maxQty %.8f", normalized, f.Symbol, f.MaxQty)
 	}
 	return normalized, nil
@@ -575,14 +573,15 @@ func NormalizeLimitPrice(maxPrice float64, f SymbolFilter) (float64, error) {
 	if !(maxPrice > 0) || math.IsNaN(maxPrice) || math.IsInf(maxPrice, 0) {
 		return 0, fmt.Errorf("binance: limit price must be positive")
 	}
-	if f.TickSize <= 0 {
-		return math.Floor(maxPrice*1e8) / 1e8, nil
+	tick := f.TickSize
+	if tick <= 0 {
+		tick = 1e-8
 	}
-	ticks := math.Floor((maxPrice + 1e-12) / f.TickSize)
-	if ticks < 1 {
-		return 0, fmt.Errorf("binance: limit price %.8f is below %s tickSize %.8f", maxPrice, f.Symbol, f.TickSize)
+	price := cex.RoundDownToStep(maxPrice, tick)
+	if price <= 0 {
+		return 0, fmt.Errorf("binance: limit price %.8f is below %s tickSize %.8f", maxPrice, f.Symbol, tick)
 	}
-	return math.Round(ticks*f.TickSize*1e8) / 1e8, nil
+	return price, nil
 }
 
 // LimitIOCBuyWithClientID places a LIMIT + IOC buy order capped at maxPrice so

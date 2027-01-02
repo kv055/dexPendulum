@@ -675,6 +675,7 @@ services:
       # so the bridge-network host is set here without re-stating credentials.
       - POSTGRES_HOST=postgres
       - INTERNAL_API_SECRET=${INTERNAL_API_SECRET:-}
+      # taker-controller uses gRPC: it maps this URL to port 10009 on the same host.
       - LND_HOST=https://lnd:8080
       # The manual LND health check uses this same in-network proxy and credentials
       # as LND, so it validates the actual configured pruned Bitcoin Core node.
@@ -754,7 +755,7 @@ services:
   lnd:
     logging: *default-logging
     image: lightninglabs/lnd:v${LND_VERSION:-0.18.4-beta}
-    # Bridge network: reachable from sibling containers at https://lnd:8080.
+    # Bridge network: reachable from sibling containers at lnd:10009 (gRPC).
     # The TLS cert must include the "lnd" SAN (added below); see the one-time
     # cert-regeneration note in the README / migration comment before first up.
     # Public DNS only on this service: LND does not resolve sibling compose
@@ -878,26 +879,6 @@ services:
   #     - maddy-backups:/backups
   #   restart: unless-stopped
 
-  # TOTP API is disabled for now.
-  # totp-api:
-  #   logging: *default-logging
-  #   image: ${IMAGE_REGISTRY:-ghcr.io}/${IMAGE_OWNER:-kv055}/dexarbtrading-totp-api:${TOTP_API_IMAGE_TAG:-${IMAGE_TAG:-latest}}
-  #   environment:
-  #     - PORT=8080
-  #     - API_KEY=${TOTP_API_KEY:-}
-  #   healthcheck:
-  #     test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
-  #     interval: 10s
-  #     timeout: 5s
-  #     retries: 5
-  #     start_period: 5s
-  #   deploy:
-  #     resources:
-  #       limits:
-  #         memory: 64M
-  #         cpus: '0.25'
-  #   restart: unless-stopped
-
   # One-shot: hand the data volume to fiat-controller's unprivileged UID.
   # Needed once for volumes created while the image still ran as root; a no-op
   # afterwards. Runs with only CHOWN and no network.
@@ -932,7 +913,6 @@ services:
     depends_on:
       fiat-controller-data-init:
         condition: service_completed_successfully
-      # totp-api is disabled above.
       postgres:
         condition: service_healthy
       # The migration command prepares the shared schema before app activation;
@@ -955,8 +935,6 @@ services:
       # - HEADLESS=true
       # - CHROME_PATH=/usr/bin/chromium-browser
       # - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      # - TOTP_API_URL=http://totp-api:8080
-      # - TOTP_API_KEY=${TOTP_API_KEY:-}
       # - SMS_PROVIDER=${SMS_PROVIDER:-}
       # - SMS_ACCOUNT_SID=${SMS_ACCOUNT_SID:-}
       # - SMS_AUTH_TOKEN=${SMS_AUTH_TOKEN:-}

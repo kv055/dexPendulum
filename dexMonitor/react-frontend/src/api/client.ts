@@ -1,3 +1,7 @@
+import createClient from 'openapi-fetch';
+import type { paths as MonitorPaths } from '../generated/monitor-api';
+import type { paths as UnifiedPaths } from '../generated/unified-api';
+
 const AUTH_UNAVAILABLE_MESSAGE =
   'The login service is temporarily unavailable. Your credentials were not checked. Please try again in a moment.';
 
@@ -161,11 +165,13 @@ function sleepWithAbort(ms: number, signal?: AbortSignal | null): Promise<void> 
 }
 
 export async function fetchResponse(path: string, init?: RequestInit, retry?: RetryPolicy): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   const maxRetries = Math.max(0, Math.floor(retry?.retries ?? 0));
   const baseDelayMs = retry?.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await fetchOnce(path, init);
+      return await fetchOnce(path, () => fetch(path, { ...init, headers }));
     } catch (error) {
       const rateLimited = isApiError(error) && error.status === 429;
       if (!rateLimited || attempt >= maxRetries) throw error;
@@ -175,13 +181,11 @@ export async function fetchResponse(path: string, init?: RequestInit, retry?: Re
   }
 }
 
-async function fetchOnce(path: string, init?: RequestInit): Promise<Response> {
-  const headers = new Headers(init?.headers);
-  if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-
+/** Sends one request; every outcome but a 2xx response throws. */
+async function fetchOnce(path: string, send: () => Promise<Response>): Promise<Response> {
   let response: Response;
   try {
-    response = await fetch(path, { ...init, headers });
+    response = await send();
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error;
     if (isAuthEndpoint(path)) throw new Error(AUTH_UNAVAILABLE_MESSAGE, { cause: error });
@@ -221,4 +225,19 @@ export async function apiPostWithHeaders<T>(
 ): Promise<ApiResponseWithHeaders<T>> {
   const response = await fetchResponse(path, { ...init, method: 'POST', body: JSON.stringify(body) }, retry);
   return { data: await response.json() as T, headers: response.headers };
+}
+
+/**
+ * Requests to the operations whose payload the OpenAPI specs describe, typed by
+ * path. They pass the same checks as `request`: a failure throws an ApiError,
+ * and `error` is never set. All other operations use the functions above.
+ */
+export const api = createClient<MonitorPaths & UnifiedPaths>({
+  baseUrl: window.location.origin,
+  fetch: request => fetchOnce(new URL(request.url).pathname, () => fetch(request)),
+});
+
+/** The response body of an `api` request. */
+export async function dataOf<T>(result: Promise<{ data?: T }>): Promise<T> {
+  return (await result).data as T;
 }

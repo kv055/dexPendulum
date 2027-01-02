@@ -58,7 +58,7 @@ type fakeClient struct {
 	unlockErr    error
 	nodeInfo     *lnd.NodeInfoResponse
 	nodeInfoErr  error
-	channels     []lnd.Channel
+	channels     []*lnd.Channel
 	channelsErr  error
 	exportErr    error
 	exportRaw    []byte
@@ -97,7 +97,7 @@ func (f *fakeClient) NodeInfo(context.Context) (*lnd.NodeInfoResponse, error) {
 	return &lnd.NodeInfoResponse{SyncedToChain: true, SyncedToGraph: true, BlockHeight: 900000}, nil
 }
 
-func (f *fakeClient) ListChannels(context.Context) ([]lnd.Channel, error) {
+func (f *fakeClient) ListChannels(context.Context) ([]*lnd.Channel, error) {
 	if f.channelsErr != nil {
 		return nil, f.channelsErr
 	}
@@ -239,7 +239,7 @@ func TestCheckUnhealthyBackupMismatch(t *testing.T) {
 		},
 	}
 	client := &fakeClient{
-		channels:    []lnd.Channel{{Active: true}},
+		channels:    []*lnd.Channel{{Active: true}},
 		exportRaw:   liveRaw,
 		exportCount: 1,
 	}
@@ -268,7 +268,7 @@ func TestCheckHealthyMatchingBackup(t *testing.T) {
 		},
 	}
 	client := &fakeClient{
-		channels:    []lnd.Channel{{}, {}},
+		channels:    []*lnd.Channel{{}, {}},
 		exportRaw:   liveRaw,
 		exportCount: 2,
 	}
@@ -295,7 +295,7 @@ func (f *fakeVerifyingClient) OnChainBalance(context.Context) (*lnd.OnChainBalan
 	if f.balance != nil {
 		return f.balance, nil
 	}
-	return &lnd.OnChainBalanceResponse{ConfirmedBalance: "0", UnconfirmedBalance: "0", TotalBalance: "0"}, nil
+	return &lnd.OnChainBalanceResponse{ConfirmedBalance: 0, UnconfirmedBalance: 0, TotalBalance: 0}, nil
 }
 
 func TestCheckUnhealthyWhenNotSyncedToChain(t *testing.T) {
@@ -326,7 +326,7 @@ func TestCheckUnhealthyWhenFundedOnChainWalletMissingSeed(t *testing.T) {
 		wallet:   &db.WalletAddress{Address: "bc1qexample"},
 	}
 	client := &fakeVerifyingClient{
-		balance: &lnd.OnChainBalanceResponse{ConfirmedBalance: "50000", UnconfirmedBalance: "0", TotalBalance: "50000"},
+		balance: &lnd.OnChainBalanceResponse{ConfirmedBalance: 50000, UnconfirmedBalance: 0, TotalBalance: 50000},
 	}
 	result, err := NewChecker(repo, client).Check(context.Background())
 	if err != nil {
@@ -353,7 +353,7 @@ func TestCheckVerifiesSCBViaLNDInsteadOfRandomNonceHash(t *testing.T) {
 	}
 	client := &fakeVerifyingClient{
 		fakeClient: fakeClient{
-			channels:    []lnd.Channel{{Active: true}},
+			channels:    []*lnd.Channel{{Active: true}},
 			exportRaw:   []byte("live-scb-nonce-2"),
 			exportCount: 1,
 		},

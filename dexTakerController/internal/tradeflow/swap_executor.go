@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
+	"dexTakerController/internal/dexaccount"
 	"dexTakerController/internal/lsp"
 	"dexTakerController/internal/pretrade"
 	"dexTakerController/internal/swap"
@@ -72,7 +72,7 @@ func (e SwapExecutor) EnsureOutbound(ctx context.Context, reservationID string, 
 	if err != nil {
 		return preparationError("balance_check", false, fmt.Errorf("read confirmed LND on-chain balance: %w", err))
 	}
-	onchain := int64(math.Floor(btc * 1e8))
+	onchain := dexaccount.BTCToSats(btc)
 	record, err := e.Coordinator.ExecuteWithinBudget(ctx, reservationID, tradeID, report.SwapShortfallSat, report.RequiredLightningSat, report.UsableOutboundSat, report.UsableInboundSat, onchain, report.ExpectedLockupSat+report.EstimatedFundingFeeSat)
 	if err != nil {
 		var executionErr *swap.ExecutionError
@@ -153,15 +153,16 @@ func (e SwapExecutor) PrepareOutbound(ctx context.Context, reservationID string,
 		}
 		return e.Coordinator.ReserveOutbound(ctx, reservationID, tradeID, required, status.UsableOutboundSat, time.Now().Add(45*time.Minute))
 	}
+	shortfall := required - status.UsableOutboundSat
+	if err := status.CheckSwapLiquidity(shortfall); err != nil {
+		return err
+	}
 	report := &pretrade.Report{
 		SwapRequired:         true,
 		RequiredLightningSat: required,
-		SwapShortfallSat:     required - status.UsableOutboundSat,
+		SwapShortfallSat:     shortfall,
 		UsableOutboundSat:    status.UsableOutboundSat,
 		UsableInboundSat:     status.UsableInboundSat,
-	}
-	if status.LSPInboundSat < report.SwapShortfallSat {
-		return fmt.Errorf("insufficient registered LSP inbound liquidity: available %d sats, required %d sats", status.LSPInboundSat, report.SwapShortfallSat)
 	}
 	if err = e.EnsureOutbound(ctx, reservationID, tradeID, report); err != nil {
 		return err

@@ -1,26 +1,27 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { errorMessage } from '../api/client';
+import { useAction } from '../shared/queryClient';
 import {
-	createTelegramPairing,
+  createTelegramPairing,
   fetchTelegramConfig,
   saveTelegramConfig,
   setTelegramWebhook,
   testTelegram,
   type TelegramConfig,
-	 type TelegramPairing,
+  type TelegramPairing,
   type TelegramService,
 } from '../api/communication';
 import { LocalQrCode } from './LocalQrCode';
 
-type Status = 'idle' | 'saving' | 'ok' | 'error';
+const CONFIG_KEY = ['telegram-config'];
+const PAIRING_POLL_MS = 2_000;
 
 interface FieldState {
   botToken: string;
   chatId: string;
-  dextakerWebhookUrl: string;
   pushpushWebhookUrl: string;
 }
-
-const EMPTY: FieldState = { botToken: '', chatId: '', dextakerWebhookUrl: '', pushpushWebhookUrl: '' };
 
 function TelegramIcon() {
   return (
@@ -31,158 +32,77 @@ function TelegramIcon() {
 }
 
 export function TelegramBotSection() {
-  const [config, setConfig] = useState<TelegramConfig | null>(null);
-  const [fields, setFields] = useState<FieldState>(EMPTY);
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [status, setStatus] = useState<Status>('idle');
-  const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState<string>('');
+  const queryClient = useQueryClient();
   const [pairing, setPairing] = useState<TelegramPairing | null>(null);
+  const { data: config, error: loadError } = useQuery({
+    queryKey: CONFIG_KEY,
+    queryFn: () => fetchTelegramConfig(),
+    refetchInterval: pairing ? PAIRING_POLL_MS : false,
+  });
+  const setConfig = (next: TelegramConfig) => queryClient.setQueryData(CONFIG_KEY, next);
+  const [edits, setEdits] = useState<Partial<FieldState>>({});
+  const fields: FieldState = {
+    botToken: '',
+    chatId: config?.chat_id ?? '',
+    pushpushWebhookUrl: config?.pushpush_webhook_url ?? '',
+    ...edits,
+  };
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [message, setMessage] = useState('');
+  const action = useAction();
+  const busy = action.busyKey;
+  const error = action.error ?? (config ? null : loadError);
 
-  useEffect(() => {
-    let active = true;
-    // status 'idle' and an empty message are already the initial state.
-    fetchTelegramConfig()
-      .then(cfg => {
-        if (!active) return;
-        setConfig(cfg);
-        setFields({
-          botToken: '',
-          chatId: cfg.chat_id,
-          dextakerWebhookUrl: cfg.dextaker_webhook_url,
-          pushpushWebhookUrl: cfg.pushpush_webhook_url,
-        });
-      })
-      .catch(err => {
-        if (!active) return;
-        setStatus('error');
-        setMessage(err.message ?? String(err));
-      });
-    return () => { active = false; };
-  }, []);
-
-  useEffect(() => {
-    if (!pairing) return;
-    const timer = window.setInterval(() => {
-      fetchTelegramConfig().then(cfg => {
-        setConfig(cfg);
-        if (cfg.chat_id) {
-          setPairing(null);
-          setStatus('ok');
-          setMessage('Telegram connected. A confirmation message was sent to your phone.');
-        }
-      }).catch(() => undefined);
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [pairing]);
+  if (pairing && config?.chat_id) {
+    setPairing(null);
+    setMessage('Telegram connected. A confirmation message was sent to your phone.');
+  }
 
   const dirty =
-    (fields.botToken !== '' && !config?.bot_token_present) ||
     fields.botToken !== '' ||
     fields.chatId !== (config?.chat_id ?? '') ||
     fields.pushpushWebhookUrl !== (config?.pushpush_webhook_url ?? '');
 
   function update(patch: Partial<FieldState>) {
-    setFields(prev => ({ ...prev, ...patch }));
+    setEdits(current => ({ ...current, ...patch }));
   }
 
-  async function handleSave() {
-    setBusy('save');
-    setStatus('saving');
+  function run(key: string, work: () => Promise<string>) {
     setMessage('');
-    try {
-      const payload: Record<string, string> = {};
-      if (fields.botToken.trim() !== '') payload.bot_token = fields.botToken.trim();
-      payload.chat_id = fields.chatId.trim();
-      payload.pushpush_webhook_url = fields.pushpushWebhookUrl.trim();
-      const saved = await saveTelegramConfig(payload);
-      setConfig(saved);
-      setFields(prev => ({
-        ...prev,
-        botToken: '',
-        chatId: saved.chat_id,
-        dextakerWebhookUrl: saved.dextaker_webhook_url,
-        pushpushWebhookUrl: saved.pushpush_webhook_url,
-      }));
-      if (!saved.chat_id && fields.botToken.trim() !== '') {
-        const nextPairing = await createTelegramPairing();
-        setPairing(nextPairing);
-        setStatus('ok');
-        setMessage('Scan the pairing QR code in Telegram, then press Start.');
-      } else {
-        setStatus('ok');
-        setMessage('Saved. DEXTAKER webhook re-registered with Telegram.');
-      }
-    } catch (err) {
-      setStatus('error');
-      setMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy('');
-    }
+    action.run(async () => setMessage(await work()), key);
   }
 
-  async function handleSetWebhook(service: TelegramService) {
-    setBusy('webhook:' + service);
-    setMessage('');
-    try {
-      const res = await setTelegramWebhook(service);
-      if (res.ok) {
-        setStatus('ok');
-        setMessage(`${service === 'dextaker' ? 'DEXTAKER' : 'PUSHPUSH'} webhook registered with Telegram.`);
-        if (config) {
-          setConfig({
-            ...config,
-            dextaker_webhook_set: service === 'dextaker' ? true : config.dextaker_webhook_set,
-            pushpush_webhook_set: service === 'pushpush' ? true : config.pushpush_webhook_set,
-          });
-        }
-      } else {
-        setStatus('error');
-        setMessage(res.detail ?? 'setWebhook failed');
-      }
-    } catch (err) {
-      setStatus('error');
-      setMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy('');
-    }
+  async function startPairing() {
+    setPairing(await createTelegramPairing());
+    return 'Scan the pairing QR code in Telegram, then press Start.';
   }
 
-  async function handleStartPairing() {
-    setBusy('pair');
-    setMessage('');
-    try {
-      const nextPairing = await createTelegramPairing();
-      setPairing(nextPairing);
-      setStatus('ok');
-      setMessage('Scan the pairing QR code in Telegram, then press Start.');
-    } catch (err) {
-      setStatus('error');
-      setMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy('');
-    }
-  }
+  const handleSave = () => run('save', async () => {
+    const botToken = fields.botToken.trim();
+    const saved = await saveTelegramConfig({
+      ...(botToken !== '' && { bot_token: botToken }),
+      chat_id: fields.chatId.trim(),
+      pushpush_webhook_url: fields.pushpushWebhookUrl.trim(),
+    });
+    setConfig(saved);
+    setEdits({});
+    return !saved.chat_id && botToken !== ''
+      ? startPairing()
+      : 'Saved. DEXTAKER webhook re-registered with Telegram.';
+  });
 
-  async function handleTest(service: TelegramService) {
-    setBusy('test:' + service);
-    setMessage('');
-    try {
-      const res = await testTelegram(service);
-      if (res.ok) {
-        setStatus('ok');
-        setMessage('Test message sent to the configured chat.');
-      } else {
-        setStatus('error');
-        setMessage(res.detail ?? 'test failed');
-      }
-    } catch (err) {
-      setStatus('error');
-      setMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy('');
-    }
-  }
+  const handleSetWebhook = (service: TelegramService) => run(`webhook:${service}`, async () => {
+    const res = await setTelegramWebhook(service);
+    if (!res.ok) throw new Error(res.detail ?? 'setWebhook failed');
+    if (config) setConfig({ ...config, [`${service}_webhook_set`]: true });
+    return `${service === 'dextaker' ? 'DEXTAKER' : 'PUSHPUSH'} webhook registered with Telegram.`;
+  });
+
+  const handleTest = (service: TelegramService) => run(`test:${service}`, async () => {
+    const res = await testTelegram(service);
+    if (!res.ok) throw new Error(res.detail ?? 'test failed');
+    return 'Test message sent to the configured chat.';
+  });
 
   const botFatherURL = 'https://t.me/BotFather';
   const connected = Boolean(config?.bot_token_present && config.chat_id);
@@ -349,7 +269,7 @@ export function TelegramBotSection() {
         {config?.bot_token_present && !config.chat_id && !pairing && (
           <button
             type="button"
-            onClick={handleStartPairing}
+            onClick={() => run('pair', startPairing)}
             disabled={busy === 'pair'}
             className="rounded-md border border-purple/40 bg-purple/5 px-2.5 py-1.5 text-[0.65rem] font-medium text-purple hover:bg-purple/10 disabled:opacity-40"
           >
@@ -364,15 +284,11 @@ export function TelegramBotSection() {
         >
           {busy === 'test:dextaker' ? 'Sending…' : 'Send test message'}
         </button>
-        {message && (
+        {(error || message) && (
           <span className={`basis-full rounded-md border px-2.5 py-1.5 text-[0.61rem] ${
-            status === 'error'
-              ? 'border-red/25 bg-red/5 text-red'
-              : status === 'ok'
-                ? 'border-green/25 bg-green/5 text-green'
-                : 'border-border bg-bg text-muted'
+            error ? 'border-red/25 bg-red/5 text-red' : 'border-green/25 bg-green/5 text-green'
           }`}>
-            {message}
+            {error ? errorMessage(error) : message}
           </span>
         )}
       </div>
