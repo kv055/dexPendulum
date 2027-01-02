@@ -1003,7 +1003,7 @@ services:
 
   grafana:
     logging: *default-logging
-    image: grafana/grafana:13.4.0
+    image: grafana/grafana:13.4.1
     depends_on:
       - prometheus
     environment:
@@ -1059,7 +1059,7 @@ services:
     # layer ID" and export only raw cgroup series without a `name` label.
     # Upstream publishes to ghcr.io; gcr.io/cadvisor/cadvisor stopped at
     # v0.55.x, so tracking it there would freeze Renovate updates.
-    image: ghcr.io/google/cadvisor:v0.61.1
+    image: ghcr.io/google/cadvisor:v0.62.0
     privileged: true
     command:
       # Docker containers only (no raw systemd cgroups), and only the compose

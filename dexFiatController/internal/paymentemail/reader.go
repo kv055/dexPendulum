@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"dexFiatController/internal/paymentevents"
-	"github.com/cenkalti/backoff/v5"
+	"github.com/cenkalti/backoff/v7"
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
 )
