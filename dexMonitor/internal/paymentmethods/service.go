@@ -9,7 +9,7 @@ import (
 	"time"
 
 	commonpm "commons/paymentmethods"
-	"github.com/cenkalti/backoff/v5"
+	"github.com/cenkalti/backoff/v7"
 )
 
 // initialRetryStart and initialRetryCap bound the backoff used to populate the
