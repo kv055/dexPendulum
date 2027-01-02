@@ -274,8 +274,9 @@ func (tf *TradeFlow) runHedgelessBid(ctx context.Context, order Order) (*Result,
 
 	// Detach irreversible wallet funding and replacement refill legs from the
 	// inbound HTTP request context so a client or proxy timeout cannot cancel
-	// funding or spot refill mid-flight.
-	execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Minute)
+	// funding or spot refill mid-flight. A venue may use 10 of these minutes to
+	// wait for the buyer, and funding and refill must still fit afterwards.
+	execCtx, cancelExec := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Minute)
 	defer cancelExec()
 
 	if err := tf.checkRoboStart(ctx, order); err != nil {
@@ -500,8 +501,12 @@ func (tf *TradeFlow) fundHedgelessDEX(ctx context.Context, txID uint, order Orde
 	}
 	address, invoice := strings.TrimSpace(taken.DepositAddress), strings.TrimSpace(taken.LNInvoice)
 	if address == "" && invoice == "" {
-		address, invoice, err = tf.hedgelessDEX.ResolveDeposit(ctx, exchange, taken.Execution)
+		address, invoice, err = tf.awaitDeposit(ctx, txID, exchange, taken.Execution)
 		if err != nil {
+			return nil, nil, err
+		}
+		// The release later checks the escrow address. Save it before funding.
+		if err := persistHedgelessExecution(tf.store, txID, taken.Execution); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -572,6 +577,32 @@ func (tf *TradeFlow) fundHedgelessDEX(ctx context.Context, txID uint, order Orde
 		return funding, taken.Execution, nil
 	}
 	return nil, nil, fmt.Errorf("%s returned no funding destination", exchange)
+}
+
+// awaitDeposit asks where to send the BTC until the venue's contract may be
+// funded. The venue ends the wait by returning another error. This trade holds
+// the execution lock, so the refill worker cannot park it in the meantime.
+func (tf *TradeFlow) awaitDeposit(ctx context.Context, txID uint, exchange string, execution map[string]any) (address, invoice string, err error) {
+	for {
+		address, invoice, err = tf.hedgelessDEX.ResolveDeposit(ctx, exchange, execution)
+		if !errors.Is(err, dexaccount.ErrDepositPending) {
+			return address, invoice, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", "", fmt.Errorf("%w: %w", err, ctx.Err())
+		case <-time.After(dexaccount.DepositRecheckInterval):
+		}
+		// A lost database connection also loses the lock. Never fund a trade that
+		// somebody else has moved on since.
+		tx, err := tf.store.GetTransaction(txID)
+		if err != nil {
+			return "", "", fmt.Errorf("recheck trade before funding: %w", err)
+		}
+		if tx.Status != db.StatusHedgelessTradeStarted {
+			return "", "", fmt.Errorf("trade moved to %s while waiting for the buyer", tx.Status)
+		}
+	}
 }
 
 // fundPoolSpend saves the signed transaction identity before publishing.
